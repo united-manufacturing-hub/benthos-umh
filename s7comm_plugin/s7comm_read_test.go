@@ -35,15 +35,16 @@ type plcReply struct {
 	refusal string
 }
 
-// fakeReader stands in for the gos7 client and the PLC. Each read takes the
-// next entry of reads, one reply per item. For an accepted item the PLC sends
-// Amount elements of the item's word length, and gos7 copies them into Data,
-// cut to its length. A refused item gets the refusal text and keeps the bytes
-// it had.
+// fakeReader stands in for the gos7 session behind the adapter, and for the
+// PLC. Each read takes the next entry of reads, one reply per item. For an
+// accepted item the PLC sends Amount elements of the item's word length, and
+// gos7 copies them into Data, cut to its length. A refused item gets the
+// refusal text and keeps the bytes it had.
 type fakeReader struct {
-	gos7.Client // the input calls only AGReadMulti here
-	reads       [][]plcReply
+	reads [][]plcReply
 }
+
+func (f *fakeReader) GetCPUInfo() (gos7.S7CpuInfo, error) { return gos7.S7CpuInfo{}, nil }
 
 func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	Expect(f.reads).NotTo(BeEmpty(), "more reads than the test expects")
@@ -74,7 +75,7 @@ func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.S7Comm
 	Expect(err).NotTo(HaveOccurred())
 
 	return &s7comm_plugin.S7CommInput{
-		Client:          reader,
+		Client:          s7comm_plugin.NewGos7ClientForTest(reader, 240),
 		Log:             service.MockResources().Logger(),
 		ParsedAddresses: parsed,
 		Batches:         batches,
