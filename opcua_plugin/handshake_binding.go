@@ -96,7 +96,7 @@ func (b *Binding) declaredInputTypes(ctx context.Context, c opcuaClient, methodI
 	}
 	var propertyID *ua.NodeID
 	for _, ref := range resp.Results[0].References {
-		if ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" {
+		if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
 			propertyID = ref.NodeID.NodeID
 			break
 		}
@@ -116,6 +116,9 @@ func (b *Binding) declaredInputTypes(ctx context.Context, c opcuaClient, methodI
 	}
 	types := make([]string, len(eos))
 	for i, eo := range eos {
+		if eo == nil {
+			return nil, false
+		}
 		arg, ok := eo.Value.(*ua.Argument)
 		if !ok || arg.DataType == nil {
 			return nil, false
@@ -170,7 +173,9 @@ func builtinTypeName(id uint32) string {
 // stays valid for the output's lifetime.
 func NewBinding(conn *OPCUAConnection) *Binding {
 	return &Binding{client: func() opcuaClient {
-		if conn == nil {
+		// A nil *opcua.Client inside the interface would not compare equal
+		// to nil in dial, so it is turned into a nil interface here.
+		if conn == nil || conn.Client == nil {
 			return nil
 		}
 		return conn.Client
@@ -265,7 +270,7 @@ func (b *Binding) Read(ctx context.Context, t Address) (handshake.ReadResponse, 
 	}
 	resp, err := c.Read(ctx, req)
 	if err != nil {
-		return handshake.ReadResponse{}, fmt.Errorf("read %s: %w", b.Describe(t), err)
+		return handshake.ReadResponse{}, requestErr("read", b.Describe(t), err)
 	}
 	if len(resp.Results) == 0 {
 		return handshake.ReadResponse{}, fmt.Errorf("read %s: the server returned no result", b.Describe(t))
@@ -315,7 +320,7 @@ func (b *Binding) Write(ctx context.Context, t Address, value any) error {
 	}
 	resp, err := c.Write(ctx, req)
 	if err != nil {
-		return fmt.Errorf("write %s: %w", b.Describe(t), err)
+		return requestErr("write", b.Describe(t), err)
 	}
 	if len(resp.Results) == 0 {
 		return fmt.Errorf("write %s: the server returned no result", b.Describe(t))
@@ -379,7 +384,7 @@ func (b *Binding) Call(ctx context.Context, t Address, inputs []any) (handshake.
 		InputArguments: args,
 	})
 	if err != nil {
-		return handshake.CallResponse{}, fmt.Errorf("call %s: %w", b.Describe(t), err)
+		return handshake.CallResponse{}, requestErr("call", b.Describe(t), err)
 	}
 	if result.StatusCode != ua.StatusOK {
 		return handshake.CallResponse{}, statusErr("call", b.Describe(t), result.StatusCode)
@@ -456,6 +461,18 @@ var recurringStatuses = map[ua.StatusCode]bool{
 	ua.StatusBadTooManyArguments:   true,
 }
 
+// requestErr renders an error the request as a whole failed with. A server
+// that refuses the whole request, for example with BadServiceUnsupported,
+// returns its status as the error, and that status is classed like a
+// per-node one; anything else is a transport fault and stays transient.
+func requestErr(op string, describe string, err error) error {
+	var code ua.StatusCode
+	if errors.As(err, &code) {
+		return statusErr(op, describe, code)
+	}
+	return fmt.Errorf("%s %s: %w", op, describe, err)
+}
+
 // statusErr renders a status the server sent, marking the ones it will give
 // again persistent.
 func statusErr(op string, describe string, code ua.StatusCode) error {
@@ -464,6 +481,20 @@ func statusErr(op string, describe string, code ua.StatusCode) error {
 		return fmt.Errorf("%w: %w", handshake.ErrPersistent, err)
 	}
 	return err
+}
+
+// maxShownValue bounds how much of a value an error quotes. The error is
+// logged and can be shipped off the host, so a large or sensitive value is
+// cut short rather than copied into the log whole.
+const maxShownValue = 128
+
+// shown renders a value for an error message, cut to maxShownValue bytes.
+func shown(value any) string {
+	s := fmt.Sprint(value)
+	if len(s) <= maxShownValue {
+		return s
+	}
+	return fmt.Sprintf("%s…(%d bytes)", s[:maxShownValue], len(s))
 }
 
 // persistentErr builds a fault that repeating cannot fix.
@@ -546,7 +577,7 @@ func convertValue(dataType string, value any) (*ua.Variant, error) {
 			return nil, err
 		}
 		if v > math.MaxFloat32 || v < -math.MaxFloat32 {
-			return nil, persistentErr("value %v is out of range for Float", value)
+			return nil, persistentErr("value %s is out of range for Float", shown(value))
 		}
 		return ua.NewVariant(float32(v))
 
@@ -582,7 +613,7 @@ func convertValue(dataType string, value any) (*ua.Variant, error) {
 
 // typeErr rejects a value whose Go type the binding does not document.
 func typeErr(value any, dataType string) error {
-	return persistentErr("value %v of type %T cannot be converted to %s: only bool, int64, float64 and string convert", value, value, dataType)
+	return persistentErr("value %s of type %T cannot be converted to %s: only bool, int64, float64 and string convert", shown(value), value, dataType)
 }
 
 // int64Value reads a value as an integer, refusing what is not one.
@@ -654,13 +685,13 @@ func int64Value(value any) (int64, error) {
 		return v, nil
 	case float64:
 		if v != math.Trunc(v) {
-			return 0, persistentErr("value %v is not an integer", value)
+			return 0, persistentErr("value %s is not an integer", shown(value))
 		}
 		if err := refuseAmbiguousInteger(v); err != nil {
 			return 0, err
 		}
 		if v >= maxInt64Float || v < -maxInt64Float {
-			return 0, persistentErr("value %v is out of range", value)
+			return 0, persistentErr("value %s is out of range", shown(value))
 		}
 		return int64(v), nil
 	case json.Number:
@@ -670,13 +701,13 @@ func int64Value(value any) (int64, error) {
 		}
 		f, err := v.Float64()
 		if err != nil {
-			return 0, persistentErr("value %v cannot be converted to a number", value)
+			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
 		}
 		if f != math.Trunc(f) {
-			return 0, persistentErr("value %v is not an integer", value)
+			return 0, persistentErr("value %s is not an integer", shown(value))
 		}
 		if f >= maxInt64Float || f < -maxInt64Float {
-			return 0, persistentErr("value %v is out of range", value)
+			return 0, persistentErr("value %s is out of range", shown(value))
 		}
 		return int64(f), nil
 	default:
@@ -695,12 +726,12 @@ func uint64Value(value any) (uint64, error) {
 	switch v := value.(type) {
 	case int64:
 		if v < 0 {
-			return 0, persistentErr("value %v is out of range", value)
+			return 0, persistentErr("value %s is out of range", shown(value))
 		}
 		return uint64(v), nil
 	case float64:
 		if v != math.Trunc(v) {
-			return 0, persistentErr("value %v is not an integer", value)
+			return 0, persistentErr("value %s is not an integer", shown(value))
 		}
 		// The same refusal as Int64. It was missing here, so the identical
 		// value was refused as Int64 and written as UInt64 -- and 1e19,
@@ -711,7 +742,7 @@ func uint64Value(value any) (uint64, error) {
 			return 0, err
 		}
 		if v < 0 || v >= maxUint64Float {
-			return 0, persistentErr("value %v is out of range", value)
+			return 0, persistentErr("value %s is out of range", shown(value))
 		}
 		return uint64(v), nil
 	case json.Number:
@@ -721,13 +752,13 @@ func uint64Value(value any) (uint64, error) {
 		}
 		f, err := v.Float64()
 		if err != nil {
-			return 0, persistentErr("value %v cannot be converted to a number", value)
+			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
 		}
 		if f != math.Trunc(f) {
-			return 0, persistentErr("value %v is not an integer", value)
+			return 0, persistentErr("value %s is not an integer", shown(value))
 		}
 		if f < 0 || f >= maxUint64Float {
-			return 0, persistentErr("value %v is out of range", value)
+			return 0, persistentErr("value %s is out of range", shown(value))
 		}
 		return uint64(f), nil
 	default:
@@ -742,27 +773,35 @@ func intValue(value any, lo int64, hi int64) (int64, error) {
 		return 0, err
 	}
 	if v < lo || v > hi {
-		return 0, persistentErr("value %v is out of range", value)
+		return 0, persistentErr("value %s is out of range", shown(value))
 	}
 	return v, nil
 }
 
 // float64Value reads a value as a float.
 func float64Value(value any) (float64, error) {
+	var f float64
 	switch v := value.(type) {
 	case int64:
 		return float64(v), nil
 	case float64:
-		return v, nil
+		f = v
 	case json.Number:
-		f, err := v.Float64()
+		parsed, err := v.Float64()
 		if err != nil {
-			return 0, persistentErr("value %v cannot be converted to a number", value)
+			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
 		}
-		return f, nil
+		f = parsed
 	default:
 		return 0, typeErr(value, "a number")
 	}
+	// NaN and Infinity come from a script's arithmetic, such as a division by
+	// a missing field. No machine setpoint means them, so they are refused
+	// rather than written.
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, persistentErr("value %v is not a finite number, so it is not written", f)
+	}
+	return f, nil
 }
 
 // dateTimeFormats are the formats a DateTime may arrive in, the same ones the
@@ -808,9 +847,9 @@ func variantForValue(value any) (*ua.Variant, error) {
 		if f, err := v.Float64(); err == nil {
 			return ua.NewVariant(f)
 		}
-		return nil, persistentErr("value %v cannot be converted to a number", value)
+		return nil, persistentErr("value %s cannot be converted to a number", shown(value))
 	default:
-		return nil, persistentErr("value %v of type %T cannot be passed to a method: only bool, int64, float64 and string convert", value, value)
+		return nil, persistentErr("value %s of type %T cannot be passed to a method: only bool, int64, float64 and string convert", shown(value), value)
 	}
 }
 
@@ -831,7 +870,7 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case int32:
 		return int64(v), nil
 	case int64:
-		return v, nil
+		return exactInt(v)
 	case uint8:
 		return int64(v), nil
 	case uint16:
@@ -839,8 +878,8 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case uint32:
 		return int64(v), nil
 	case uint64:
-		if v > math.MaxInt64 {
-			return nil, persistentErr("value %d does not fit a documented type", v)
+		if v > maxExactInt {
+			return nil, inexactReadErr(v)
 		}
 		return int64(v), nil
 	case float32:
@@ -860,6 +899,11 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case []int32:
 		return int64s(v), nil
 	case []int64:
+		for _, e := range v {
+			if _, err := exactInt(e); err != nil {
+				return nil, err
+			}
+		}
 		return v, nil
 	case ua.ByteArray:
 		// A Byte array off the wire. gopcua decodes it into its own defined
@@ -911,8 +955,8 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case []uint64:
 		values := make([]int64, len(v))
 		for i, e := range v {
-			if e > math.MaxInt64 {
-				return nil, persistentErr("value %d does not fit a documented type", e)
+			if e > maxExactInt {
+				return nil, inexactReadErr(e)
 			}
 			values[i] = int64(e)
 		}
@@ -930,6 +974,25 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	default:
 		return nil, persistentErr("value of type %T has no documented value form", v)
 	}
+}
+
+// maxExactInt is 2^53. The script holds every number as a float64, and above
+// this magnitude two different integers can become the same float, so a
+// script comparing a read value would match a value the node does not hold.
+const maxExactInt = 1 << 53
+
+// exactInt passes an integer the script can hold exactly and refuses one it
+// cannot.
+func exactInt(v int64) (any, error) {
+	if v > maxExactInt || v < -maxExactInt {
+		return nil, inexactReadErr(v)
+	}
+	return v, nil
+}
+
+// inexactReadErr refuses a read integer beyond what the script holds exactly.
+func inexactReadErr[T int64 | uint64](v T) error {
+	return persistentErr("value %d is beyond 2^53, so the script could not hold it exactly; it is not handed over", v)
 }
 
 // int64s widens a slice of any integer type into the documented int64 form.

@@ -162,7 +162,8 @@ func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
 	}
 }
 
-// A message that is not a map cannot be seen by the script.
+// A message that is not a JSON object cannot be seen by the script, and no
+// retry changes that, so it is persistent.
 func TestRunHandshake_RefusesAMessageThatIsNotAMap(t *testing.T) {
 	output := newHandshakeOutput(t, okMachine(), `
 		return opcua.success({});
@@ -173,7 +174,39 @@ func TestRunHandshake_RefusesAMessageThatIsNotAMap(t *testing.T) {
 	if err == nil {
 		t.Fatal("a non-map message must be refused")
 	}
-	if !strings.Contains(err.Error(), "not a map") {
+	if !strings.Contains(err.Error(), "not a JSON object") {
 		t.Errorf("the error must say what the message was: %v", err)
+	}
+	assertOutcome(t, err, "persistent")
+}
+
+// A run cut short because the output is stopping says nothing about the
+// message, so it is handed back without the persistent class and is not
+// parked.
+func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
+	output := newHandshakeOutput(t, okMachine(), `
+		opcua.wait_until({ nodeId: "ns=2;s=Ready" }, v => v === "never", 4000);
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	err := output.runHandshake(ctx, map[string]any{})
+	if err == nil {
+		t.Fatal("an interrupted run is not a delivery")
+	}
+	if strings.Contains(err.Error(), "persistent") {
+		t.Errorf("an interrupted run must not be classed persistent: %v", err)
+	}
+}
+
+// After Close, a Write is refused instead of falling through to the
+// deprecated path, which would acknowledge the message without writing.
+func TestWrite_AfterCloseIsRefused(t *testing.T) {
+	output := newHandshakeOutput(t, okMachine(), `return opcua.success({});`, "", "")
+	output.handshakeClosed = true
+	if err := output.Write(context.Background(), service.NewMessage([]byte(`{}`))); err == nil {
+		t.Fatal("a Write after Close must not be acknowledged")
 	}
 }

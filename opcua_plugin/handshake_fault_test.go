@@ -168,9 +168,10 @@ func TestFault_TheSessionDropsOnTheCommittingWrite(t *testing.T) {
 		PollInterval:     50 * time.Millisecond,
 	}, map[string]any{})
 
-	if err == nil {
-		t.Error("the message was acknowledged although nobody can say whether the write landed")
-	}
+	// Without an onError there is nothing that could leave the machine in a
+	// known state, and a dropped session is a machine that may answer next
+	// time, so the message goes back to the flow to be retried.
+	assertOutcome(t, err, "transient")
 	assertFired(t, fault, "DropSession on Apply")
 	if n := srv.Cuts(); n == 0 {
 		t.Error("no connection was closed, so the run failed for some other reason")

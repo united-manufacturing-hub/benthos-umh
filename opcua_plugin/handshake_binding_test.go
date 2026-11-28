@@ -1147,3 +1147,78 @@ func TestVariantToValue_TheDecodersOwnDefinedTypesConvert(t *testing.T) {
 		}
 	}
 }
+
+// NaN and Infinity come from a script's arithmetic, never from a setpoint a
+// machine means, so a Double or Float node never receives them.
+func TestConvertValue_RefusesNonFiniteFloats(t *testing.T) {
+	for _, dataType := range []string{"Double", "Float"} {
+		for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			_, err := convertValue(dataType, v)
+			if !errors.Is(err, handshake.ErrPersistent) {
+				t.Errorf("%s %v: want a persistent refusal, got %v", dataType, v, err)
+			}
+		}
+	}
+}
+
+// A read integer beyond 2^53 would reach the script as a float that also
+// stands for its neighbours, so a comparison could match a value the node
+// does not hold. It is refused; 2^53 itself is exact and passes.
+func TestVariantToValue_RefusesIntegersTheScriptCannotHoldExactly(t *testing.T) {
+	refused := []any{int64(1<<53 + 1), int64(-(1 << 53) - 1), uint64(1<<53 + 1), []int64{1, 1<<53 + 1}, []uint64{1<<53 + 1}}
+	for _, v := range refused {
+		variant, err := ua.NewVariant(v)
+		if err != nil {
+			t.Fatalf("NewVariant(%v): %v", v, err)
+		}
+		if _, err := variantToValue(variant); !errors.Is(err, handshake.ErrPersistent) {
+			t.Errorf("%T %v: want a persistent refusal, got %v", v, v, err)
+		}
+	}
+	for _, v := range []any{int64(1 << 53), int64(-(1 << 53)), uint64(1 << 53)} {
+		variant, _ := ua.NewVariant(v)
+		if _, err := variantToValue(variant); err != nil {
+			t.Errorf("%T %v: an exact integer must pass, got %v", v, v, err)
+		}
+	}
+}
+
+// A server that refuses a whole request returns its status as the call's
+// error. The status is classed like a per-node one, so an unsupported
+// service is persistent; a transport fault stays transient.
+func TestBinding_RequestLevelStatusIsClassed(t *testing.T) {
+	fake := &fakeMachine{
+		readFn: func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
+			return nil, ua.StatusBadServiceUnsupported
+		},
+		writeFn: func(context.Context, *ua.WriteRequest) (*ua.WriteResponse, error) {
+			return nil, ua.StatusBadUserAccessDenied
+		},
+		callFn: func(context.Context, *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+			return nil, errors.New("EOF")
+		},
+	}
+	b := newTestBinding(fake)
+	if _, err := b.Read(context.Background(), Address{NodeID: "ns=2;s=Ready"}); !errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("read refused with BadServiceUnsupported: want persistent, got %v", err)
+	}
+	if err := b.Write(context.Background(), Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"}, int64(1)); !errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("write refused with BadUserAccessDenied: want persistent, got %v", err)
+	}
+	_, err := b.Call(context.Background(), Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}, nil)
+	if err == nil || errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("call that hit a transport fault: want transient, got %v", err)
+	}
+}
+
+// An error quotes at most maxShownValue bytes of a value, so a large or
+// sensitive payload is not copied into the log whole.
+func TestConvertValue_QuotesAValueCutShort(t *testing.T) {
+	_, err := convertValue("Int32", strings.Repeat("x", 1<<20))
+	if err == nil {
+		t.Fatal("a string is not an Int32")
+	}
+	if len(err.Error()) > 1024 {
+		t.Errorf("the error quotes %d bytes; want the value cut short", len(err.Error()))
+	}
+}

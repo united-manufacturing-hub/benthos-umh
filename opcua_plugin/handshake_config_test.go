@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
 // These are the deprecation-path tests (OUT-1): the deprecated read-back
@@ -348,7 +350,7 @@ handshake:
 	}
 }
 
-// The three deadlines are positive whenever they reach the engine. Omitted,
+// The three deadlines are positive and at most an hour whenever they reach the engine. Omitted,
 // they fall back to the documented defaults; set to zero or below, the
 // config is refused, because the engine reads a zero cleanup budget as "no
 // limit" and a cleanup that hangs would hang the output with nothing
@@ -363,7 +365,7 @@ handshake:
 	if err != nil {
 		t.Fatalf("the config must parse: %v", err)
 	}
-	cfg, err := parseProgrammableHandshake(conf.Namespace("handshake"))
+	cfg, err := handshake.ParseConfig(conf.Namespace("handshake"))
 	if err != nil {
 		t.Fatalf("a config that omits every deadline must parse: %v", err)
 	}
@@ -384,7 +386,9 @@ handshake:
 	// user reaches for when they want "no deadline", and the one the engine
 	// would read as unbounded.
 	for _, field := range []string{"maxScriptRuntimeMs", "maxOnSuccessRuntimeMs", "maxOnErrorRuntimeMs"} {
-		for _, value := range []string{"0", "-1"} {
+		// 3600001 is just over the hour; 18446744073710 overflows a Duration
+		// and would wrap to under a millisecond if it were converted first.
+		for _, value := range []string{"0", "-1", "3600001", "18446744073710"} {
 			yamlConfig := `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
@@ -399,8 +403,12 @@ handshake:
 			if !strings.Contains(err.Error(), field) {
 				t.Errorf("the error must name %q: %v", field, err)
 			}
-			if !strings.Contains(err.Error(), "positive") {
-				t.Errorf("the error must say the deadlines must be positive: %v", err)
+			want := "positive"
+			if !strings.HasPrefix(value, "-") && value != "0" {
+				want = "at most 3600000"
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the error must say %q: %v", want, err)
 			}
 		}
 	}
@@ -461,13 +469,11 @@ nodeMappings:
 				}
 				return
 			}
+			// A refusal here leaves the builder with no output, and Build on
+			// an empty builder succeeds, so falling through would let a lint
+			// that wrongly refuses a valid config pass unnoticed.
 			if err != nil {
-				stream, buildErr := builder.Build()
-				if buildErr != nil {
-					t.Fatalf("expected the config to build: %v", buildErr)
-				}
-				_ = stream
-				return
+				t.Fatalf("expected the config to be accepted, AddOutputYAML refused it: %v", err)
 			}
 			if _, err := builder.Build(); err != nil {
 				t.Fatalf("expected the config to build: %v", err)
@@ -596,5 +602,18 @@ handshake:
 		if _, err := parseOutputForTest(t, config(field, "3600000")); err != nil {
 			t.Errorf("handshake.%s: exactly the limit must be allowed, got %v", field, err)
 		}
+	}
+}
+
+// A script that is only whitespace or comments would end every message
+// without an ending, so it is refused at startup like a missing one.
+func TestHandshakeConfig_ABlankScriptIsRefused(t *testing.T) {
+	_, err := parseOutputForTest(t, `
+endpoint: "opc.tcp://localhost:4840"
+handshake:
+  script: "   \n  "
+`)
+	if err == nil || !strings.Contains(err.Error(), "handshake.script is empty") {
+		t.Fatalf("a blank script must be refused, naming handshake.script: %v", err)
 	}
 }

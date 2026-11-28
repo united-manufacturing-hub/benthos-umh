@@ -76,7 +76,7 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 
 	poll := e.cfg.PollInterval
 	if poll <= 0 {
-		poll = 100 * time.Millisecond // the documented default
+		poll = DefaultPollInterval
 	}
 	poll = max(poll, time.Millisecond) // a sub-millisecond interval is no pause at all
 	if pollMs != nil {
