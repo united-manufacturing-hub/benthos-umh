@@ -16,6 +16,7 @@ package faultopcua
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -49,14 +50,24 @@ type Server struct {
 	host  string
 	port  int // where the OPC UA server listens, behind the proxy
 
-	// mu guards cancel, which Start sets and Close calls.
+	// mu serializes Start and Close, and guards cancel and closed. gopcua's
+	// Start publishes its listener without a lock and its Close reads it, so
+	// a Close that ran during Start could miss the listener and leave it open.
 	mu sync.Mutex
 
-	// cancel ends the context gopcua's accept and service loops run under.
+	// cancel ends the context gopcua's accept and service loops run under,
+	// and only Close calls it.
 	// gopcua's own Close closes the listener and the secure channels but
 	// leaves the service loop waiting on that context, so without the
 	// cancel every server would leave its goroutines behind.
 	cancel context.CancelFunc
+
+	// stopOnDone unregisters the Close that Start arranges for when its ctx
+	// ends.
+	stopOnDone func() bool
+
+	// closed is set by Close; a closed server does not start again.
+	closed bool
 }
 
 // New builds a server with no faults armed: an honest machine, which is the
@@ -159,47 +170,59 @@ func (s *Server) Dials() int { return s.proxy.dialCount() }
 // says a socket died. Shutting the server down does not change it.
 func (s *Server) Cuts() int { return s.proxy.cutCount() }
 
-// Start listens and serves until Close is called. Canceling ctx stops gopcua's
-// accept and service loops too, but only Close releases the requests a fault is
-// holding and shuts the proxy down, so a test closes the server either way.
+// Start listens and serves until Close is called or ctx ends, which closes the
+// server as Close does. A server that has been closed does not start again.
 func (s *Server) Start(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	// Stored before gopcua starts, so a Close that runs while Start is still
-	// starting finds the cancel and stops the loops.
 	s.mu.Lock()
-	s.cancel = cancel
-	s.mu.Unlock()
-	if err := s.srv.Start(ctx); err != nil {
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("faultopcua: start: the server is closed")
+	}
+	// gopcua's loops get a context only Close ends, so they stop in the
+	// order Close stops them, whichever way the server is closed.
+	loops, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if err := s.srv.Start(loops); err != nil {
 		cancel()
 		return fmt.Errorf("faultopcua: start: %w", err)
 	}
+	s.cancel = cancel
+	s.stopOnDone = context.AfterFunc(ctx, func() { _ = s.Close() })
 	return nil
 }
 
 // Close stops the server and releases any request a fault is holding. New
 // registers it with t.Cleanup; calling it by hand as well is safe.
 //
-// It cancels the context Start handed to gopcua, which is what ends gopcua's
-// accept and service loops; gopcua's own Close does not. The loops do not
-// report when they have finished, so Close cannot wait for them, but neither
-// can outlive the cancel: the accept loop's listener is closed by gopcua's
-// Close, and the service loop is either waiting on the context or inside one
-// of this package's handlers, which releasing the faults lets go.
+// The order matters. Releasing the faults first lets the service loop out of
+// any request they hold, and the read and write handlers serve nothing more
+// once the server is closing. gopcua's Close then closes the listener and the
+// secure channels and waits for the goroutines that read them. Each of those
+// hands its requests to the service loop over a channel with no way out, so
+// the loop must keep running until they are gone. Only then is the context
+// canceled, which ends the service loop; the accept loop ends with its
+// listener.
 func (s *Server) Close() error {
-	s.ns.release()
 	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
 	}
+	s.closed = true
+	if s.stopOnDone != nil {
+		s.stopOnDone()
+	}
+	s.ns.release()
 	// Not cutPort. The proxy's connections are torn down here without being
 	// counted, because a shutdown is not a session drop and must not read as
 	// one: Cuts is evidence about a fault, and closing the server is not a
 	// fault.
 	s.proxy.shutdown()
-	return s.srv.Close()
+	err := s.srv.Close()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	return err
 }
 
 // getEndpoints answers discovery with every endpoint the server has, each

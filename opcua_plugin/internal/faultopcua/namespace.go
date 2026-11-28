@@ -310,9 +310,10 @@ func (ns *faultNamespace) hold(f *Fault, done <-chan time.Time) {
 // tell the namespace which connection is making the request: gopcua calls a
 // namespace with only the node and the attribute, so without this the
 // namespace could not know whose session a DropSession is supposed to cut.
-// And once a DropSession has cut the connection, they stop: the rest of the
-// request is answered BadConnectionClosed without reaching a node, because a
-// machine that dropped the session does not go on serving it.
+// And once a DropSession has cut the connection, or the server has begun to
+// close, they stop: the rest of the request is answered without reaching a
+// node, because a machine that dropped the session or is shutting down does
+// not go on serving it.
 func (s *Server) read(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
 	req, ok := r.(*ua.ReadRequest)
 	if !ok {
@@ -321,11 +322,11 @@ func (s *Server) read(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Respon
 	call := &request{port: portOf(sc)}
 	results := make([]*ua.DataValue, len(req.NodesToRead))
 	for i, n := range req.NodesToRead {
-		if call.dropped {
+		if status, stop := s.stopped(call); stop {
 			results[i] = &ua.DataValue{
 				EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
 				ServerTimestamp: time.Now(),
-				Status:          ua.StatusBadConnectionClosed,
+				Status:          status,
 			}
 			continue
 		}
@@ -359,8 +360,8 @@ func (s *Server) write(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Respo
 	status := make([]ua.StatusCode, len(req.NodesToWrite))
 	for i := range req.NodesToWrite {
 		n := req.NodesToWrite[i]
-		if call.dropped {
-			status[i] = ua.StatusBadConnectionClosed
+		if code, stop := s.stopped(call); stop {
+			status[i] = code
 			continue
 		}
 		if s.isOurs(n.NodeID) {
@@ -379,6 +380,21 @@ func (s *Server) write(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Respo
 		Results:         status,
 		DiagnosticInfos: []*ua.DiagnosticInfo{},
 	}, nil
+}
+
+// stopped reports whether the rest of a request goes unserved, and the status
+// each remaining node is answered with: BadConnectionClosed once a DropSession
+// has cut the request's connection, BadServerHalted once the server is
+// closing.
+func (s *Server) stopped(call *request) (ua.StatusCode, bool) {
+	switch {
+	case call.dropped:
+		return ua.StatusBadConnectionClosed, true
+	case s.ns.isClosed():
+		return ua.StatusBadServerHalted, true
+	default:
+		return ua.StatusGood, false
+	}
 }
 
 // isOurs reports whether a node lives in the fault namespace.
@@ -414,6 +430,16 @@ func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {
 	}
 }
 
+// isClosed reports whether the server has begun to close.
+func (ns *faultNamespace) isClosed() bool {
+	select {
+	case <-ns.closed:
+		return true
+	default:
+		return false
+	}
+}
+
 // release unblocks NeverAnswer and shortens AnswerLate. It tolerates being
 // called twice, because a test that closes in a defer and again by hand
 // should not panic in its teardown.
@@ -442,7 +468,10 @@ func (ns *faultNamespace) drop(req *request, f *Fault) {
 		return
 	}
 	req.dropped = true
-	if cut := ns.onDrop(req.port); cut == 0 {
+	// A server that is closing shuts the proxy down, so there may be
+	// nothing left to cut, and that is the shutdown's doing, not the
+	// fault's.
+	if cut := ns.onDrop(req.port); cut == 0 && !ns.isClosed() {
 		ns.report("faultopcua: DropSession fired on %q with no connection to cut (the request's port was %d): "+
 			"the session was not dropped and nothing was closed, so the fault has reported a firing it did not perform -- "+
 			"a fault that reports it fired while closing nothing is the one thing this package must never do", f.node, req.port)
