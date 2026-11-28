@@ -209,8 +209,8 @@ func TestFault_NeverAnswers(t *testing.T) {
 
 		select {
 		case err := <-done:
-			if err == nil {
-				t.Error("the read returned a value from a machine that never answered")
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("the read ended with %v, want the caller's own deadline: a machine that never answers neither answers nor refuses", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("the read did not come back at all: the caller is waiting on the socket, not on its own clock")
@@ -230,8 +230,8 @@ func TestFault_NeverAnswers(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
-		if _, err := writeWithContext(ctx, client, id, int32(4200)); err == nil {
-			t.Fatal("the write was answered by a machine that never answers")
+		if _, err := writeWithContext(ctx, client, id, int32(4200)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the write ended with %v, want the caller's own deadline: a machine that never answers neither answers nor refuses", err)
 		}
 
 		// The half-state an error handler exists for: the caller cannot find

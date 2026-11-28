@@ -49,6 +49,13 @@ const (
 	idWriteRequest = id.WriteRequest_Encoding_DefaultBinary
 )
 
+// idGetEndpointsRequest and idFindServersRequest are the discovery services,
+// which the server also answers with its own handlers.
+const (
+	idGetEndpointsRequest = id.GetEndpointsRequest_Encoding_DefaultBinary
+	idFindServersRequest  = id.FindServersRequest_Encoding_DefaultBinary
+)
+
 // noConnection is the port a read or write carries when no client connection
 // is behind it: gopcua reading a node for a monitored item on its own.
 const noConnection = 0
@@ -68,13 +75,18 @@ type faultNamespace struct {
 	// goroutine that is not the test's own.
 	t TB
 
+	// stored guards the nodes' attributes. gopcua stores a written value
+	// without a lock, and a node is read from the service loop, from
+	// gopcua's monitored-item goroutines and from the test's Value.
+	stored sync.RWMutex
+
 	mu     sync.Mutex
 	faults map[string]*Fault // keyed by the node's StringID; one armed fault per node
 	vars   map[string]*Variable
 
 	// writingThrough counts the write-throughs in progress per node.
-	// gopcua's SetAttribute notifies the node's subscribers synchronously,
-	// and the notification reads the node back through Attribute: without
+	// store notifies the node's subscribers synchronously, and the
+	// notification reads the node back through Attribute: without
 	// this, that read would meet the read-side fault and count as a read
 	// the client never made.
 	writingThrough map[string]int
@@ -113,14 +125,14 @@ func (ns *faultNamespace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.Data
 // reached what it meant to test.
 func (ns *faultNamespace) read(req *request, id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
 	if attr != ua.AttributeIDValue || ns.isWritingThrough(id) {
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	}
 	if v := ns.varFor(id); v != nil {
 		v.sawRead()
 	}
 	f, armed := ns.faultFor(id)
 	if !armed {
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	}
 	switch f.kind {
 	case faultDropSession:
@@ -141,7 +153,7 @@ func (ns *faultNamespace) read(req *request, id *ua.NodeID, attr ua.AttributeID)
 	case faultAnswerLate:
 		f.tookEffect()
 		ns.hold(f, time.After(f.delay))
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	case faultNeverAnswer:
 		f.tookEffect()
 		ns.hold(f, nil)
@@ -155,15 +167,15 @@ func (ns *faultNamespace) read(req *request, id *ua.NodeID, attr ua.AttributeID)
 		if f.toggle() {
 			return server.DataValueFromValue(f.served)
 		}
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	case faultRaiseFlagLate:
 		if time.Since(f.armed) < f.after {
 			f.tookEffect()
 			return server.DataValueFromValue(f.served)
 		}
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	default:
-		return ns.NodeNameSpace.Attribute(id, attr)
+		return ns.attribute(id, attr)
 	}
 }
 
@@ -178,7 +190,7 @@ func (ns *faultNamespace) SetAttribute(id *ua.NodeID, attr ua.AttributeID, val *
 // value attribute only.
 func (ns *faultNamespace) write(req *request, id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
 	if attr != ua.AttributeIDValue {
-		return ns.NodeNameSpace.SetAttribute(id, attr, val)
+		return ns.store(id, attr, val)
 	}
 	if v := ns.varFor(id); v != nil {
 		v.sawWrite()
@@ -224,7 +236,7 @@ func (ns *faultNamespace) write(req *request, id *ua.NodeID, attr ua.AttributeID
 }
 
 // writeThrough stores the value in the real namespace. The subscribers'
-// notification that gopcua sends from inside it reads the node through
+// notification that store sends reads the node through
 // Attribute, and that read passes the faults and counters by, because no
 // client made it. The guard is per node, so a monitored item's first read
 // that lands on the same node during a write-through passes them by too.
@@ -238,7 +250,39 @@ func (ns *faultNamespace) writeThrough(id *ua.NodeID, attr ua.AttributeID, val *
 		ns.writingThrough[key]--
 		ns.mu.Unlock()
 	}()
-	return ns.NodeNameSpace.SetAttribute(id, attr, val)
+	return ns.store(id, attr, val)
+}
+
+// attribute reads a node's attribute from the real namespace.
+func (ns *faultNamespace) attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
+	ns.stored.RLock()
+	defer ns.stored.RUnlock()
+	return ns.NodeNameSpace.Attribute(id, attr)
+}
+
+// store does what gopcua's NodeNameSpace.SetAttribute does, with the value
+// stored under the lock and the subscribers notified after it is released:
+// the notification reads the node back through attribute.
+func (ns *faultNamespace) store(id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
+	n := ns.Node(id)
+	if n == nil {
+		return ua.StatusBadNodeIDUnknown
+	}
+	if !n.Access(ua.AccessLevelTypeCurrentWrite) {
+		return ua.StatusBadUserAccessDenied
+	}
+	ns.stored.Lock()
+	err := n.SetAttribute(attr, val)
+	ns.stored.Unlock()
+	if err != nil {
+		return ua.StatusBadAttributeIDInvalid
+	}
+	ns.ChangeNotification(id)
+	select {
+	case ns.ExternalNotification <- id:
+	default:
+	}
+	return ua.StatusOK
 }
 
 func (ns *faultNamespace) isWritingThrough(id *ua.NodeID) bool {

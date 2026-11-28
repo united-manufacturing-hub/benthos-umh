@@ -48,7 +48,7 @@ func (v *Variable) ID() string {
 // it answers the stored value even while a fault is holding the service loop, and
 // it is unaffected by anything a fault does to the answer on the wire.
 func (v *Variable) Value() any {
-	dv := v.ns.NodeNameSpace.Attribute(v.id, ua.AttributeIDValue)
+	dv := v.ns.attribute(v.id, ua.AttributeIDValue)
 	if dv == nil || dv.Value == nil {
 		return nil
 	}

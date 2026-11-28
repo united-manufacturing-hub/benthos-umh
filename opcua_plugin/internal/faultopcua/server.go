@@ -22,6 +22,7 @@ import (
 
 	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
+	"github.com/gopcua/opcua/uasc"
 )
 
 // TB is the part of a test the server reports to. *testing.T satisfies it, and
@@ -110,6 +111,12 @@ func New(t TB) *Server {
 	s.srv.RegisterHandler(idReadRequest, s.read)
 	s.srv.RegisterHandler(idWriteRequest, s.write)
 
+	// Discovery is ours too, so it names the proxy: gopcua's would name the
+	// address it listens on, which a client that follows discovery would
+	// then reach around the proxy.
+	s.srv.RegisterHandler(idGetEndpointsRequest, s.getEndpoints)
+	s.srv.RegisterHandler(idFindServersRequest, s.findServers)
+
 	// Every client reaches the server through the proxy, so a session drop
 	// is a real socket close rather than a polite error, and there is one
 	// code path whether or not a drop is armed.
@@ -193,6 +200,62 @@ func (s *Server) Close() error {
 	// fault.
 	s.proxy.shutdown()
 	return s.srv.Close()
+}
+
+// getEndpoints answers discovery with every endpoint the server has, each
+// naming the proxy's address. gopcua's own answers only the endpoints whose
+// URL equals the one the client asked about, and its endpoints carry the
+// address it listens on, so a client asking about Endpoint() would be told
+// there are none.
+func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+	req, ok := r.(*ua.GetEndpointsRequest)
+	if !ok {
+		return nil, ua.StatusBadRequestTypeInvalid
+	}
+	return &ua.GetEndpointsResponse{
+		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
+		Endpoints:      s.advertised(),
+	}, nil
+}
+
+// findServers answers with the server's description, whose discovery URL
+// names the proxy.
+func (s *Server) findServers(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+	req, ok := r.(*ua.FindServersRequest)
+	if !ok {
+		return nil, ua.StatusBadRequestTypeInvalid
+	}
+	var servers []*ua.ApplicationDescription
+	if eps := s.advertised(); len(eps) > 0 {
+		servers = []*ua.ApplicationDescription{eps[0].Server}
+	}
+	return &ua.FindServersResponse{
+		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
+		Servers:        servers,
+	}, nil
+}
+
+// advertised is gopcua's endpoints with the proxy's address in place of the
+// listener's. They are copies: gopcua's own stay as they are.
+//
+// Only discovery is rewritten. CreateSession is gopcua's, and its
+// ServerEndpoints holds only the endpoints whose URL is the one the client
+// asked for, which through the proxy is none. gopcua's client accepts that;
+// a client that checks the list against discovery would not.
+func (s *Server) advertised() []*ua.EndpointDescription {
+	url := s.Endpoint()
+	eps := s.srv.Endpoints()
+	for i, ep := range eps {
+		c := *ep
+		c.EndpointURL = url
+		if ep.Server != nil {
+			app := *ep.Server
+			app.DiscoveryURLs = []string{url}
+			c.Server = &app
+		}
+		eps[i] = &c
+	}
+	return eps
 }
 
 // innerNamespaceName and namespaceName are the URIs of the namespace gopcua

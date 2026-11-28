@@ -44,7 +44,8 @@ const armCaseEnv = "FAULTOPCUA_ARM_CASE"
 //   - AnswerLate with no delay would answer on time while reporting that it
 //     answered late.
 //
-// A node also holds only one fault at a time.
+// A node also holds only one fault at a time, and a fault is armed on the
+// server the node belongs to.
 //
 // An arm method cannot be called without the value it needs, and cannot be
 // called with a value that makes the fault meaningless.
@@ -99,6 +100,13 @@ func TestArming_RefusesWhatItCannotArm(t *testing.T) {
 			v := srv.AddVariable("Setpoint", int32(7))
 			srv.RefuseWrite(v, ua.StatusBadInternalError)
 			srv.FlapValue(v, false)
+		}},
+		// A Variable armed on another server would put the fault in the
+		// other server's namespace and report its failures to this test.
+		{"arming a node that belongs to another server", "cannot arm a fault against a node this server does not have", func(t *testing.T) {
+			other := faultopcua.New(t)
+			v := other.AddVariable("Setpoint", int32(7))
+			faultopcua.New(t).FlapValue(v, false)
 		}},
 	}
 

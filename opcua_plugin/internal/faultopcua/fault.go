@@ -226,8 +226,9 @@ func (s *Server) DropSession(v *Variable) *Fault {
 // with no diagnostic. Disarm the first fault before arming another.
 func (s *Server) arm(v *Variable, f *Fault) *Fault {
 	s.t.Helper()
-	if v == nil || v.ns == nil {
-		s.t.Fatalf("faultopcua: cannot arm a fault against a node this server does not have")
+	if v == nil || v.ns != s.ns {
+		s.t.Fatalf("faultopcua: cannot arm a fault against a node this server does not have: " +
+			"a Variable is armed on the Server whose AddVariable returned it")
 		return f
 	}
 	f.node = v.id.StringID()
