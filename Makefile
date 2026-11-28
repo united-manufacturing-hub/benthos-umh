@@ -114,24 +114,18 @@ test-noderedjs:
 .PHONY: test-handshake
 test-handshake:
 	@go test -race -count=1 ./handshake/
-
-# The scenario suite drives the engine against a server that misbehaves
-# (opcua_plugin/internal/faultopcua). It needs no container and no network.
-#
-# The whole package, with no -run filter. The filter this target shipped with
-# -- 'TestFault|TestControl|TestInject' -- silently excluded
-# TestTheControl_AnHonestServerAppliesAWrite, because "TestControl" is not a
-# substring of "TestTheControl". The one test it dropped was the control: the
-# test that proves the server behaves honestly when nothing is armed, which
-# is what makes every fault result mean anything.
-.PHONY: test-handshake-faults
-test-handshake-faults:
-	@go test -race -count=1 ./opcua_plugin/internal/faultopcua/
+	@go test -race -count=1 -tags uat ./handshake/
 
 .PHONY: test-unit-opc
 test-unit-opc:
 	@TEST_OPCUA_UNIT=true \
-		$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
+		$(GINKGO_CMD) $(GINKGO_FLAGS) --skip-package=faultopcua ./opcua_plugin/...
+
+# The fault server's tests rely on the race detector to catch a fault that is
+# published before its parameters are set, so CI runs them here, with --race.
+.PHONY: test-faultopcua
+test-faultopcua:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race ./opcua_plugin/internal/faultopcua/...
 
 .PHONY: test-integration-opc
 test-integration-opc:

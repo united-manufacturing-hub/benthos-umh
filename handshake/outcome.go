@@ -16,40 +16,35 @@ package handshake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 )
 
 // classify turns how the script ended into the outcome half of a Result.
-// Whether the machine got the data was decided when the script ended (LIB-3);
-// only whether a failure may be repeated waits for the cleanup (LIB-4).
+// Whether the machine got the data is decided here; the cleanup that runs
+// afterwards can only make a failure persistent.
 //
-// The order of the cases is the precedence, and it says two things.
-//
-// A run whose own clock ran out is never a delivery, however it ended on the
-// way: the ending functions abort by throwing, a throw is catchable, and an
-// ending only decides the outcome when the script actually stopped for it
-// (UAT-13, round 2).
-//
-// Below that, an explicit ending outranks a binding fault, because a script
-// that reached an ending caught whatever failed and chose how to finish
-// anyway (the 2026-11-26 ruling: "if you catch it, you own it"). Only a
-// fault the script did NOT catch reaches the outcome on its own, and fail
-// keeps the latest one, which is the one that stopped the script.
+// The order of the cases is the precedence. A run whose own clock ran out is
+// never a delivery, however it ended on the way: the ending functions abort
+// by throwing, a throw is catchable, and an ending decides the outcome only
+// when the script stopped for it. Below that, an explicit ending outranks a
+// binding fault, because a script that reached an ending caught whatever
+// failed and chose how to finish. A fault decides the outcome on its own
+// only when the script did not catch it, that is, when the run's error
+// carries it.
 func classify(ctx context.Context, rs *runState, runErr error) Result {
 	switch {
 	case ctx.Err() != nil:
-		// LIB-6 and LIB-2: the run's own clock ran out, so the script never
-		// finished — however it ended on the way. An ending only decides the
-		// outcome when the script actually stopped for it: the ending
-		// functions abort by throwing, a throw is catchable, and a script
-		// that catches one carries on until something stops it (UAT-13,
-		// round 2, which watched a caught success outrank the deadline and
-		// run onSuccess on a cut-in-half transaction). A deadline that
-		// arrives in the same instant as a genuine ending resolves here
-		// too, to the conservative side. An unmarked operation fault that
-		// surfaced as the clock ran out is part of the same stop, not a
-		// retryable machine fault (UAT-4).
+		// The run's own clock ran out, so the script never finished. A
+		// script that catches an ending carries on until the clock stops
+		// it, and a caught success must not run onSuccess on a transaction
+		// cut in half. A deadline that arrives in the same instant as a
+		// real ending resolves here too, to the conservative side. An
+		// operation the clock cut off is named, and is part of the same
+		// stop, not a retryable machine fault; a fault the script caught
+		// before the clock ran out is not recorded (fail), so it never
+		// appears here.
 		what := "script stopped before it ended"
 		if rs.end != endNone {
 			what += " after an ending it did not stop for"
@@ -74,29 +69,15 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		}
 		return failed(Transient, what)
 	case runErr != nil:
-		// Something stopped the script. Whether the fault we recorded is
-		// that something is the question, and errors.Is answers it: an
-		// operation that failed throws into JavaScript, so if the script
-		// did NOT catch it the same error comes back out as runErr, and if
-		// it DID catch it runErr is whatever stopped the script afterwards.
-		//
-		// Ranking the recorded fault above this was a hole in the 11-26
-		// ruling. A script that caught a flaky read and then hit a bug of
-		// its own reported the machine fault and was retried, so the same
-		// bug was persistent until an unrelated try/catch appeared near it,
-		// and the dead letter named a machine fault that stopped nothing.
-		// Which recorded fault IS the run's error, if any. Matching only
-		// the latest was wrong: a fault recorded while the stack unwound --
-		// a failing operation inside a finally, or a rethrow -- displaced
-		// the fault that actually stopped the run, so an unrelated failure
-		// in an unwind path changed the class the flow branches on, and the
-		// reported error degraded to a raw goja dump naming neither the node
-		// nor the operation.
-		for _, f := range rs.faults {
-			if !errors.Is(runErr, f.err) {
-				continue
-			}
-			// LIB-5: the outcome follows the fault, not whether the script
+		// Something stopped the script. If it was an operation's fault,
+		// the fault travels with the exception, uncaught or rethrown, and
+		// errors.As finds it. A fault the script caught and carried on from
+		// is not in the run's error, so it cannot decide the class: a script
+		// that caught a flaky read and then hit a bug of its own is that
+		// bug, not a retryable machine fault.
+		var f *fault
+		if errors.As(runErr, &f) {
+			// The outcome follows the fault, not whether the script
 			// returned it or a call threw it.
 			if errors.Is(f.err, ErrPersistent) {
 				return failed(Persistent, fmt.Errorf("%s failed: %w", f.where, f.err))
@@ -123,5 +104,14 @@ func detailErr(what string, detail any) error {
 	if detail == nil {
 		return errors.New(what)
 	}
-	return fmt.Errorf("%s: %v", what, detail)
+	// JSON, not %v: a script can pass an object that contains itself, and
+	// %v recurses on it until the Go runtime dies, which recover cannot stop.
+	if text, ok := detail.(string); ok {
+		return fmt.Errorf("%s: %s", what, text)
+	}
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return fmt.Errorf("%s: <detail that cannot be rendered: %w>", what, err)
+	}
+	return fmt.Errorf("%s: %s", what, b)
 }

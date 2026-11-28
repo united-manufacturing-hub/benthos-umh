@@ -19,14 +19,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-// LIB-7: the script's own variables are reset for every run. A script's
-// globals must not reach the next message, which is the fact the spec's
-// no-memory limit rests on.
+// The script's own variables are reset for every run. A script's globals
+// must not reach the next message: a handshake has no memory between
+// messages.
 func TestRun_CarriesNothingBetweenRuns(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{}}
 	engine := newTestEngine(t, b, func(c *Config) {
@@ -50,7 +52,7 @@ func TestRun_CarriesNothingBetweenRuns(t *testing.T) {
 	}
 }
 
-// LIB-13: the value a binding returns reaches the script unchanged. The
+// The value a binding returns reaches the script unchanged. The
 // binding decides what counts as a value and what counts as an error.
 func TestRead_PassesTheBindingsValueThroughUnchanged(t *testing.T) {
 	values := map[string]any{
@@ -93,9 +95,9 @@ func jsLiteral(v any) string {
 	return "undefined"
 }
 
-// The engine offers call_method only when the binding can call (BND-7's
-// optional half), and a callable address carries its object and its method in
-// one object the script passes whole.
+// The engine offers call_method only when the binding implements Caller, and
+// a callable address carries its object and its method in one object the
+// script passes whole.
 func TestRun_OffersCallMethodOnlyWhenTheBindingCanCall(t *testing.T) {
 	t.Run("offered when the binding can call", func(t *testing.T) {
 		b := &fakeCaller{fakeBinding: fakeBinding{}, outputs: []any{int64(7)}}
@@ -120,10 +122,8 @@ func TestRun_OffersCallMethodOnlyWhenTheBindingCanCall(t *testing.T) {
 		engine := newTestEngine(t, b, func(c *Config) {
 			c.Script = `return opcua.success({});`
 		})
-		// Assert the absence, not an outcome: the mutation pass registered
-		// call_method unconditionally but made it refuse persistently, and
-		// the old assertions stayed green, because a wrong script and a
-		// refused method look alike from the result.
+		// Assert the absence, not an outcome: a wrong script and a method
+		// that always refuses look alike from the result.
 		ns := engine.namespace(&runState{}, true)
 		if _, offered := ns["call_method"]; offered {
 			t.Fatalf("call_method was offered to a binding that cannot call")
@@ -136,37 +136,9 @@ func TestRun_OffersCallMethodOnlyWhenTheBindingCanCall(t *testing.T) {
 	})
 }
 
-// The seam to pkg/js_runtime is an interface, so a fake can stand in where a
-// real runtime would be slow. This is that fake, proving the injection works.
-type fakeRuntime struct {
-	compileErr error
-	runErr     error
-}
-
-func (f fakeRuntime) compile(name string, _ string) (any, error) {
-	if f.compileErr != nil {
-		return nil, fmt.Errorf("%s: %w", name, f.compileErr)
-	}
-	return &fakeProgram{name: name}, nil
-}
-
-func (f fakeRuntime) run(_ context.Context, _ any, _ map[string]any) (any, error) {
-	if f.runErr != nil {
-		return nil, f.runErr
-	}
-	return nil, nil
-}
-
-func (f fakeRuntime) close() error { return nil }
-
-type fakeProgram struct{ name string }
-
 // A script fault a user reads must be the fault they wrote, not a
-// placeholder. The mutation pass replaced wrapRunError's return with a
-// fixed errors.New("script fault") and all 23 tests stayed green, because
-// the only test feeding the runErr→Result.Err link used a mock error.
-// This one throws a real exception through the real runtime and demands
-// its own text back.
+// placeholder. This test throws a real exception through the real runtime
+// and demands its own text back in Result.Err.
 func TestRun_AScriptFaultReachesTheResultUnmangled(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{}}
 	engine := newTestEngine(t, b, func(c *Config) {
@@ -182,14 +154,10 @@ func TestRun_AScriptFaultReachesTheResultUnmangled(t *testing.T) {
 	}
 }
 
-// The real stand-in runtime must stop a running script when its context
-// is done. The mutation pass found nothing pinned this: the fake-runtime
-// test above exercises the fake, and the engine tests reach the runtime
-// only indirectly. This drives the seam itself.
+// The runtime must stop a running script when its context is done. The
+// engine tests reach the runtime only indirectly; this drives it directly.
 func TestRuntime_TheRealRuntimeStopsWhenItsContextIsDone(t *testing.T) {
-	rt := newRuntime()
-	defer func() { _ = rt.close() }()
-	program, err := rt.compile("spin", `for (;;) {}`)
+	program, _, err := compile("spin", `for (;;) {}`)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -197,34 +165,12 @@ func TestRuntime_TheRealRuntimeStopsWhenItsContextIsDone(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	_, runErr := rt.run(ctx, program, nil)
+	_, runErr := runProgram(ctx, program, nil)
 	if runErr == nil || !errors.Is(runErr, context.DeadlineExceeded) {
 		t.Fatalf("a run under an expired context must stop with ctx's own error, got %v", runErr)
 	}
 	if wall := time.Since(start); wall > 2*time.Second {
 		t.Fatalf("the runtime did not stop when ctx was done: %v", wall)
-	}
-}
-
-// A fake runtime stands in the seam: the engine drives it through the same
-// interface the real package will satisfy.
-func TestRuntime_FakeStandsInTheSeam(t *testing.T) {
-	restore := newRuntime
-	newRuntime = func() scriptRuntime {
-		return fakeRuntime{runErr: fmt.Errorf("stopped: %w", context.Canceled)}
-	}
-	defer func() { newRuntime = restore }()
-
-	b := &fakeBinding{values: map[string]any{}}
-	engine := newTestEngine(t, b, func(c *Config) {
-		c.Script = `return opcua.success({});`
-	})
-	res := engine.Run(t.Context(), map[string]any{})
-	if res.Outcome != Persistent {
-		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
-	}
-	if !errors.Is(res.Err, context.Canceled) {
-		t.Fatalf("Err does not wrap the runtime's error: %v", res.Err)
 	}
 }
 
@@ -254,9 +200,9 @@ func TestRun_AJSONNumberThatIsNoNumberCrossesAsItsOwnText(t *testing.T) {
 	}
 }
 
-// read's entry owns its argument conversion, so a bad address argument is a
-// TypeError with goja's own wording — the text a script that catches it
-// always read — and the machine is never asked for anything.
+// read's entry converts its own argument, so a bad address argument is a
+// TypeError with the wording of goja's reflective conversion, and the
+// machine is never asked for anything.
 func TestRead_ANonObjectAddressIsATypeErrorTheScriptCanCatch(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{}}
 	engine := newTestEngine(t, b, func(c *Config) {
@@ -283,9 +229,8 @@ func TestRead_ANonObjectAddressIsATypeErrorTheScriptCanCatch(t *testing.T) {
 	}
 }
 
-// readOp records a refused parse as the run's own fault (LIB-5): what a
-// binding marks is what Run reports, and the fault wraps the binding's
-// error so errors.Is still works.
+// A refused parse is the run's own fault: what a binding marks is what Run
+// reports, and the fault wraps the binding's error so errors.Is still works.
 func TestRead_AnAddressThatDoesNotParseIsTheRunsOwnFault(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{}}
 	engine := newTestEngine(t, b, func(c *Config) {
@@ -305,9 +250,9 @@ func TestRead_AnAddressThatDoesNotParseIsTheRunsOwnFault(t *testing.T) {
 }
 
 // wait_until's predicate argument has the same rule as every other argument:
-// a value that is not a function is a conversion failure with goja's own
-// wording, not the missing-predicate error — a wrong script either way, but
-// the script's author reads the text they always read.
+// a value that is not a function is a conversion failure with the wording of
+// goja's reflective conversion, not the missing-predicate error. Both are a
+// wrong script.
 func TestWaitUntil_APredicateThatIsNotAFunctionIsATypeError(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
@@ -334,9 +279,9 @@ func TestWaitUntil_APredicateThatIsNotAFunctionIsATypeError(t *testing.T) {
 	}
 }
 
-// call_method's entries own their conversions, so a bad argument is evidence
-// at the dispatch boundary (door 8): a cleanup block that catches the throw
-// has still not handed the machine back (LIB-4). The machine is never asked.
+// call_method's entry converts its own arguments, so a bad argument is
+// evidence at the dispatch boundary: a cleanup block that catches the throw
+// has still not handed the machine back. The machine is never asked.
 func TestCallMethod_ANonObjectArgumentIsEvidenceTheBoundaryRecords(t *testing.T) {
 	caller := &fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}}
 	engine := newTestEngine(t, caller, func(c *Config) {
@@ -362,8 +307,8 @@ func TestCallMethod_ANonObjectArgumentIsEvidenceTheBoundaryRecords(t *testing.T)
 }
 
 // call_method's inputs argument may be omitted: a method with no inputs is
-// called with none, not refused — a missing argument converts to nil, and
-// ParseAddress-style refusal belongs to the binding's Call, not the entry.
+// called with none, not refused: a missing argument converts to nil, and
+// refusing it is the binding's Call's decision, not the entry's.
 func TestCallMethod_AnOmittedInputsArgumentMeansNoInputs(t *testing.T) {
 	caller := &fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}, outputs: []any{int64(1)}}
 	engine := newTestEngine(t, caller, func(c *Config) {
@@ -388,7 +333,7 @@ func TestCallMethod_AnOmittedInputsArgumentMeansNoInputs(t *testing.T) {
 
 // The other half of the inputs conversion: an argument that is present but
 // not an array is a conversion failure, and in a cleanup block it is the
-// boundary's evidence — caught or not, the block did not finish.
+// boundary's evidence: caught or not, the block did not finish.
 func TestCallMethod_ANonArrayInputsArgumentIsEvidenceTheBoundaryRecords(t *testing.T) {
 	caller := &fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}}
 	engine := newTestEngine(t, caller, func(c *Config) {
@@ -410,9 +355,9 @@ func TestCallMethod_ANonArrayInputsArgumentIsEvidenceTheBoundaryRecords(t *testi
 	}
 }
 
-// UAT-13's rule on the call seam: a call_method under a transaction that has
-// already been decided is refused before the machine is asked — the first
-// ending decided the transaction, and nothing may extend it.
+// A call_method under a transaction that has already been decided is
+// refused before the machine is asked: the first ending decided the
+// transaction, and nothing may extend it.
 func TestCallMethod_ACallUnderAnEndedTransactionIsRefused(t *testing.T) {
 	caller := &fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}, outputs: []any{}}
 	engine := newTestEngine(t, caller, func(c *Config) {
@@ -433,5 +378,163 @@ func TestCallMethod_ACallUnderAnEndedTransactionIsRefused(t *testing.T) {
 	}
 	if n := caller.count("call Reset([])"); n != 0 {
 		t.Fatalf("the machine was called under a transaction that had already ended (ops: %v)", caller.snapshot())
+	}
+}
+
+// A binding that panics unwinds through RunProgram, and the watcher that
+// interrupts the VM on ctx must still stop. Under a ctx that is never done,
+// as an unbudgeted cleanup's is, a skipped stop leaks one goroutine per run.
+func TestRuntime_APanickingBindingDoesNotLeakTheWatcher(t *testing.T) {
+	program, _, err := compile("script", `boom();`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	globals := map[string]any{"boom": func() { panic("the binding blew up") }}
+
+	before := runtime.NumGoroutine()
+	for range 20 {
+		if _, runErr := runProgram(context.Background(), program, globals); runErr == nil ||
+			!strings.Contains(runErr.Error(), "panicked") {
+			t.Fatalf("the panic must come back as an error, got %v", runErr)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines before 20 panicking runs, %d after: the watcher leaked",
+				before, runtime.NumGoroutine())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Typed Go containers in a message cross as plain JavaScript arrays and
+// objects, as a decoded JSON message would, nested ones included, and they
+// are copies: a script that writes to msg does not write to the caller's map
+// or slice.
+func TestRun_TypedContainersInTheMessageCrossAsPlainCopies(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			if (!Array.isArray(msg.ints) || !Array.isArray(msg.nested.y) || !Array.isArray(msg.fixed)) {
+				return opcua.error_persistent("a typed slice is not an array");
+			}
+			const seen = JSON.stringify([msg.ints, msg.counts, msg.nested, msg.fixed, msg.byID, msg.none]);
+			msg.ints[0] = 99;
+			msg.counts.x = 99;
+			msg.nested.y[0] = 99;
+			return opcua.success({seen: seen, sum: msg.ints.reduce((a, v) => a + v, 0)});
+		`
+	})
+
+	ints := []int{1, 2}
+	counts := map[string]int{"x": 1}
+	nested := map[string][]float64{"y": {1.5}}
+	res := engine.Run(t.Context(), map[string]any{
+		"ints":   ints,
+		"counts": counts,
+		"nested": nested,
+		"fixed":  [2]string{"p", "q"},
+		"byID":   map[int]bool{7: true},
+		"none":   []int(nil),
+	})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+	d, ok := res.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("Data is %#v", res.Data)
+	}
+	if want := `[[1,2],{"x":1},{"y":[1.5]},["p","q"],{"7":true},[]]`; d["seen"] != want {
+		t.Errorf("the script saw %v, want %v", d["seen"], want)
+	}
+	if d["sum"] != int64(101) {
+		t.Errorf("the script's own copy did not take its write: sum %#v", d["sum"])
+	}
+	if ints[0] != 1 || counts["x"] != 1 || nested["y"][0] != 1.5 {
+		t.Fatalf("the script wrote to the caller's message: %v %v %v", ints, counts, nested)
+	}
+}
+
+// A Go float that is not finite crosses as the JavaScript number it is, so a
+// script can test it with Number.isFinite. A json.Number too large for any
+// float is covered by TestRun_AJSONNumberThatIsNoNumberCrossesAsItsOwnText.
+func TestRun_NonFiniteFloatsInTheMessageCrossAsJavaScriptNumbers(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			if (msg.inf !== Infinity || msg.ninf !== -Infinity || !Number.isNaN(msg.nan) || msg.small !== Infinity) {
+				return opcua.error_persistent("got " + [msg.inf, msg.ninf, msg.nan, msg.small].join(","));
+			}
+			return opcua.success({finite: [msg.inf, msg.ninf, msg.nan].some(Number.isFinite)});
+		`
+	})
+	res := engine.Run(t.Context(), map[string]any{
+		"inf":   math.Inf(1),
+		"ninf":  math.Inf(-1),
+		"nan":   math.NaN(),
+		"small": []float32{float32(math.Inf(1))}[0],
+	})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+	if d, _ := res.Data.(map[string]any); d["finite"] != false {
+		t.Fatalf("Data is %#v", res.Data)
+	}
+
+	// Returning one is refused: it cannot be encoded as JSON.
+	engine = newTestEngine(t, b, func(c *Config) {
+		c.Script = `return opcua.success({v: msg.inf});`
+	})
+	res = engine.Run(t.Context(), map[string]any{"inf": math.Inf(1)})
+	if res.Outcome != Persistent || !strings.Contains(res.Err.Error(), "cannot be encoded") {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+}
+
+// selfMap is a typed map, which jsValue copies by reflection rather than by
+// its map[string]any case.
+type selfMap map[string]any
+
+// A message that contains itself cannot cross into the script: copying it
+// would recurse until the Go stack overflows, which kills the process. The
+// run is refused as a script-side mistake, Persistent and not a machine
+// fault, before the script runs. The failure messages never format the
+// message itself, which %v would also recurse on.
+func TestRun_AMessageThatContainsItselfIsRefusedNotACrash(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	s := []any{nil}
+	s[0] = s
+	typed := selfMap{}
+	typed["self"] = typed
+	for _, tc := range []struct {
+		name string
+		msg  map[string]any
+	}{
+		{"a map holding itself", m},
+		{"a slice holding itself", map[string]any{"list": s}},
+		{"a typed map holding itself", map[string]any{"typed": typed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBinding{values: map[string]any{"Ready": true}}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+			})
+			res := engine.Run(t.Context(), tc.msg)
+			if res.Outcome != Persistent {
+				t.Fatalf("outcome %v, want Persistent (err %v)", res.Outcome, res.Err)
+			}
+			if res.Err == nil || !strings.Contains(res.Err.Error(), "contains itself") {
+				t.Fatalf("Err does not say the message contains itself: %v", res.Err)
+			}
+			var f *fault
+			if errors.As(res.Err, &f) {
+				t.Fatalf("a message that cannot cross is not a machine fault: %v", res.Err)
+			}
+			if ops := b.snapshot(); len(ops) != 0 {
+				t.Fatalf("the script ran on a message it cannot see: %v", ops)
+			}
+		})
 	}
 }

@@ -33,6 +33,10 @@ type Binding[UnifiedAddress any] interface {
 	// binding's own form. No I/O: it runs on every call.
 	ParseAddress(raw map[string]any) (UnifiedAddress, error)
 
+	// Read, Write and Call return promptly once ctx is done, and do not send
+	// a request to the machine after it is. The engine's deadline holds only
+	// as far as the binding honors ctx.
+	//
 	// Read returns what the machine currently holds for one address.
 	Read(ctx context.Context, address UnifiedAddress) (ReadResponse, error)
 
@@ -48,6 +52,8 @@ type Binding[UnifiedAddress any] interface {
 // The engine asks for it and offers call_method only when it is there, so a protocol
 // without methods implements nothing rather than a method that always refuses.
 type Caller[UnifiedAddress any] interface {
+	// Call invokes the method at address with inputs, and returns nil only when
+	// the machine ran it.
 	Call(ctx context.Context, address UnifiedAddress, inputs []any) (CallResponse, error)
 }
 

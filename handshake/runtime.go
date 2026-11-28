@@ -20,80 +20,62 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
 )
 
-// scriptRuntime is the seam to pkg/js_runtime (PR0, ENG-8128): Compile once,
-// run pooled, interrupt on ctx, close. The real package satisfies this shape
-// through an adapter when the branches are reconciled; until then newRuntime
-// builds the goja-backed stand-in below, and nothing else changes.
-type scriptRuntime interface {
-	compile(name, source string) (any, error)
-	run(ctx context.Context, program any, globals map[string]any) (any, error)
-	close() error
-}
-
-// newRuntime builds the scriptRuntime an Engine runs on. It is a variable so
-// the reconciliation with pkg/js_runtime swaps the implementation in one
-// place, and so tests substitute a fake where a real runtime would be slow.
-var newRuntime = func() scriptRuntime { return gojaRuntime{} }
-
-// gojaRuntime is the stand-in for pkg/js_runtime. It builds a fresh goja
-// runtime per run, which is the strict reset LIB-7 requires; pooling with a
-// global reset is PR0's to bring, not something this package re-invents.
-type gojaRuntime struct{}
-
-// Compile applies the function wrap every caller in this repo already uses,
-// (function(){ 'use strict'; ... })(), so a script may use a top-level return.
+// compile wraps the source as (function(){'use strict'; ... })(), so a
+// script may use a top-level return, and compiles it. It returns the parsed
+// tree beside the program, so Validate reads the script's waits from the
+// same parse.
 //
-// The prefix is three lines so a user's first line is line 4, the same as
-// pkg/js_runtime. That number is not cosmetic: a handshake script that
-// throws reaches the flow as "handshake ended persistent: Error: boom at
-// script:4:7", so it is in the dead-letter reason and in the operator's
-// logs, and it is how someone finds the fault in a long script.
-//
-// It matters most for what has not happened yet. When this stand-in is
-// swapped for pkg/js_runtime, a different prefix length would move every
-// line number a customer has ever seen, silently, with nothing failing.
-// Matching now means the swap changes nothing. TestCompile_AUsersFirstLine
-// goes red if either side drifts.
-func (gojaRuntime) compile(name string, source string) (any, error) {
-	wrapped := "\n\n(function(){'use strict';\n" + source + "\n})()"
-	program, err := goja.Compile(name, wrapped, false)
-	if err != nil {
-		return nil, fmt.Errorf("%s does not compile: %w", name, err)
+// The prefix sits on the user's first line, so a line number in an error
+// is the user's own line: a script that throws on its first line reaches the
+// flow as "Error: boom at script:1:...", in the dead-letter reason and in
+// the operator's logs. Only columns on that first line are shifted, by the
+// prefix's length. The suffix starts on a new line, so a trailing // comment
+// cannot swallow it. TestCompile_AUsersFirstLineIsLineOne pins this.
+func compile(name string, source string) (*goja.Program, *ast.Program, error) {
+	wrapped := "(function(){'use strict';" + source + "\n})()"
+	tree, err := goja.Parse(name, wrapped)
+	if err == nil {
+		var program *goja.Program
+		if program, err = goja.CompileAST(tree, false); err == nil {
+			return program, tree, nil
+		}
 	}
-	return program, nil
+	return nil, nil, fmt.Errorf("%s does not compile: %w", name, err)
 }
 
-// Run binds globals into a fresh runtime and executes program. The deadline
-// comes from ctx: the watcher goroutine interrupts the runtime when ctx is
-// done, and the returned error wraps ctx.Err(). The runtime is discarded
-// rather than pooled, so an interrupt that arrives late cannot hurt the next
-// run.
-func (gojaRuntime) run(ctx context.Context, program any, globals map[string]any) (result any, err error) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-	// No panic from a script or a binding leaves Run (round-2 review,
-	// item 2): goja fills a missing function argument with a nil func, a
-	// binding is protocol code that can blow up on a machine's bad answer,
-	// and in Benthos an escaped panic is the process — with the machine
-	// left armed and neither cleanup run. A recovered panic is a script
-	// fault: persistent, and the cleanup pair still runs, because Run
-	// reads the error like any other.
+// runProgram binds globals into a fresh goja runtime and executes prog, so
+// nothing a script leaves behind reaches the next run. The deadline comes
+// from ctx: the watcher goroutine interrupts the runtime when ctx is done,
+// and the returned error wraps ctx.Err(). The runtime is discarded after
+// the run, so an interrupt that arrives late cannot hurt the next one.
+func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any) (result any, err error) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+	// No panic from a script or a binding leaves Run: a binding is protocol
+	// code that can blow up on a machine's bad answer, and in Benthos an
+	// escaped panic ends the process, with the machine left armed and
+	// neither cleanup run. A recovered panic is a script fault: persistent,
+	// and the cleanup still runs, because Run reads the error like any
+	// other.
 	defer func() {
 		if r := recover(); r != nil {
 			result = nil
 			err = fmt.Errorf("the script or a binding panicked: %v", r)
 		}
 	}()
-	prog, ok := program.(*goja.Program)
-	if !ok {
-		return nil, fmt.Errorf("program was not compiled by this runtime")
-	}
 	vm := goja.New()
 	for name, value := range globals {
-		if bindErr := vm.Set(name, jsValue(value)); bindErr != nil {
+		converted, convErr := jsValue(value, 0)
+		if convErr != nil {
+			return nil, fmt.Errorf("cannot bind global %q: %w", name, convErr)
+		}
+		if bindErr := vm.Set(name, converted); bindErr != nil {
 			return nil, fmt.Errorf("cannot bind global %q: %w", name, bindErr)
 		}
 	}
@@ -107,52 +89,132 @@ func (gojaRuntime) run(ctx context.Context, program any, globals map[string]any)
 		case <-stop:
 		}
 	}()
+	// Deferred, so a binding that panics through RunProgram stops the
+	// watcher too; otherwise it waits for a ctx that, in an unbudgeted
+	// cleanup, is never done. It runs before the recover above.
+	defer func() {
+		close(stop)
+		<-watchDone
+	}()
 	value, err := vm.RunProgram(prog)
-	close(stop)
-	<-watchDone
 	if err != nil {
 		return nil, wrapRunError(err)
 	}
 	return value.Export(), nil
 }
 
-// jsValue prepares one Go value for the boundary into the script. A JSON
-// number reaches the engine as json.Number - the type a structured message
-// carries - and goja would bind that string-kind type as a string, so the
-// script would see msg.setpoint === 1.5 fail on a message that arrived as
-// JSON. A number is a number in the script, whatever Go type carried it;
-// everything else crosses as it is. Maps and slices are copied, so the
-// message the caller handed over is not written to.
-func jsValue(v any) any {
+// jsValue prepares one Go value for the boundary into the script, so every
+// message crosses as the plain JavaScript values a decoded JSON message
+// would be, whatever Go types carried it:
+//
+//   - A json.Number - the type a structured message carries - is a number:
+//     goja would bind that string-kind type as a string, and the script
+//     would see msg.setpoint === 1.5 fail on a message that arrived as
+//     JSON. A json.Number that no Go parser reads as a finite number, such
+//     as 1e999, crosses as its own text rather than as a broken number.
+//   - Every map whose keys are strings or integers becomes a plain object,
+//     integer keys in their decimal form; every slice and array becomes a
+//     plain array, a nil one an empty array. That holds for typed
+//     containers ([]int, map[string]int, nested ones) too, which goja would
+//     otherwise bind by reflection, so Array.isArray would be false and a
+//     script's write would reach the caller's own map or backing array.
+//     The containers are copied, so the caller's message is never written to.
+//   - A float64 or float32 that is not finite crosses as the JavaScript
+//     number it is: Infinity, -Infinity or NaN. success refuses to return
+//     one, because it cannot be encoded as JSON.
+//   - A value nested deeper than maxMessageDepth is refused with an error.
+//     A message that contains itself, such as a map holding itself, would
+//     otherwise be copied until the Go stack overflows, which kills the
+//     process and cannot be recovered. A decoded JSON message cannot
+//     contain itself and is never nested that deep.
+//
+// Everything else crosses as it is. depth is how many containers enclose v.
+func jsValue(v any, depth int) (any, error) {
+	if depth > maxMessageDepth {
+		return nil, fmt.Errorf(
+			"the message is nested more than %d levels deep, or contains itself", maxMessageDepth)
+	}
 	switch t := v.(type) {
+	case nil, string, bool, int, int64, float64:
+		return v, nil
 	case json.Number:
 		if i, err := t.Int64(); err == nil {
-			return i
+			return i, nil
 		}
 		if f, err := t.Float64(); err == nil {
-			return f
+			return f, nil
 		}
-		return t.String()
+		return t.String(), nil
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			out[k] = jsValue(e)
+			c, err := jsValue(e, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = c
 		}
-		return out
+		return out, nil
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = jsValue(e)
+			c, err := jsValue(e, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = c
 		}
-		return out
+		return out, nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		key := mapKey(rv.Type().Key().Kind())
+		if key == nil {
+			return v, nil
+		}
+		out := make(map[string]any, rv.Len())
+		for it := rv.MapRange(); it.Next(); {
+			c, err := jsValue(it.Value().Interface(), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[key(it.Key())] = c
+		}
+		return out, nil
+	case reflect.Slice, reflect.Array:
+		out := make([]any, rv.Len())
+		for i := range out {
+			c, err := jsValue(rv.Index(i).Interface(), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = c
+		}
+		return out, nil
 	default:
-		return v
+		return v, nil
 	}
 }
 
-// Close releases pooled runtimes. The stand-in pools none, so there is
-// nothing to release until the reconciliation replaces it.
-func (gojaRuntime) close() error { return nil }
+// maxMessageDepth is how deeply jsValue nests containers before it refuses
+// the message as one that contains itself.
+const maxMessageDepth = 1000
+
+// mapKey renders a map key of the given kind as an object key, or is nil
+// for a kind that has no natural object key, so the map crosses as it is.
+func mapKey(kind reflect.Kind) func(reflect.Value) string {
+	switch kind {
+	case reflect.String:
+		return func(k reflect.Value) string { return k.String() }
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return func(k reflect.Value) string { return strconv.FormatInt(k.Int(), 10) }
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return func(k reflect.Value) string { return strconv.FormatUint(k.Uint(), 10) }
+	default:
+		return nil
+	}
+}
 
 // wrapRunError keeps an interrupt recognizable as ctx's own error, by
 // leaving the chain intact; every other error is a script fault for the
@@ -171,28 +233,22 @@ func wrapRunError(err error) error {
 // dispatch boundary. Endings are offered to the script only: a cleanup
 // block returns the machine to idle and has nothing to end.
 //
-// This is the dispatch boundary where a cleanup block's operations are
-// dispatched, so it is where the cleanup's evidence is recorded
-// (cleanupEvidence): every operation a block can ask for goes through one
-// of these entries, and a failure surfacing at one of them means the
-// block's job — handing the machine back — did not finish, whatever line
-// inside the operation produced it. Three mechanisms carry a failure to
-// this boundary, and the boundary witnesses all three:
+// The entries are the dispatch boundary of a cleanup block: every
+// operation a block can ask for goes through one of them, so a failure
+// that surfaces at one means the block did not hand the machine back,
+// whatever line inside the operation produced it. Each entry records it
+// (cleanupEvidence), whichever of three ways it arrives:
 //
-//   - an operation that RETURNS an error (a refused write, a wait that
-//     ran out): the entry records it before throwing it to the script;
-//   - an operation whose callback PANICS out of the Go frame (door 7: the
-//     wait's predicate throws, and goja unwinds the entry's frame by
-//     panic, so nothing returns): the entry recovers it, records it, and
-//     re-raises the identical value, so the script sees exactly the
-//     exception it saw before — a record is added, control flow is not
-//     changed (recoverEvidence);
-//   - an argument CONVERSION that fails before the Go body runs (door 8:
-//     goja raised the TypeError above the entry, so the boundary never
-//     saw it): the entry owns its conversion, so a bad argument is an
-//     error the entry records and then throws, with goja's own message
-//     text, rather than a type error raised above it (argObject and
-//     friends).
+//   - The operation returns an error, such as a refused write or a wait
+//     that ran out. The entry records it before throwing it to the script.
+//   - A callback the script passed, such as the wait's predicate, throws.
+//     goja unwinds the entry's Go frame by panic, so nothing returns. The
+//     entry recovers the panic, records it and re-raises the same value,
+//     so the script sees the same exception (recoverEvidence).
+//   - An argument fails its conversion before the operation runs. The
+//     entry converts its own arguments, so the failure is an error it
+//     records and then throws as a TypeError with goja's wording
+//     (argObject and the other arg functions).
 //
 // read is the one exempt entry: it cannot change the machine, so a
 // cleanup may probe, catch the refusal, and carry on. A read inside
@@ -202,12 +258,7 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 	ns := map[string]any{
 		"read": func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
 			// No cleanupEvidence: a read cannot change the machine, so its
-			// refusal is not the cleanup's failure (see cleanupEvidence for
-			// the wait's other half). The entry still owns its conversion,
-			// so a bad argument throws the same TypeError it always threw;
-			// goja raised this one above the boundary too — it just never
-			// counted as evidence, and at read's exempt entry it still does
-			// not.
+			// refusal, a bad argument included, is not the cleanup's failure.
 			raw, convErr := argObject(call, 0)
 			if convErr != nil {
 				panic(vm.NewTypeError("%s", convErr.Error()))
@@ -256,7 +307,12 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 				own = true
 				panic(vm.NewTypeError("%s", convErr.Error()))
 			}
-			v, err := e.waitUntil(rs, raw, pred, timeoutMs, opts)
+			var pollMs *float64
+			if v, ok := opts["pollMs"]; ok && v != nil {
+				ms := optNumber(vm, v)
+				pollMs = &ms
+			}
+			v, err := e.waitUntil(rs, raw, pred, timeoutMs, pollMs, opts)
 			rs.cleanupEvidence("wait_until", err)
 			if err != nil {
 				own = true
@@ -290,8 +346,16 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 	}
 	if endings {
 		ns["success"] = func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
+			data := call.Argument(0).Export()
+			// The data leaves the engine in Result.Data. Data that does not
+			// encode -- an object that contains itself, a NaN -- is refused
+			// here as a script mistake rather than handed to a caller whose
+			// logging or encoding would choke on it.
+			if _, err := json.Marshal(data); err != nil {
+				panic(vm.NewTypeError("success() was given data that cannot be encoded as JSON: %v", err))
+			}
 			if rs.finish(endSuccess, nil) {
-				rs.data = call.Argument(0).Export()
+				rs.data = data
 			}
 			panic(vm.NewGoError(errEnded))
 		}
@@ -311,23 +375,18 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 	return ns
 }
 
-// recoverEvidence closes door 7 at the dispatch boundary (see the comment
-// on namespace, above). A callback the script passed into an operation —
-// today, wait_until's predicate — that throws does not return through the
-// entry: goja unwinds the Go frame by panic, so the code after the
-// operation never runs. The entry defers this, so the boundary recovers
-// the panic, records it as the cleanup's evidence, and re-raises the
-// identical value: the script sees exactly the exception it saw before
-// the boundary learned to look, caught or not. An interrupt and a Go
-// runtime fault pass through here the same way — recorded, then raised
-// untouched — so nothing changes control flow.
+// recoverEvidence records a panic that unwinds through a dispatch entry as
+// the cleanup's evidence, then re-raises the same value, so control flow
+// does not change (see namespace). A callback the script passed into an
+// operation, such as wait_until's predicate, that throws does not return
+// through the entry: goja unwinds the Go frame by panic. An interrupt and a
+// Go runtime fault pass through the same way, recorded and then raised
+// untouched.
 //
 // own marks the throws the entry raised itself, whose evidence the entry
-// already recorded before throwing, so that a failure is recorded exactly
-// once, whichever of the three mechanisms carried it. This is a method on
-// runState rather than a closure in each entry so the recover sits in one
-// auditable place: recover only sees a panic when the deferred function
-// calls it itself.
+// already recorded, so a failure is recorded exactly once. Each entry
+// defers recoverEvidence directly, because recover only sees a panic when
+// the deferred function calls it itself.
 func (rs *runState) recoverEvidence(op string, own *bool) {
 	x := recover()
 	if x == nil {
@@ -336,7 +395,7 @@ func (rs *runState) recoverEvidence(op string, own *bool) {
 	if !*own {
 		rs.cleanupEvidence(op, panicAsError(x))
 	}
-	panic(x) // not a change of control flow: the identical value unwinds on
+	panic(x) // the same value unwinds on, so control flow does not change
 }
 
 // panicAsError turns a recovered panic into the error the boundary
@@ -356,14 +415,11 @@ func panicAsError(x any) error {
 }
 
 // argObject converts argument i of a call into the address object a script
-// passes whole. The entry owns this conversion (door 8): when goja's
-// reflective wrapper did it, a bad argument raised a TypeError above the
-// entry, before the Go body ran, so the boundary never saw the failure;
-// owned, the conversion is an error the entry records like any other. The
-// message keeps goja's own wording, so a script that catches the throw
-// reads the text it always read. A missing or null argument converts to a
-// nil address, as the reflective binding's zero value did, so ParseAddress
-// still owns that refusal.
+// passes whole. The entry converts its own arguments rather than leaving it
+// to goja's reflective wrapper, which raises its TypeError before the
+// entry's body runs, where the entry cannot record it. The message keeps
+// the wording of goja's reflective conversion. A missing or null argument
+// converts to a nil address, so ParseAddress owns that refusal.
 func argObject(call goja.FunctionCall, i int) (map[string]any, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -394,8 +450,7 @@ func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 
 // argNumber converts a call's numeric argument; see argObject for why the
 // entry owns the conversion. A JS number exports as int64 or float64,
-// whichever it fits, and both convert, as the reflective binding's
-// conversion did.
+// whichever it fits, and both convert. A missing or null argument is 0.
 func argNumber(call goja.FunctionCall, i int) (float64, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -404,9 +459,9 @@ func argNumber(call goja.FunctionCall, i int) (float64, error) {
 	if n, ok := number(v.Export()); ok {
 		return n, nil
 	}
-	// goja's reflective binding used ToFloat, which accepts a numeric
-	// string and a boolean. A timeout read out of a message often arrives
-	// as a string, so refusing one here would break a working script.
+	// Like goja's reflective conversion, accept what ToFloat accepts,
+	// such as a numeric string or a boolean. A timeout read out of a
+	// message often arrives as a string.
 	if f := v.ToFloat(); !math.IsNaN(f) {
 		return f, nil
 	}
@@ -414,16 +469,25 @@ func argNumber(call goja.FunctionCall, i int) (float64, error) {
 		"could not convert function call parameter %d: could not convert %v to float64", i, v)
 }
 
+// optNumber converts a numeric option the way argNumber converts a numeric
+// argument: a JS number in whichever Go type carried it, and otherwise what
+// ToFloat makes of it, so a numeric string is accepted. Anything that is no
+// number comes back as NaN, for the caller to refuse with its own message.
+func optNumber(vm *goja.Runtime, v any) float64 {
+	if n, ok := number(v); ok {
+		return n
+	}
+	return vm.ToValue(v).ToFloat()
+}
+
 // argPredicate converts wait_until's second argument into the Go callback
 // the wait polls with; see argObject for why the entry owns the conversion.
-// A missing or null predicate stays nil, so the wait's own friendly error
-// owns that wrong script (door 6, unchanged); a predicate that is not a
-// function fails the conversion like any other argument. The wrapper
-// reproduces what the reflective binding's wrapper did: the value crosses
-// as a JS value, the result is read with ToBoolean so a truthy non-boolean
-// satisfies the wait as JavaScript says it should, and a throw unwinds this
-// Go frame as the panic it always was, for the boundary to witness
-// (recoverEvidence).
+// A missing or null predicate stays nil, so waitUntil's own error names
+// that wrong script; a predicate that is not a function fails the
+// conversion like any other argument. The callback reads the result with
+// ToBoolean, so a truthy non-boolean satisfies the wait as JavaScript says
+// it should, and a throw unwinds the Go frame as a panic, for the entry to
+// record (recoverEvidence).
 func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 	if v == goja.Undefined() || v == goja.Null() {
 		return nil, nil
@@ -436,21 +500,36 @@ func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 	return func(arg any) bool {
 		res, err := fn(goja.Undefined(), vm.ToValue(arg))
 		if err != nil {
-			panic(err) // the callback's throw, unwinding exactly as before
+			panic(err) // the callback's throw unwinds the entry's frame
 		}
-		// goja's reflective binding converted with ToBoolean, so a truthy
-		// non-boolean -- v.length, 1, "ok" -- satisfied the wait. Keep that:
-		// a Go type assertion would silently read every one of them as false.
-		b := res.ToBoolean()
-		return b
+		// A truthy non-boolean, such as v.length, 1 or "ok", satisfies the
+		// wait. A Go type assertion would read every one of them as false.
+		return res.ToBoolean()
 	}, nil
 }
 
-// readOp runs one read and records the fault if it failed. A parse failure is
-// recorded like a read failure: what a binding marks is what Run reports.
-// After the run has ended the machine is not touched again: the ending
-// functions abort the script by throwing errEnded, and a throw is catchable,
-// so the operations themselves refuse too (UAT-13).
+// address is the first step of every operation that reaches the binding.
+// After the run has ended it refuses with errEnded: the ending functions
+// abort the script by throwing errEnded, and a throw is catchable, so the
+// operations refuse too. Once the run's clock has run out it refuses with
+// the context's error. Otherwise it parses the script's address, and
+// records a refused parse like any operation's fault, so what a binding
+// marks is what Run reports.
+func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (UnifiedAddress, error) {
+	var none UnifiedAddress
+	if rs.end != endNone {
+		return none, errEnded
+	}
+	if err := rs.ctx.Err(); err != nil {
+		return none, err
+	}
+	addr, err := e.bind.ParseAddress(raw)
+	if err != nil {
+		return none, rs.fail("parse address", err)
+	}
+	return addr, nil
+}
+
 // readWithin is readOp bounded by the caller's own deadline rather than the
 // run's. It reports whether the read was cut off by that bound while the run
 // still had time, which is a wait running out rather than a machine fault --
@@ -458,12 +537,8 @@ func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 func (e *Engine[UnifiedAddress]) readWithin(
 	rs *runState, raw map[string]any, bound time.Time,
 ) (value any, cutOff bool, err error) { //nolint:nonamedreturns // three results, and the middle one is the question
-	if rs.end != endNone {
-		return nil, false, errEnded
-	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := e.address(rs, raw)
 	if err != nil {
-		rs.fail("parse address", err)
 		return nil, false, err
 	}
 	ctx, cancel := context.WithDeadline(rs.ctx, bound)
@@ -477,25 +552,20 @@ func (e *Engine[UnifiedAddress]) readWithin(
 		if ctx.Err() != nil && rs.ctx.Err() == nil {
 			return nil, true, err
 		}
-		rs.fail("read "+e.bind.Describe(addr), err)
-		return nil, false, err
+		return nil, false, rs.fail("read "+e.bind.Describe(addr), err)
 	}
 	return resp.Value, false, nil
 }
 
+// readOp runs one read and records the fault if it failed.
 func (e *Engine[UnifiedAddress]) readOp(rs *runState, raw map[string]any) (any, error) {
-	if rs.end != endNone {
-		return nil, errEnded
-	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := e.address(rs, raw)
 	if err != nil {
-		rs.fail("parse address", err)
 		return nil, err
 	}
 	resp, err := e.bind.Read(rs.ctx, addr)
 	if err != nil {
-		rs.fail("read "+e.bind.Describe(addr), err)
-		return nil, err
+		return nil, rs.fail("read "+e.bind.Describe(addr), err)
 	}
 	return resp.Value, nil
 }
@@ -504,21 +574,14 @@ func (e *Engine[UnifiedAddress]) readOp(rs *runState, raw map[string]any) (any, 
 // operation's, for the script's outcome; inside a cleanup block the
 // dispatch boundary records what a refused write means (cleanupEvidence):
 // a refused write leaves the machine's state unknown, which a cleanup
-// block must not be able to catch its way around. After the run has ended
-// the write is refused without reaching the machine (UAT-13): the first
-// ending decided the transaction, and nothing may extend it.
+// block must not be able to catch its way around.
 func (e *Engine[UnifiedAddress]) writeOp(rs *runState, raw map[string]any, value any) error {
-	if rs.end != endNone {
-		return errEnded
-	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := e.address(rs, raw)
 	if err != nil {
-		rs.fail("parse address", err) // the write never reached the machine
 		return err
 	}
 	if err := e.bind.Write(rs.ctx, addr, value); err != nil {
-		rs.fail("write "+e.bind.Describe(addr), err)
-		return err
+		return rs.fail("write "+e.bind.Describe(addr), err)
 	}
 	return nil
 }
@@ -532,18 +595,13 @@ func (e *Engine[UnifiedAddress]) writeOp(rs *runState, raw map[string]any, value
 func (e *Engine[UnifiedAddress]) callOp(
 	rs *runState, caller Caller[UnifiedAddress], raw map[string]any, inputs []any,
 ) (any, error) {
-	if rs.end != endNone {
-		return nil, errEnded
-	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := e.address(rs, raw)
 	if err != nil {
-		rs.fail("parse address", err) // the call never reached the machine
 		return nil, err
 	}
 	resp, err := caller.Call(rs.ctx, addr, inputs)
 	if err != nil {
-		rs.fail("call "+e.bind.Describe(addr), err)
-		return nil, err
+		return nil, rs.fail("call "+e.bind.Describe(addr), err)
 	}
 	return resp.Outputs, nil
 }
