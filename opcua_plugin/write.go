@@ -45,7 +45,7 @@ type OPCUAOutput struct {
 
 	// handshakeEngine runs the programmable handshake (handshake.script and
 	// its blocks) when the config chose it. It is nil on the deprecated
-	// path, which the fields above carry unchanged.
+	// path, which the fields above configure.
 	handshakeEngine *handshake.Engine[address]
 }
 
@@ -127,8 +127,9 @@ var (
 // The config refusals that both the lint rules and newOPCUAOutput report.
 // Each takes the field names it mentions, so the lint rules can pass
 // bloblangExpr placeholders and the two texts cannot drift. The texts must
-// not contain a double quote, because the lint rules embed them in a Bloblang
-// string literal.
+// contain no double quote and no backslash, because the lint rules embed them
+// in a Bloblang string literal unescaped; TestLintMessages_FitInABloblangString
+// holds them to that.
 
 // bothShapesMessage refuses a handshake block that sets a deprecated and a
 // programmable field.
@@ -163,7 +164,8 @@ func bloblangList(names []string) string {
 	return `["` + strings.Join(names, `", "`) + `"]`
 }
 
-// bloblangString renders a message as a Bloblang string literal.
+// bloblangString renders a message as a Bloblang string literal. It does not
+// escape: the message must contain no double quote and no backslash.
 func bloblangString(message string) string {
 	return `"` + message + `"`
 }
@@ -236,14 +238,13 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 	if err != nil {
 		return nil, err
 	}
-	programmable := programmableField != ""
 
 	output := &OPCUAOutput{OPCUAConnection: conn}
 	if output.NodeMappings, err = parseNodeMappings(conf, programmableField); err != nil {
 		return nil, err
 	}
 
-	if programmable {
+	if programmableField != "" {
 		if output.handshakeEngine, err = buildHandshakeEngine(handshakeConf, conn); err != nil {
 			return nil, err
 		}
@@ -409,6 +410,7 @@ func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfi
 }
 
 // fieldOr reads one field with read, or returns def when the config omits it.
+// read is a getter of conf, such as conf.FieldInt.
 func fieldOr[T any](conf *service.ParsedConfig, name string, def T, read func(...string) (T, error)) (T, error) {
 	if !conf.Contains(name) {
 		return def, nil
@@ -454,7 +456,7 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 	}
 
 	// The programmable handshake runs the message's procedure against the
-	// machine; the deprecated path continues below, unchanged.
+	// machine; the deprecated path, below, writes the node mappings.
 	if o.handshakeEngine != nil {
 		return o.runHandshake(ctx, msg)
 	}

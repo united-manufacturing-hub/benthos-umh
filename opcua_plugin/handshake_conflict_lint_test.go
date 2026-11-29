@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
 // These are the lint tests: handshakeConflictLint and
@@ -245,5 +247,30 @@ endpoint: "opc.tcp://localhost:4840"
 				t.Errorf("the lint error must carry the constructor's text\n lint:        %v\n constructor: %v", lintErr, constructorErr)
 			}
 		})
+	}
+}
+
+// The lint rules embed the refusal texts and the field names in Bloblang
+// string literals without escaping them, so neither may contain a double
+// quote or a backslash: one would end the literal early or start an escape,
+// and the rule would fail to compile or say something else.
+func TestLintMessages_FitInABloblangString(t *testing.T) {
+	texts := map[string]string{
+		"bothShapesMessage":                bothShapesMessage("deprecated", "programmable"),
+		"noScriptMessage":                  noScriptMessage("programmable"),
+		"nodeMappingsWithHandshakeMessage": nodeMappingsWithHandshakeMessage("programmable"),
+		"noWritesMessage":                  noWritesMessage,
+		"handshake.FieldScript":            handshake.FieldScript,
+	}
+	for _, f := range deprecatedHandshakeFields {
+		texts["deprecated field "+f] = f
+	}
+	for _, f := range programmableHandshakeFields {
+		texts["programmable field "+f] = f
+	}
+	for name, text := range texts {
+		if strings.ContainsAny(text, `"\`) {
+			t.Errorf("%s contains a double quote or a backslash: %s", name, text)
+		}
 	}
 }

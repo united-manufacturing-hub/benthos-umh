@@ -86,7 +86,7 @@ type browser interface {
 func newBinding(conn *OPCUAConnection) *binding {
 	b := &binding{client: func() opcuaClient {
 		// A nil *opcua.Client inside the interface would not compare equal
-		// to nil in dial, so it is turned into a nil interface here.
+		// to nil in conn, so it is turned into a nil interface here.
 		if conn == nil || conn.Client == nil {
 			return nil
 		}
@@ -119,7 +119,7 @@ func (b *binding) ParseAddress(raw map[string]any) (address, error) {
 // parseAddress is ParseAddress, which needs no binding.
 func parseAddress(raw map[string]any) (address, error) {
 	if raw == nil {
-		return address{}, persistentErr("address is not an object")
+		return address{}, persistentErr(`address is not an object, for example { nodeId: "ns=2;s=Ready", dataType: "Boolean" }`)
 	}
 	var a address
 	var err error
@@ -127,7 +127,7 @@ func parseAddress(raw map[string]any) (address, error) {
 		return address{}, err
 	}
 	if a.nodeID == "" {
-		return address{}, persistentErr("address has no nodeId")
+		return address{}, persistentErr(`address has no nodeId, for example { nodeId: "ns=2;s=Ready" }`)
 	}
 	if a.node, err = ua.ParseNodeID(a.nodeID); err != nil {
 		return address{}, persistentErr("nodeId %q is not a node id: %v", a.nodeID, err)
@@ -202,7 +202,7 @@ func (b *binding) Read(ctx context.Context, a address) (handshake.ReadResponse, 
 }
 
 func (b *binding) read(ctx context.Context, a address) (any, error) {
-	c, err := b.dial()
+	c, err := b.conn()
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +231,7 @@ func (b *binding) Write(ctx context.Context, a address, value any) error {
 }
 
 func (b *binding) write(ctx context.Context, a address, value any) error {
-	c, err := b.dial()
+	c, err := b.conn()
 	if err != nil {
 		return err
 	}
@@ -274,12 +274,12 @@ func (b *binding) Call(ctx context.Context, a address, inputs []any) (handshake.
 }
 
 func (b *binding) call(ctx context.Context, a address, inputs []any) ([]any, error) {
-	c, err := b.dial()
+	c, err := b.conn()
 	if err != nil {
 		return nil, err
 	}
 	if a.object == nil {
-		return nil, persistentErr("address has no objectId, the node the method lives on")
+		return nil, persistentErr(`address has no objectId, the node the method lives on, for example { nodeId: "ns=2;s=Start", objectId: "ns=2;s=Machine" }`)
 	}
 	// A strict server, opc-plc among them, refuses a call whose variants are
 	// not the types the method declares, so each input is converted to its
@@ -307,9 +307,11 @@ func (b *binding) call(ctx context.Context, a address, inputs []any) ([]any, err
 	if result.StatusCode != ua.StatusOK {
 		return nil, statusErr(result.StatusCode)
 	}
-	outputs, err := mapSlice(result.OutputArguments, variantToValue)
-	if err != nil {
-		return nil, fmt.Errorf("output: %w", err)
+	outputs := make([]any, len(result.OutputArguments))
+	for i, variant := range result.OutputArguments {
+		if outputs[i], err = variantToValue(variant); err != nil {
+			return nil, fmt.Errorf("output %d: %w", i, err)
+		}
 	}
 	return outputs, nil
 }
@@ -341,17 +343,22 @@ func (b *binding) declaredInputTypes(ctx context.Context, c opcuaClient, a addre
 	if !ok {
 		return nil
 	}
-	property, err := inputArgumentsNode(ctx, bc, a.node)
-	if err != nil {
-		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
-		return nil
-	}
-	types, err := argumentTypes(ctx, c, property)
+	types, err := inputTypes(ctx, bc, c, a.node)
 	if err != nil {
 		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
 		return nil
 	}
 	return types
+}
+
+// inputTypes browses a method for its InputArguments property and reads the
+// type of each argument from it.
+func inputTypes(ctx context.Context, bc browser, c opcuaClient, method *ua.NodeID) ([]string, error) {
+	property, err := inputArgumentsNode(ctx, bc, method)
+	if err != nil {
+		return nil, err
+	}
+	return argumentTypes(ctx, c, property)
 }
 
 // inputArgumentsNode finds the InputArguments property of a method.
@@ -413,9 +420,9 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 	return types, nil
 }
 
-// dial returns the connection the next operation runs on. A missing
+// conn returns the connection the next operation runs on. A missing
 // connection is transient: the plugin reconnects, and the flow may ask again.
-func (b *binding) dial() (opcuaClient, error) {
+func (b *binding) conn() (opcuaClient, error) {
 	if b.client == nil {
 		return nil, errors.New("opcua: the binding has no connection")
 	}
@@ -533,7 +540,10 @@ type uaType struct {
 }
 
 // uaTypes are the types the binding converts, in TypeID order. The
-// nodeMappings of the deprecated path accept the same names.
+// nodeMappings of the deprecated path accept the same names, but convert with
+// their own convertToVariant: a type added here is also accepted in
+// nodeMappings, so convertToVariant must support it too.
+// TestSupportedDataTypeNames_ArePinned fails until both are updated.
 var uaTypes = []uaType{
 	{"Boolean", ua.TypeIDBoolean, boolValue},
 	{"SByte", ua.TypeIDSByte, signed[int8]},
@@ -714,7 +724,7 @@ func wholeFloat(v float64) error {
 }
 
 // maxInt64Float is 2^63, the smallest float64 no int64 holds.
-const maxInt64Float = 9223372036854775808.0
+const maxInt64Float = 1 << 63
 
 // int64Value reads a value as an int64, refusing what is not one. A float64
 // outside the int64 range is refused before the conversion, because Go
@@ -739,7 +749,7 @@ func int64Value(value any) (int64, error) {
 }
 
 // maxUint64Float is 2^64, the smallest float64 no uint64 holds.
-const maxUint64Float = 18446744073709551616.0
+const maxUint64Float = 1 << 64
 
 // uint64Value reads a value as a uint64, refusing what is not one. It checks
 // the uint64 range rather than the int64 one, so a value between MaxInt64
@@ -819,7 +829,8 @@ func variantForValue(value any) (*ua.Variant, error) {
 
 // variantToValue maps what the server holds into the Go types a script
 // value imports as: bool, int64, float64, string, or a slice of those for an
-// array tag. A value with no such form, such as a ByteString, is persistent.
+// array tag. A value that maps to none of them, such as a ByteString, is
+// persistent.
 // gopcua decodes some types into its own defined types (ua.ByteArray,
 // ua.StatusCode, ua.XMLElement), which a type switch matches only by name.
 func variantToValue(variant *ua.Variant) (any, error) {
@@ -828,19 +839,21 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	}
 	switch v := variant.Value().(type) {
 	case int64:
-		return exactInt(v)
+		return asValue(exactInt(v))
 	case uint64:
-		return exactUint(v)
+		return asValue(exactUint(v))
 	case []int64:
-		if _, err := mapSlice(v, exactInt); err != nil {
-			return nil, err
+		for _, e := range v {
+			if _, err := exactInt(e); err != nil {
+				return nil, err
+			}
 		}
 		return v, nil
 	case []uint64:
-		return mapSlice(v, exactUint)
+		return asValue(mapSlice(v, exactUint))
 	case []uint8:
 		// A ByteString. A Byte array decodes to ua.ByteArray, handled below.
-		return nil, persistentErr("a ByteString has no value form a script can hold")
+		return nil, persistentErr("a script cannot read a ByteString: read it as a String, or as a Byte array if that is what the node holds")
 	case ua.ByteArray:
 		return widen(v), nil
 	case []int8:
@@ -894,11 +907,20 @@ func scalarToValue(v any) (any, error) {
 	case time.Time:
 		return formatTime(v), nil
 	default:
-		return nil, persistentErr("value of type %T has no value form a script can hold", v)
+		return nil, persistentErr("a script cannot read a value of type %T", v)
 	}
 }
 
 func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
+
+// asValue returns v as a script value, or nil with err: on an error the
+// caller gets no typed zero inside a non-nil any.
+func asValue[T any](v T, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
 
 // mapSlice applies f to every element of s, stopping at the first error.
 func mapSlice[S ~[]E, E, R any](s S, f func(E) (R, error)) ([]R, error) {
@@ -941,6 +963,6 @@ func exactUint(v uint64) (int64, error) {
 }
 
 // inexactReadErr refuses a read integer beyond what the script holds exactly.
-func inexactReadErr[T int64 | uint64](v T) error {
+func inexactReadErr(v any) error {
 	return persistentErr("value %d is beyond 2^53, which a script cannot hold exactly", v)
 }

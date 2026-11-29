@@ -693,6 +693,11 @@ func TestOutcomeError(t *testing.T) {
 			&OutcomeError{Outcome: Outcome(42), Err: fault},
 			"handshake ended persistent: unknown outcome Outcome(42): " + fault.Error(),
 		},
+		{
+			"delivered is not a failure and reads as persistent",
+			&OutcomeError{Outcome: Delivered, Err: fault},
+			"handshake ended persistent: unknown outcome delivered: " + fault.Error(),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -715,5 +720,38 @@ func TestOutcomeError(t *testing.T) {
 	}
 	if errs := (&OutcomeError{Outcome: Transient, Err: fault}).Unwrap(); len(errs) != 1 {
 		t.Errorf("Unwrap without a cleanup error: got %v, want only the fault", errs)
+	}
+}
+
+// errors.Is(err, ErrPersistent) names the same class as the text's prefix,
+// also when the fault itself carries no marker: a script that ran out of time
+// or threw is Persistent without one.
+func TestOutcomeError_IsPersistentFollowsTheOutcome(t *testing.T) {
+	unmarked := errors.New("script stopped before it ended: context deadline exceeded")
+	cases := []struct {
+		name string
+		err  *OutcomeError
+		want bool
+	}{
+		{"persistent without a marker", &OutcomeError{Outcome: Persistent, Err: unmarked}, true},
+		{"persistent with no error recorded", &OutcomeError{Outcome: Persistent}, true},
+		{"an unknown outcome", &OutcomeError{Outcome: Outcome(42), Err: unmarked}, true},
+		{"delivered, misused", &OutcomeError{Outcome: Delivered, Err: unmarked}, true},
+		{"transient", &OutcomeError{Outcome: Transient, Err: unmarked}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error = tc.err
+			if got := errors.Is(err, ErrPersistent); got != tc.want {
+				t.Errorf("errors.Is(%q, ErrPersistent) = %v, want %v", err, got, tc.want)
+			}
+			if got := strings.HasPrefix(err.Error(), "handshake ended persistent:"); got != tc.want {
+				t.Errorf("text %q reads persistent = %v, want %v", err, got, tc.want)
+			}
+		})
+	}
+	// Is answers only for ErrPersistent; other targets still reach the fault.
+	if !errors.Is(&OutcomeError{Outcome: Transient, Err: unmarked}, unmarked) {
+		t.Error("errors.Is does not reach the fault of a transient outcome")
 	}
 }

@@ -253,12 +253,6 @@ func assertOutcome(t *testing.T, err error, want string) {
 			t.Errorf("the run should have ended %s, but the message was acknowledged", want)
 			return
 		}
-		// The prefix, not the whole string. handshake.OutcomeError puts the real
-		// outcome at the front ("handshake ended transient: ..."), and
-		// everything after it is the script's own detail. Matching anywhere
-		// let a run that ended transient satisfy a "persistent" assertion
-		// whenever the detail happened to contain the word -- which is
-		// exactly the direction a misclassification regression needs.
 		if !outcomeIs(err, want) {
 			t.Errorf("the run should have ended %s, got %v", want, err)
 		}
@@ -393,12 +387,13 @@ func TestFault_AFlagThatFlaps(t *testing.T) {
 
 // outcomeIs reads the outcome class off the error the output hands the flow.
 //
-// The prefix, not the whole string. runHandshake puts the real outcome at
-// the front ("handshake ended transient: ..."), and everything after it is
-// the script's own detail. Matching anywhere in the string let a run that
-// ended transient satisfy a "persistent" assertion whenever the detail
-// happened to contain the word, which is exactly the direction a
-// misclassification regression needs. TestOutcomeIs pins both halves.
+// It matches the prefix, not the whole string. The text of a
+// handshake.OutcomeError starts with the class ("handshake ended transient:
+// ..."), and everything after it is the fault's detail, which the script
+// partly writes. Matching anywhere in the string would let a run that ended
+// transient satisfy a "persistent" assertion whenever the detail contained
+// the word, which is exactly the direction a misclassification regression
+// takes. TestOutcomeIs_ReadsTheClassAndNotTheDetail checks both.
 func outcomeIs(err error, want string) bool {
 	return err != nil && strings.HasPrefix(err.Error(), "handshake ended "+want+":")
 }

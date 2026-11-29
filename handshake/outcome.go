@@ -136,7 +136,12 @@ func (o Outcome) String() string {
 // Result whose Outcome is not Delivered. Its text starts with "handshake ended
 // transient:" or "handshake ended persistent:", because a flow sees only the
 // text and routes by that prefix. An outcome this package does not know reads
-// as persistent, the conservative side.
+// as persistent, the conservative side, and so does Delivered, which is not a
+// failure and has no OutcomeError of its own.
+//
+// errors.Is(err, ErrPersistent) agrees with the text: it reports true for
+// every OutcomeError that reads as persistent, including the ones whose fault
+// carries no marker, such as a script that ran out of time or threw.
 type OutcomeError struct {
 	Outcome    Outcome
 	Err        error // Result.Err
@@ -148,7 +153,7 @@ type OutcomeError struct {
 func (e *OutcomeError) Error() string {
 	var b strings.Builder
 	switch e.Outcome {
-	case Delivered, Transient, Persistent:
+	case Transient, Persistent:
 		b.WriteString("handshake ended " + e.Outcome.String() + ": ")
 	default:
 		b.WriteString("handshake ended persistent: unknown outcome " + e.Outcome.String() + ": ")
@@ -163,6 +168,13 @@ func (e *OutcomeError) Error() string {
 		b.WriteString(e.CleanupErr.Error())
 	}
 	return b.String()
+}
+
+// Is reports ErrPersistent for an outcome that reads as persistent, so
+// errors.Is and the text's prefix name the same class. For a Transient
+// outcome it reports false, and errors.Is goes on to Err and CleanupErr.
+func (e *OutcomeError) Is(target error) bool {
+	return target == ErrPersistent && e.Outcome != Transient
 }
 
 // Unwrap returns Err and CleanupErr, so errors.Is and errors.As reach the

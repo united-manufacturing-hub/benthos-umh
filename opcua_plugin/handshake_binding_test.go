@@ -1183,23 +1183,27 @@ func TestBinding_ErrorsNameTheOperationAddressAndReason(t *testing.T) {
 	b := newTestBinding(fake)
 
 	for _, tc := range []struct {
-		name string
-		err  error
-		want []string
+		name    string
+		err     error
+		address string // appears exactly once
+		want    []string
 	}{
 		{
 			"a value out of range",
 			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int16", ""), int64(40000)),
+			"ns=2;s=Setpoint",
 			[]string{"write ns=2;s=Setpoint (Int16): ", "40000", "out of range"},
 		},
 		{
 			"a value of the wrong type",
 			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int32", ""), "42"),
+			"ns=2;s=Setpoint",
 			[]string{"write ns=2;s=Setpoint (Int32): ", "string", "not an integer"},
 		},
 		{
 			"a status the server gives again",
 			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(1)),
+			"ns=2;s=Setpoint",
 			[]string{"write ns=2;s=Setpoint (Int32): ", "BadTypeMismatch"},
 		},
 		{
@@ -1210,12 +1214,32 @@ func TestBinding_ErrorsNameTheOperationAddressAndReason(t *testing.T) {
 				_, err := (&binding{client: func() opcuaClient { return typed }}).Call(ctx, mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"), []any{"x"})
 				return err
 			}(),
+			"ns=2;s=Start",
 			[]string{"call ns=2;s=Start: input 0 (Float): ", "not a number"},
+		},
+		{
+			"an output a script cannot read",
+			func() error {
+				byteString, err := ua.NewVariant([]byte{1, 2})
+				if err != nil {
+					t.Fatalf("building the ByteString: %v", err)
+				}
+				outputs := &fakeMachine{callFn: func(context.Context, *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+					return &ua.CallMethodResult{StatusCode: ua.StatusOK, OutputArguments: []*ua.Variant{ua.MustVariant(true), byteString}}, nil
+				}}
+				_, err = newTestBinding(outputs).Call(ctx, mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"), nil)
+				return err
+			}(),
+			"ns=2;s=Start",
+			[]string{"call ns=2;s=Start: output 1: ", "ByteString"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !errors.Is(tc.err, handshake.ErrPersistent) {
 				t.Fatalf("want a persistent error, got %v", tc.err)
+			}
+			if n := strings.Count(tc.err.Error(), tc.address); n != 1 {
+				t.Errorf("%q names %q %d times, want once", tc.err, tc.address, n)
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(tc.err.Error(), w) {
@@ -1223,5 +1247,50 @@ func TestBinding_ErrorsNameTheOperationAddressAndReason(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The server's status survives every layer the output wraps it in, so a
+// caller can still ask which status it was: the OutcomeError the output
+// returns, the opError naming the operation, and the persistentError marker.
+func TestBinding_StatusSurvivesTheWrapping(t *testing.T) {
+	b := newTestBinding(&fakeMachine{writeFn: writeStatus(ua.StatusBadTypeMismatch)})
+	writeErr := b.Write(context.Background(), mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(1))
+	var err error = &handshake.OutcomeError{
+		Outcome: handshake.Persistent,
+		Err:     fmt.Errorf("write ns=2;s=Setpoint (Int32) failed: %w", writeErr),
+	}
+
+	var op *opError
+	if !errors.As(err, &op) || op.Op != "write" {
+		t.Errorf("errors.As does not find the opError: %v", err)
+	}
+	var code ua.StatusCode
+	if !errors.As(err, &code) {
+		t.Fatalf("errors.As does not find the status in %v", err)
+	}
+	if code != ua.StatusBadTypeMismatch {
+		t.Errorf("status: got %v, want BadTypeMismatch", code)
+	}
+}
+
+// The names a dataType may take are pinned, because the deprecated
+// nodeMappings accept every name in uaTypes but convert with their own
+// convertToVariant. A type added to uaTypes must be added here, and to
+// convertToVariant, which the second half checks.
+func TestSupportedDataTypeNames_ArePinned(t *testing.T) {
+	want := []string{
+		"Boolean", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32",
+		"Int64", "UInt64", "Float", "Double", "String", "DateTime",
+	}
+	if got := supportedDataTypeNames(); !reflect.DeepEqual(got, want) {
+		t.Errorf("supportedDataTypeNames() = %v, want %v", got, want)
+	}
+	output := &OPCUAOutput{}
+	for _, name := range supportedDataTypeNames() {
+		// The value is wrong for every type; only the refusal's reason matters.
+		if _, err := output.convertToVariant(struct{}{}, name); err != nil && strings.Contains(err.Error(), "unsupported data type") {
+			t.Errorf("convertToVariant does not support %s, which nodeMappings accept: %v", name, err)
+		}
 	}
 }
