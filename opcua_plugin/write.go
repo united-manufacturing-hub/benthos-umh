@@ -639,8 +639,11 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	}
 	// A run cut short because the pipeline is stopping says nothing about the
 	// message: the engine reports it like its own deadline, as persistent, but
-	// the message is handed back without a class so it is not parked.
-	if ctx.Err() != nil && result.Outcome != handshake.Delivered {
+	// the message is handed back without a class so it is not parked. A
+	// cleanup that did not finish is the exception: onError runs on its own
+	// clock, so its failure is real, the machine's state is unknown, and the
+	// message must not be run again as if nothing happened.
+	if ctx.Err() != nil && result.Outcome != handshake.Delivered && result.CleanupErr == nil {
 		return fmt.Errorf("handshake interrupted because the output is stopping: %w", result.Err)
 	}
 	if result.Outcome != handshake.Delivered {

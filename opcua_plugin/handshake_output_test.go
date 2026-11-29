@@ -209,6 +209,26 @@ func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
 	}
 }
 
+// A stop does not hide an onError that did not finish: the machine's state is
+// unknown, so the run stays persistent and names the cleanup.
+func TestRunHandshake_AStopKeepsAFailedCleanup(t *testing.T) {
+	fake := okMachine()
+	fake.writeFn = writeStatus(ua.StatusBadNotWritable)
+	output := newHandshakeOutput(t, fake, `
+		opcua.wait_until({ nodeId: "ns=2;s=Ready" }, v => v === "never", 4000);
+		return opcua.success({});
+	`, "", `opcua.write({ nodeId: "ns=2;s=Request", dataType: "Boolean" }, false);`)
+	defer func() { _ = output.Close(context.Background()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
+	assertOutcome(t, err, "persistent")
+	if err != nil && !strings.Contains(err.Error(), "the machine's state is unknown") {
+		t.Errorf("the error must name the cleanup that did not finish: %v", err)
+	}
+}
+
 // After Close, a Write is refused instead of falling through to the
 // deprecated path, which would acknowledge the message without writing.
 func TestWrite_AfterCloseIsRefused(t *testing.T) {
