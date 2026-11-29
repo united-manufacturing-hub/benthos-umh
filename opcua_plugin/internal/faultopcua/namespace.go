@@ -63,7 +63,8 @@ type faultNamespace struct {
 
 	// stored guards the nodes' attributes. gopcua stores a value without a
 	// lock, and a node is read from the service loop, from gopcua's
-	// monitored-item goroutines and from Variable.Value.
+	// monitored-item goroutines and from Variable.Value. release takes it,
+	// so no value is stored once the server is closing.
 	stored sync.RWMutex
 
 	mu     sync.Mutex
@@ -221,10 +222,17 @@ func (ns *faultNamespace) writeThrough(id *ua.NodeID, attr ua.AttributeID, val *
 	return ns.store(id, attr, val)
 }
 
-// attribute reads a node's attribute from gopcua's namespace.
+// attribute reads a node's attribute from gopcua's namespace. A NodeClass
+// read takes the lock exclusively, because gopcua rewrites the stored
+// NodeClass from uint32 to int32 when it reads it.
 func (ns *faultNamespace) attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
-	ns.stored.RLock()
-	defer ns.stored.RUnlock()
+	if attr == ua.AttributeIDNodeClass {
+		ns.stored.Lock()
+		defer ns.stored.Unlock()
+	} else {
+		ns.stored.RLock()
+		defer ns.stored.RUnlock()
+	}
 	return ns.NodeNameSpace.Attribute(id, attr)
 }
 
@@ -236,14 +244,8 @@ func (ns *faultNamespace) store(id *ua.NodeID, attr ua.AttributeID, val *ua.Data
 	if n == nil {
 		return ua.StatusBadNodeIDUnknown
 	}
-	if !n.Access(ua.AccessLevelTypeCurrentWrite) {
-		return ua.StatusBadUserAccessDenied
-	}
-	ns.stored.Lock()
-	err := n.SetAttribute(attr, val)
-	ns.stored.Unlock()
-	if err != nil {
-		return ua.StatusBadAttributeIDInvalid
+	if code := ns.set(n, attr, val); code != ua.StatusOK {
+		return code
 	}
 	ns.ChangeNotification(id)
 	select {
@@ -251,6 +253,24 @@ func (ns *faultNamespace) store(id *ua.NodeID, attr ua.AttributeID, val *ua.Data
 	default:
 	}
 	return ua.StatusOK
+}
+
+// set stores one attribute under the lock. Once the server is closing it
+// stores nothing and answers BadServerHalted, so a write a fault held until
+// Close does not land.
+func (ns *faultNamespace) set(n *server.Node, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
+	ns.stored.Lock()
+	defer ns.stored.Unlock()
+	switch {
+	case ns.isClosed():
+		return ua.StatusBadServerHalted
+	case !n.Access(ua.AccessLevelTypeCurrentWrite):
+		return ua.StatusBadUserAccessDenied
+	case n.SetAttribute(attr, val) != nil:
+		return ua.StatusBadAttributeIDInvalid
+	default:
+		return ua.StatusOK
+	}
 }
 
 // isWritingThrough reports whether a write-through of the node is in progress.
@@ -273,8 +293,12 @@ func (ns *faultNamespace) hold(f *Fault, done <-chan time.Time) {
 	}
 }
 
-// release lets go of every held request. Calling it again does nothing.
+// release lets go of every held request. It closes under stored, so a store
+// either lands before it or sees the server closing. Calling it again does
+// nothing.
 func (ns *faultNamespace) release() {
+	ns.stored.Lock()
+	defer ns.stored.Unlock()
 	ns.closeOnce.Do(func() { close(ns.closed) })
 }
 

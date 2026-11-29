@@ -63,6 +63,10 @@ type Server struct {
 	// context ends.
 	stopOnDone func() bool
 
+	// started is set once Start succeeds; a running server does not start
+	// again.
+	started bool
+
 	// closed is set by Close; a closed server does not start again.
 	closed bool
 }
@@ -152,12 +156,18 @@ func (s *Server) Dials() int { return s.proxy.dialCount() }
 func (s *Server) Cuts() int { return s.proxy.cutCount() }
 
 // Start listens and serves until Close is called or ctx ends, which closes the
-// server as Close does. A server that has been closed does not start again.
+// server as Close does. A server starts once: Start on a running or closed
+// server returns an error. A Start that failed can be retried.
 func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("faultopcua: Start: the server is closed")
+	}
+	// gopcua's Start on a bound port replaces its listener with nil, and
+	// its Close would then leave the first listener open.
+	if s.started {
+		return errors.New("faultopcua: Start: the server is already running")
 	}
 	// gopcua's loops get a context that only Close ends, so they stop in
 	// the order Close stops them.
@@ -166,6 +176,7 @@ func (s *Server) Start(ctx context.Context) error {
 		cancel()
 		return fmt.Errorf("faultopcua: Start: %w", err)
 	}
+	s.started = true
 	s.cancel = cancel
 	s.stopOnDone = context.AfterFunc(ctx, func() { _ = s.Close() })
 	return nil
@@ -175,9 +186,9 @@ func (s *Server) Start(ctx context.Context) error {
 // registers it with t.Cleanup; calling it again is safe.
 //
 // The order matters. Releasing the faults lets the service loop out of any
-// request they hold, and the handlers serve nothing more once the server is
-// closing. gopcua's Close then closes the listener and the secure channels
-// and waits for the goroutines that read them. Those hand their requests to
+// request they hold, and the handlers serve and store nothing more once the
+// server is closing. gopcua's Close then closes the listener and the secure
+// channels and waits for the goroutines that read them. Those hand their requests to
 // the service loop over a channel with no way out, so the loop must run until
 // they are gone. Only then does cancel end the service loop.
 func (s *Server) Close() error {

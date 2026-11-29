@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
 )
 
@@ -129,5 +130,75 @@ func TestStart_ClosesTheServerWhenItsContextEnds(t *testing.T) {
 	}
 	if !srv.ns.isClosed() {
 		t.Error("the listener is gone but the server is not closed: a fault could still hold a request")
+	}
+}
+
+// TestStart_RefusesASecondStart pins that a second Start leaves the first
+// one's listener alone. gopcua's Start replaces its listener with nil when the
+// port is taken, which it is by the first Start, and Close then cannot close
+// the listener the first Start opened.
+func TestStart_RefusesASecondStart(t *testing.T) {
+	srv := New(t)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := srv.Start(context.Background()); err == nil {
+		t.Error("a second Start on a running server returned no error")
+	}
+	_ = srv.Close()
+	l, err := net.Listen("tcp", net.JoinHostPort(srv.host, strconv.Itoa(srv.port)))
+	if err != nil {
+		t.Fatalf("the port is still bound after Close: %v", err)
+	}
+	_ = l.Close()
+}
+
+// TestStart_CanBeRetriedAfterItFails pins that a Start that failed does not
+// count as started, so the test can try again.
+func TestStart_CanBeRetriedAfterItFails(t *testing.T) {
+	srv := New(t)
+	taken, err := net.Listen("tcp", net.JoinHostPort(srv.host, strconv.Itoa(srv.port)))
+	if err != nil {
+		t.Fatalf("take the server's port: %v", err)
+	}
+	if err := srv.Start(context.Background()); err == nil {
+		t.Fatal("Start succeeded on a port that is taken")
+	}
+	_ = taken.Close()
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start after a failed Start: %v", err)
+	}
+}
+
+// TestClose_StoresNothingAWriteWasHeldFor pins that a write AnswerLate was
+// holding when Close began is answered BadServerHalted and not stored, so
+// Value does not report a write the client was told failed.
+func TestClose_StoresNothingAWriteWasHeldFor(t *testing.T) {
+	srv := New(t)
+	v := srv.AddVariable("Setpoint", int32(1))
+	srv.AnswerLate(v, time.Hour)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	answered := make(chan ua.StatusCode, 1)
+	go func() {
+		answered <- srv.ns.write(&caller{port: noConnection}, v.id, ua.AttributeIDValue,
+			server.DataValueFromValue(int32(2)))
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for v.Writes() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if v.Writes() == 0 {
+		t.Fatal("the write never reached the node, so nothing was held")
+	}
+
+	_ = srv.Close()
+	if got := <-answered; got != ua.StatusBadServerHalted {
+		t.Errorf("the held write was answered %v, want BadServerHalted", got)
+	}
+	if got := v.Value(); got != int32(1) {
+		t.Errorf("Value is %v after Close released the held write, want 1: the write was stored", got)
 	}
 }

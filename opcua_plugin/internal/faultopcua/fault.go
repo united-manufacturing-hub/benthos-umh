@@ -138,8 +138,9 @@ func (s *Server) FlapValue(v *Variable, other any) *Fault {
 	return s.arm(v, &Fault{kind: faultFlapValue, served: other})
 }
 
-// AnswerLate answers reads and writes correctly, but delay late. delay must
-// be positive.
+// AnswerLate answers reads and writes correctly, but delay late. A write it
+// is holding when the server closes is answered BadServerHalted and not
+// stored. delay must be positive.
 func (s *Server) AnswerLate(v *Variable, delay time.Duration) *Fault {
 	s.t.Helper()
 	if delay <= 0 {
