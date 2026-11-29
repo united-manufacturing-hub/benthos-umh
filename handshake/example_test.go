@@ -38,7 +38,13 @@ func (m *exampleMachine) ParseAddress(raw map[string]any) (string, error) {
 	return id, nil
 }
 
-func (m *exampleMachine) Read(_ context.Context, addr string) (handshake.ReadResponse, error) {
+func (m *exampleMachine) Read(ctx context.Context, addr string) (handshake.ReadResponse, error) {
+	// A binding honors its context: once ctx is done, it does not ask the
+	// machine. The engine stops waiting at its deadline, but only the
+	// binding can stop a request it has not sent yet.
+	if err := ctx.Err(); err != nil {
+		return handshake.ReadResponse{}, err
+	}
 	m.reads[addr]++
 	if addr == "ns=3;s=Params.Loaded" && m.reads[addr] > 1 {
 		return handshake.ReadResponse{Value: true}, nil
@@ -46,7 +52,10 @@ func (m *exampleMachine) Read(_ context.Context, addr string) (handshake.ReadRes
 	return handshake.ReadResponse{Value: m.values[addr]}, nil
 }
 
-func (m *exampleMachine) Write(_ context.Context, addr string, value any) error {
+func (m *exampleMachine) Write(ctx context.Context, addr string, value any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.values[addr] = value // the machine holds what it accepted
 	return nil
 }

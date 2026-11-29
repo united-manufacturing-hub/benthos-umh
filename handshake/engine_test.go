@@ -521,12 +521,11 @@ func TestRun_RefusesOperationsAfterTheScriptEnded(t *testing.T) {
 			} catch (e) {
 				// The ending threw; a buggy script carries on.
 			}
-			// The read comes first, deliberately: once the write is
-			// refused and throws, nothing later in the block runs, so a
-			// read placed after it would pass whether or not reads are
-			// refused. With the read first, its own refusal is what the
-			// count pins.
-			opcua.read({nodeId: "Ready"});
+			// Each refusal is caught, so each guard is exercised on its
+			// own: an uncaught refused read would throw before the write,
+			// and the write count would pass whether or not writes are
+			// refused.
+			try { opcua.read({nodeId: "Ready"}); } catch (e) { }
 			opcua.write({nodeId: "Extra"}, 7);
 			return opcua.error_transient("unreachable in practice");
 		`

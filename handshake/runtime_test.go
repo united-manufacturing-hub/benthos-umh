@@ -210,7 +210,7 @@ func TestRead_ANonObjectAddressIsATypeErrorTheScriptCanCatch(t *testing.T) {
 			try {
 				opcua.read(7);
 			} catch (e) {
-				return opcua.success({caught: String(e)});
+				return opcua.success({caught: String(e), typeError: e instanceof TypeError});
 			}
 			return opcua.error_transient("not caught");
 		`
@@ -223,6 +223,9 @@ func TestRead_ANonObjectAddressIsATypeErrorTheScriptCanCatch(t *testing.T) {
 	d, ok := res.Data.(map[string]any)
 	if !ok || !strings.Contains(fmt.Sprint(d["caught"]), "could not convert function call parameter 0") {
 		t.Fatalf("the conversion failure must keep goja's own wording, got %v", d["caught"])
+	}
+	if d["typeError"] != true {
+		t.Fatalf("the conversion failure must be a TypeError, got %v", d["caught"])
 	}
 	if ops := b.snapshot(); len(ops) != 0 {
 		t.Fatalf("the machine was asked for something (ops: %v)", ops)
@@ -260,7 +263,7 @@ func TestWaitUntil_APredicateThatIsNotAFunctionIsATypeError(t *testing.T) {
 			try {
 				opcua.wait_until({nodeId: "Loaded"}, 5, 10);
 			} catch (e) {
-				return opcua.success({caught: String(e)});
+				return opcua.success({caught: String(e), typeError: e instanceof TypeError});
 			}
 			return opcua.error_transient("not caught");
 		`
@@ -273,6 +276,9 @@ func TestWaitUntil_APredicateThatIsNotAFunctionIsATypeError(t *testing.T) {
 	d, ok := res.Data.(map[string]any)
 	if !ok || !strings.Contains(fmt.Sprint(d["caught"]), "could not convert function call parameter 1") {
 		t.Fatalf("the conversion failure must keep goja's own wording, got %v", d["caught"])
+	}
+	if d["typeError"] != true {
+		t.Fatalf("the conversion failure must be a TypeError, got %v", d["caught"])
 	}
 	if ops := b.snapshot(); len(ops) != 0 {
 		t.Fatalf("the machine was asked for something (ops: %v)", ops)

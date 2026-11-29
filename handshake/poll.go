@@ -17,6 +17,7 @@ package handshake
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -112,14 +113,20 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		return nil, fmt.Errorf("wait_until on %s %w", describe, err)
 	}
 
-	timeout := time.Duration(timeoutMs) * time.Millisecond
+	// Multiplied before the conversion, so a fractional timeout such as
+	// 0.5 is half a millisecond and not zero. The bound above keeps the
+	// product far inside a Duration.
+	timeout := time.Duration(timeoutMs * float64(time.Millisecond))
+	// One clock reading for both the clamp and the wait's end, so the wait
+	// cannot end after the deadline because the scheduler paused between
+	// two readings.
+	start := time.Now()
 	if !rs.deadline.IsZero() {
-		if remaining := time.Until(rs.deadline); remaining < timeout {
+		if remaining := rs.deadline.Sub(start); remaining < timeout {
 			timeout = clampWait(remaining)
 		}
 	}
 
-	start := time.Now()
 	// Each read is bounded by the wait's own end, not the run's deadline,
 	// so a read that starts near the end and overruns ends the wait as a
 	// transient timeout rather than letting the run's deadline stop the
@@ -242,6 +249,17 @@ func onTimeoutValue(v any) (bool, error) {
 	case "persistent":
 		return true, nil
 	default:
-		return false, fmt.Errorf(`was given onTimeout %#v: it must be "transient" or "persistent"`, v)
+		return false, fmt.Errorf(`was given onTimeout %s: it must be "transient" or "persistent"`, describeOption(v))
 	}
+}
+
+// describeOption names an option's value for an error message: a string
+// quoted, anything else by its type only. Formatting the value itself with
+// %v would recurse forever on an object that contains itself, which kills
+// the process.
+func describeOption(v any) string {
+	if s, ok := v.(string); ok {
+		return strconv.Quote(s)
+	}
+	return fmt.Sprintf("of type %T", v)
 }

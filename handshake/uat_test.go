@@ -49,6 +49,10 @@ type rec struct {
 	Err   error // how the machine refused, if it did
 	At    time.Duration
 	Took  time.Duration
+	// Started is when the operation reached the machine, and Deadline the
+	// deadline of the context it was given, zero for none.
+	Started  time.Time
+	Deadline time.Time
 }
 
 func (r rec) String() string {
@@ -74,8 +78,9 @@ type reaction struct {
 	value     any
 	err       error
 	delay     time.Duration
-	ignoreCtx bool // the delay stands whatever ctx says
-	panicWith any  // the machine's driver blows up instead of answering
+	ignoreCtx bool   // the delay stands whatever ctx says
+	panicWith any    // the machine's driver blows up instead of answering
+	onEnter   func() // called when the operation reaches the machine
 }
 
 // machine is a Binding whose every operation is scripted per call. It
@@ -167,13 +172,17 @@ func (m *machine) act(ctx context.Context, op string, a uatAddr, sent any) (any,
 	m.mu.Unlock()
 
 	enter := time.Now()
+	deadline, _ := ctx.Deadline()
+	if r != nil && r.onEnter != nil {
+		r.onEnter()
+	}
 	if r != nil && r.panicWith != nil {
 		// The machine's own driver blows up; recorded like any other
 		// answer, because the machine was asked.
 		m.mu.Lock()
 		m.recs = append(m.recs, rec{
 			Seq: len(m.recs) + 1, Op: op, Addr: a.NodeID,
-			Value: sent, At: enter.Sub(start),
+			Value: sent, At: enter.Sub(start), Started: enter, Deadline: deadline,
 		})
 		m.mu.Unlock()
 		panic(r.panicWith)
@@ -199,6 +208,13 @@ func (m *machine) act(ctx context.Context, op string, a uatAddr, sent any) (any,
 			}
 		}
 	}
+	// A machine that honors its context does nothing once ctx is done,
+	// with or without a scripted delay; only ignoreCtx acts regardless.
+	if err == nil && (r == nil || !r.ignoreCtx) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			answered, err = nil, ctxErr
+		}
+	}
 	if err == nil && op == "write" {
 		m.set(a.NodeID, sent)
 		if onWrite != nil {
@@ -214,6 +230,7 @@ func (m *machine) act(ctx context.Context, op string, a uatAddr, sent any) (any,
 	m.recs = append(m.recs, rec{
 		Seq: len(m.recs) + 1, Op: op, Addr: a.NodeID,
 		Value: recorded, Err: err, At: enter.Sub(start), Took: time.Since(enter),
+		Started: enter, Deadline: deadline,
 	})
 	m.mu.Unlock()
 	return answered, err
@@ -480,14 +497,17 @@ func TestUAT04_DeadlineFiresMidTransaction(t *testing.T) {
 		t.Errorf("run took %v, want ~500ms (the deadline) plus the blocked read's tail", wall)
 	}
 	// Nothing the script asked for started after the deadline passed;
-	// the cleanup block's own write is allowed and expected.
+	// the cleanup block's own write is allowed and expected, on its own
+	// deadline. Each operation is checked against the deadline of the
+	// context it was given, because the recorder's clock starts before
+	// Run creates the script's.
 	for _, r := range m.ops() {
 		if r.Addr == "ns=2;s=Reset" {
 			continue
 		}
-		if r.At >= cfg.MaxScriptRuntime {
-			t.Errorf("machine was asked for %s %s at %v, after the %v deadline",
-				r.Op, r.Addr, r.At, cfg.MaxScriptRuntime)
+		if r.Deadline.IsZero() || !r.Started.Before(r.Deadline) {
+			t.Errorf("machine was asked for %s %s at %v, at or after its deadline %v",
+				r.Op, r.Addr, r.Started.Format(time.StampMilli), r.Deadline.Format(time.StampMilli))
 		}
 	}
 	if m.count("write", "ns=2;s=Reset") != 1 {
@@ -897,10 +917,12 @@ func TestUAT16_CallersContextCancelledMidWait(t *testing.T) {
 
 	// Cancel mid-wait, ahead of the clamp: a deadline-based cancellation
 	// cannot land mid-wait, because the clamp ends the wait ~50ms before
-	// any deadline.
+	// any deadline. The cancel fires from inside the wait's first read, so
+	// the run cannot be canceled before it reaches the wait; the read
+	// blocks until it sees the cancellation.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	time.AfterFunc(150*time.Millisecond, cancel)
+	m.plan("ns=2;s=Loaded", &reaction{value: false, delay: 30 * time.Second, onEnter: cancel})
 	t0 := time.Now()
 	res := engine.Run(ctx, map[string]any{"payload": map[string]any{"value": 1}})
 	wall := time.Since(t0)
@@ -912,22 +934,33 @@ func TestUAT16_CallersContextCancelledMidWait(t *testing.T) {
 		t.Errorf("the cancellation should be the fault, got %v", res.Err)
 	}
 	if wall > 2*time.Second {
-		t.Errorf("run took %v, want ~150ms plus the cleanup", wall)
+		t.Errorf("run took %v, want the cancellation plus the cleanup", wall)
 	}
-	// onError ran after the caller gave up, on its own clock.
-	var resetAt time.Duration
-	resetWrites := 0
+	// The wait's read saw the cancellation, and onError ran after the
+	// caller gave up, on its own clock, and handed the machine back.
+	loadedReads, resetWrites := 0, 0
 	for _, r := range m.ops() {
-		if r.Op == "write" && r.Addr == "ns=2;s=Reset" {
+		switch {
+		case r.Op == "read" && r.Addr == "ns=2;s=Loaded":
+			loadedReads++
+			if !errors.Is(r.Err, context.Canceled) {
+				t.Errorf("the wait's read did not see the cancellation, got %v", r.Err)
+			}
+		case r.Op == "write" && r.Addr == "ns=2;s=Reset":
 			resetWrites++
-			resetAt = r.At
+			if r.Err != nil {
+				t.Errorf("the reset was refused: %v", r.Err)
+			}
 		}
+	}
+	if loadedReads != 1 {
+		t.Errorf("the wait read Loaded %d times, want the one the cancel interrupted:\n%s", loadedReads, m.log())
 	}
 	if resetWrites != 1 {
 		t.Errorf("onError did not run on its own clock:\n%s", m.log())
 	}
-	if resetAt < 150*time.Millisecond {
-		t.Errorf("onError ran at %v, before the caller canceled", resetAt)
+	if res.CleanupErr != nil {
+		t.Errorf("onError did not finish: %v", res.CleanupErr)
 	}
 }
 
@@ -1121,18 +1154,29 @@ func TestUAT23_AMachineThatPanicsIsAFaultNotACrash(t *testing.T) {
 func TestUAT24_AnUnbudgetedCleanupIsRefusedAtDeploy(t *testing.T) {
 	m := newMachine(map[string]any{})
 	cfg := uatConfig(`return opcua.error_not_ready();`)
-	cfg.OnError = `opcua.wait_until({nodeId: "ns=2;s=Idle"}, v => v === true, 86400000);`
+	// No literal wait, so the only thing to refuse is the missing budget:
+	// a wait's literal over the budget would be refused with the same names.
+	cfg.OnError = `opcua.write({nodeId: "ns=2;s=Reset"}, false);`
 	cfg.MaxOnErrorRuntime = 0
 
 	_, err := New(cfg, m)
 	if err == nil {
-		t.Fatalf("New accepted an onError with no deadline: a machine that never idles would hang Run and Close")
+		t.Fatalf("New accepted an onError with no deadline: a machine that never answers would hang Run and Close")
 	}
 	for _, want := range []string{"onError", "MaxOnErrorRuntime"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal must name %s, got: %v", want, err)
 		}
 	}
+
+	// The same block with a budget is accepted, so the budget is what
+	// was refused.
+	cfg.MaxOnErrorRuntime = time.Second
+	engine, err := New(cfg, m)
+	if err != nil {
+		t.Fatalf("New refused the same onError with a budget: %v", err)
+	}
+	_ = engine.Close()
 }
 
 // A malformed address: what ParseAddress refuses. Marked persistent is
