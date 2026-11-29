@@ -16,7 +16,6 @@ package faultopcua_test
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +42,7 @@ var gopcuaLoops = []string{
 // countGopcuaLoops counts the goroutines running one of gopcuaLoops.
 func countGopcuaLoops() int {
 	count := 0
-	for _, g := range goroutines() {
+	for _, g := range faultopcua.Goroutines() {
 		for _, fn := range gopcuaLoops {
 			if strings.Contains(g, fn) {
 				count++
@@ -57,25 +56,13 @@ func countGopcuaLoops() int {
 // goroutineIn reports whether a goroutine running fn is in state, as the
 // header of its stack names it.
 func goroutineIn(fn string, state string) bool {
-	for _, g := range goroutines() {
+	for _, g := range faultopcua.Goroutines() {
 		header, _, _ := strings.Cut(g, "\n")
 		if strings.Contains(g, fn) && strings.Contains(header, state) {
 			return true
 		}
 	}
 	return false
-}
-
-// goroutines is the stack of every goroutine, one entry each.
-func goroutines() []string {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			return strings.Split(string(buf[:n]), "\n\n")
-		}
-		buf = make([]byte, 2*len(buf))
-	}
 }
 
 // TestClose_StopsTheServersGoroutines pins that a closed server leaves nothing

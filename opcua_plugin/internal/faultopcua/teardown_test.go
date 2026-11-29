@@ -39,7 +39,7 @@ func TestClose_ServesNothingMoreOfABatchItReleases(t *testing.T) {
 
 	answered := make(chan *ua.ReadResponse, 1)
 	go func() {
-		resp, _ := srv.read(nil, &ua.ReadRequest{
+		resp, _ := srv.serveRead(nil, &ua.ReadRequest{
 			RequestHeader: &ua.RequestHeader{},
 			NodesToRead: []*ua.ReadValueID{
 				{NodeID: slow.id, AttributeID: ua.AttributeIDValue},
@@ -76,7 +76,7 @@ func TestClose_ServesNothingMoreOfABatchItReleases(t *testing.T) {
 // without a lock, and its Close skips a listener it cannot see yet, so a Close
 // that ran in between would leave the port bound for the rest of the binary.
 func TestClose_DuringStartLeavesNothingListening(t *testing.T) {
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		srv := New(t)
 		var wg sync.WaitGroup
 		wg.Add(1)

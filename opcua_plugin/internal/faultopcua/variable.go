@@ -21,10 +21,8 @@ import (
 	"github.com/gopcua/opcua/ua"
 )
 
-// A Variable is one node on the server, and the thing a fault is armed against.
-// Holding a handle rather than a name makes a fault against a node that does not
-// exist unwritable: there is no name to mistype between adding a node and arming
-// a fault.
+// A Variable is one node on the server, and the handle a fault is armed
+// against. A handle rather than a name means there is no name to mistype.
 type Variable struct {
 	ns   *faultNamespace
 	id   *ua.NodeID
@@ -34,19 +32,16 @@ type Variable struct {
 	writes atomic.Int64
 }
 
-// ID is the node's full identifier, the form a client config carries: ns=2;s=Setpoint.
-// It comes from the server, so a test never assembles one by hand.
+// ID is the node's full identifier, the form a client config carries, e.g.
+// ns=2;s=Setpoint.
 func (v *Variable) ID() string {
 	return fmt.Sprintf("ns=%d;s=%s", v.id.Namespace(), v.name)
 }
 
-// Value is what the machine currently holds. It is the server-side truth a test
-// asserts beside the client's reaction: after AcceptWriteNeverApply, the client
-// believes the write landed and this still answers the old value.
-//
-// It reads the node directly rather than through the service the client uses, so
-// it answers the stored value even while a fault is holding the service loop, and
-// it is unaffected by anything a fault does to the answer on the wire.
+// Value is what the machine currently holds: after AcceptWriteNeverApply, the
+// client believes the write landed and Value still answers the old value. It
+// reads the node directly rather than through the Read service, so it answers
+// even while a fault is holding the service loop.
 func (v *Variable) Value() any {
 	dv := v.ns.attribute(v.id, ua.AttributeIDValue)
 	if dv == nil || dv.Value == nil {
@@ -55,18 +50,16 @@ func (v *Variable) Value() any {
 	return dv.Value.Value()
 }
 
-// Reads reports how many reads of this node's value reached the server, including
-// those a fault then refused, stalled or dropped. It separates "the client handled
-// the fault" from "the client never got that far".
+// Reads reports how many reads of the node's value reached the server,
+// including those a fault then refused, stalled or dropped.
 func (v *Variable) Reads() int { return int(v.reads.Load()) }
 
-// Writes reports how many writes of this node's value reached the server, including
-// those a fault then refused, stalled or dropped.
+// Writes reports how many writes of the node's value reached the server,
+// including those a fault then refused, stalled or dropped.
 func (v *Variable) Writes() int { return int(v.writes.Load()) }
 
-// sawRead and sawWrite are called from the namespace on every request that reaches
-// this node, before any fault decides what to do with it: a request the machine
-// then refuses, stalls or drops has still arrived, and a test that watches its
-// client time out needs to know that.
+// sawRead and sawWrite are called for each value read or write that reaches
+// the node, before any fault acts on it. A write-through's own read-back is
+// not counted.
 func (v *Variable) sawRead()  { v.reads.Add(1) }
 func (v *Variable) sawWrite() { v.writes.Add(1) }

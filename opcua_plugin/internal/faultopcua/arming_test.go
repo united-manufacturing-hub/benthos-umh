@@ -57,17 +57,17 @@ func TestArming_RefusesWhatItCannotArm(t *testing.T) {
 		//      a guard removed by a mutation must not slip past on it
 		run func(t *testing.T)
 	}{
-		{"RefuseWrite with the zero status", "Good status, which means success", func(t *testing.T) {
+		{"RefuseWrite with the zero status", "status must not be Good", func(t *testing.T) {
 			srv := faultopcua.New(t)
 			v := srv.AddVariable("Setpoint", int32(7))
 			srv.RefuseWrite(v, ua.StatusOK)
 		}},
-		{"RefuseWrite with the other Good status", "Good status, which means success", func(t *testing.T) {
+		{"RefuseWrite with the other Good status", "status must not be Good", func(t *testing.T) {
 			srv := faultopcua.New(t)
 			v := srv.AddVariable("Setpoint", int32(7))
 			srv.RefuseWrite(v, ua.StatusGood)
 		}},
-		{"RefuseRead with a Good status", "Good status, which means success", func(t *testing.T) {
+		{"RefuseRead with a Good status", "status must not be Good", func(t *testing.T) {
 			srv := faultopcua.New(t)
 			v := srv.AddVariable("Flag", true)
 			srv.RefuseRead(v, ua.StatusOK)
@@ -95,7 +95,7 @@ func TestArming_RefusesWhatItCannotArm(t *testing.T) {
 		// Replacing a fault silently would leave the first *Fault in the
 		// caller's hand, never firing again, with Fired() answering false and
 		// no diagnostic.
-		{"arming a second fault on a node that already has one", "cannot arm FlapValue against \"Setpoint\": RefuseWrite is already armed", func(t *testing.T) {
+		{"arming a second fault on a node that already has one", "\"Setpoint\" already has RefuseWrite armed", func(t *testing.T) {
 			srv := faultopcua.New(t)
 			v := srv.AddVariable("Setpoint", int32(7))
 			srv.RefuseWrite(v, ua.StatusBadInternalError)
@@ -103,7 +103,7 @@ func TestArming_RefusesWhatItCannotArm(t *testing.T) {
 		}},
 		// A Variable armed on another server would put the fault in the
 		// other server's namespace and report its failures to this test.
-		{"arming a node that belongs to another server", "cannot arm a fault against a node this server does not have", func(t *testing.T) {
+		{"arming a node that belongs to another server", "the Variable was not added by this Server", func(t *testing.T) {
 			other := faultopcua.New(t)
 			v := other.AddVariable("Setpoint", int32(7))
 			faultopcua.New(t).FlapValue(v, false)

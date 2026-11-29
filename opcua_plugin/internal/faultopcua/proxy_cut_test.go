@@ -16,7 +16,6 @@ package faultopcua
 
 import (
 	"net"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -84,16 +83,7 @@ func TestProxy_TheCountIsSettledBeforeACloseIsObservable(t *testing.T) {
 
 // blockedIn reports whether a goroutine is waiting on a lock inside fn.
 func blockedIn(fn string) bool {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-	for _, g := range strings.Split(string(buf), "\n\n") {
+	for _, g := range Goroutines() {
 		if strings.Contains(g, fn) && strings.Contains(g, "sync.(*Mutex).Lock") {
 			return true
 		}

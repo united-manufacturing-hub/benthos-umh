@@ -128,6 +128,19 @@ func nodeID(t *testing.T, v *faultopcua.Variable) *ua.NodeID {
 	return id
 }
 
+// requireFired stops the test unless reached requests of kind what, "read"
+// or "write", reached the node and f took effect: without both, the test
+// proved nothing.
+func requireFired(t *testing.T, f *faultopcua.Fault, what string, reached int) {
+	t.Helper()
+	if reached == 0 {
+		t.Fatalf("the %s never reached the node, so this test proved nothing", what)
+	}
+	if !f.Fired() {
+		t.Fatal("the fault never fired, so this test proved nothing")
+	}
+}
+
 func writeValue(t *testing.T, c *opcua.Client, id *ua.NodeID, value any) ua.StatusCode {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
