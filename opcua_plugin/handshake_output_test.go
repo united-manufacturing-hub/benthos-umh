@@ -17,6 +17,7 @@ package opcua_plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func newHandshakeOutput(t *testing.T, fake *fakeMachine, script string, onSucces
 		MaxOnSuccessRuntime: 5 * time.Second,
 		MaxOnErrorRuntime:   5 * time.Second,
 		PollInterval:        100 * time.Millisecond,
-	}, &Binding{client: func() opcuaClient { return fake }})
+	}, &binding{client: func() opcuaClient { return fake }})
 	if err != nil {
 		t.Fatalf("the engine refused a configuration the config accepted: %v", err)
 	}
@@ -51,6 +52,13 @@ func newHandshakeOutput(t *testing.T, fake *fakeMachine, script string, onSucces
 		OPCUAConnection: &OPCUAConnection{Log: service.MockResources().Logger()},
 		handshakeEngine: engine,
 	}
+}
+
+// structuredMessage is a message whose content is v, as Write receives it.
+func structuredMessage(v any) *service.Message {
+	msg := service.NewMessage(nil)
+	msg.SetStructured(v)
+	return msg
 }
 
 // okMachine answers reads of Ready with true and accepts every write.
@@ -81,9 +89,9 @@ func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 	`)
 	defer func() { _ = output.Close(context.Background()) }()
 
-	err := output.runHandshake(context.Background(), map[string]any{
+	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{
 		"payload": map[string]any{"value": json.Number("7")},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("a delivered run is not an error: %v", err)
 	}
@@ -103,7 +111,7 @@ func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 }
 
 // A run the script ended transient is handed back as a transient error; the
-// flow around the output decides what to do with it (OUT-2).
+// flow around the output decides what to do with it.
 func TestRunHandshake_TransientIsHandedBack(t *testing.T) {
 	fake := &fakeMachine{
 		readFn: func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
@@ -119,7 +127,7 @@ func TestRunHandshake_TransientIsHandedBack(t *testing.T) {
 	`, "", "")
 	defer func() { _ = output.Close(context.Background()) }()
 
-	err := output.runHandshake(context.Background(), map[string]any{})
+	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
 	if err == nil {
 		t.Fatal("a transient run must be handed back as an error")
 	}
@@ -147,7 +155,7 @@ func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
 	`)
 	defer func() { _ = output.Close(context.Background()) }()
 
-	err := output.runHandshake(context.Background(), map[string]any{})
+	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
 	if err == nil {
 		t.Fatal("a persistent run must be handed back as an error")
 	}
@@ -170,7 +178,7 @@ func TestRunHandshake_RefusesAMessageThatIsNotAMap(t *testing.T) {
 	`, "", "")
 	defer func() { _ = output.Close(context.Background()) }()
 
-	err := output.runHandshake(context.Background(), []any{"not", "a", "map"})
+	err := output.runHandshake(context.Background(), structuredMessage([]any{"not", "a", "map"}))
 	if err == nil {
 		t.Fatal("a non-map message must be refused")
 	}
@@ -192,7 +200,7 @@ func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
-	err := output.runHandshake(ctx, map[string]any{})
+	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
 	if err == nil {
 		t.Fatal("an interrupted run is not a delivery")
 	}
@@ -205,8 +213,31 @@ func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
 // deprecated path, which would acknowledge the message without writing.
 func TestWrite_AfterCloseIsRefused(t *testing.T) {
 	output := newHandshakeOutput(t, okMachine(), `return opcua.success({});`, "", "")
-	output.handshakeClosed = true
-	if err := output.Write(context.Background(), service.NewMessage([]byte(`{}`))); err == nil {
+	if err := output.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	err := output.Write(context.Background(), service.NewMessage([]byte(`{}`)))
+	if err == nil {
 		t.Fatal("a Write after Close must not be acknowledged")
+	}
+	if !errors.Is(err, service.ErrNotConnected) {
+		t.Errorf("a Write after Close must report service.ErrNotConnected, got %v", err)
+	}
+}
+
+// A run that reaches a closed engine, such as one racing Close, is refused
+// the same way and touches nothing.
+func TestRunHandshake_AClosedEngineIsNotConnected(t *testing.T) {
+	fake := okMachine()
+	output := newHandshakeOutput(t, fake, `opcua.read({ nodeId: "ns=2;s=Ready" }); return opcua.success({});`, "", "")
+	if err := output.handshakeEngine.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
+	if !errors.Is(err, service.ErrNotConnected) {
+		t.Errorf("a run on a closed engine must report service.ErrNotConnected, got %v", err)
+	}
+	if len(fake.ops) != 0 {
+		t.Errorf("a closed engine must not touch the machine, it saw %v", fake.ops)
 	}
 }

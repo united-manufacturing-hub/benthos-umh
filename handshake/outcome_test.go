@@ -648,3 +648,72 @@ func TestRun_ACleanupWaitThatHeldIsNotAFailedCleanup(t *testing.T) {
 		t.Fatalf("the reset was attempted %d times, want once", n)
 	}
 }
+
+func TestOutcome_String(t *testing.T) {
+	for o, want := range map[Outcome]string{
+		Delivered:   "delivered",
+		Transient:   "transient",
+		Persistent:  "persistent",
+		Outcome(42): "Outcome(42)",
+	} {
+		if got := o.String(); got != want {
+			t.Errorf("Outcome(%d).String() = %q, want %q", uint8(o), got, want)
+		}
+	}
+}
+
+// The flow routes by the text's prefix, so the prefix carries the class, and
+// errors.Is and errors.As reach both the fault and the cleanup's error.
+func TestOutcomeError(t *testing.T) {
+	fault := fmt.Errorf("write ns=2;s=Apply failed: %w", ErrPersistent)
+	cleanup := errors.New("onError did not finish: write ns=2;s=Reset failed: EOF")
+
+	cases := []struct {
+		name string
+		err  *OutcomeError
+		want string
+	}{
+		{
+			"transient",
+			&OutcomeError{Outcome: Transient, Err: errors.New("machine not ready")},
+			"handshake ended transient: machine not ready",
+		},
+		{
+			"persistent",
+			&OutcomeError{Outcome: Persistent, Err: fault},
+			"handshake ended persistent: " + fault.Error(),
+		},
+		{
+			"persistent with a cleanup that did not finish",
+			&OutcomeError{Outcome: Persistent, Err: fault, CleanupErr: cleanup},
+			"handshake ended persistent: " + fault.Error() + "; the machine's state is unknown: " + cleanup.Error(),
+		},
+		{
+			"an unknown outcome reads as persistent",
+			&OutcomeError{Outcome: Outcome(42), Err: fault},
+			"handshake ended persistent: unknown outcome Outcome(42): " + fault.Error(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.err.Error(); got != tc.want {
+				t.Errorf("Error() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	var err error = &OutcomeError{Outcome: Persistent, Err: fault, CleanupErr: cleanup}
+	if !errors.Is(err, ErrPersistent) {
+		t.Error("errors.Is does not reach the fault")
+	}
+	if !errors.Is(err, cleanup) {
+		t.Error("errors.Is does not reach the cleanup's error")
+	}
+	var oe *OutcomeError
+	if !errors.As(err, &oe) || oe.Outcome != Persistent {
+		t.Errorf("errors.As: got %v", oe)
+	}
+	if errs := (&OutcomeError{Outcome: Transient, Err: fault}).Unwrap(); len(errs) != 1 {
+		t.Errorf("Unwrap without a cleanup error: got %v, want only the fault", errs)
+	}
+}

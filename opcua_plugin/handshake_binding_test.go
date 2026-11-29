@@ -16,10 +16,10 @@ package opcua_plugin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +29,8 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
-// fakeMachine is the fake device the BND rows run against: it records every
-// call in order and answers from canned handlers.
+// fakeMachine is the fake device the binding tests run against: it records
+// every call in order and answers from canned handlers.
 type fakeMachine struct {
 	readFn  func(ctx context.Context, req *ua.ReadRequest) (*ua.ReadResponse, error)
 	writeFn func(ctx context.Context, req *ua.WriteRequest) (*ua.WriteResponse, error)
@@ -72,8 +72,25 @@ func (f *fakeMachine) Call(ctx context.Context, req *ua.CallMethodRequest) (*ua.
 }
 
 // newTestBinding binds the engine to one fake machine.
-func newTestBinding(fake *fakeMachine) *Binding {
-	return &Binding{client: func() opcuaClient { return fake }}
+func newTestBinding(fake *fakeMachine) *binding {
+	return &binding{client: func() opcuaClient { return fake }}
+}
+
+// mustAddress parses an address the way a script's is parsed, and panics on
+// one the test wrote wrong.
+func mustAddress(nodeID, dataType, objectID string) address {
+	raw := map[string]any{"nodeId": nodeID}
+	if dataType != "" {
+		raw["dataType"] = dataType
+	}
+	if objectID != "" {
+		raw["objectId"] = objectID
+	}
+	a, err := parseAddress(raw)
+	if err != nil {
+		panic(err)
+	}
+	return a
 }
 
 // mustVariant drops the error of ua.NewVariant, which cannot fail for the
@@ -110,23 +127,23 @@ func TestParseAddress(t *testing.T) {
 	cases := []struct {
 		name    string
 		raw     map[string]any
-		want    Address
+		want    address
 		wantErr bool
 	}{
 		{
 			name: "a nodeId alone",
 			raw:  map[string]any{"nodeId": "ns=2;s=Ready"},
-			want: Address{NodeID: "ns=2;s=Ready"},
+			want: mustAddress("ns=2;s=Ready", "", ""),
 		},
 		{
 			name: "nodeId with dataType",
 			raw:  map[string]any{"nodeId": "ns=2;s=Setpoint", "dataType": "Int32"},
-			want: Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"},
+			want: mustAddress("ns=2;s=Setpoint", "Int32", ""),
 		},
 		{
 			name: "an objectId for a method call",
 			raw:  map[string]any{"nodeId": "ns=2;s=Start", "objectId": "ns=2;s=Machine"},
-			want: Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"},
+			want: mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"),
 		},
 		{
 			name:    "no nodeId",
@@ -158,7 +175,7 @@ func TestParseAddress(t *testing.T) {
 			// ids in namespace 0, so a bare word is a node id.
 			name: "a bare word is a ns=0 string id",
 			raw:  map[string]any{"nodeId": "Ready"},
-			want: Address{NodeID: "Ready"},
+			want: mustAddress("Ready", "", ""),
 		},
 		{
 			name:    "an unknown dataType",
@@ -178,7 +195,7 @@ func TestParseAddress(t *testing.T) {
 		{
 			name: "unknown keys are left alone",
 			raw:  map[string]any{"nodeId": "ns=2;s=Ready", "futureOption": true},
-			want: Address{NodeID: "ns=2;s=Ready"},
+			want: mustAddress("ns=2;s=Ready", "", ""),
 		},
 	}
 	for _, tc := range cases {
@@ -196,12 +213,12 @@ func TestParseAddress(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tc.want {
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("got %+v, want %+v", got, tc.want)
 			}
 		})
 	}
-	// ParseAddress performs no I/O (BND-4): nothing reached the machine.
+	// ParseAddress performs no I/O: nothing reached the machine.
 	if len(b.client().(*fakeMachine).ops) != 0 {
 		t.Errorf("ParseAddress touched the connection: %v", b.client().(*fakeMachine).ops)
 	}
@@ -209,15 +226,15 @@ func TestParseAddress(t *testing.T) {
 
 func TestBinding_Describe(t *testing.T) {
 	b := newTestBinding(&fakeMachine{})
-	if got := b.Describe(Address{NodeID: "ns=2;s=Ready"}); got != "ns=2;s=Ready" {
+	if got := b.Describe(mustAddress("ns=2;s=Ready", "", "")); got != "ns=2;s=Ready" {
 		t.Errorf("without a dataType: got %q, want %q", got, "ns=2;s=Ready")
 	}
-	if got := b.Describe(Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"}); got != "ns=2;s=Setpoint (Int32)" {
+	if got := b.Describe(mustAddress("ns=2;s=Setpoint", "Int32", "")); got != "ns=2;s=Setpoint (Int32)" {
 		t.Errorf("with a dataType: got %q", got)
 	}
 }
 
-// BND-2: a status the server will give again for the same request is marked
+// A status the server will give again for the same request is marked
 // persistent; a fault of the moment is not. The rule applied: will the
 // server answer the same way if the request is sent again unchanged? The
 // table is written from the OPC UA meaning of each code, independently of
@@ -278,7 +295,7 @@ func TestClassify_MarksRecurringStatusesPersistent(t *testing.T) {
 			t.Errorf("%s appears twice in the table", tc.status)
 		}
 		seen[tc.status] = true
-		err := statusErr("write", "ns=2;s=Setpoint (Int32)", tc.status)
+		err := statusErr(tc.status)
 		if got := errors.Is(err, handshake.ErrPersistent); got != tc.persistent {
 			t.Errorf("%s: persistent=%v, want %v (%s): %v", tc.status, got, tc.persistent, tc.why, err)
 		}
@@ -293,10 +310,8 @@ func TestClassify_MarksRecurringStatusesPersistent(t *testing.T) {
 }
 
 // The docs page promises that read, write and call_method are one round
-// trip each, and this pins it: the fake machine records every call, and a
-// Browse or a Read smuggled into Call — the defect the assembled-stack
-// review found in the UAT's variant of this file, which is not in this
-// branch — would break it.
+// trip each against a client that cannot browse: the fake machine records
+// every call, so an extra Browse or Read would show.
 func TestBinding_EachOperationIsOneRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	fake := &fakeMachine{
@@ -308,13 +323,13 @@ func TestBinding_EachOperationIsOneRoundTrip(t *testing.T) {
 	}
 	b := newTestBinding(fake)
 
-	if _, err := b.Read(ctx, Address{NodeID: "ns=2;s=Ready"}); err != nil {
+	if _, err := b.Read(ctx, mustAddress("ns=2;s=Ready", "", "")); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Write(ctx, Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"}, int64(42)); err != nil {
+	if err := b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(42)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Call(ctx, Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}, []any{true}); err != nil {
+	if _, err := b.Call(ctx, mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"), []any{true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -328,7 +343,8 @@ func TestBinding_EachOperationIsOneRoundTrip(t *testing.T) {
 	}
 }
 
-// BND-5: only the documented Go types convert; anything else is persistent.
+// Only the Go types a script value exports as convert; anything else is
+// persistent.
 func TestConvert_RejectsUndocumentedTypes(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -385,12 +401,14 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"int64 to UInt64", "UInt64", int64(42), uint64(42)},
 		{"string to String", "String", "hello", "hello"},
 		{"string to DateTime", "DateTime", "2024-03-15T12:00:00Z", time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC)},
-		{"json.Number integer to Int32", "Int32", json.Number("42"), int32(42)},
-		{"json.Number float to Double", "Double", json.Number("42.5"), 42.5},
 		{"float64 just below 2^53 to Int64", "Int64", 9007199254740991.0, int64(9007199254740991)},
-		{"json.Number MaxInt64 to Int64", "Int64", json.Number("9223372036854775807"), int64(math.MaxInt64)},
-		{"json.Number MinInt64 to Int64", "Int64", json.Number("-9223372036854775808"), int64(math.MinInt64)},
-		{"json.Number MaxUint64 to UInt64", "UInt64", json.Number("18446744073709551615"), uint64(math.MaxUint64)},
+		{"float64 just below 2^53 to UInt64", "UInt64", 9007199254740991.0, uint64(9007199254740991)},
+		{"int64 MaxInt64 to Int64", "Int64", int64(math.MaxInt64), int64(math.MaxInt64)},
+		{"int64 MinInt64 to Int64", "Int64", int64(math.MinInt64), int64(math.MinInt64)},
+		{"int64 MaxInt64 to UInt64", "UInt64", int64(math.MaxInt64), uint64(math.MaxInt64)},
+		{"int64 MaxInt8 to SByte", "SByte", int64(127), int8(127)},
+		{"int64 MinInt32 to Int32", "Int32", int64(math.MinInt32), int32(math.MinInt32)},
+		{"int64 MaxUint32 to UInt32", "UInt32", int64(math.MaxUint32), uint32(math.MaxUint32)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -404,12 +422,10 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 			}
 		})
 	}
-	// Two values that used to sit in the table above, asserting that they
-	// convert. They do not any more, and that is the ruling: above 2^53 a
-	// float64 cannot say which integer the message contained. Measured --
-	// MinInt64 and MinInt64+1 are the same float64, as are 2^53 and 2^53+1 --
-	// so converting either writes a number nobody asked for and reports
-	// success. A script that needs these carries them as a string.
+	// From 2^53 on, a float64 cannot say which integer the message carried:
+	// MinInt64 and MinInt64+1 are the same float64, as are 2^53 and 2^53+1.
+	// Converting either would write a number nobody asked for, so both are
+	// refused. A script that needs these carries them as a string.
 	inexact := []struct {
 		name     string
 		dataType string
@@ -441,42 +457,25 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"int64 to UInt32 out of range", "UInt32", int64(-1)},
 		{"float64 to Int32 fractional", "Int32", 42.5},
 		{"float64 to Float out of range", "Float", 1e300},
-		// Int64 and UInt64 refused a value the smaller types always refused:
-		// an out-of-range float→int conversion is implementation-defined in
-		// Go, and a host that saturates writes the clamped value to the
-		// machine with a success. Measured on arm64: UInt64 1e19 wrote
-		// 9223372036854775807; amd64 lands on MinInt64 instead, so the
-		// plugin's behavior differed by build architecture.
+		// An out-of-range float-to-int conversion is implementation-defined
+		// in Go: a host that saturates would write the clamped value, and
+		// arm64 and amd64 clamp differently, so these are refused first.
 		{"float64 above the range to Int64", "Int64", 1e19},
 		{"float64 below the range to Int64", "Int64", -1e19},
 		{"float64 at 2^63 to Int64", "Int64", 9223372036854775808.0},
-		{"json.Number above the range to Int64", "Int64", json.Number("9223372036854775808")},
 		{"float64 at 2^64 to UInt64", "UInt64", 18446744073709551616.0},
 		{"float64 far above the range to UInt64", "UInt64", 1.8446744073709552e19},
-		{"json.Number above the range to UInt64", "UInt64", json.Number("18446744073709551616")},
-		// At 2^53 the spacing between float64 values becomes 2, so a float64
-		// of 2^53 is what BOTH 2^53 and 2^53+1 arrive as -- ambiguous, not
-		// merely large. The earlier guard was `> 2^53`, which let through
-		// the one value its own comment named as its reason: a message
-		// carrying 2^53+1 put 9007199254740992 on the machine and reported
-		// delivered.
-		//
-		// These three call convertValue directly with a float64. Through the
-		// engine the same values arrive as int64, because goja exports every
-		// integer of magnitude <= 2^53 that way, so the float64 arm only
-		// ever sees the ambiguous set. They are kept as belt and braces for
-		// a future caller that is not the engine, not as a description of
-		// what the engine sends.
+		// A float64 of 2^53 is what both 2^53 and 2^53+1 arrive as, so it is
+		// ambiguous, not merely large. Through the engine an exact 2^53
+		// arrives as int64, because goja exports every integer up to 2^53
+		// that way; only a float64 that already lost digits reaches here.
 		{"float64 at 2^53 to Int64", "Int64", 9007199254740992.0},
 		{"float64 at -2^53 to Int64", "Int64", -9007199254740992.0},
 		{"float64 at 2^53 to UInt64", "UInt64", 9007199254740992.0},
-		// UInt64 had no ambiguity guard at all, so the identical value was
-		// refused as Int64 and written as UInt64, and 1e19 -- which no
-		// float64 holds exactly -- reached the machine with a success.
+		// UInt64 refuses the ambiguous values Int64 refuses.
 		{"float64 above 2^53 to UInt64", "UInt64", 1e19},
 		{"float64 above 2^53 to UInt64, the Int64 twin", "UInt64", 9007199254740994.0},
 		{"float64 negative to UInt64", "UInt64", -42.0},
-		{"json.Number negative to UInt64", "UInt64", json.Number("-42")},
 	}
 	for _, tc := range outOfRange {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,7 +491,7 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 }
 
 func TestBinding_Read(t *testing.T) {
-	node := Address{NodeID: "ns=2;s=Ready"}
+	node := mustAddress("ns=2;s=Ready", "", "")
 	ctx := context.Background()
 
 	t.Run("returns the node's value", func(t *testing.T) {
@@ -556,7 +555,7 @@ func TestBinding_Read(t *testing.T) {
 	})
 
 	t.Run("no connection is transient", func(t *testing.T) {
-		b := &Binding{client: func() opcuaClient { return nil }}
+		b := &binding{client: func() opcuaClient { return nil }}
 		_, err := b.Read(ctx, node)
 		if err == nil {
 			t.Fatal("expected an error")
@@ -605,7 +604,7 @@ func TestBinding_Read(t *testing.T) {
 }
 
 func TestBinding_Write(t *testing.T) {
-	node := Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"}
+	node := mustAddress("ns=2;s=Setpoint", "Int32", "")
 	ctx := context.Background()
 
 	t.Run("returns nil only when the machine accepted it", func(t *testing.T) {
@@ -668,14 +667,14 @@ func TestBinding_Write(t *testing.T) {
 				t.Errorf("%s: persistent=%v, want %v: %v", tc.name, got, tc.persistent, err)
 			}
 			if fake.writes != 1 {
-				t.Errorf("%s: the binding attempted the write %d times, want 1 (BND-6)", tc.name, fake.writes)
+				t.Errorf("%s: the binding attempted the write %d times, want 1: it never retries", tc.name, fake.writes)
 			}
 		}
 	})
 
 	t.Run("an address without a dataType is persistent", func(t *testing.T) {
 		fake := &fakeMachine{writeFn: writeStatus(ua.StatusOK)}
-		err := newTestBinding(fake).Write(ctx, Address{NodeID: "ns=2;s=Setpoint"}, int64(42))
+		err := newTestBinding(fake).Write(ctx, mustAddress("ns=2;s=Setpoint", "", ""), int64(42))
 		if err == nil {
 			t.Fatal("expected an error")
 		}
@@ -700,7 +699,7 @@ func TestBinding_Write(t *testing.T) {
 }
 
 func TestBinding_Call(t *testing.T) {
-	method := Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
 	ctx := context.Background()
 
 	t.Run("returns the outputs in the order the machine declares them", func(t *testing.T) {
@@ -750,7 +749,7 @@ func TestBinding_Call(t *testing.T) {
 
 	t.Run("an address without an objectId is persistent", func(t *testing.T) {
 		fake := &fakeMachine{}
-		_, err := newTestBinding(fake).Call(ctx, Address{NodeID: "ns=2;s=Start"}, nil)
+		_, err := newTestBinding(fake).Call(ctx, mustAddress("ns=2;s=Start", "", ""), nil)
 		if err == nil || !errors.Is(err, handshake.ErrPersistent) {
 			t.Fatalf("expected a persistent error, got %v", err)
 		}
@@ -806,9 +805,9 @@ func TestBinding_Call(t *testing.T) {
 }
 
 // typedMethodFake is a machine that declares its method's inputs the way a
-// real server does — a HasProperty reference named InputArguments whose value
-// is the argument list — and refuses any call whose variants are not the
-// declared types, the way opc-plc does (BND-7, UAT scenario 7).
+// real server does, as a HasProperty reference named InputArguments whose
+// value is the argument list; strictCall refuses a call whose variants are not
+// the declared types, the way opc-plc does.
 type typedMethodFake struct {
 	*fakeMachine
 	declared []*ua.Argument
@@ -861,7 +860,7 @@ func strictCall(declared []*ua.Argument, output *ua.Variant) func(context.Contex
 
 func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 	ctx := context.Background()
-	method := Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
 
 	t.Run("a method that declares Float and UInt32 accepts a float64 and an int64 from the script", func(t *testing.T) {
 		fake := &typedMethodFake{fakeMachine: &fakeMachine{
@@ -877,7 +876,7 @@ func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 			{Name: "Float value", DataType: ua.NewNumericNodeID(0, 10), ValueRank: -1},
 			{Name: "UInt32 value", DataType: ua.NewNumericNodeID(0, 7), ValueRank: -1},
 		}}
-		resp, err := (&Binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5, int64(3)})
+		resp, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5, int64(3)})
 		if err != nil {
 			t.Fatalf("the call must invoke the method with its declared types: %v", err)
 		}
@@ -892,7 +891,7 @@ func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 			readFn: methodReadArguments(declared),
 			callFn: strictCall(declared, nil),
 		}}
-		_, err := (&Binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{"not a number"})
+		_, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{"not a number"})
 		if err == nil || !errors.Is(err, handshake.ErrPersistent) {
 			t.Fatalf("expected a persistent error, got %v", err)
 		}
@@ -918,40 +917,14 @@ func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 	})
 }
 
-// TestCall_DeclaredArrayInputKeepsTheGoTypeMapping pins the ValueRank guard
-// in declaredInputTypes: a method input the method declares as an ARRAY
-// (ValueRank >= 0) has no single value form, so the binding must not convert
-// the script's value to the declared SCALAR type — the Go-type mapping
-// (variantForValue) takes it, exactly as it did before the declared-type
-// conversion existed (BND-7's promise: "a declared array input keeps the
-// Go-type mapping, so a lenient server sees exactly what it saw before").
-//
-// Verified red by deleting the `if arg.ValueRank >= 0 { continue }` guard:
-// the declared scalar type ("Int32" for an Int32[] argument) then reaches
-// convertValue, which (a) converts an int64 input to an Int32 variant — the
-// server sees a value shape it never saw before — and (b) refuses a float64
-// input ("value 2.5 is not an integer") as a persistent fault, so a call
-// that works today dead-letters without anything reaching the machine.
-//
-// Why the assertions detect the hazard rather than something near it: each
-// assertion is on the variant the fake server receives (its OPC UA type and
-// value), or on the call never having been sent. Applying the declared
-// scalar type to an array-declared input is the only code path that can
-// change that variant's type or turn the call into a persistent refusal, so
-// both subtests fail exactly when the guard is gone and pass only when the
-// Go-type mapping took the input. (Stated honestly: an actual array value
-// — a script passing [1,2,3] — is refused by the Go-type mapping today as
-// well; what the guard protects is that the array-declared input keeps that
-// mapping's behavior, including the calls it accepts.)
-//
-// The existing typedMethodFake already browses and answers the
-// InputArguments property, so no fake was extended and nothing was
-// constructed directly: the test drives Binding.Call end to end, the way a
-// script's opcua.call_method reaches the machine, because the protected
-// behavior is what the machine receives.
+// A method input declared as an array (ValueRank >= 0) has no single value
+// form, so its declared element type must not guide the conversion: the
+// Go-type mapping takes it. The assertions are on the variant the server
+// receives, which converting to the declared scalar type would change (an
+// int64 sent as Int32) or prevent (a float64 refused as not an integer).
 func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 	ctx := context.Background()
-	method := Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
 
 	// One argument declared as an array of Int32 (ValueRank >= 0 is OPC UA's
 	// "an array"): DataType names the scalar element type, Int32.
@@ -967,7 +940,7 @@ func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 				return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
 			},
 		}, declared: []*ua.Argument{arrayArg}}
-		_, err := (&Binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{input})
+		_, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{input})
 		return received, err
 	}
 
@@ -979,20 +952,15 @@ func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 		if len(received) != 1 {
 			t.Fatalf("the machine received %d variants, want 1", len(received))
 		}
-		// variantForValue sends an int64 as an Int64 variant. The deleted
-		// guard would make convertValue("Int32", 5) send an Int32 variant —
-		// a different value on the wire than the mapping promises.
+		// The Go-type mapping sends an int64 as Int64; the declared scalar
+		// type would send Int32.
 		if received[0].Type() != ua.TypeIDInt64 || received[0].Value() != int64(5) {
 			t.Errorf("input 0: got type %v value %v, want the Go-type mapping's Int64 5 (an array-declared input must not be converted to the declared scalar type Int32)",
 				received[0].Type(), received[0].Value())
 		}
 	})
 
-	t.Run("a float64 input that works today does not dead-letter", func(t *testing.T) {
-		// A script's non-integral number (goja exports 2.5 as float64) is
-		// convertible by the Go-type mapping today; convertValue("Int32", 2.5)
-		// refuses it as a persistent fault, so a working call dead-letters
-		// with the guard deleted.
+	t.Run("a float64 input is sent as a Double, not refused as an Int32", func(t *testing.T) {
 		received, err := call(t, 2.5)
 		if err != nil {
 			t.Fatalf("a float64 to an array-declared input must keep working: %v", err)
@@ -1007,18 +975,10 @@ func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 	})
 }
 
-// TestVariantToValue_AByteArrayOffTheWireIsAnIntegerArray
-//
-// The test this replaces asserted on int64s([]uint8{...}) directly and on a
-// ByteString, and never on a decoded Byte array -- so it passed while the
-// branch it was written for converted nothing a real server produces. Its
-// comment also claimed the wire half "was measured end to end against a
-// real server"; it was not. Both are why this one decodes actual wire bytes.
-//
 // gopcua decodes a Byte array into ua.ByteArray, a defined type, so a Go
-// type switch's `case []uint8` does not match it. A ByteString decodes to a
-// plain []uint8 and is still refused, because it has no documented value
-// form.
+// type switch's `case []uint8` does not match it; the test decodes real wire
+// bytes for that reason. A ByteString decodes to a plain []uint8 and is
+// refused, because a script has no value form for it.
 func TestVariantToValue_AByteArrayOffTheWireIsAnIntegerArray(t *testing.T) {
 	// TypeIDByte (3) with the array-values bit (0x80), length 3, then the
 	// bytes. This is what a PLC's Byte[] tag looks like on the wire.
@@ -1055,24 +1015,17 @@ func TestVariantToValue_AByteArrayOffTheWireIsAnIntegerArray(t *testing.T) {
 		t.Fatalf("expected a ByteString, got %v", byteString.Type())
 	}
 	if _, convErr := variantToValue(byteString); convErr == nil {
-		t.Error("a ByteString was converted; it has no documented value form")
+		t.Error("a ByteString was converted; a script has no value form for it")
 	} else if !strings.Contains(convErr.Error(), "ByteString") {
 		t.Errorf("the refusal should name what it refused, got %v", convErr)
 	}
 }
 
-// TestVariantToValue_TheDecodersOwnDefinedTypesConvert
-//
-// The ByteArray fix closed one case of a wider trap: gopcua's decoder
-// produces several DEFINED types, and a Go type switch treats each as
-// distinct from what it wraps. StatusCode is a uint32, XMLElement is a
-// string, and a DateTime array is a slice of a scalar this switch already
-// documents, so all of them are documented value forms -- yet each was
-// refused with a Go type name the node's owner has never seen.
-//
-// Built by encoding and decoding through the library's own wire form, both
-// ways, because an in-process ua.NewVariant does not reproduce what a
-// server sends -- the mistake the Byte array fix was written over.
+// gopcua's decoder produces its own defined types, which a type switch
+// treats as distinct from what they wrap: StatusCode is a uint32, XMLElement
+// a string, and a DateTime array a slice of a scalar the binding converts.
+// The variants are encoded and decoded through the wire form, because an
+// in-process ua.NewVariant does not reproduce what a server sends.
 func TestVariantToValue_TheDecodersOwnDefinedTypesConvert(t *testing.T) {
 	roundTrip := func(t *testing.T, value any) *ua.Variant {
 		t.Helper()
@@ -1135,15 +1088,14 @@ func TestVariantToValue_TheDecodersOwnDefinedTypesConvert(t *testing.T) {
 		})
 	}
 
-	// The structured types next to these are NOT documented value forms, so
-	// they stay refused: the fix is "convert what BND-5 documents", not
-	// "convert whatever arrives".
+	// Structured types have no value form a script can hold, so they stay
+	// refused.
 	for _, value := range []any{
 		ua.NewStringNodeID(2, "Setpoint"),
 		&ua.QualifiedName{NamespaceIndex: 2, Name: "Setpoint"},
 	} {
 		if _, err := variantToValue(roundTrip(t, value)); err == nil {
-			t.Errorf("%T was converted; BND-5 documents no value form for it", value)
+			t.Errorf("%T was converted; a script has no value form for it", value)
 		}
 	}
 }
@@ -1199,13 +1151,13 @@ func TestBinding_RequestLevelStatusIsClassed(t *testing.T) {
 		},
 	}
 	b := newTestBinding(fake)
-	if _, err := b.Read(context.Background(), Address{NodeID: "ns=2;s=Ready"}); !errors.Is(err, handshake.ErrPersistent) {
+	if _, err := b.Read(context.Background(), mustAddress("ns=2;s=Ready", "", "")); !errors.Is(err, handshake.ErrPersistent) {
 		t.Errorf("read refused with BadServiceUnsupported: want persistent, got %v", err)
 	}
-	if err := b.Write(context.Background(), Address{NodeID: "ns=2;s=Setpoint", DataType: "Int32"}, int64(1)); !errors.Is(err, handshake.ErrPersistent) {
+	if err := b.Write(context.Background(), mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(1)); !errors.Is(err, handshake.ErrPersistent) {
 		t.Errorf("write refused with BadUserAccessDenied: want persistent, got %v", err)
 	}
-	_, err := b.Call(context.Background(), Address{NodeID: "ns=2;s=Start", ObjectID: "ns=2;s=Machine"}, nil)
+	_, err := b.Call(context.Background(), mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"), nil)
 	if err == nil || errors.Is(err, handshake.ErrPersistent) {
 		t.Errorf("call that hit a transport fault: want transient, got %v", err)
 	}
@@ -1220,5 +1172,56 @@ func TestConvertValue_QuotesAValueCutShort(t *testing.T) {
 	}
 	if len(err.Error()) > 1024 {
 		t.Errorf("the error quotes %d bytes; want the value cut short", len(err.Error()))
+	}
+}
+
+// An error names the operation, the address with its type, and the reason
+// once each, and stays persistent through the wrapping.
+func TestBinding_ErrorsNameTheOperationAddressAndReason(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeMachine{writeFn: writeStatus(ua.StatusBadTypeMismatch)}
+	b := newTestBinding(fake)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{
+			"a value out of range",
+			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int16", ""), int64(40000)),
+			[]string{"write ns=2;s=Setpoint (Int16): ", "40000", "out of range"},
+		},
+		{
+			"a value of the wrong type",
+			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int32", ""), "42"),
+			[]string{"write ns=2;s=Setpoint (Int32): ", "string", "not an integer"},
+		},
+		{
+			"a status the server gives again",
+			b.Write(ctx, mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(1)),
+			[]string{"write ns=2;s=Setpoint (Int32): ", "BadTypeMismatch"},
+		},
+		{
+			"a declared input type",
+			func() error {
+				declared := []*ua.Argument{{Name: "Float value", DataType: ua.NewNumericNodeID(0, uint32(ua.TypeIDFloat)), ValueRank: -1}}
+				typed := &typedMethodFake{fakeMachine: &fakeMachine{readFn: methodReadArguments(declared)}}
+				_, err := (&binding{client: func() opcuaClient { return typed }}).Call(ctx, mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"), []any{"x"})
+				return err
+			}(),
+			[]string{"call ns=2;s=Start: input 0 (Float): ", "not a number"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !errors.Is(tc.err, handshake.ErrPersistent) {
+				t.Fatalf("want a persistent error, got %v", tc.err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(tc.err.Error(), w) {
+					t.Errorf("%q does not contain %q", tc.err, w)
+				}
+			}
+		})
 	}
 }

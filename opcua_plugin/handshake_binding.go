@@ -18,44 +18,52 @@ package opcua_plugin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
+	"strings"
 	"time"
 
+	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
+	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
-// An Address is OPC UA's form of a unified address: what a script passes to
+// An address is OPC UA's form of a unified address: what a script passes to
 // read, write and call_method, for example { nodeId: "ns=2;s=Ready",
 // dataType: "Boolean" }. A script writes OPC UA's own words, because a script
 // is written against one machine; the engine above never sees them. [NodeID]
 // is the grammar.
 //
 // For a method call the address carries both halves of the pair the Call
-// service needs: ObjectID is the node the method lives on, and NodeID is the
+// service needs: objectID is the node the method lives on, and nodeID is the
 // method itself.
 //
+// Only parseAddress makes one, so the node ids are parsed once, there. The
+// strings are kept as the script wrote them, for error messages.
+//
 // [NodeID]: https://reference.opcfoundation.org/Core/Part3/v105/docs/8.2
-type Address struct {
-	NodeID   string
-	DataType string
-	ObjectID string
+type address struct {
+	nodeID   string
+	dataType string
+	objectID string
+
+	node   *ua.NodeID // nodeID, parsed
+	object *ua.NodeID // objectID, parsed; nil when the address has none
 }
 
-// A Binding is one OPC UA connection, used by one handshake engine. It is not
+// A binding is one OPC UA connection, used by one handshake engine. It is not
 // safe for concurrent use, which is what the engine promises it.
-type Binding struct {
+type binding struct {
 	// client returns the OPC UA connection the binding runs on, read per
 	// operation so a reconnect between two scripts is picked up. It returns
 	// nil when the plugin is not connected. The indirection exists so tests
 	// can hand the binding a machine that records every call in order.
 	client func() opcuaClient
-	_      [0]func()
+
+	log *service.Logger // may be nil
 }
 
 // opcuaClient is the slice of *opcua.Client the binding speaks through.
@@ -72,107 +80,11 @@ type browser interface {
 	Browse(ctx context.Context, req *ua.BrowseRequest) (*ua.BrowseResponse, error)
 }
 
-// declaredInputTypes reads the types a method declares for its inputs, in
-// declaration order, from the InputArguments property every OPC UA method
-// carries. An entry the binding cannot convert — a non-built-in type, or an
-// array — comes back as "", and Call falls back to the Go-type mapping for
-// that input. A method whose property cannot be read at all reports ok=false.
-func (b *Binding) declaredInputTypes(ctx context.Context, c opcuaClient, methodID *ua.NodeID) ([]string, bool) {
-	bc, ok := c.(browser)
-	if !ok {
-		return nil, false
-	}
-	resp, err := bc.Browse(ctx, &ua.BrowseRequest{
-		NodesToBrowse: []*ua.BrowseDescription{{
-			NodeID:          methodID,
-			BrowseDirection: ua.BrowseDirectionForward,
-			ReferenceTypeID: ua.NewNumericNodeID(0, 46), // HasProperty
-			IncludeSubtypes: true,
-			ResultMask:      uint32(ua.BrowseResultMaskAll),
-		}},
-	})
-	if err != nil || len(resp.Results) == 0 {
-		return nil, false
-	}
-	var propertyID *ua.NodeID
-	for _, ref := range resp.Results[0].References {
-		if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
-			propertyID = ref.NodeID.NodeID
-			break
-		}
-	}
-	if propertyID == nil {
-		return nil, false
-	}
-	readResp, err := c.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{
-		{NodeID: propertyID, AttributeID: ua.AttributeIDValue},
-	}})
-	if err != nil || len(readResp.Results) == 0 || readResp.Results[0].Value == nil {
-		return nil, false
-	}
-	eos, ok := readResp.Results[0].Value.Value().([]*ua.ExtensionObject)
-	if !ok {
-		return nil, false
-	}
-	types := make([]string, len(eos))
-	for i, eo := range eos {
-		if eo == nil {
-			return nil, false
-		}
-		arg, ok := eo.Value.(*ua.Argument)
-		if !ok || arg.DataType == nil {
-			return nil, false
-		}
-		// An array input has no single value form, so the declared type
-		// cannot guide the conversion; the Go-type mapping takes it.
-		if arg.ValueRank >= 0 {
-			continue
-		}
-		types[i] = builtinTypeName(arg.DataType.IntID())
-	}
-	return types, true
-}
-
-// builtinTypeName maps a built-in data type id to the name convertValue
-// converts, and "" to what the binding cannot use.
-func builtinTypeName(id uint32) string {
-	switch id {
-	case 1:
-		return "Boolean"
-	case 2:
-		return "SByte"
-	case 3:
-		return "Byte"
-	case 4:
-		return "Int16"
-	case 5:
-		return "UInt16"
-	case 6:
-		return "Int32"
-	case 7:
-		return "UInt32"
-	case 8:
-		return "Int64"
-	case 9:
-		return "UInt64"
-	case 10:
-		return "Float"
-	case 11:
-		return "Double"
-	case 12:
-		return "String"
-	case 13:
-		return "DateTime"
-	default:
-		return ""
-	}
-}
-
-// NewBinding binds the handshake engine to one OPC UA connection. The
+// newBinding binds the handshake engine to one OPC UA connection. The
 // connection is read per operation, so the binding follows a reconnect and
 // stays valid for the output's lifetime.
-func NewBinding(conn *OPCUAConnection) *Binding {
-	return &Binding{client: func() opcuaClient {
+func newBinding(conn *OPCUAConnection) *binding {
+	b := &binding{client: func() opcuaClient {
 		// A nil *opcua.Client inside the interface would not compare equal
 		// to nil in dial, so it is turned into a nil interface here.
 		if conn == nil || conn.Client == nil {
@@ -180,61 +92,61 @@ func NewBinding(conn *OPCUAConnection) *Binding {
 		}
 		return conn.Client
 	}}
+	if conn != nil {
+		b.log = conn.Log
+	}
+	return b
 }
 
 // The seam, checked at compile time rather than at the first write to a
 // press. OPC UA has methods, so this binding also satisfies the optional half.
 var (
-	_ handshake.Binding[Address] = (*Binding)(nil)
-	_ handshake.Caller[Address]  = (*Binding)(nil)
+	_ handshake.Binding[address] = (*binding)(nil)
+	_ handshake.Caller[address]  = (*binding)(nil)
 )
 
 // Namespace is the word a script calls this protocol by: opcua.read,
 // opcua.write.
-func (b *Binding) Namespace() string { return "opcua" }
-
-// supportedDataTypes are the OPC UA types a script may declare on an address,
-// the same set the nodeMappings of the deprecated path accept.
-var supportedDataTypes = map[string]bool{
-	"Boolean": true, "SByte": true, "Byte": true, "Int16": true, "UInt16": true,
-	"Int32": true, "UInt32": true, "Int64": true, "UInt64": true, "Float": true,
-	"Double": true, "String": true, "DateTime": true,
-}
+func (b *binding) Namespace() string { return "opcua" }
 
 // ParseAddress reads the object a script passed. What does not parse is a
 // persistent fault: no retry makes a typo into an address. It performs no
-// I/O (BND-4).
-func (b *Binding) ParseAddress(raw map[string]any) (Address, error) {
+// I/O.
+func (b *binding) ParseAddress(raw map[string]any) (address, error) {
+	return parseAddress(raw)
+}
+
+// parseAddress is ParseAddress, which needs no binding.
+func parseAddress(raw map[string]any) (address, error) {
 	if raw == nil {
-		return Address{}, persistentErr("an opcua address is an object, for example { nodeId: \"ns=2;s=Ready\", dataType: \"Boolean\" }")
+		return address{}, persistentErr("address is not an object")
 	}
-	nodeID, err := addressString(raw, "nodeId")
-	if err != nil {
-		return Address{}, err
+	var a address
+	var err error
+	if a.nodeID, err = addressString(raw, "nodeId"); err != nil {
+		return address{}, err
 	}
-	if nodeID == "" {
-		return Address{}, persistentErr("an opcua address needs a nodeId, for example { nodeId: \"ns=2;s=Ready\" }")
+	if a.nodeID == "" {
+		return address{}, persistentErr("address has no nodeId")
 	}
-	if _, parseErr := ua.ParseNodeID(nodeID); parseErr != nil {
-		return Address{}, persistentErr("nodeId %q is not a node id: %v", nodeID, parseErr)
+	if a.node, err = ua.ParseNodeID(a.nodeID); err != nil {
+		return address{}, persistentErr("nodeId %q is not a node id: %v", a.nodeID, err)
 	}
-	dataType, err := addressString(raw, "dataType")
-	if err != nil {
-		return Address{}, err
+	if a.dataType, err = addressString(raw, "dataType"); err != nil {
+		return address{}, err
 	}
-	if dataType != "" && !supportedDataTypes[dataType] {
-		return Address{}, persistentErr("unsupported dataType %q: supported types are Boolean, SByte, Byte, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float, Double, String, DateTime", dataType)
+	if a.dataType != "" && !isSupportedDataType(a.dataType) {
+		return address{}, unsupportedDataTypeErr(a.dataType)
 	}
-	objectID, err := addressString(raw, "objectId")
-	if err != nil {
-		return Address{}, err
+	if a.objectID, err = addressString(raw, "objectId"); err != nil {
+		return address{}, err
 	}
-	if objectID != "" {
-		if _, err := ua.ParseNodeID(objectID); err != nil {
-			return Address{}, persistentErr("objectId %q is not a node id: %v", objectID, err)
+	if a.objectID != "" {
+		if a.object, err = ua.ParseNodeID(a.objectID); err != nil {
+			return address{}, persistentErr("objectId %q is not a node id: %v", a.objectID, err)
 		}
 	}
-	return Address{NodeID: nodeID, DataType: dataType, ObjectID: objectID}, nil
+	return a, nil
 }
 
 // addressString reads one string field of an address object, refusing the
@@ -246,172 +158,264 @@ func addressString(raw map[string]any, key string) (string, error) {
 	}
 	s, ok := v.(string)
 	if !ok {
-		return "", persistentErr("the address field %q must be a string, got %T", key, v)
+		return "", persistentErr("address field %q is %T, not a string", key, v)
 	}
 	return s, nil
+}
+
+// Describe renders an address the way an OPC UA engineer writes one, so an
+// error names something they can paste into a client.
+func (b *binding) Describe(a address) string {
+	return a.nodeID + typeSuffix(a.dataType)
+}
+
+// An opError is a Read, Write or Call that failed, naming the operation and
+// the address once, around whatever went wrong. Whether it is persistent is
+// the wrapped error's to say: errors.Is finds handshake.ErrPersistent through
+// it.
+type opError struct {
+	Op   string // "read", "write" or "call"
+	Addr string // the address, as Describe renders it
+	Err  error
+}
+
+func (e *opError) Error() string { return e.Op + " " + e.Addr + ": " + e.Err.Error() }
+func (e *opError) Unwrap() error { return e.Err }
+
+// opErr wraps err in an opError, or returns nil for nil.
+func (b *binding) opErr(op string, a address, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &opError{Op: op, Addr: b.Describe(a), Err: err}
 }
 
 // Read returns the node's value. A Bad status is returned as an error; Good
 // and Uncertain both return the value, because an Uncertain is how
 // KEPServerEX answers the first read of a healthy tag.
-func (b *Binding) Read(ctx context.Context, t Address) (handshake.ReadResponse, error) {
+func (b *binding) Read(ctx context.Context, a address) (handshake.ReadResponse, error) {
+	value, err := b.read(ctx, a)
+	if err != nil {
+		return handshake.ReadResponse{}, b.opErr("read", a, err)
+	}
+	return handshake.ReadResponse{Value: value}, nil
+}
+
+func (b *binding) read(ctx context.Context, a address) (any, error) {
 	c, err := b.dial()
 	if err != nil {
-		return handshake.ReadResponse{}, err
+		return nil, err
 	}
-	nodeID, err := ua.ParseNodeID(t.NodeID)
+	resp, err := c.Read(ctx, &ua.ReadRequest{
+		NodesToRead: []*ua.ReadValueID{{NodeID: a.node, AttributeID: ua.AttributeIDValue}},
+	})
 	if err != nil {
-		return handshake.ReadResponse{}, persistentErr("read %s: nodeId %q is not a node id: %v", b.Describe(t), t.NodeID, err)
-	}
-	req := &ua.ReadRequest{
-		NodesToRead: []*ua.ReadValueID{
-			{NodeID: nodeID, AttributeID: ua.AttributeIDValue},
-		},
-	}
-	resp, err := c.Read(ctx, req)
-	if err != nil {
-		return handshake.ReadResponse{}, requestErr("read", b.Describe(t), err)
+		return nil, requestErr(err)
 	}
 	if len(resp.Results) == 0 {
-		return handshake.ReadResponse{}, fmt.Errorf("read %s: the server returned no result", b.Describe(t))
+		return nil, errNoResult
 	}
 	dv := resp.Results[0]
 	if isBadStatus(dv.Status) {
-		return handshake.ReadResponse{}, statusErr("read", b.Describe(t), dv.Status)
+		return nil, statusErr(dv.Status)
 	}
-	value, err := variantToValue(dv.Value)
-	if err != nil {
-		return handshake.ReadResponse{}, persistentErr("read %s: %v", b.Describe(t), err)
-	}
-	return handshake.ReadResponse{Value: value}, nil
+	return variantToValue(dv.Value)
 }
 
 // Write sends one value, converted to the address's declared type. A value
 // that will not convert, or a status the server gives again for the same
 // request, such as BadTypeMismatch, is marked [handshake.ErrPersistent];
 // transport faults are not.
-func (b *Binding) Write(ctx context.Context, t Address, value any) error {
+func (b *binding) Write(ctx context.Context, a address, value any) error {
+	return b.opErr("write", a, b.write(ctx, a, value))
+}
+
+func (b *binding) write(ctx context.Context, a address, value any) error {
 	c, err := b.dial()
 	if err != nil {
 		return err
 	}
-	if t.DataType == "" {
-		return persistentErr("write %s: the address declares no dataType, so the value cannot be converted", b.Describe(t))
+	if a.dataType == "" {
+		return persistentErr("address has no dataType to convert the value to")
 	}
-	nodeID, err := ua.ParseNodeID(t.NodeID)
+	variant, err := convertValue(a.dataType, value)
 	if err != nil {
-		return persistentErr("write %s: nodeId %q is not a node id: %v", b.Describe(t), t.NodeID, err)
+		return err
 	}
-	variant, err := convertValue(t.DataType, value)
+	resp, err := c.Write(ctx, &ua.WriteRequest{
+		NodesToWrite: []*ua.WriteValue{{
+			NodeID:      a.node,
+			AttributeID: ua.AttributeIDValue,
+			Value:       &ua.DataValue{Value: variant, EncodingMask: ua.DataValueValue},
+		}},
+	})
 	if err != nil {
-		return persistentErr("write %s: %v", b.Describe(t), err)
-	}
-	req := &ua.WriteRequest{
-		NodesToWrite: []*ua.WriteValue{
-			{
-				NodeID:      nodeID,
-				AttributeID: ua.AttributeIDValue,
-				Value: &ua.DataValue{
-					Value:        variant,
-					EncodingMask: ua.DataValueValue,
-				},
-			},
-		},
-	}
-	resp, err := c.Write(ctx, req)
-	if err != nil {
-		return requestErr("write", b.Describe(t), err)
+		return requestErr(err)
 	}
 	if len(resp.Results) == 0 {
-		return fmt.Errorf("write %s: the server returned no result", b.Describe(t))
+		return errNoResult
 	}
 	if code := resp.Results[0]; code != ua.StatusOK {
-		return statusErr("write", b.Describe(t), code)
+		return statusErr(code)
 	}
 	return nil
 }
 
-// Call invokes an OPC UA method, the method being t.NodeID on t.ObjectID, and
+// Call invokes an OPC UA method, the method being a.nodeID on a.objectID, and
 // returns its output arguments in the order the server declares them. The
 // same split of persistent and transient applies, with the method's own
 // status taking the place of the write's.
-func (b *Binding) Call(ctx context.Context, t Address, inputs []any) (handshake.CallResponse, error) {
-	c, err := b.dial()
+func (b *binding) Call(ctx context.Context, a address, inputs []any) (handshake.CallResponse, error) {
+	outputs, err := b.call(ctx, a, inputs)
 	if err != nil {
-		return handshake.CallResponse{}, err
-	}
-	if t.ObjectID == "" {
-		return handshake.CallResponse{}, persistentErr(
-			"call %s: the address declares no objectId, the node the method lives on; a call needs both, for example { nodeId: \"ns=2;s=Start\", objectId: \"ns=2;s=Machine\" }", b.Describe(t))
-	}
-	if t.NodeID == "" {
-		return handshake.CallResponse{}, persistentErr("call: the address declares no nodeId, the method to invoke")
-	}
-	objectID, err := ua.ParseNodeID(t.ObjectID)
-	if err != nil {
-		return handshake.CallResponse{}, persistentErr("call %s: objectId %q is not a node id: %v", b.Describe(t), t.ObjectID, err)
-	}
-	methodID, err := ua.ParseNodeID(t.NodeID)
-	if err != nil {
-		return handshake.CallResponse{}, persistentErr("call %s: nodeId %q is not a node id: %v", b.Describe(t), t.NodeID, err)
-	}
-	// BND-7: a method declares its own argument types, and a strict server —
-	// opc-plc among them — refuses a call whose variants are not those exact
-	// types, so the binding converts each input to the declared type before
-	// it sends. A client that cannot introspect, or a method that does not
-	// declare its inputs, keeps the Go-type mapping below, which a lenient
-	// server accepts.
-	types, ok := b.declaredInputTypes(ctx, c, methodID)
-	args := make([]*ua.Variant, len(inputs))
-	for i, input := range inputs {
-		if ok && i < len(types) && types[i] != "" {
-			variant, convErr := convertValue(types[i], input)
-			if convErr != nil {
-				return handshake.CallResponse{}, persistentErr("call %s: input %d: %v", b.Describe(t), i, convErr)
-			}
-			args[i] = variant
-			continue
-		}
-		variant, convErr := variantForValue(input)
-		if convErr != nil {
-			return handshake.CallResponse{}, persistentErr("call %s: input %d: %v", b.Describe(t), i, convErr)
-		}
-		args[i] = variant
-	}
-	result, err := c.Call(ctx, &ua.CallMethodRequest{
-		ObjectID:       objectID,
-		MethodID:       methodID,
-		InputArguments: args,
-	})
-	if err != nil {
-		return handshake.CallResponse{}, requestErr("call", b.Describe(t), err)
-	}
-	if result.StatusCode != ua.StatusOK {
-		return handshake.CallResponse{}, statusErr("call", b.Describe(t), result.StatusCode)
-	}
-	outputs := make([]any, len(result.OutputArguments))
-	for i, variant := range result.OutputArguments {
-		value, err := variantToValue(variant)
-		if err != nil {
-			return handshake.CallResponse{}, persistentErr("call %s: output %d: %v", b.Describe(t), i, err)
-		}
-		outputs[i] = value
+		return handshake.CallResponse{}, b.opErr("call", a, err)
 	}
 	return handshake.CallResponse{Outputs: outputs}, nil
 }
 
-// Describe renders an address the way an OPC UA engineer writes one, so an
-// error names something they can paste into a client.
-func (b *Binding) Describe(t Address) string {
-	if t.DataType == "" {
-		return t.NodeID
+func (b *binding) call(ctx context.Context, a address, inputs []any) ([]any, error) {
+	c, err := b.dial()
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Sprintf("%s (%s)", t.NodeID, t.DataType)
+	if a.object == nil {
+		return nil, persistentErr("address has no objectId, the node the method lives on")
+	}
+	// A strict server, opc-plc among them, refuses a call whose variants are
+	// not the types the method declares, so each input is converted to its
+	// declared type. An input without one keeps the Go-type mapping, which a
+	// lenient server accepts.
+	types := b.declaredInputTypes(ctx, c, a)
+	args := make([]*ua.Variant, len(inputs))
+	for i, input := range inputs {
+		var dataType string
+		if i < len(types) {
+			dataType = types[i]
+		}
+		if args[i], err = inputVariant(dataType, input); err != nil {
+			return nil, fmt.Errorf("input %d%s: %w", i, typeSuffix(dataType), err)
+		}
+	}
+	result, err := c.Call(ctx, &ua.CallMethodRequest{
+		ObjectID:       a.object,
+		MethodID:       a.node,
+		InputArguments: args,
+	})
+	if err != nil {
+		return nil, requestErr(err)
+	}
+	if result.StatusCode != ua.StatusOK {
+		return nil, statusErr(result.StatusCode)
+	}
+	outputs, err := mapSlice(result.OutputArguments, variantToValue)
+	if err != nil {
+		return nil, fmt.Errorf("output: %w", err)
+	}
+	return outputs, nil
+}
+
+// inputVariant converts one method input: to dataType when the method
+// declares one the binding converts, by its Go type otherwise.
+func inputVariant(dataType string, input any) (*ua.Variant, error) {
+	if dataType == "" {
+		return variantForValue(input)
+	}
+	return convertValue(dataType, input)
+}
+
+// typeSuffix renders a declared type after what it is declared on, as
+// Describe does, or nothing when there is none.
+func typeSuffix(dataType string) string {
+	if dataType == "" {
+		return ""
+	}
+	return " (" + dataType + ")"
+}
+
+// declaredInputTypes returns the types the method at a declares for its
+// inputs, in declaration order, with "" for an input the binding cannot
+// convert to its declared type. It returns nil when the declaration cannot be
+// read, and Call then maps every input by its Go type.
+func (b *binding) declaredInputTypes(ctx context.Context, c opcuaClient, a address) []string {
+	bc, ok := c.(browser)
+	if !ok {
+		return nil
+	}
+	property, err := inputArgumentsNode(ctx, bc, a.node)
+	if err != nil {
+		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
+		return nil
+	}
+	types, err := argumentTypes(ctx, c, property)
+	if err != nil {
+		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
+		return nil
+	}
+	return types
+}
+
+// inputArgumentsNode finds the InputArguments property of a method.
+func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua.NodeID, error) {
+	resp, err := bc.Browse(ctx, &ua.BrowseRequest{
+		NodesToBrowse: []*ua.BrowseDescription{{
+			NodeID:          method,
+			BrowseDirection: ua.BrowseDirectionForward,
+			ReferenceTypeID: ua.NewNumericNodeID(0, id.HasProperty),
+			IncludeSubtypes: true,
+			ResultMask:      uint32(ua.BrowseResultMaskAll),
+		}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("browse the method: %w", err)
+	}
+	if len(resp.Results) == 0 {
+		return nil, errors.New("browse the method: no result")
+	}
+	for _, ref := range resp.Results[0].References {
+		if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
+			return ref.NodeID.NodeID, nil
+		}
+	}
+	return nil, errors.New("the method has no InputArguments property")
+}
+
+// argumentTypes reads an InputArguments property and returns the type name
+// of each argument, or "" for an array argument or a type the binding does
+// not convert. An array has no single value form, so its declared element
+// type cannot guide the conversion.
+func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]string, error) {
+	resp, err := c.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{
+		{NodeID: property, AttributeID: ua.AttributeIDValue},
+	}})
+	if err != nil {
+		return nil, fmt.Errorf("read InputArguments: %w", err)
+	}
+	if len(resp.Results) == 0 || resp.Results[0].Value == nil {
+		return nil, errors.New("read InputArguments: no value")
+	}
+	eos, ok := resp.Results[0].Value.Value().([]*ua.ExtensionObject)
+	if !ok {
+		return nil, fmt.Errorf("InputArguments is %T, not an argument list", resp.Results[0].Value.Value())
+	}
+	types := make([]string, len(eos))
+	for i, eo := range eos {
+		var arg *ua.Argument
+		if eo != nil {
+			arg, _ = eo.Value.(*ua.Argument)
+		}
+		if arg == nil || arg.DataType == nil {
+			return nil, fmt.Errorf("InputArguments entry %d is not an argument", i)
+		}
+		if arg.ValueRank < 0 { // a scalar
+			types[i] = dataTypeName(arg.DataType.IntID())
+		}
+	}
+	return types, nil
 }
 
 // dial returns the connection the next operation runs on. A missing
 // connection is transient: the plugin reconnects, and the flow may ask again.
-func (b *Binding) dial() (opcuaClient, error) {
+func (b *binding) dial() (opcuaClient, error) {
 	if b.client == nil {
 		return nil, errors.New("opcua: the binding has no connection")
 	}
@@ -422,23 +426,31 @@ func (b *Binding) dial() (opcuaClient, error) {
 	return c, nil
 }
 
-// statusSeverityMask reads the two bits that say how a status went: 00 Good,
-// 01 Uncertain, 10 Bad.
-const statusSeverityMask = ua.StatusCode(0xC0000000)
+// errNoResult is a response without the one result the request asked for.
+// It is transient: nothing says the server would answer the same way again.
+var errNoResult = errors.New("the server returned no result")
+
+const (
+	// statusSeverityMask reads the two bits that say how a status went: 00
+	// Good, 01 Uncertain, 10 Bad.
+	statusSeverityMask = ua.StatusCode(0xC0000000)
+	// statusSeverityBad is the severity bits of a Bad status.
+	statusSeverityBad = ua.StatusCode(0x80000000)
+)
 
 // isBadStatus reports whether the server answered Bad, as opposed to Good or
 // Uncertain; both of those carry a value.
 func isBadStatus(code ua.StatusCode) bool {
-	return code&statusSeverityMask == 0x80000000
+	return code&statusSeverityMask == statusSeverityBad
 }
 
 // recurringStatuses are the ones the server will give again for the same
-// request, so repeating cannot fix them (BND-2). The rule applied: would
-// the server answer the same way if this request were sent again unchanged?
-// Transport faults, timeouts, session losses and overload are absent on
-// purpose — those are the ones a retry can fix. Every entry carries its
-// reason in TestClassify_MarksRecurringStatusesPersistent, which refuses a
-// map entry without a row there.
+// request, so repeating cannot fix them. The rule applied: would the server
+// answer the same way if this request were sent again unchanged? Transport
+// faults, timeouts, session losses and overload are absent on purpose; those
+// are the ones a retry can fix. Every entry carries its reason in
+// TestClassify_MarksRecurringStatusesPersistent, which refuses a map entry
+// without a row there.
 var recurringStatuses = map[ua.StatusCode]bool{
 	ua.StatusBadTypeMismatch:       true,
 	ua.StatusBadNodeIDUnknown:      true,
@@ -461,26 +473,40 @@ var recurringStatuses = map[ua.StatusCode]bool{
 	ua.StatusBadTooManyArguments:   true,
 }
 
-// requestErr renders an error the request as a whole failed with. A server
-// that refuses the whole request, for example with BadServiceUnsupported,
-// returns its status as the error, and that status is classed like a
-// per-node one; anything else is a transport fault and stays transient.
-func requestErr(op string, describe string, err error) error {
+// requestErr classifies an error the request as a whole failed with. A
+// server that refuses the whole request, for example with
+// BadServiceUnsupported, returns its status as the error, and that status is
+// classed like a per-node one; anything else is a transport fault and stays
+// transient.
+func requestErr(err error) error {
 	var code ua.StatusCode
 	if errors.As(err, &code) {
-		return statusErr(op, describe, code)
-	}
-	return fmt.Errorf("%s %s: %w", op, describe, err)
-}
-
-// statusErr renders a status the server sent, marking the ones it will give
-// again persistent.
-func statusErr(op string, describe string, code ua.StatusCode) error {
-	err := fmt.Errorf("%s %s: %w", op, describe, code)
-	if recurringStatuses[code] {
-		return fmt.Errorf("%w: %w", handshake.ErrPersistent, err)
+		return statusErr(code)
 	}
 	return err
+}
+
+// statusErr returns a status the server sent as an error, marking the ones
+// it will give again persistent.
+func statusErr(code ua.StatusCode) error {
+	if recurringStatuses[code] {
+		return persistentError{code}
+	}
+	return code
+}
+
+// A persistentError marks a fault that repeating cannot fix: errors.Is
+// matches it to handshake.ErrPersistent. It adds nothing to the text, so the
+// marker does not land in the middle of a message.
+type persistentError struct{ err error }
+
+func (e persistentError) Error() string        { return e.err.Error() }
+func (e persistentError) Unwrap() error        { return e.err }
+func (e persistentError) Is(target error) bool { return target == handshake.ErrPersistent }
+
+// persistentErr builds a fault that repeating cannot fix.
+func persistentErr(format string, args ...any) error {
+	return persistentError{fmt.Errorf(format, args...)}
 }
 
 // maxShownValue bounds how much of a value an error quotes. The error is
@@ -488,8 +514,8 @@ func statusErr(op string, describe string, code ua.StatusCode) error {
 // cut short rather than copied into the log whole.
 const maxShownValue = 128
 
-// shown renders a value for an error message, cut to maxShownValue bytes.
-func shown(value any) string {
+// clipped renders a value for an error message, cut to maxShownValue bytes.
+func clipped(value any) string {
 	s := fmt.Sprint(value)
 	if len(s) <= maxShownValue {
 		return s
@@ -497,288 +523,251 @@ func shown(value any) string {
 	return fmt.Sprintf("%s…(%d bytes)", s[:maxShownValue], len(s))
 }
 
-// persistentErr builds a fault that repeating cannot fix.
-func persistentErr(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", handshake.ErrPersistent, fmt.Sprintf(format, args...))
+// A uaType is one OPC UA built-in type a script may declare on an address.
+type uaType struct {
+	name string
+	id   ua.TypeID
+	// conv converts a script value to the Go value ua.NewVariant encodes as
+	// this type, refusing what does not fit it.
+	conv func(value any) (any, error)
+}
+
+// uaTypes are the types the binding converts, in TypeID order. The
+// nodeMappings of the deprecated path accept the same names.
+var uaTypes = []uaType{
+	{"Boolean", ua.TypeIDBoolean, boolValue},
+	{"SByte", ua.TypeIDSByte, signed[int8]},
+	{"Byte", ua.TypeIDByte, unsigned[uint8]},
+	{"Int16", ua.TypeIDInt16, signed[int16]},
+	{"UInt16", ua.TypeIDUint16, unsigned[uint16]},
+	{"Int32", ua.TypeIDInt32, signed[int32]},
+	{"UInt32", ua.TypeIDUint32, unsigned[uint32]},
+	{"Int64", ua.TypeIDInt64, signed[int64]},
+	{"UInt64", ua.TypeIDUint64, unsigned[uint64]},
+	{"Float", ua.TypeIDFloat, float32Value},
+	{"Double", ua.TypeIDDouble, doubleValue},
+	{"String", ua.TypeIDString, stringValue},
+	{"DateTime", ua.TypeIDDateTime, dateTimeValue},
+}
+
+// lookupType returns the uaType called name.
+func lookupType(name string) (uaType, bool) {
+	for _, t := range uaTypes {
+		if t.name == name {
+			return t, true
+		}
+	}
+	return uaType{}, false
+}
+
+// isSupportedDataType reports whether name is an OPC UA type a dataType may
+// name.
+func isSupportedDataType(name string) bool {
+	_, ok := lookupType(name)
+	return ok
+}
+
+// supportedDataTypeNames returns the names a dataType may take, in TypeID
+// order.
+func supportedDataTypeNames() []string {
+	names := make([]string, len(uaTypes))
+	for i, t := range uaTypes {
+		names[i] = t.name
+	}
+	return names
+}
+
+// unsupportedDataTypeErr refuses a dataType the binding does not convert.
+func unsupportedDataTypeErr(name string) error {
+	return persistentErr("unsupported dataType %q: supported types are %s",
+		name, strings.Join(supportedDataTypeNames(), ", "))
+}
+
+// dataTypeName returns the name of the built-in type with the numeric data
+// type id, or "" for one the binding does not convert.
+func dataTypeName(id uint32) string {
+	for _, t := range uaTypes {
+		if uint32(t.id) == id {
+			return t.name
+		}
+	}
+	return ""
 }
 
 // convertValue converts one value an engine handed over into the declared
-// OPC UA type. Only the documented Go types convert (BND-5): bool, int64,
-// float64, string, and json.Number, which is how the message's JSON numbers
-// reach the script. Anything else is persistent, and nothing is sent.
+// OPC UA type. Only the Go types a script value exports as convert: bool,
+// int64, float64 and string. Anything else is persistent, and nothing is
+// sent.
 func convertValue(dataType string, value any) (*ua.Variant, error) {
-	switch dataType {
-	case "Boolean":
-		v, ok := value.(bool)
-		if !ok {
-			return nil, typeErr(value, dataType)
-		}
-		return ua.NewVariant(v)
-
-	case "SByte":
-		v, err := intValue(value, -128, 127)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(int8(v))
-
-	case "Byte":
-		v, err := intValue(value, 0, 255)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(uint8(v))
-
-	case "Int16":
-		v, err := intValue(value, -32768, 32767)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(int16(v))
-
-	case "UInt16":
-		v, err := intValue(value, 0, 65535)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(uint16(v))
-
-	case "Int32":
-		v, err := intValue(value, math.MinInt32, math.MaxInt32)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(int32(v))
-
-	case "UInt32":
-		v, err := intValue(value, 0, math.MaxUint32)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(uint32(v))
-
-	case "Int64":
-		v, err := int64Value(value)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(v)
-
-	case "UInt64":
-		v, err := uint64Value(value)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(v)
-
-	case "Float":
-		v, err := float64Value(value)
-		if err != nil {
-			return nil, err
-		}
-		if v > math.MaxFloat32 || v < -math.MaxFloat32 {
-			return nil, persistentErr("value %s is out of range for Float", shown(value))
-		}
-		return ua.NewVariant(float32(v))
-
-	case "Double":
-		v, err := float64Value(value)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(v)
-
-	case "String":
-		v, ok := value.(string)
-		if !ok {
-			return nil, typeErr(value, dataType)
-		}
-		return ua.NewVariant(v)
-
-	case "DateTime":
-		s, ok := value.(string)
-		if !ok {
-			return nil, typeErr(value, dataType)
-		}
-		v, err := parseDateTime(s)
-		if err != nil {
-			return nil, err
-		}
-		return ua.NewVariant(v)
-
-	default:
-		return nil, persistentErr("unsupported dataType %q: supported types are Boolean, SByte, Byte, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float, Double, String, DateTime", dataType)
+	t, ok := lookupType(dataType)
+	if !ok {
+		return nil, unsupportedDataTypeErr(dataType)
 	}
+	v, err := t.conv(value)
+	if err != nil {
+		return nil, err
+	}
+	return ua.NewVariant(v)
 }
 
-// typeErr rejects a value whose Go type the binding does not document.
-func typeErr(value any, dataType string) error {
-	return persistentErr("value %s of type %T cannot be converted to %s: only bool, int64, float64 and string convert", shown(value), value, dataType)
+// typeErr refuses a value whose Go type the target type does not take; want
+// names what it takes, such as "an integer".
+func typeErr(value any, want string) error {
+	return persistentErr("value %s of type %T is not %s", clipped(value), value, want)
 }
 
-// int64Value reads a value as an integer, refusing what is not one.
-// maxInt64Float is 2^63 as a float64: the smallest float no int64 can hold.
-// A value at or above it, or below -2^63, is refused before the conversion,
-// because Go leaves an out-of-range float→int conversion implementation-
-// defined: a host that saturates would otherwise write the clamped value to
-// the machine and report success, and hosts differ (arm64 saturates to
-// MaxInt64, amd64 to MinInt64), so the plugin would behave differently per
-// build architecture. An integral float inside the range converts exactly —
-// a float64 is a precise number, and if it is whole and in range it is the
-// value; the 2^53 fidelity limit belongs to whatever decoded the message,
-// which is why json.Number's digits are preferred wherever the value
-// arrives that way.
-const maxInt64Float = 9223372036854775808.0 // 2^63
+// outOfRangeErr refuses a value the target type cannot hold.
+func outOfRangeErr(value any) error {
+	return persistentErr("value %s is out of range", clipped(value))
+}
 
-// maxExactFloat is 2^53, the largest integer a float64 represents exactly.
-// Above it the gaps between representable values exceed 1, so a different
-// integer maps to the same float and the original digits are unrecoverable.
-const maxExactFloat = float64(1 << 53)
+func boolValue(value any) (any, error) {
+	v, ok := value.(bool)
+	if !ok {
+		return nil, typeErr(value, "a bool")
+	}
+	return v, nil
+}
 
-// refuseAmbiguousInteger refuses a float64 that cannot name one integer.
-//
-// At 2^53 the spacing between representable float64 values becomes 2, so
-// 2^53 is what BOTH 2^53 and 2^53+1 arrive as, and every magnitude above it
-// stands for a whole range. Converting writes a number nobody asked for and
-// reports success, and no read-back catches it: the script's own comparison
-// is against the same rounded literal, and the binding's is against the
-// value it just corrupted.
-//
-// Refusing is this binding's rule everywhere else: a value that does not
-// convert is persistent and nothing is sent, never rounded or clamped. A
-// plant engineer can act on a refusal naming the value; nobody can act on a
-// machine quietly holding a different number (Jeremy, 2026-11-26).
-//
-// The bound is >=, not >. An earlier > let through the one value its own
-// comment named as the reason it existed: a message carrying 2^53+1 reaches
-// here as exactly 2^53, and 2^53 > 2^53 is false, so the machine took
-// 9007199254740992 and the run reported delivered.
-//
-// It does NOT refuse a legitimate 2^53, and the reason is goja rather than
-// this line, so do not "fix" the bound back to > on the strength of reading
-// it here. goja keeps every integer of magnitude <= 2^53 as a valueInt and
-// exports it as int64 (vm.go, maxInt = 1 << 53), normalising an integral
-// float64 in that range into the same form. So the int64 arm takes every
-// exact 2^53 -- from a message, a literal or arithmetic -- and what reaches
-// this function is only |v| > 2^53, or a float that arithmetic rounded DOWN
-// to exactly 2^53 from above. That is the ambiguous set and nothing else. Measured end to end:
-// 4503599627370496.5 * 2 writes 9007199254740992 and is not refused.
-//
-// The number in the message is the float64 this was handed, which for a
-// value above 2^53 is not the one the message carried -- a message of
-// MaxUint64 arrives as 2^64. It is printed as a float, with %g, so that a
-// dead letter does not state exact digits nobody sent; the digits are gone
-// before this function and cannot be recovered here.
+func stringValue(value any) (any, error) {
+	v, ok := value.(string)
+	if !ok {
+		return nil, typeErr(value, "a string")
+	}
+	return v, nil
+}
+
+// signed converts a value to the signed integer type T, refusing one outside
+// T's range: converting to T and back changes it.
+func signed[T int8 | int16 | int32 | int64](value any) (any, error) {
+	v, err := int64Value(value)
+	if err != nil {
+		return nil, err
+	}
+	if int64(T(v)) != v {
+		return nil, outOfRangeErr(value)
+	}
+	return T(v), nil
+}
+
+// unsigned converts a value to the unsigned integer type T, refusing one
+// outside T's range.
+func unsigned[T uint8 | uint16 | uint32 | uint64](value any) (any, error) {
+	v, err := uint64Value(value)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(T(v)) != v {
+		return nil, outOfRangeErr(value)
+	}
+	return T(v), nil
+}
+
+func float32Value(value any) (any, error) {
+	v, err := float64Value(value)
+	if err != nil {
+		return nil, err
+	}
+	if v > math.MaxFloat32 || v < -math.MaxFloat32 {
+		return nil, outOfRangeErr(value)
+	}
+	return float32(v), nil
+}
+
+func doubleValue(value any) (any, error) {
+	return float64Value(value)
+}
+
+func dateTimeValue(value any) (any, error) {
+	s, ok := value.(string)
+	if !ok {
+		return nil, typeErr(value, "a string")
+	}
+	return parseDateTime(s)
+}
+
+// maxExactInt is 2^53. From 2^53 on, the gap between neighbouring float64
+// values is 2 or more, so a float64 of that magnitude can stand for more than
+// one integer, and a JavaScript number is a float64.
+const maxExactInt = 1 << 53
+
+// refuseAmbiguousInteger refuses a whole float64 that may not be the integer
+// the message carried: 2^53 and 2^53+1 both arrive as 2^53, and writing it
+// would put a number nobody asked for on the machine. The bound includes 2^53
+// itself, because goja exports every integer up to 2^53 as int64; a float64
+// of exactly 2^53 only arrives when arithmetic has already rounded. The value
+// is printed with %g, because its exact digits are not the ones the message
+// carried.
 func refuseAmbiguousInteger(v float64) error {
-	if v >= maxExactFloat || v <= -maxExactFloat {
-		return persistentErr(
-			"a value of about %g cannot be written: a number this large has already lost its "+
-				"digits in JavaScript before the handshake sees it, so it cannot be written "+
-				"exactly and will not be written approximately", v)
+	if v >= maxExactInt || v <= -maxExactInt {
+		return persistentErr("value %g cannot be written exactly: a JavaScript number this large has lost its integer digits", v)
 	}
 	return nil
 }
 
+// wholeFloat refuses a float64 that is not one exact integer.
+func wholeFloat(v float64) error {
+	if v != math.Trunc(v) {
+		return persistentErr("value %s is not an integer", clipped(v))
+	}
+	return refuseAmbiguousInteger(v)
+}
+
+// maxInt64Float is 2^63, the smallest float64 no int64 holds.
+const maxInt64Float = 9223372036854775808.0
+
+// int64Value reads a value as an int64, refusing what is not one. A float64
+// outside the int64 range is refused before the conversion, because Go
+// leaves an out-of-range float-to-int conversion implementation-defined:
+// arm64 saturates to MaxInt64, amd64 lands on MinInt64, and either would put
+// a clamped value on the machine and report success.
 func int64Value(value any) (int64, error) {
 	switch v := value.(type) {
 	case int64:
 		return v, nil
 	case float64:
-		if v != math.Trunc(v) {
-			return 0, persistentErr("value %s is not an integer", shown(value))
-		}
-		if err := refuseAmbiguousInteger(v); err != nil {
+		if err := wholeFloat(v); err != nil {
 			return 0, err
 		}
 		if v >= maxInt64Float || v < -maxInt64Float {
-			return 0, persistentErr("value %s is out of range", shown(value))
+			return 0, outOfRangeErr(value)
 		}
 		return int64(v), nil
-	case json.Number:
-		// The digits are exact; prefer them over the float.
-		if i, err := v.Int64(); err == nil {
-			return i, nil
-		}
-		f, err := v.Float64()
-		if err != nil {
-			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
-		}
-		if f != math.Trunc(f) {
-			return 0, persistentErr("value %s is not an integer", shown(value))
-		}
-		if f >= maxInt64Float || f < -maxInt64Float {
-			return 0, persistentErr("value %s is out of range", shown(value))
-		}
-		return int64(f), nil
 	default:
 		return 0, typeErr(value, "an integer")
 	}
 }
 
-// maxUint64Float is 2^64 as a float64: the smallest float no uint64 can
-// hold. UInt64 is checked against the uint64 range, not the int64 one, so a
-// value between MaxInt64 and MaxUint64 — legal for a UInt64 tag — still
-// converts instead of being refused as out of int64 range.
-const maxUint64Float = 18446744073709551616.0 // 2^64
+// maxUint64Float is 2^64, the smallest float64 no uint64 holds.
+const maxUint64Float = 18446744073709551616.0
 
-// uint64Value reads a value as an unsigned 64-bit integer.
+// uint64Value reads a value as a uint64, refusing what is not one. It checks
+// the uint64 range rather than the int64 one, so a value between MaxInt64
+// and MaxUint64, legal for a UInt64 tag, still converts; the float-to-int
+// reasoning of int64Value applies.
 func uint64Value(value any) (uint64, error) {
 	switch v := value.(type) {
 	case int64:
 		if v < 0 {
-			return 0, persistentErr("value %s is out of range", shown(value))
+			return 0, outOfRangeErr(value)
 		}
 		return uint64(v), nil
 	case float64:
-		if v != math.Trunc(v) {
-			return 0, persistentErr("value %s is not an integer", shown(value))
-		}
-		// The same refusal as Int64. It was missing here, so the identical
-		// value was refused as Int64 and written as UInt64 -- and 1e19,
-		// which no float64 can hold exactly, reached the machine with a
-		// success. A rule that holds for one signed type and not its
-		// unsigned twin is not a rule.
-		if err := refuseAmbiguousInteger(v); err != nil {
+		if err := wholeFloat(v); err != nil {
 			return 0, err
 		}
 		if v < 0 || v >= maxUint64Float {
-			return 0, persistentErr("value %s is out of range", shown(value))
+			return 0, outOfRangeErr(value)
 		}
 		return uint64(v), nil
-	case json.Number:
-		// The digits carry the exact value for the whole uint64 range.
-		if u, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
-			return u, nil
-		}
-		f, err := v.Float64()
-		if err != nil {
-			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
-		}
-		if f != math.Trunc(f) {
-			return 0, persistentErr("value %s is not an integer", shown(value))
-		}
-		if f < 0 || f >= maxUint64Float {
-			return 0, persistentErr("value %s is out of range", shown(value))
-		}
-		return uint64(f), nil
 	default:
-		return 0, typeErr(value, "an unsigned integer")
+		return 0, typeErr(value, "an integer")
 	}
 }
 
-// intValue reads a value as an integer inside the declared type's range.
-func intValue(value any, lo int64, hi int64) (int64, error) {
-	v, err := int64Value(value)
-	if err != nil {
-		return 0, err
-	}
-	if v < lo || v > hi {
-		return 0, persistentErr("value %s is out of range", shown(value))
-	}
-	return v, nil
-}
-
-// float64Value reads a value as a float.
+// float64Value reads a value as a finite float64. NaN and Infinity come from
+// a script's arithmetic, such as a division by a missing field. No machine
+// setpoint means them, so they are refused rather than written.
 func float64Value(value any) (float64, error) {
 	var f float64
 	switch v := value.(type) {
@@ -786,20 +775,11 @@ func float64Value(value any) (float64, error) {
 		return float64(v), nil
 	case float64:
 		f = v
-	case json.Number:
-		parsed, err := v.Float64()
-		if err != nil {
-			return 0, persistentErr("value %s cannot be converted to a number", shown(value))
-		}
-		f = parsed
 	default:
 		return 0, typeErr(value, "a number")
 	}
-	// NaN and Infinity come from a script's arithmetic, such as a division by
-	// a missing field. No machine setpoint means them, so they are refused
-	// rather than written.
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, persistentErr("value %v is not a finite number, so it is not written", f)
+		return 0, persistentErr("value %v is not a finite number", f)
 	}
 	return f, nil
 }
@@ -821,47 +801,77 @@ func parseDateTime(s string) (time.Time, error) {
 			return t, nil
 		}
 	}
-	return time.Time{}, persistentErr("value %q cannot be converted to DateTime: not a recognized time format", s)
+	return time.Time{}, persistentErr("value %q is not a recognized DateTime format", clipped(s))
 }
 
-// variantForValue converts one method input, whose type the address does not
-// declare, to the closest variant the Go type names: bool, int64, float64
-// and string. A json.Number keeps its integer shape when it has one, so an
-// integer reaches the method as an integer, never as a double. A method whose
-// declared input type is narrower than the Go type needs the conversion to
-// the declared type in Call; this fallback serves the lenient server.
+// variantForValue converts one method input whose type is not declared to
+// the variant its Go type names: bool, int64, float64 or string. A method
+// whose declared input type is narrower needs the declared-type conversion in
+// Call; this fallback serves the lenient server.
 func variantForValue(value any) (*ua.Variant, error) {
-	switch v := value.(type) {
-	case bool:
-		return ua.NewVariant(v)
-	case int64:
-		return ua.NewVariant(v)
-	case float64:
-		return ua.NewVariant(v)
-	case string:
-		return ua.NewVariant(v)
-	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return ua.NewVariant(i)
-		}
-		if f, err := v.Float64(); err == nil {
-			return ua.NewVariant(f)
-		}
-		return nil, persistentErr("value %s cannot be converted to a number", shown(value))
+	switch value.(type) {
+	case bool, int64, float64, string:
+		return ua.NewVariant(value)
 	default:
-		return nil, persistentErr("value %s of type %T cannot be passed to a method: only bool, int64, float64 and string convert", shown(value), value)
+		return nil, typeErr(value, "a bool, number or string")
 	}
 }
 
-// variantToValue maps what the server holds into the documented Go types:
-// bool, int64, float64, string, or a slice of those for an array tag. A
-// value with no documented form, such as a byte string, is persistent.
+// variantToValue maps what the server holds into the Go types a script
+// value imports as: bool, int64, float64, string, or a slice of those for an
+// array tag. A value with no such form, such as a ByteString, is persistent.
+// gopcua decodes some types into its own defined types (ua.ByteArray,
+// ua.StatusCode, ua.XMLElement), which a type switch matches only by name.
 func variantToValue(variant *ua.Variant) (any, error) {
 	if variant == nil {
 		return nil, nil
 	}
 	switch v := variant.Value().(type) {
-	case bool:
+	case int64:
+		return exactInt(v)
+	case uint64:
+		return exactUint(v)
+	case []int64:
+		if _, err := mapSlice(v, exactInt); err != nil {
+			return nil, err
+		}
+		return v, nil
+	case []uint64:
+		return mapSlice(v, exactUint)
+	case []uint8:
+		// A ByteString. A Byte array decodes to ua.ByteArray, handled below.
+		return nil, persistentErr("a ByteString has no value form a script can hold")
+	case ua.ByteArray:
+		return widen(v), nil
+	case []int8:
+		return widen(v), nil
+	case []int16:
+		return widen(v), nil
+	case []int32:
+		return widen(v), nil
+	case []uint16:
+		return widen(v), nil
+	case []uint32:
+		return widen(v), nil
+	case []ua.StatusCode:
+		return widen(v), nil
+	case []float32:
+		return mapSlice(v, func(e float32) (float64, error) { return float64(e), nil })
+	case []ua.XMLElement:
+		return mapSlice(v, func(e ua.XMLElement) (string, error) { return string(e), nil })
+	case []time.Time:
+		return mapSlice(v, func(e time.Time) (string, error) { return formatTime(e), nil })
+	case []bool, []float64, []string:
+		return v, nil
+	default:
+		return scalarToValue(v)
+	}
+}
+
+// scalarToValue is variantToValue for the scalars that always convert.
+func scalarToValue(v any) (any, error) {
+	switch v := v.(type) {
+	case bool, float64, string:
 		return v, nil
 	case int8:
 		return int64(v), nil
@@ -869,137 +879,68 @@ func variantToValue(variant *ua.Variant) (any, error) {
 		return int64(v), nil
 	case int32:
 		return int64(v), nil
-	case int64:
-		return exactInt(v)
 	case uint8:
 		return int64(v), nil
 	case uint16:
 		return int64(v), nil
 	case uint32:
 		return int64(v), nil
-	case uint64:
-		if v > maxExactInt {
-			return nil, inexactReadErr(v)
-		}
+	case ua.StatusCode:
 		return int64(v), nil
 	case float32:
 		return float64(v), nil
-	case float64:
-		return v, nil
-	case string:
-		return v, nil
-	case time.Time:
-		return v.Format(time.RFC3339Nano), nil
-	case []bool:
-		return v, nil
-	case []int8:
-		return int64s(v), nil
-	case []int16:
-		return int64s(v), nil
-	case []int32:
-		return int64s(v), nil
-	case []int64:
-		for _, e := range v {
-			if _, err := exactInt(e); err != nil {
-				return nil, err
-			}
-		}
-		return v, nil
-	case ua.ByteArray:
-		// A Byte array off the wire. gopcua decodes it into its own defined
-		// type (ua/variant.go: sliceType = reflect.TypeOf(ByteArray{})), and
-		// a Go type switch's `case []uint8` does NOT match a defined type --
-		// which is why an earlier version of this fix converted nothing a
-		// real server produces while its test passed. Every other integer
-		// array converts and a single Byte reads fine; a Byte array is not
-		// special.
-		return int64s([]byte(v)), nil
-	// The decoder's own defined types, which a type switch treats as
-	// distinct from what they wrap -- the same trap ua.ByteArray sprang.
-	// StatusCode is a uint32 and XMLElement is a string under their
-	// wrappers, and a slice of time.Time is a slice of a scalar this switch
-	// already documents, so all five ARE documented value forms in BND-5's
-	// terms. They were all refused with a Go type name the node's owner has
-	// never seen.
-	case ua.StatusCode:
-		return int64(v), nil
-	case []ua.StatusCode:
-		values := make([]int64, len(v))
-		for i, e := range v {
-			values[i] = int64(e)
-		}
-		return values, nil
 	case ua.XMLElement:
 		return string(v), nil
-	case []ua.XMLElement:
-		values := make([]string, len(v))
-		for i, e := range v {
-			values[i] = string(e)
-		}
-		return values, nil
-	case []time.Time:
-		values := make([]string, len(v))
-		for i, e := range v {
-			values[i] = e.Format(time.RFC3339Nano)
-		}
-		return values, nil
-	case []uint8:
-		// A ByteString. In-process ua.NewVariant([]byte{...}) also lands
-		// here, typed ByteString, which is what it is.
-		return nil, persistentErr("a ByteString has no documented value form: " +
-			"read it as a String, or as a Byte array if that is what the node holds")
-	case []uint16:
-		return int64s(v), nil
-	case []uint32:
-		return int64s(v), nil
-	case []uint64:
-		values := make([]int64, len(v))
-		for i, e := range v {
-			if e > maxExactInt {
-				return nil, inexactReadErr(e)
-			}
-			values[i] = int64(e)
-		}
-		return values, nil
-	case []float32:
-		values := make([]float64, len(v))
-		for i, e := range v {
-			values[i] = float64(e)
-		}
-		return values, nil
-	case []float64:
-		return v, nil
-	case []string:
-		return v, nil
+	case time.Time:
+		return formatTime(v), nil
 	default:
-		return nil, persistentErr("value of type %T has no documented value form", v)
+		return nil, persistentErr("value of type %T has no value form a script can hold", v)
 	}
 }
 
-// maxExactInt is 2^53. The script holds every number as a float64, and above
-// this magnitude two different integers can become the same float, so a
-// script comparing a read value would match a value the node does not hold.
-const maxExactInt = 1 << 53
+func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
 
-// exactInt passes an integer the script can hold exactly and refuses one it
-// cannot.
-func exactInt(v int64) (any, error) {
+// mapSlice applies f to every element of s, stopping at the first error.
+func mapSlice[S ~[]E, E, R any](s S, f func(E) (R, error)) ([]R, error) {
+	out := make([]R, len(s))
+	for i, e := range s {
+		r, err := f(e)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = r
+	}
+	return out, nil
+}
+
+// widen converts a slice of any narrower integer type into int64s.
+func widen[S ~[]E, E int8 | int16 | int32 | uint8 | uint16 | uint32 | ua.StatusCode](s S) []int64 {
+	out := make([]int64, len(s))
+	for i, e := range s {
+		out[i] = int64(e)
+	}
+	return out
+}
+
+// exactInt passes a read integer the script holds exactly and refuses one it
+// cannot. Unlike refuseAmbiguousInteger the bound excludes 2^53: here the
+// integer is exact, and 2^53 is a float64 that names only it.
+func exactInt(v int64) (int64, error) {
 	if v > maxExactInt || v < -maxExactInt {
-		return nil, inexactReadErr(v)
+		return 0, inexactReadErr(v)
 	}
 	return v, nil
 }
 
-// inexactReadErr refuses a read integer beyond what the script holds exactly.
-func inexactReadErr[T int64 | uint64](v T) error {
-	return persistentErr("value %d is beyond 2^53, so the script could not hold it exactly; it is not handed over", v)
+// exactUint is exactInt for a uint64.
+func exactUint(v uint64) (int64, error) {
+	if v > maxExactInt {
+		return 0, inexactReadErr(v)
+	}
+	return int64(v), nil
 }
 
-// int64s widens a slice of any integer type into the documented int64 form.
-func int64s[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32](v []T) []int64 {
-	values := make([]int64, len(v))
-	for i, e := range v {
-		values[i] = int64(e)
-	}
-	return values
+// inexactReadErr refuses a read integer beyond what the script holds exactly.
+func inexactReadErr[T int64 | uint64](v T) error {
+	return persistentErr("value %d is beyond 2^53, which a script cannot hold exactly", v)
 }

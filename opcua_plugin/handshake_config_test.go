@@ -24,10 +24,10 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
-// These are the deprecation-path tests (OUT-1): the deprecated read-back
+// These are the deprecation-path tests: the deprecated read-back
 // fields and the programmable handshake live under the same `handshake` key,
-// a config that sets both is refused, and a config that sets only the old
-// fields keeps working exactly as before the block existed.
+// a config that sets both is refused, and a config that sets only the deprecated
+// fields keeps the deprecated read-back's behavior and defaults.
 
 // parseOutputForTest runs one output config through the same parse the
 // stream builder performs, and returns the constructed output.
@@ -40,8 +40,8 @@ func parseOutputForTest(t *testing.T, yamlConfig string) (*OPCUAOutput, error) {
 	return newOPCUAOutput(conf, service.MockResources())
 }
 
-// oldHandshakeYAML is a config that sets only the deprecated fields.
-const oldHandshakeYAML = `
+// deprecatedHandshakeYAML is a config that sets only the deprecated fields.
+const deprecatedHandshakeYAML = `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
@@ -54,9 +54,10 @@ handshake:
   timeBetweenRetriesMs: 500
 `
 
-// A config with only the old fields parses into today's fields, unchanged.
-func TestHandshakeConfig_OldFieldsOnlyKeepsTodaysBehavior(t *testing.T) {
-	output, err := parseOutputForTest(t, oldHandshakeYAML)
+// A config with only the deprecated fields parses into the deprecated read-back's
+// fields, unchanged.
+func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) {
+	output, err := parseOutputForTest(t, deprecatedHandshakeYAML)
 	if err != nil {
 		t.Fatalf("a config with only the deprecated fields must still parse: %v", err)
 	}
@@ -77,8 +78,8 @@ func TestHandshakeConfig_OldFieldsOnlyKeepsTodaysBehavior(t *testing.T) {
 	}
 }
 
-// A partial old config gets today's defaults for the fields it omits.
-func TestHandshakeConfig_PartialOldFieldsGetTodaysDefaults(t *testing.T) {
+// A partial deprecated config gets the deprecated defaults for the fields it omits.
+func TestHandshakeConfig_PartialDeprecatedFieldsGetTheDeprecatedDefaults(t *testing.T) {
 	output, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -89,24 +90,24 @@ handshake:
   enabled: false
 `)
 	if err != nil {
-		t.Fatalf("partial old config must parse: %v", err)
+		t.Fatalf("partial deprecated config must parse: %v", err)
 	}
 	if output.HandshakeEnabled {
 		t.Error("HandshakeEnabled: got true, want false")
 	}
 	if output.ReadbackTimeoutMs != 2000 {
-		t.Errorf("ReadbackTimeoutMs: got %d, want today's default 2000", output.ReadbackTimeoutMs)
+		t.Errorf("ReadbackTimeoutMs: got %d, want the default 2000", output.ReadbackTimeoutMs)
 	}
 	if output.MaxWriteAttempts != 1 {
-		t.Errorf("MaxWriteAttempts: got %d, want today's default 1", output.MaxWriteAttempts)
+		t.Errorf("MaxWriteAttempts: got %d, want the default 1", output.MaxWriteAttempts)
 	}
 	if output.TimeBetweenRetriesMs != 1000 {
-		t.Errorf("TimeBetweenRetriesMs: got %d, want today's default 1000", output.TimeBetweenRetriesMs)
+		t.Errorf("TimeBetweenRetriesMs: got %d, want the default 1000", output.TimeBetweenRetriesMs)
 	}
 }
 
-// A config with no handshake block at all behaves as it does today.
-func TestHandshakeConfig_NoHandshakeBlockGetsTodaysDefaults(t *testing.T) {
+// A config with no handshake block at all gets the deprecated defaults.
+func TestHandshakeConfig_NoHandshakeBlockGetsTheDeprecatedDefaults(t *testing.T) {
 	for name, yamlConfig := range map[string]string{
 		"no handshake block": `
 endpoint: "opc.tcp://localhost:4840"
@@ -127,7 +128,7 @@ handshake: {}
 		t.Run(name, func(t *testing.T) {
 			output, err := parseOutputForTest(t, yamlConfig)
 			if err != nil {
-				t.Fatalf("must parse as it does today: %v", err)
+				t.Fatalf("must parse: %v", err)
 			}
 			if !output.HandshakeEnabled {
 				t.Error("HandshakeEnabled: got false, want true")
@@ -148,9 +149,9 @@ handshake: {}
 	}
 }
 
-// newHandshakeYAML is the ODU-shaped config: only the new fields, no
+// programmableHandshakeYAML is the ODU-shaped config: only the programmable fields, no
 // nodeMappings, because the script performs the writes.
-const newHandshakeYAML = `
+const programmableHandshakeYAML = `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
   script: |
@@ -168,22 +169,22 @@ handshake:
   maxOnErrorRuntimeMs: 15000
 `
 
-// A config with only the new fields builds the engine and needs no
+// A config with only the programmable fields builds the engine and needs no
 // nodeMappings.
-func TestHandshakeConfig_NewFieldsOnlyBuildsTheEngine(t *testing.T) {
-	output, err := parseOutputForTest(t, newHandshakeYAML)
+func TestHandshakeConfig_ProgrammableFieldsOnlyBuildsTheEngine(t *testing.T) {
+	output, err := parseOutputForTest(t, programmableHandshakeYAML)
 	if err != nil {
-		t.Fatalf("a config with only the new fields must parse: %v", err)
+		t.Fatalf("a config with only the programmable fields must parse: %v", err)
 	}
 	if output.handshakeEngine == nil {
-		t.Fatal("the new fields must build a handshake engine")
+		t.Fatal("the programmable fields must build a handshake engine")
 	}
 	defer output.handshakeEngine.Close()
 }
 
-// The three deadlines are optional on the new path, with the documented
+// The three deadlines are optional on the programmable path, with the documented
 // defaults standing in for the ones the config omits.
-func TestHandshakeConfig_NewFieldsWithoutDeadlinesBuild(t *testing.T) {
+func TestHandshakeConfig_ProgrammableFieldsWithoutDeadlinesBuild(t *testing.T) {
 	output, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
@@ -194,14 +195,14 @@ handshake:
 		t.Fatalf("deadlines the config omits must default: %v", err)
 	}
 	if output.handshakeEngine == nil {
-		t.Fatal("the new fields must build a handshake engine")
+		t.Fatal("the programmable fields must build a handshake engine")
 	}
 	defer output.handshakeEngine.Close()
 }
 
-// A config that sets an old field and a new field is refused, and the error
-// names the two that conflict (OUT-1).
-func TestHandshakeConfig_OldAndNewFieldsConflict(t *testing.T) {
+// A config that sets a deprecated field and a programmable field is refused, and the error
+// names the two that conflict.
+func TestHandshakeConfig_DeprecatedAndProgrammableFieldsConflict(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -224,8 +225,8 @@ handshake:
 	}
 }
 
-// Every old field conflicts with every new one, and each pair is named.
-func TestHandshakeConfig_EveryOldFieldConflictsWithEveryNewOne(t *testing.T) {
+// Every deprecated field conflicts with every programmable one, and each pair is named.
+func TestHandshakeConfig_EveryDeprecatedFieldConflictsWithEveryProgrammableOne(t *testing.T) {
 	// One type-valid value per field, so the pair is refused for the
 	// conflict, not for its shape.
 	values := map[string]string{
@@ -240,10 +241,10 @@ func TestHandshakeConfig_EveryOldFieldConflictsWithEveryNewOne(t *testing.T) {
 		"maxOnSuccessRuntimeMs": "1000",
 		"maxOnErrorRuntimeMs":   "1000",
 	}
-	oldFields := []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
-	newFields := []string{"script", "onSuccess", "onError", "maxScriptRuntimeMs", "maxOnSuccessRuntimeMs", "maxOnErrorRuntimeMs"}
-	for _, old := range oldFields {
-		for _, field := range newFields {
+	deprecatedFields := []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
+	programmableFields := []string{"script", "onSuccess", "onError", "maxScriptRuntimeMs", "maxOnSuccessRuntimeMs", "maxOnErrorRuntimeMs"}
+	for _, deprecated := range deprecatedFields {
+		for _, field := range programmableFields {
 			yamlConfig := `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -251,23 +252,23 @@ nodeMappings:
     valueFrom: "value"
     dataType: "Int32"
 handshake:
-  ` + old + `: ` + values[old] + `
+  ` + deprecated + `: ` + values[deprecated] + `
   ` + field + `: ` + values[field] + `
 `
 			_, err := parseOutputForTest(t, yamlConfig)
 			if err == nil {
-				t.Errorf("handshake.%s with handshake.%s must be refused", old, field)
+				t.Errorf("handshake.%s with handshake.%s must be refused", deprecated, field)
 				continue
 			}
-			if !strings.Contains(err.Error(), old) || !strings.Contains(err.Error(), field) {
-				t.Errorf("the error must name both %q and %q: %v", old, field, err)
+			if !strings.Contains(err.Error(), deprecated) || !strings.Contains(err.Error(), field) {
+				t.Errorf("the error must name both %q and %q: %v", deprecated, field, err)
 			}
 		}
 	}
 }
 
-// The new path without a script is refused: the script is the handshake.
-func TestHandshakeConfig_NewWithoutScriptIsRefused(t *testing.T) {
+// The programmable path without a script is refused: the script is the handshake.
+func TestHandshakeConfig_ProgrammableWithoutScriptIsRefused(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
@@ -276,7 +277,7 @@ handshake:
   maxScriptRuntimeMs: 1000
 `)
 	if err == nil {
-		t.Fatal("the new path without a script must be refused")
+		t.Fatal("the programmable path without a script must be refused")
 	}
 	if !strings.Contains(err.Error(), "script") {
 		t.Errorf("the error must name the script: %v", err)
@@ -284,8 +285,8 @@ handshake:
 }
 
 // A script that does not compile is refused at config time, not against a
-// machine (LIB-14).
-func TestHandshakeConfig_NewScriptMustCompile(t *testing.T) {
+// machine.
+func TestHandshakeConfig_ProgrammableScriptMustCompile(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
@@ -297,8 +298,8 @@ handshake:
 	}
 }
 
-// Literal waits that exceed the script's deadline are refused (LIB-9).
-func TestHandshakeConfig_NewWaitsMustFitTheDeadline(t *testing.T) {
+// Literal waits that exceed the script's deadline are refused.
+func TestHandshakeConfig_ProgrammableWaitsMustFitTheDeadline(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
@@ -314,7 +315,7 @@ handshake:
 
 // The node mappings are the deprecated fixed write; the script replaces them,
 // so the two cannot be combined.
-func TestHandshakeConfig_NewPathRefusesNodeMappings(t *testing.T) {
+func TestHandshakeConfig_ProgrammablePathRefusesNodeMappings(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -335,15 +336,15 @@ handshake:
 	}
 }
 
-// The old path still requires the node mappings, as it always did.
-func TestHandshakeConfig_OldPathStillRequiresNodeMappings(t *testing.T) {
+// The deprecated path still requires the node mappings, as it always did.
+func TestHandshakeConfig_DeprecatedPathStillRequiresNodeMappings(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
   enabled: true
 `)
 	if err == nil {
-		t.Fatal("the old path without nodeMappings must be refused, as today")
+		t.Fatal("the deprecated path without nodeMappings must be refused")
 	}
 	if !strings.Contains(err.Error(), "node mapping") {
 		t.Errorf("the error must still speak of node mappings: %v", err)
@@ -417,7 +418,6 @@ handshake:
 // The same four configs through the stream builder, which is the deploy-time
 // path a user's config actually takes.
 func TestHandshakeConfig_StreamBuilder(t *testing.T) {
-	newStyle := strings.ReplaceAll(newHandshakeYAML, "endpoint:", "endpoint:")
 	bothBlocks := `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -434,8 +434,8 @@ handshake:
 		yaml    string
 		wantErr bool
 	}{
-		{name: "only old fields builds", yaml: oldHandshakeYAML},
-		{name: "only new fields builds", yaml: newStyle},
+		{name: "only deprecated fields builds", yaml: deprecatedHandshakeYAML},
+		{name: "only programmable fields builds", yaml: programmableHandshakeYAML},
 		{name: "both is refused", yaml: bothBlocks, wantErr: true},
 		{
 			name: "neither builds",
@@ -554,13 +554,11 @@ handshake:
 // The deprecated read-back's own numbers, checked at the one moment the
 // mistake is still cheap.
 //
-// The hour rule is Jeremy's, 2026-11-26: an hour is not a long wait, it is
-// a wrong one, a unit mistake far more often than an intention. It was
-// enforced on the programmable path only, so the very mistake it exists for
-// was caught on one path and deployed on the other. And a zero read-back
-// timeout passed the "cannot be negative" check while being a timeout that
-// cannot succeed: verifyWrite builds its context with exactly this number,
-// so the read is dead on arrival and every message is retried forever.
+// An hour is not a long wait, it is a wrong one, a unit mistake far more
+// often than an intention, and both paths refuse it. A zero read-back
+// timeout is refused too: verifyWrite builds its context with exactly this
+// number, so the read would be dead on arrival and every message retried
+// forever.
 func TestHandshakeConfig_TheDeprecatedNumbersAreBounded(t *testing.T) {
 	config := func(field, value string) string {
 		return `
@@ -615,5 +613,29 @@ handshake:
 `)
 	if err == nil || !strings.Contains(err.Error(), "handshake.script is empty") {
 		t.Fatalf("a blank script must be refused, naming handshake.script: %v", err)
+	}
+}
+
+// nodeMappings next to a programmable field but no script is refused for the
+// missing script, the mistake the config actually makes, and the error names
+// the field it found.
+func TestHandshakeConfig_NodeMappingsWithOnlyOnSuccessNamesTheMissingScript(t *testing.T) {
+	_, err := parseOutputForTest(t, `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  onSuccess: |
+    return;
+`)
+	if err == nil {
+		t.Fatal("a programmable field without a script must be refused")
+	}
+	for _, want := range []string{"programmable field onSuccess", "no script"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error must say %q: %v", want, err)
+		}
 	}
 }

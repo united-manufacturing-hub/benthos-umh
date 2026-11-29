@@ -28,12 +28,10 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/opcua_plugin/internal/faultopcua"
 )
 
-// The handshake exists to survive a machine behaving badly, and until now
-// nothing had ever made one behave badly: opc-plc answers correctly by
-// design, so every scenario in the suite was a scenario the feature would
-// have passed without being written. These drive the real script through the
+// The handshake exists to survive a machine behaving badly, and opc-plc
+// answers correctly by design. These drive the real script through the
 // real engine, the real binding and a real socket into a server that
-// refuses, stalls and drops (ENG-8131).
+// refuses, stalls and drops.
 //
 // Each scenario asserts twice. What the output did with the message, and
 // that the fault actually fired -- on the handle the arm method returned,
@@ -229,21 +227,20 @@ func runFaultHandshake(t *testing.T, srv *faultopcua.Server, cfg handshake.Confi
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	t.Cleanup(func() { _ = srv.Close() })
 
-	engine, err := handshake.New(cfg, NewBinding(conn))
+	engine, err := handshake.New(cfg, newBinding(conn))
 	if err != nil {
 		t.Fatalf("build the handshake engine: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Close() })
 
 	out := &OPCUAOutput{OPCUAConnection: conn, handshakeEngine: engine}
-	return out.runHandshake(ctx, msg)
+	return out.runHandshake(ctx, structuredMessage(msg))
 }
 
 // assertOutcome reads the outcome off the error the output hands the flow,
 // which is the only place the class appears -- an output is a sink, so the
 // class travels as a prefix on an error. A benthos output terminates a
-// pipeline and has no downstream, so there is nowhere else for it to go;
-// giving the class a channel of its own is open on ENG-8130.
+// pipeline and has no downstream, so there is nowhere else for it to go.
 func assertOutcome(t *testing.T, err error, want string) {
 	t.Helper()
 	switch want {
@@ -256,7 +253,7 @@ func assertOutcome(t *testing.T, err error, want string) {
 			t.Errorf("the run should have ended %s, but the message was acknowledged", want)
 			return
 		}
-		// The prefix, not the whole string. runHandshake puts the real
+		// The prefix, not the whole string. handshake.OutcomeError puts the real
 		// outcome at the front ("handshake ended transient: ..."), and
 		// everything after it is the script's own detail. Matching anywhere
 		// let a run that ended transient satisfy a "persistent" assertion
@@ -273,7 +270,7 @@ func assertOutcome(t *testing.T, err error, want string) {
 // happened: a fault that silently failed to arm reads exactly like a fault
 // the client handled, and the scenario then proves nothing about what it is
 // named for. What names the fault in the failure message, because the
-// handle itself no longer carries a kind or a node the test can read.
+// handle itself carries no kind or node the test can read.
 func assertFired(t *testing.T, f *faultopcua.Fault, what string) {
 	t.Helper()
 	if !f.Fired() {
@@ -295,10 +292,10 @@ func assertFired(t *testing.T, f *faultopcua.Fault, what string) {
 // catches its own ending, nothing carrying between runs, a config refused at
 // deploy time. A real server cannot say anything about those.
 
-// UAT-02 and UAT-03: the machine is never ready. The wait runs out, and
+// The machine is never ready. The wait runs out, and
 // what that means is the script's to declare -- try again later by default,
 // park it when the script knows the flag is never coming.
-func TestFaultUAT0203_AMachineThatIsNeverReady(t *testing.T) {
+func TestFault_AMachineThatIsNeverReady(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		onTimeout string
@@ -328,12 +325,12 @@ func TestFaultUAT0203_AMachineThatIsNeverReady(t *testing.T) {
 	}
 }
 
-// UAT-06 and UAT-07: the machine refuses the committing write. Whether the
+// The machine refuses the committing write. Whether the
 // message can be retried is the status code's to say, and this is the
 // commonest persistent fault a plant produces -- a value the machine will
 // not take. A simulator never produces it, because a simulator takes
 // everything.
-func TestFaultUAT0607_TheMachineRefusesTheCommittingWrite(t *testing.T) {
+func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status ua.StatusCode
@@ -361,11 +358,11 @@ func TestFaultUAT0607_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 	}
 }
 
-// UAT-19: the flag flaps. Two controllers, or a machine that raises a flag
+// The flag flaps. Two controllers, or a machine that raises a flag
 // and drops it again, so one read says done and the next says not. A
 // handshake that confirms on a single read believes the first answer it
 // likes; wait_until's predicate has to hold on the read that satisfies it.
-func TestFaultUAT19_AFlagThatFlaps(t *testing.T) {
+func TestFault_AFlagThatFlaps(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
 	fault := srv.FlapValue(node, false)
 

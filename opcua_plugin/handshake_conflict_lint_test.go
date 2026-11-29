@@ -22,13 +22,11 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-// These are the lint tests (OUT-1): handshakeConflictLint and
-// nodeMappingsConflictLint are what refuse a conflicting config where the
-// user's tooling looks — `benthos lint`, the stream builder's AddOutputYAML —
-// before anything is constructed. Every other pair of conflicting fields was
-// already covered somewhere; these ten lines of Bloblang in a string constant
-// had no test at all, so an edit that broke them silently degraded a
-// deploy-time refusal into a start-time one with nothing going red.
+// These are the lint tests: handshakeConflictLint and
+// nodeMappingsConflictLint refuse a conflicting config where the user's
+// tooling looks (`benthos lint`, the stream builder's AddOutputYAML) before
+// anything is constructed. Without them, an edit that broke the rules would
+// turn a deploy-time refusal into a start-time one with nothing going red.
 //
 // The tests are written against the stream builder rather than the rule
 // constant directly because the rule is only real once it is wired and
@@ -37,7 +35,7 @@ import (
 // AddOutputYAML as a service.LintError is the lint rule firing; the
 // constructor's refusal (newOPCUAOutput, a plain error at Build time) is the
 // start-time failure the rules exist to preempt, and each refused case below
-// asserts the error IS a LintError so the two can never be confused again.
+// asserts the error IS a LintError so the two cannot be confused.
 
 // lintOutputYAML lints one output config exactly the way a user's tooling
 // does, and returns the error. A nil error means the config lints clean; the
@@ -131,11 +129,11 @@ handshake:
 
 	// The quiet shapes: script-only, deprecated-only and no block at all.
 	t.Run("a script-only block is quiet", func(t *testing.T) {
-		lintedClean(t, newHandshakeYAML)
+		lintedClean(t, programmableHandshakeYAML)
 	})
 
 	t.Run("a deprecated-only block is quiet", func(t *testing.T) {
-		lintedClean(t, oldHandshakeYAML)
+		lintedClean(t, deprecatedHandshakeYAML)
 	})
 
 	t.Run("no handshake block at all is quiet", func(t *testing.T) {
@@ -151,8 +149,8 @@ nodeMappings:
 	// nodeMappingsConflictLint: the third conflicting pair. nodeMappings is
 	// the deprecated fixed write and lives OUTSIDE the handshake block, so
 	// the block's own rule cannot see it; the constructor refuses it at
-	// Build time, and before the rule existed that refusal was the only one
-	// — the asymmetry these subtests close.
+	// Build time, and the lint rule makes it a deploy-time refusal like
+	// the other two.
 	t.Run("nodeMappings with script is refused at lint time, naming both", func(t *testing.T) {
 		refusedByLint(t, `
 endpoint: "opc.tcp://localhost:4840"
@@ -182,7 +180,7 @@ handshake:
 	// nodeMappings with only the DEPRECATED handshake fields is the
 	// deprecated shape and must stay quiet.
 	t.Run("nodeMappings with a deprecated handshake block is quiet", func(t *testing.T) {
-		lintedClean(t, oldHandshakeYAML)
+		lintedClean(t, deprecatedHandshakeYAML)
 	})
 
 	// An EMPTY nodeMappings list builds with a script today (the
@@ -197,4 +195,55 @@ handshake:
     return opcua.success({});
 `)
 	})
+}
+
+// The lint rules and the constructor report each refusal with the same text,
+// because both render it from one message function.
+func TestHandshakeConflictLint_SaysWhatTheConstructorSays(t *testing.T) {
+	for name, yamlConfig := range map[string]string{
+		"both shapes": `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  enabled: true
+  script: |
+    return opcua.success({});
+`,
+		"a programmable field without a script": `
+endpoint: "opc.tcp://localhost:4840"
+handshake:
+  onSuccess: |
+    return;
+`,
+		"nodeMappings with a script": `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  script: |
+    return opcua.success({});
+`,
+		"nothing to write": `
+endpoint: "opc.tcp://localhost:4840"
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, constructorErr := parseOutputForTest(t, yamlConfig)
+			if constructorErr == nil {
+				t.Fatal("the constructor must refuse the config")
+			}
+			lintErr := lintOutputYAML(yamlConfig)
+			if lintErr == nil {
+				t.Fatal("the lint rules must refuse the config")
+			}
+			if !strings.Contains(lintErr.Error(), constructorErr.Error()) {
+				t.Errorf("the lint error must carry the constructor's text\n lint:        %v\n constructor: %v", lintErr, constructorErr)
+			}
+		})
+	}
 }
