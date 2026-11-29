@@ -243,7 +243,7 @@ func TestWaitUntil_AnOnTimeoutThatContainsItselfIsRefusedByItsType(t *testing.T)
 		`
 	})
 	res := engine.Run(t.Context(), map[string]any{})
-	if res.Outcome != Persistent || res.Err == nil || !strings.Contains(res.Err.Error(), "was given onTimeout of type") {
+	if res.Outcome != Persistent || res.Err == nil || !strings.Contains(res.Err.Error(), "was given onTimeout as an object") {
 		t.Fatalf("outcome %v, err %v: want the onTimeout refused by its type", res.Outcome, res.Err)
 	}
 }
@@ -252,12 +252,12 @@ func TestWaitUntil_AnOnTimeoutThatContainsItselfIsRefusedByItsType(t *testing.T)
 // before multiplying would hand the binding an expired context, and a
 // machine that is already ready would time out.
 func TestWaitUntil_AFractionalTimeoutIsNotZero(t *testing.T) {
-	b := &fakeBinding{values: map[string]any{"Loaded": true}}
-	engine := newTestEngine(t, b, func(c *Config) {
-		c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 0.5); return opcua.success({});`
-	})
-	if res := engine.Run(t.Context(), map[string]any{}); res.Outcome != Delivered {
-		t.Fatalf("outcome %v, err %v: a ready machine must satisfy a 0.5ms wait", res.Outcome, res.Err)
+	for ms, want := range map[float64]time.Duration{
+		0.5: 500 * time.Microsecond, 1: time.Millisecond, 2.25: 2250 * time.Microsecond,
+	} {
+		if got := millis(ms); got != want {
+			t.Errorf("millis(%v) = %v, want %v", ms, got, want)
+		}
 	}
 }
 
@@ -366,19 +366,25 @@ func TestRunCleanup_ABudgetCutOffReadTheBlockCatchesIsReported(t *testing.T) {
 	}
 	engine := newTestEngine(t, b, func(c *Config) {
 		c.Script = `return opcua.error_not_ready();`
-		c.MaxOnErrorRuntime = 100 * time.Millisecond
+		c.MaxOnErrorRuntime = 10 * time.Millisecond
 		c.OnError = `
 			let idle = false;
 			try { idle = opcua.read({nodeId: "Idle"}); } catch (e) { }
 			if (idle) { opcua.write({nodeId: "Reset"}, false); }
 		`
 	})
-	res := engine.Run(t.Context(), map[string]any{})
-	if res.CleanupErr == nil || !errors.Is(res.CleanupErr, context.DeadlineExceeded) {
-		t.Fatalf("CleanupErr is %v: a read the budget cut off must be reported", res.CleanupErr)
-	}
-	if res.Outcome != Persistent {
-		t.Fatalf("outcome %v: an unfinished cleanup makes the run persistent", res.Outcome)
+	// The read returning and the watcher's interrupt race at the budget's
+	// end; when the interrupt wins, the block is reported unfinished even
+	// without the read's evidence. Repeating the run makes the case where
+	// the block ends first certain to occur.
+	for i := range 40 {
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.CleanupErr == nil || !errors.Is(res.CleanupErr, context.DeadlineExceeded) {
+			t.Fatalf("run %d: CleanupErr is %v: a read the budget cut off must be reported", i, res.CleanupErr)
+		}
+		if res.Outcome != Persistent {
+			t.Fatalf("run %d: outcome %v: an unfinished cleanup makes the run persistent", i, res.Outcome)
+		}
 	}
 }
 

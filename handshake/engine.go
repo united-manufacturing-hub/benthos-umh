@@ -121,9 +121,11 @@ func (rs *runState) failMutating(where string, err error) {
 // faults.
 //
 // errEnded is not evidence: it is the engine declining to touch the machine
-// after the run has ended, not the machine refusing. The read entry does not
-// call cleanupEvidence, because a read cannot change the machine, so a
-// cleanup may probe, catch the refusal and carry on. A read inside a
+// after the run has ended, not the machine refusing. The read entry calls
+// cleanupEvidence only for a read the block's budget cut off: a read cannot
+// change the machine, so a cleanup may probe, catch the refusal and carry
+// on, but a block that ran out of time did not do what came after. A read
+// inside a
 // wait_until is evidence, because its error surfaces at the wait's entry:
 // the wait was abandoned, so the work the block meant to do after it never
 // ran.
@@ -336,8 +338,9 @@ func New[UnifiedAddress any](
 	}
 	// The namespace is read once, here, so Run never calls into the binding
 	// outside runProgram's recover: a Namespace that panicked there would
-	// leave Run without a Result and skip the cleanup block. The script and
-	// both cleanup blocks see the same name.
+	// leave Run without a Result and skip the cleanup block. A binding whose
+	// Namespace panics now panics in New, at deploy time, before any machine
+	// is touched. The script and both cleanup blocks see the same name.
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: p.Namespace(), blocks: blocks}, nil
 }
 

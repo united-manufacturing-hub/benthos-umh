@@ -77,8 +77,8 @@ func waitCalls(tree *ast.Program) []*ast.CallExpression {
 	var calls []*ast.CallExpression
 	seen := map[*ast.CallExpression]bool{}
 	walk(reflect.ValueOf(tree), map[visited]bool{}, func(call *ast.CallExpression) {
-		// A function's DeclarationList holds its var declarations a second
-		// time, beside its body, so a call can be reached twice.
+		// walk descends into each node once, so this only guards the
+		// list against a call that walk might one day report twice.
 		if !seen[call] && calleeName(call.Callee) == "wait_until" {
 			seen[call] = true
 			calls = append(calls, call)

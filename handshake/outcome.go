@@ -42,9 +42,9 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		// cut in half. A deadline that arrives in the same instant as a
 		// real ending resolves here too, to the conservative side. An
 		// operation the clock cut off is named, and is part of the same
-		// stop, not a retryable machine fault; a fault the script caught
-		// before the clock ran out is not recorded (fail), so it never
-		// appears here.
+		// stop, not a retryable machine fault. Only an error that is the
+		// clock's own is recorded (fail), so a fault the script caught,
+		// or one the binding returned on its own, never appears here.
 		what := "script stopped before it ended"
 		if rs.end != endNone {
 			what += " after an ending it did not stop for"

@@ -301,10 +301,11 @@ func wrapRunError(err error) error {
 //     records and then throws as a TypeError with goja's wording
 //     (argObject and the other arg functions).
 //
-// read is the one exempt entry: it cannot change the machine, so a
-// cleanup may probe, catch the refusal, and carry on. A read inside
-// wait_until is not exempt, because that error surfaces at the wait's
-// entry, not read's.
+// read is exempt while the block has time: it cannot change the machine,
+// so a cleanup may probe, catch the refusal, and carry on. A read the
+// block's budget cut off is evidence, because what the block meant to do
+// after it did not happen. A read inside wait_until is not exempt, because
+// that error surfaces at the wait's entry, not read's.
 func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[string]any {
 	ns := map[string]any{
 		"read": func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
