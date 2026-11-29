@@ -216,9 +216,7 @@ func runFaultHandshake(t *testing.T, srv *faultopcua.Server, cfg handshake.Confi
 	// a fault still holding it also holds this connection's CloseSession,
 	// and the client then waits out its 10s default RequestTimeout. The
 	// server's own close releases the held handler, which is why it has to
-	// go first. Measured on the answers-too-late scenario: conn.Close alone
-	// took 2.32s with the order the other way round, against 3.8ms for the
-	// srv.Close that would have freed it.
+	// go first.
 	//
 	// New has already registered its own Close, at creation time, which
 	// LIFO therefore runs last of all. The copy registered here runs
@@ -273,9 +271,9 @@ func assertFired(t *testing.T, f *faultopcua.Fault, what string) {
 	}
 }
 
-// The scenarios below are PR1's UAT cases re-run against a real machine.
-// Each keeps its UAT number, because the point is that the same situation
-// now has two witnesses: the fake machine in handshake/uat_test.go, which
+// The scenarios below are UAT cases of the handshake package re-run against a
+// real machine; each names the handshake test it re-runs. The point is that
+// the same situation then has two witnesses: the fake machine in handshake/uat_test.go, which
 // answers from a plan, and a server on a socket, which answers from its own
 // state. A fake that quietly disagrees with a real server is the most
 // expensive kind of test there is, and the only way to find one is to run
@@ -289,6 +287,9 @@ func assertFired(t *testing.T, f *faultopcua.Fault, what string) {
 // The machine is never ready. The wait runs out, and
 // what that means is the script's to declare -- try again later by default,
 // park it when the script knows the flag is never coming.
+//
+// See handshake.TestUAT02_NeverReadyIsTransient and
+// handshake.TestUAT03_NeverReadyOnTimeoutPersistent.
 func TestFault_AMachineThatIsNeverReady(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -324,6 +325,9 @@ func TestFault_AMachineThatIsNeverReady(t *testing.T) {
 // commonest persistent fault a plant produces -- a value the machine will
 // not take. A simulator never produces it, because a simulator takes
 // everything.
+//
+// See handshake.TestUAT06_CommitWriteFailsPersistent and
+// handshake.TestUAT07_CommitWriteFailsUnmarked.
 func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -356,6 +360,8 @@ func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 // and drops it again, so one read says done and the next says not. A
 // handshake that confirms on a single read believes the first answer it
 // likes; wait_until's predicate has to hold on the read that satisfies it.
+//
+// See handshake.TestUAT19_FlappingFlagReadSkew.
 func TestFault_AFlagThatFlaps(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
 	fault := srv.FlapValue(node, false)

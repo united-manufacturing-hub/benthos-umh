@@ -240,7 +240,7 @@ func TestBinding_Describe(t *testing.T) {
 // table is written from the OPC UA meaning of each code, independently of
 // the map it checks, so a code missing from the map is caught, and the codes
 // that stay transient make that refusal visible too.
-func TestClassify_MarksRecurringStatusesPersistent(t *testing.T) {
+func TestStatusErr_MarksRecurringStatusesPersistent(t *testing.T) {
 	cases := []struct {
 		status     ua.StatusCode
 		persistent bool
@@ -1262,7 +1262,7 @@ func TestBinding_StatusSurvivesTheWrapping(t *testing.T) {
 	}
 
 	var op *opError
-	if !errors.As(err, &op) || op.Op != "write" {
+	if !errors.As(err, &op) || op.op != "write" {
 		t.Errorf("errors.As does not find the opError: %v", err)
 	}
 	var code ua.StatusCode

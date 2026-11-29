@@ -723,35 +723,23 @@ func TestOutcomeError(t *testing.T) {
 	}
 }
 
-// errors.Is(err, ErrPersistent) names the same class as the text's prefix,
-// also when the fault itself carries no marker: a script that ran out of time
-// or threw is Persistent without one.
-func TestOutcomeError_IsPersistentFollowsTheOutcome(t *testing.T) {
-	unmarked := errors.New("script stopped before it ended: context deadline exceeded")
-	cases := []struct {
-		name string
-		err  *OutcomeError
-		want bool
-	}{
-		{"persistent without a marker", &OutcomeError{Outcome: Persistent, Err: unmarked}, true},
-		{"persistent with no error recorded", &OutcomeError{Outcome: Persistent}, true},
-		{"an unknown outcome", &OutcomeError{Outcome: Outcome(42), Err: unmarked}, true},
-		{"delivered, misused", &OutcomeError{Outcome: Delivered, Err: unmarked}, true},
-		{"transient", &OutcomeError{Outcome: Transient, Err: unmarked}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var err error = tc.err
-			if got := errors.Is(err, ErrPersistent); got != tc.want {
-				t.Errorf("errors.Is(%q, ErrPersistent) = %v, want %v", err, got, tc.want)
-			}
-			if got := strings.HasPrefix(err.Error(), "handshake ended persistent:"); got != tc.want {
-				t.Errorf("text %q reads persistent = %v, want %v", err, got, tc.want)
+// errors.As reaches a typed fault through an OutcomeError, whatever the
+// outcome, so a caller can read the status a binding wrapped.
+func TestOutcomeError_AsReachesTheWrappedFault(t *testing.T) {
+	status := &statusFault{code: "BadTypeMismatch"}
+	fault := fmt.Errorf("write ns=2;s=Apply failed: %w", status)
+	for _, o := range []Outcome{Transient, Persistent} {
+		t.Run(o.String(), func(t *testing.T) {
+			var err error = &OutcomeError{Outcome: o, Err: fault}
+			var got *statusFault
+			if !errors.As(err, &got) || got != status {
+				t.Errorf("errors.As(%q) = %v, want the wrapped status", err, got)
 			}
 		})
 	}
-	// Is answers only for ErrPersistent; other targets still reach the fault.
-	if !errors.Is(&OutcomeError{Outcome: Transient, Err: unmarked}, unmarked) {
-		t.Error("errors.Is does not reach the fault of a transient outcome")
-	}
 }
+
+// statusFault stands in for a binding's typed status error.
+type statusFault struct{ code string }
+
+func (f *statusFault) Error() string { return f.code }

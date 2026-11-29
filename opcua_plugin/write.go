@@ -124,75 +124,61 @@ var (
 	programmableHandshakeFields = handshake.FieldNames
 )
 
-// The config refusals that both the lint rules and newOPCUAOutput report.
-// Each takes the field names it mentions, so the lint rules can pass
-// bloblangExpr placeholders and the two texts cannot drift. The texts must
-// contain no double quote and no backslash, because the lint rules embed them
-// in a Bloblang string literal unescaped; TestLintMessages_FitInABloblangString
-// holds them to that.
+// The config refusals that both the lint rules and newOPCUAOutput report, as
+// format strings. newOPCUAOutput formats them with fmt.Errorf; the lint rules
+// embed each as a Bloblang string literal and call its .format method, which
+// formats with Go's fmt verbs too. So the two texts cannot drift.
 
-// bothShapesMessage refuses a handshake block that sets a deprecated and a
-// programmable field.
-func bothShapesMessage(deprecatedField, programmableField string) string {
-	return "the handshake block sets both the deprecated field " + deprecatedField +
-		" and the programmable field " + programmableField +
-		": configure either the deprecated read-back (" + strings.Join(deprecatedHandshakeFields, ", ") +
-		") or the programmable handshake (" + strings.Join(programmableHandshakeFields, ", ") + "), not both"
-}
+// bothShapesFormat refuses a handshake block that sets a deprecated and a
+// programmable field. Its arguments are the deprecated field, the
+// programmable field, and the lists of both shapes' fields.
+const bothShapesFormat = "the handshake block sets both the deprecated field %s and the programmable field %s: " +
+	"configure either the deprecated read-back (%s) or the programmable handshake (%s), not both"
 
-// noScriptMessage refuses a handshake block that sets a programmable field
-// but no script.
-func noScriptMessage(programmableField string) string {
-	return "the handshake block sets the programmable field " + programmableField +
-		" but no script: the script is the handshake, and the block cannot run without one"
-}
+// noScriptFormat refuses a handshake block that sets a programmable field,
+// its argument, but no script.
+const noScriptFormat = "the handshake block sets the programmable field %s but no script: " +
+	"the script is the handshake, and the block cannot run without one"
 
-// nodeMappingsWithHandshakeMessage refuses nodeMappings next to a
-// programmable handshake field.
-func nodeMappingsWithHandshakeMessage(programmableField string) string {
-	return "nodeMappings cannot be combined with the programmable handshake field " + programmableField +
-		": the handshake script performs the writes, so remove nodeMappings or the programmable handshake fields"
-}
+// nodeMappingsWithHandshakeFormat refuses nodeMappings next to a programmable
+// handshake field, its argument.
+const nodeMappingsWithHandshakeFormat = "nodeMappings cannot be combined with the programmable handshake field %s: " +
+	"the handshake script performs the writes, so remove nodeMappings or the programmable handshake fields"
 
 // noWritesMessage refuses a config that sets neither nodeMappings nor a
-// programmable handshake.
+// programmable handshake. It has no arguments, so it is a plain message.
 const noWritesMessage = "nothing would be written: set at least one node mapping in nodeMappings, " +
 	"or a handshake script that performs the writes"
 
 // bloblangList renders names as a Bloblang array literal.
 func bloblangList(names []string) string {
-	return `["` + strings.Join(names, `", "`) + `"]`
-}
-
-// bloblangString renders a message as a Bloblang string literal. It does not
-// escape: the message must contain no double quote and no backslash.
-func bloblangString(message string) string {
-	return `"` + message + `"`
-}
-
-// bloblangExpr stands in for a field name in a message that bloblangString
-// renders: it closes the literal, appends expr and opens the literal again.
-func bloblangExpr(expr string) string {
-	return `" + ` + expr + ` + "`
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // handshakeConflictLint refuses a handshake block that sets both shapes, or
-// programmable fields without a script, wherever the config is linted.
+// programmable fields without a script, wherever the config is linted. The
+// upper-case words are Go values, replaced by Bloblang literals before the
+// rule is compiled.
 var handshakeConflictLint = strings.NewReplacer(
 	"DEPRECATED_FIELDS", bloblangList(deprecatedHandshakeFields),
 	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
-	"SCRIPT_FIELD", bloblangString(handshake.FieldScript),
-	"BOTH_SHAPES_MESSAGE", bloblangString(bothShapesMessage(
-		bloblangExpr("$deprecated.index(0)"), bloblangExpr("$programmable.index(0)"))),
-	"NO_SCRIPT_MESSAGE", bloblangString(noScriptMessage(bloblangExpr("$programmable.index(0)"))),
+	"SCRIPT_FIELD", strconv.Quote(handshake.FieldScript),
+	"BOTH_SHAPES_FORMAT", strconv.Quote(bothShapesFormat),
+	"NO_SCRIPT_FORMAT", strconv.Quote(noScriptFormat),
 ).Replace(`let obj = if this.type() == "object" { this } else { {} }
 let keys = $obj.keys()
-let deprecated = DEPRECATED_FIELDS.filter(f -> $keys.contains(f))
-let programmable = PROGRAMMABLE_FIELDS.filter(f -> $keys.contains(f))
+let deprecated_fields = DEPRECATED_FIELDS
+let programmable_fields = PROGRAMMABLE_FIELDS
+let deprecated = $deprecated_fields.filter(f -> $keys.contains(f))
+let programmable = $programmable_fields.filter(f -> $keys.contains(f))
 root = if $deprecated.length() > 0 && $programmable.length() > 0 {
-	BOTH_SHAPES_MESSAGE
+	BOTH_SHAPES_FORMAT.format($deprecated.index(0), $programmable.index(0), $deprecated_fields.join(", "), $programmable_fields.join(", "))
 } else if $programmable.length() > 0 && !$keys.contains(SCRIPT_FIELD) {
-	NO_SCRIPT_MESSAGE
+	NO_SCRIPT_FORMAT.format($programmable.index(0))
 } else {
 	deleted()
 }`)
@@ -200,16 +186,17 @@ root = if $deprecated.length() > 0 && $programmable.length() > 0 {
 // nodeMappingsConflictLint refuses a config that sets nodeMappings together
 // with a programmable handshake field, because the script performs the
 // writes, and a config that sets neither, because then nothing is written.
-// It counts only a non-empty list, as the constructor does.
+// It counts only a non-empty list, as the constructor does. The upper-case
+// words are replaced as in handshakeConflictLint.
 var nodeMappingsConflictLint = strings.NewReplacer(
 	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
-	"NODE_MAPPINGS_MESSAGE", bloblangString(nodeMappingsWithHandshakeMessage(bloblangExpr("$programmable.index(0)"))),
-	"NO_WRITES_MESSAGE", bloblangString(noWritesMessage),
+	"NODE_MAPPINGS_FORMAT", strconv.Quote(nodeMappingsWithHandshakeFormat),
+	"NO_WRITES_MESSAGE", strconv.Quote(noWritesMessage),
 ).Replace(`let obj = if this.type() == "object" { this } else { {} }
 let mappings = if $obj.nodeMappings.type() == "array" { $obj.nodeMappings.length() } else { 0 }
 let programmable = PROGRAMMABLE_FIELDS.filter(f -> $obj.exists("handshake." + f))
 root = if $mappings > 0 && $programmable.length() > 0 {
-	NODE_MAPPINGS_MESSAGE
+	NODE_MAPPINGS_FORMAT.format($programmable.index(0))
 } else if $mappings == 0 && $programmable.length() == 0 {
 	NO_WRITES_MESSAGE
 } else {
@@ -234,7 +221,7 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 	}
 
 	handshakeConf := conf.Namespace("handshake")
-	programmableField, err := handshakeShape(handshakeConf)
+	programmableField, err := firstProgrammableField(handshakeConf)
 	if err != nil {
 		return nil, err
 	}
@@ -256,25 +243,26 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 	return output, nil
 }
 
-// handshakeShape tells which shape the handshake block uses. It returns the
-// first programmable field the block sets, or "" for the deprecated
-// read-back, and refuses a block that mixes both shapes or sets programmable
+// firstProgrammableField returns the first programmable field the handshake
+// block sets, or "" when it sets none and the block is the deprecated
+// read-back. It refuses a block that mixes both shapes or sets programmable
 // fields without a script.
-func handshakeShape(handshakeConf *service.ParsedConfig) (programmableField string, err error) {
+func firstProgrammableField(handshakeConf *service.ParsedConfig) (string, error) {
 	deprecatedField := firstFieldPresent(handshakeConf, deprecatedHandshakeFields)
-	programmableField = firstFieldPresent(handshakeConf, programmableHandshakeFields)
+	programmableField := firstFieldPresent(handshakeConf, programmableHandshakeFields)
 	if deprecatedField != "" && programmableField != "" {
-		return "", errors.New(bothShapesMessage(deprecatedField, programmableField))
+		return "", fmt.Errorf(bothShapesFormat, deprecatedField, programmableField,
+			strings.Join(deprecatedHandshakeFields, ", "), strings.Join(programmableHandshakeFields, ", "))
 	}
 	if programmableField != "" && !handshakeConf.Contains(handshake.FieldScript) {
-		return "", errors.New(noScriptMessage(programmableField))
+		return "", fmt.Errorf(noScriptFormat, programmableField)
 	}
 	return programmableField, nil
 }
 
 // parseNodeMappings reads nodeMappings: required on the deprecated path and
 // refused on the programmable one, because there the script performs the
-// writes. programmableField is handshakeShape's result.
+// writes. programmableField is firstProgrammableField's result.
 func parseNodeMappings(conf *service.ParsedConfig, programmableField string) ([]NodeMapping, error) {
 	var mappingConfs []*service.ParsedConfig
 	if conf.Contains("nodeMappings") {
@@ -285,7 +273,7 @@ func parseNodeMappings(conf *service.ParsedConfig, programmableField string) ([]
 	}
 	switch {
 	case programmableField != "" && len(mappingConfs) > 0:
-		return nil, errors.New(nodeMappingsWithHandshakeMessage(programmableField))
+		return nil, fmt.Errorf(nodeMappingsWithHandshakeFormat, programmableField)
 	case programmableField == "" && len(mappingConfs) == 0:
 		return nil, errors.New(noWritesMessage)
 	}
@@ -351,7 +339,7 @@ func checkStaticDataType(i int, dataType *service.InterpolatedString) error {
 	if !ok || static == "" || isSupportedDataType(static) {
 		return nil
 	}
-	return fmt.Errorf("unsupported dataType '%s' in node mapping %d. Supported types are: %s",
+	return fmt.Errorf("unsupported dataType %q in node mapping %d: supported types are %s",
 		static, i, strings.Join(supportedDataTypeNames(), ", "))
 }
 
@@ -375,16 +363,16 @@ func buildHandshakeEngine(handshakeConf *service.ParsedConfig, conn *OPCUAConnec
 // work.
 func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfig) error {
 	var err error
-	if o.HandshakeEnabled, err = fieldOr(handshakeConf, "enabled", defaultHandshakeEnabled, handshakeConf.FieldBool); err != nil {
+	if o.HandshakeEnabled, err = optionalField(handshakeConf, "enabled", defaultHandshakeEnabled, (*service.ParsedConfig).FieldBool); err != nil {
 		return err
 	}
-	if o.ReadbackTimeoutMs, err = fieldOr(handshakeConf, "readbackTimeoutMs", defaultReadbackTimeoutMs, handshakeConf.FieldInt); err != nil {
+	if o.ReadbackTimeoutMs, err = optionalField(handshakeConf, "readbackTimeoutMs", defaultReadbackTimeoutMs, (*service.ParsedConfig).FieldInt); err != nil {
 		return err
 	}
-	if o.MaxWriteAttempts, err = fieldOr(handshakeConf, "maxWriteAttempts", defaultMaxWriteAttempts, handshakeConf.FieldInt); err != nil {
+	if o.MaxWriteAttempts, err = optionalField(handshakeConf, "maxWriteAttempts", defaultMaxWriteAttempts, (*service.ParsedConfig).FieldInt); err != nil {
 		return err
 	}
-	if o.TimeBetweenRetriesMs, err = fieldOr(handshakeConf, "timeBetweenRetriesMs", defaultTimeBetweenRetriesMs, handshakeConf.FieldInt); err != nil {
+	if o.TimeBetweenRetriesMs, err = optionalField(handshakeConf, "timeBetweenRetriesMs", defaultTimeBetweenRetriesMs, (*service.ParsedConfig).FieldInt); err != nil {
 		return err
 	}
 
@@ -409,13 +397,13 @@ func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfi
 	return handshake.CheckMaxMillis("handshake.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
 }
 
-// fieldOr reads one field with read, or returns def when the config omits it.
-// read is a getter of conf, such as conf.FieldInt.
-func fieldOr[T any](conf *service.ParsedConfig, name string, def T, read func(...string) (T, error)) (T, error) {
+// optionalField reads the field name of conf with read, a ParsedConfig getter
+// such as (*service.ParsedConfig).FieldInt, or returns def when conf omits it.
+func optionalField[T any](conf *service.ParsedConfig, name string, def T, read func(*service.ParsedConfig, ...string) (T, error)) (T, error) {
 	if !conf.Contains(name) {
 		return def, nil
 	}
-	return read(name)
+	return read(conf, name)
 }
 
 // Connect establishes a connection to the OPC UA server
@@ -442,9 +430,7 @@ func (o *OPCUAOutput) Close(ctx context.Context) error {
 
 // Write writes a message to the OPC UA server
 func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
-	// After Close, a Write is refused before it can reconnect. It must not
-	// fall through to the deprecated path either, which has no nodeMappings
-	// here and would acknowledge the message without writing anything.
+	// After Close, a Write is refused before it can reconnect.
 	if o.handshakeEngine != nil && o.handshakeEngine.Closed() {
 		return service.ErrNotConnected
 	}
@@ -475,7 +461,7 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 	}
 	var writes []nodeWrite
 
-	for _, mapping := range o.NodeMappings {
+	for i, mapping := range o.NodeMappings {
 		// Resolve the interpolated node ID
 		nodeID, err := mapping.NodeID.TryString(msg)
 		if err != nil {
@@ -495,8 +481,8 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 		}
 
 		if !isSupportedDataType(dataType) {
-			return fmt.Errorf("unsupported dataType '%s'. Supported types are: %s",
-				dataType, strings.Join(supportedDataTypeNames(), ", "))
+			return fmt.Errorf("unsupported dataType %q in node mapping %d: supported types are %s",
+				dataType, i, strings.Join(supportedDataTypeNames(), ", "))
 		}
 
 		// Try to get the value from the structured content

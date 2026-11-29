@@ -141,10 +141,11 @@ func deadline(conf *service.ParsedConfig, name string, def time.Duration) (time.
 	return time.Duration(ms) * time.Millisecond, nil
 }
 
-// CheckMaxMillis refuses a millisecond config value above MaxInterval, naming
-// field as the user wrote it. An output uses it for its own interval fields,
-// so every path refuses an hour with the same words. It checks only the upper
-// bound; each field has its own lower one.
+// CheckMaxMillis refuses a millisecond config value above MaxInterval; one
+// hour itself is allowed. It names field as the user wrote it, so the
+// handshake block's deadline and an output's own millisecond fields are
+// refused in the same words. It checks only the upper bound; each field has
+// its own lower one.
 func CheckMaxMillis(field string, ms int) error {
 	if int64(ms) > MaxInterval.Milliseconds() {
 		return fmt.Errorf("%s is %d: at most %d (one hour) is allowed; check the units, this is milliseconds",

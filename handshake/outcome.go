@@ -139,9 +139,10 @@ func (o Outcome) String() string {
 // as persistent, the conservative side, and so does Delivered, which is not a
 // failure and has no OutcomeError of its own.
 //
-// errors.Is(err, ErrPersistent) agrees with the text: it reports true for
-// every OutcomeError that reads as persistent, including the ones whose fault
-// carries no marker, such as a script that ran out of time or threw.
+// Callers read Outcome for the class. errors.Is and errors.As reach the
+// wrapped faults, Err and CleanupErr, and so do not name the class: a
+// Transient OutcomeError whose fault is marked ErrPersistent still matches
+// errors.Is(err, ErrPersistent).
 type OutcomeError struct {
 	Outcome    Outcome
 	Err        error // Result.Err
@@ -168,13 +169,6 @@ func (e *OutcomeError) Error() string {
 		b.WriteString(e.CleanupErr.Error())
 	}
 	return b.String()
-}
-
-// Is reports ErrPersistent for an outcome that reads as persistent, so
-// errors.Is and the text's prefix name the same class. For a Transient
-// outcome it reports false, and errors.Is goes on to Err and CleanupErr.
-func (e *OutcomeError) Is(target error) bool {
-	return target == ErrPersistent && e.Outcome != Transient
 }
 
 // Unwrap returns Err and CleanupErr, so errors.Is and errors.As reach the

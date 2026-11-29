@@ -149,7 +149,7 @@ handshake: {}
 	}
 }
 
-// programmableHandshakeYAML is the ODU-shaped config: only the programmable fields, no
+// programmableHandshakeYAML has only the programmable fields and no
 // nodeMappings, because the script performs the writes.
 const programmableHandshakeYAML = `
 endpoint: "opc.tcp://localhost:4840"

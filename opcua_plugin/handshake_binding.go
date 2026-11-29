@@ -86,7 +86,8 @@ type browser interface {
 func newBinding(conn *OPCUAConnection) *binding {
 	b := &binding{client: func() opcuaClient {
 		// A nil *opcua.Client inside the interface would not compare equal
-		// to nil in conn, so it is turned into a nil interface here.
+		// to nil in (*binding).conn, so it is turned into a nil interface
+		// here.
 		if conn == nil || conn.Client == nil {
 			return nil
 		}
@@ -174,20 +175,20 @@ func (b *binding) Describe(a address) string {
 // the wrapped error's to say: errors.Is finds handshake.ErrPersistent through
 // it.
 type opError struct {
-	Op   string // "read", "write" or "call"
-	Addr string // the address, as Describe renders it
-	Err  error
+	op   string // "read", "write" or "call"
+	addr string // the address, as Describe renders it
+	err  error
 }
 
-func (e *opError) Error() string { return e.Op + " " + e.Addr + ": " + e.Err.Error() }
-func (e *opError) Unwrap() error { return e.Err }
+func (e *opError) Error() string { return e.op + " " + e.addr + ": " + e.err.Error() }
+func (e *opError) Unwrap() error { return e.err }
 
 // opErr wraps err in an opError, or returns nil for nil.
 func (b *binding) opErr(op string, a address, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &opError{Op: op, Addr: b.Describe(a), Err: err}
+	return &opError{op: op, addr: b.Describe(a), err: err}
 }
 
 // Read returns the node's value. A Bad status is returned as an error; Good
@@ -343,22 +344,16 @@ func (b *binding) declaredInputTypes(ctx context.Context, c opcuaClient, a addre
 	if !ok {
 		return nil
 	}
-	types, err := inputTypes(ctx, bc, c, a.node)
+	property, err := inputArgumentsNode(ctx, bc, a.node)
+	var types []string
+	if err == nil {
+		types, err = argumentTypes(ctx, c, property)
+	}
 	if err != nil {
 		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
 		return nil
 	}
 	return types
-}
-
-// inputTypes browses a method for its InputArguments property and reads the
-// type of each argument from it.
-func inputTypes(ctx context.Context, bc browser, c opcuaClient, method *ua.NodeID) ([]string, error) {
-	property, err := inputArgumentsNode(ctx, bc, method)
-	if err != nil {
-		return nil, err
-	}
-	return argumentTypes(ctx, c, property)
 }
 
 // inputArgumentsNode finds the InputArguments property of a method.
@@ -456,7 +451,7 @@ func isBadStatus(code ua.StatusCode) bool {
 // answer the same way if this request were sent again unchanged? Transport
 // faults, timeouts, session losses and overload are absent on purpose; those
 // are the ones a retry can fix. Every entry carries its reason in
-// TestClassify_MarksRecurringStatusesPersistent, which refuses a map entry
+// TestStatusErr_MarksRecurringStatusesPersistent, which refuses a map entry
 // without a row there.
 var recurringStatuses = map[ua.StatusCode]bool{
 	ua.StatusBadTypeMismatch:       true,
@@ -617,7 +612,12 @@ func convertValue(dataType string, value any) (*ua.Variant, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ua.NewVariant(v)
+	variant, err := ua.NewVariant(v)
+	if err != nil {
+		// The same value would fail to encode again.
+		return nil, persistentErr("%w", err)
+	}
+	return variant, nil
 }
 
 // typeErr refuses a value whose Go type the target type does not take; want
@@ -831,17 +831,23 @@ func variantForValue(value any) (*ua.Variant, error) {
 // value imports as: bool, int64, float64, string, or a slice of those for an
 // array tag. A value that maps to none of them, such as a ByteString, is
 // persistent.
-// gopcua decodes some types into its own defined types (ua.ByteArray,
-// ua.StatusCode, ua.XMLElement), which a type switch matches only by name.
 func variantToValue(variant *ua.Variant) (any, error) {
 	if variant == nil {
 		return nil, nil
 	}
 	switch v := variant.Value().(type) {
 	case int64:
-		return asValue(exactInt(v))
+		i, err := exactInt(v)
+		if err != nil {
+			return nil, err
+		}
+		return i, nil
 	case uint64:
-		return asValue(exactUint(v))
+		i, err := exactUint(v)
+		if err != nil {
+			return nil, err
+		}
+		return i, nil
 	case []int64:
 		for _, e := range v {
 			if _, err := exactInt(e); err != nil {
@@ -850,11 +856,22 @@ func variantToValue(variant *ua.Variant) (any, error) {
 		}
 		return v, nil
 	case []uint64:
-		return asValue(mapSlice(v, exactUint))
+		out := make([]int64, len(v))
+		for i, e := range v {
+			n, err := exactUint(e)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = n
+		}
+		return out, nil
 	case []uint8:
 		// A ByteString. A Byte array decodes to ua.ByteArray, handled below.
 		return nil, persistentErr("a script cannot read a ByteString: read it as a String, or as a Byte array if that is what the node holds")
 	case ua.ByteArray:
+		// gopcua decodes some types into its own defined types (ua.ByteArray,
+		// ua.StatusCode, ua.XMLElement), which a type switch matches only by
+		// name.
 		return widen(v), nil
 	case []int8:
 		return widen(v), nil
@@ -869,11 +886,23 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case []ua.StatusCode:
 		return widen(v), nil
 	case []float32:
-		return mapSlice(v, func(e float32) (float64, error) { return float64(e), nil })
+		out := make([]float64, len(v))
+		for i, e := range v {
+			out[i] = float64(e)
+		}
+		return out, nil
 	case []ua.XMLElement:
-		return mapSlice(v, func(e ua.XMLElement) (string, error) { return string(e), nil })
+		out := make([]string, len(v))
+		for i, e := range v {
+			out[i] = string(e)
+		}
+		return out, nil
 	case []time.Time:
-		return mapSlice(v, func(e time.Time) (string, error) { return formatTime(e), nil })
+		out := make([]string, len(v))
+		for i, e := range v {
+			out[i] = formatTime(e)
+		}
+		return out, nil
 	case []bool, []float64, []string:
 		return v, nil
 	default:
@@ -881,7 +910,8 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	}
 }
 
-// scalarToValue is variantToValue for the scalars that always convert.
+// scalarToValue converts the scalars variantToValue does not handle itself,
+// and refuses a type it does not know.
 func scalarToValue(v any) (any, error) {
 	switch v := v.(type) {
 	case bool, float64, string:
@@ -912,28 +942,6 @@ func scalarToValue(v any) (any, error) {
 }
 
 func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
-
-// asValue returns v as a script value, or nil with err: on an error the
-// caller gets no typed zero inside a non-nil any.
-func asValue[T any](v T, err error) (any, error) {
-	if err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-// mapSlice applies f to every element of s, stopping at the first error.
-func mapSlice[S ~[]E, E, R any](s S, f func(E) (R, error)) ([]R, error) {
-	out := make([]R, len(s))
-	for i, e := range s {
-		r, err := f(e)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = r
-	}
-	return out, nil
-}
 
 // widen converts a slice of any narrower integer type into int64s.
 func widen[S ~[]E, E int8 | int16 | int32 | uint8 | uint16 | uint32 | ua.StatusCode](s S) []int64 {
