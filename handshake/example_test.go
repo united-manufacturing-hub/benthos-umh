@@ -40,7 +40,7 @@ func (m *exampleMachine) ParseAddress(raw map[string]any) (string, error) {
 
 func (m *exampleMachine) Read(_ context.Context, addr string) (handshake.ReadResponse, error) {
 	m.reads[addr]++
-	if addr == "ns=3;s=Params.Loaded" && m.reads[addr] > 1 {
+	if addr == "ns=2;s=Machine.Loaded" && m.reads[addr] > 1 {
 		return handshake.ReadResponse{Value: true}, nil
 	}
 	return handshake.ReadResponse{Value: m.values[addr]}, nil
@@ -59,19 +59,19 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 func Example() {
 	cfg := handshake.Config{
 		Script: `
-			const APPLY  = { nodeId: "ns=3;s=Params.Apply" };
-			const LOADED = { nodeId: "ns=3;s=Params.Loaded" };
+			const APPLY  = { nodeId: "ns=2;s=Machine.Apply" };
+			const LOADED = { nodeId: "ns=2;s=Machine.Loaded" };
 
 			if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
 				return opcua.error_not_ready();
 			}
-			opcua.write({ nodeId: "ns=3;s=Params.Value", dataType: "Int32" }, msg.payload.value);
+			opcua.write({ nodeId: "ns=2;s=Machine.Value", dataType: "Int32" }, msg.payload.value);
 			opcua.write(APPLY, true);
 			opcua.wait_until(LOADED, v => v === true, 5000);
 			return opcua.success({ value: msg.payload.value });
 		`,
-		OnSuccess:           `opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);`,
-		OnError:             `opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);`,
+		OnSuccess:           `opcua.write({ nodeId: "ns=2;s=Machine.Apply" }, false);`,
+		OnError:             `opcua.write({ nodeId: "ns=2;s=Machine.Apply" }, false);`,
 		MaxScriptRuntime:    30 * time.Second,
 		MaxOnSuccessRuntime: 5 * time.Second,
 		MaxOnErrorRuntime:   5 * time.Second,
@@ -79,7 +79,7 @@ func Example() {
 	}
 
 	engine, err := handshake.New(cfg, &exampleMachine{
-		values: map[string]any{"ns=3;s=Params.Apply": false, "ns=3;s=Params.Loaded": false},
+		values: map[string]any{"ns=2;s=Machine.Apply": false, "ns=2;s=Machine.Loaded": false},
 		reads:  map[string]int{},
 	})
 	if err != nil {

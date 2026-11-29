@@ -155,15 +155,15 @@ const programmableHandshakeYAML = `
 endpoint: "opc.tcp://localhost:4840"
 handshake:
   script: |
-    const APPLY = { nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" };
+    const APPLY = { nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" };
     if (opcua.read(APPLY) !== false) { return opcua.error_not_ready(); }
-    opcua.write({ nodeId: "ns=3;s=Params.Value", dataType: "Int32" }, msg.payload.value);
+    opcua.write({ nodeId: "ns=2;s=Machine.Value", dataType: "Int32" }, msg.payload.value);
     opcua.write(APPLY, true);
     return opcua.success({ value: msg.payload.value });
   onSuccess: |
-    opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+    opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);
   onError: |
-    opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+    opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);
   maxScriptRuntimeMs: 120000
   maxOnSuccessRuntimeMs: 15000
   maxOnErrorRuntimeMs: 15000

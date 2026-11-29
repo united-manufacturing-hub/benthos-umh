@@ -1,0 +1,3 @@
+kind: fixes
+body: 'OPC UA output (opcua), Early access: the new programmable handshake runs your machine''s own handshake for each message, instead of only reading the written value back. You write it as a short JavaScript script in handshake.script. The script reads, writes, waits for the machine''s confirmation and calls methods, and a cleanup block, onSuccess or onError, always runs afterwards. A message is acknowledged only when the script reports success; otherwise its error text says whether the failure is transient or persistent. The feature is off until you set handshake.script, and it can still change or break. See the [OPC UA output docs](https://docs.umh.app/benthos-umh/output/opc-ua-output) (ENG-8130)'
+time: 2026-11-26T09:02:00.000000+00:00
