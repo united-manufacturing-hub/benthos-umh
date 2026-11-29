@@ -160,21 +160,21 @@ An OPC UA write tells you that the server accepted a value. It does not tell you
 
 The programmable handshake runs your machine's handshake for every message. You write the handshake as a short JavaScript script. The output runs the script once per message. Each run has one of three outcomes:
 
-- **Delivered**: the script returned `opcua.success()`, normally after it saw the machine's confirmation. The output acknowledges the message.
+- **Delivered**: the script returned `opcua.success()`, normally after it saw the machine's confirmation. The output acknowledges the message: it tells the bridge's input that the message is done.
 - **Transient**: the run failed in a way that may fix itself, for example because the machine was busy or could not be reached. The output hands the message back, which means it does not acknowledge it, and the bridge retries it.
-- **Persistent**: retrying will not help, or is not safe, for example because the message holds a value the machine refuses. The output hands the message back, and the bridge should send it to a dead-letter queue: an output, such as a file or a topic your team watches, that collects the messages a person must look at.
+- **Persistent**: retrying will not help, or is not safe, for example because the message holds a value the machine refuses. The output hands the message back, and the bridge should send it to a dead-letter queue. A dead-letter queue is an output, such as a file or a topic your team watches, that collects the messages a person must look at.
 
-By default, the bridge retries every message the output hands back, without limit, a persistent one included. [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue) shows how to limit that.
+What happens to a message the output hands back depends on the bridge's input. Some inputs retry it without limit, a persistent one included, which holds up later messages. The `uns` input does not retry it at all: the message is lost once a later message is acknowledged. [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue) shows how to retry a limited number of times and keep every message that still fails.
 
-After every run, one of two cleanup blocks runs: `onSuccess` after a delivery and `onError` after any other outcome. `onError` runs even when the script was stopped at its deadline (`maxScriptRuntimeMs`), so the machine is not left half-way through the handshake.
+After every run, one of two cleanup blocks runs: `onSuccess` after a delivery, and `onError` after every other run. `onError` runs even when the script was stopped at its deadline (`maxScriptRuntimeMs`), or interrupted because the output is stopping, so the machine is not left half-way through the handshake.
 
-> **A handshake does not prove which server answered.** The script trusts whatever server answers on `endpoint`. Anyone who can reach that address can pose as the machine and confirm a handshake the machine never saw. Only this combination checks the server:
+> **A handshake does not prove which server answered.** The script trusts whatever server answers on `endpoint`. Anyone who can reach that address can pose as the machine and confirm a handshake the machine never saw. The output checks the server only with all three of these settings:
 >
 > - `securityMode` set to `Sign` or `SignAndEncrypt`;
 > - `securityPolicy` set to `Basic128Rsa15`, `Basic256` or `Basic256Sha256`;
 > - `serverCertificateFingerprint` set to the server's fingerprint (see the [OPC UA input](../input/opc-ua-input.md)).
 >
-> With any other `securityPolicy`, the output connects without encryption and without checking the server. A missing fingerprint is only logged.
+> With these, a server whose fingerprint does not match is refused. Without a fingerprint, the output logs a message and connects anyway. With any other `securityMode` or `securityPolicy`, the output does not check the server: it connects to an endpoint without encryption, or, with `directConnect`, it uses the given settings and only logs a fingerprint that does not match.
 
 ### Example: load a parameter set
 
@@ -248,7 +248,7 @@ output:
 2. If a parameter is not in `ALLOWED`, or has another type, the run ends as persistent before anything is written.
 3. The script writes each parameter to its own node, then raises `Apply`.
 4. When `Loaded` comes up within 10 seconds, the run is delivered. `onSuccess` lowers `Apply`, and the machine is ready for the next message.
-5. After every other outcome, the busy machine of step 1 included, `onError` lowers `Apply`. Without `onError`, the first failed run would leave `Apply` up. Step 1 would then refuse every later message until someone lowered the flag by hand. If the write in `onError` fails, the run is persistent.
+5. After every run that is not delivered, including a busy machine in step 1, `onError` lowers `Apply`. Without `onError`, the first failed run would leave `Apply` up. Step 1 would then refuse every later message until someone lowered the flag by hand. If the write in `onError` fails, the run is persistent.
 
 If `Loaded` does not come up in time, the run is transient, and the bridge retries the message. That is safe for this machine, because loading the same parameter set twice leaves it in the same state. The next example shows a machine where it is not safe.
 
@@ -327,7 +327,7 @@ output:
 4. If a recipe write fails, the run ends before `Ack` goes up, so the machine does not take the recipe. `Request` is already down, so each retry ends with `error_not_ready()` until the machine asks again.
 5. If `Ack` stays up, the run ends as persistent, and the message goes to the dead-letter queue.
 
-This example does not make a repeated message harmless (rule 8 below). If the connection drops after `Ack` went up, the run is transient, and the bridge retries it. If the machine has meanwhile asked for its next recipe, the retry sends the old recipe as the answer. To prevent that, give the PLC a field that holds a recipe ID, write the ID from the message with the recipe, and have the script check it before raising `Ack`.
+This example does not make a repeated message harmless. If the connection drops after `Ack` went up, the run is transient, and the bridge retries it. If the machine has meanwhile asked for its next recipe, the retry sends the old recipe as the answer. To prevent that, send an idempotency key with the recipe, as rule 8 below shows.
 
 ### Rules for a script
 
@@ -338,14 +338,34 @@ This example does not make a repeated message harmless (rule 8 below). If the co
 5. **Keep each deadline well above the waits.** The deadline only stops a script that hangs. A script stopped at its deadline in the middle of a transfer ends as persistent.
 6. **Do not let the message choose the node.** Take node IDs and data types from a fixed list, as the first example does. Otherwise, whoever writes the message chooses which node is written.
 7. **Catch only the failures you expect.** See [Handling a failure yourself](#handling-a-failure-yourself).
-8. **Make a repeated message harmless.** A message can arrive twice, for example after a restart, and the script then runs again from the top. Either the run writes the same values each time, as in the first example, or the message carries an idempotency key: an ID that stays the same when the message is repeated. The machine holds the key, and the script checks it before the committing write.
-9. **Agree on the machine's side with the PLC programmer.** The machine must publish flags the script can read for rules 1 and 2. Without them, no script can tell a busy machine from a ready one, and the handshake is not safe to use. If the script clears a request flag, as in the second example, the machine must raise it again after its own timeout. Otherwise, a failed transfer leaves the machine waiting forever.
+8. **Make a repeated message harmless.** A message can arrive twice, for example after a restart, and the script then runs again from the top. One way is a run that writes the same values each time, as in the first example. The other is an idempotency key: an ID, such as an order number, that stays the same when the message is repeated. The script writes the key with the values. The machine copies it into a field of its own once it has taken the values. Before it writes anything, the script compares that field with the key from the message:
+
+   ```javascript
+   const ORDER_ID      = { nodeId: "ns=2;s=Machine.OrderId",      dataType: "Int32" };
+   const LAST_ORDER_ID = { nodeId: "ns=2;s=Machine.LastOrderId", dataType: "Int32" };
+
+   // The machine already took this order: nothing to do.
+   if (opcua.read(LAST_ORDER_ID) === msg.orderId) {
+     return opcua.success({ orderId: msg.orderId, repeated: true });
+   }
+   // ... readiness check and values as above ...
+   opcua.write(ORDER_ID, msg.orderId);
+   // ... committing write and wait ...
+   ```
+
+   This recognizes only a repeat of the last order. If order B arrives between two copies of order A, the second A is loaded again. If your order numbers only grow, the script can also refuse a key below the last one as persistent.
+9. **Agree on the machine's side with the PLC programmer.** The machine must publish flags the script can read for rules 1 and 2. Without them, no script can tell a busy machine from a ready one, and the handshake is not safe to use. If the script clears a request flag, as in the second example, the machine must raise it again when no recipe arrives within a time the PLC sets. Otherwise, a failed transfer leaves the machine waiting forever.
 
 ### Retries and the dead-letter queue
 
-The output never retries a run by itself. It hands the message back with an error, and the bridge decides what happens next. When a run has an outcome, the error text starts with `handshake ended transient:` or `handshake ended persistent:`. A failed connection, or a run interrupted because the output is stopping, has no such prefix.
+The output never retries a run by itself. It hands the message back with an error, and the bridge decides what happens next. When a run has an outcome, the error text starts with `handshake ended transient:` or `handshake ended persistent:`. A message that never reached the script, because the output could not connect, has no such prefix, and neither has a run interrupted because the output is stopping.
 
-No other field carries the outcome yet, so Benthos's own components treat both outcomes alike. By default, the bridge's input replays every message the output hands back until it is acknowledged (`auto_replay_nacks`), a persistent one included. To stop that, wrap the output in `retry`, which limits the retries, and `fallback`, which sends a message that still fails to the next output, the dead-letter queue:
+No other field carries the outcome yet, so the bridge cannot route on it. What happens next depends on the bridge's input:
+
+- Most inputs replay every message the output hands back until it is acknowledged (`auto_replay_nacks`, on by default), a persistent one included.
+- The `uns` input does not replay it. It logs the error, and the message is lost once a later message is acknowledged.
+
+In both cases, wrap the output in `retry` and `fallback`. `retry` retries a message a limited number of times. `fallback` then sends a message that still fails to the next output, the dead-letter queue, so no message is lost:
 
 ```yaml
 output:
@@ -375,7 +395,7 @@ Because `retry` cannot read the outcome, it treats all of them alike:
 - A persistent message is retried too, up to `max_retries`. Each retry runs the script and `onError` again.
 - A transient message, a busy machine included, goes to the dead-letter queue once `max_retries` runs out.
 
-So choose `max_retries` and `backoff` to cover the longest time the machine can stay busy or unreachable. `max_retries: 0` means no limit.
+So choose `max_retries` and `backoff` to cover the longest time the machine can stay busy or unreachable. `max_retries` counts retries after the first try; `max_retries: 0` means no limit.
 
 ### Configuration
 
@@ -383,14 +403,14 @@ So choose `max_retries` and `backoff` to cover the longest time the machine can 
 |---|---|---|
 | `handshake.script` | none, required | The handshake, in JavaScript. Runs once per message, and keeps nothing from the last message. Must end by returning one of the [four endings](#how-a-run-ends). |
 | `handshake.onSuccess` | empty | Runs after a delivered run. Usually lowers the flag that made the machine act. |
-| `handshake.onError` | empty | Runs after every other run, including one stopped at its deadline. Returns the machine to a state in which it can take the next message. |
-| `handshake.maxScriptRuntimeMs` | `120000` | The script's deadline in milliseconds. Set it well above the waits the script performs. The `wait_until` timeouts written as plain numbers in the script must add up to less than this, or the output does not start. |
+| `handshake.onError` | empty | Runs after every run that was not delivered, including one stopped at its deadline. Returns the machine to a state in which it can take the next message. |
+| `handshake.maxScriptRuntimeMs` | `120000` | The script's deadline in milliseconds. Set it well above the waits the script performs. The `wait_until` timeouts written as plain numbers in the script must not add up to more than this, or the output does not start. |
 | `handshake.maxOnSuccessRuntimeMs` | `15000` | The deadline of `onSuccess`. A cleanup block is usually one or two writes. |
 | `handshake.maxOnErrorRuntimeMs` | `15000` | The deadline of `onError`. |
 
 A deadline must be between 1 and 3600000 (one hour). There is no way to turn a deadline off, because a cleanup block without one could stall the output forever with nothing in the log.
 
-The `handshake` block holds the settings for both ways of checking a write: the deprecated read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) or the fields above, never both. Only the fields you write count: the defaults of the deprecated read-back fields do not conflict with `script`.
+The `handshake` block holds the settings for both ways of checking a write. It holds either the deprecated read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) or the fields above, never both. Only the fields you write count: the defaults of the deprecated read-back fields do not conflict with `script`.
 
 ### Refused at startup
 
@@ -403,10 +423,11 @@ The output does not start, and the error says why, when:
 - neither `script` nor a `nodeMappings` entry is set;
 - a deadline is below 1 or above 3600000;
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
-- the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`, or sets `onTimeout` to a text other than `"transient"` and `"persistent"`;
+- the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
+- it sets `onTimeout` to a text other than `"transient"` and `"persistent"`;
 - `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000.
 
-A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. A calculated timeout that is longer than the time left before the deadline is shortened to that time.
+A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
 ### Addresses
 
@@ -431,9 +452,16 @@ The script sees the incoming message as `msg`. A message `{"setpoint": 42}` give
 | `opcua.read(address)` | the node's value | See [Reading values](#reading-values). |
 | `opcua.write(address, value)` | nothing | Writes one value in the address's `dataType`. See [Writing values](#writing-values). |
 | `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. See [Waiting](#waiting). |
-| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments, and each input is converted to the declared type with the rules of `write`. |
+| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or another type, and every input of a method whose declaration cannot be read, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. |
 
-The examples use a little JavaScript beyond these functions: `const` and `let` name a value, `===` and `!==` compare strictly (the number `1` is not equal to `true`), and `v => v === true` is a short function. For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide).
+The examples use a little JavaScript beyond these functions:
+
+- `const` and `let` give a value a name.
+- `===` means "is exactly", and `!==` "is not exactly": the number `1` is not exactly `true`. `||` means "or".
+- `v => v === true` is a short function, and `name => ({ ... })` one that returns an object.
+- `for (const p of params)` runs once for each entry of `params`.
+
+For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide).
 
 #### Reading values
 
@@ -454,7 +482,7 @@ The examples use a little JavaScript beyond these functions: `const` and `let` n
 - `Double` and `Float` take any finite number and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision, so compare a `Float` you read back with a tolerance, not with `===`.
 - A node that holds an array cannot be written. A node that holds one element of an array, such as `ns=3;s="DB"."Values"[5]` on a Siemens PLC, is written like any other node.
 
-A write or `call_method` that the server answers with any status other than *Good* fails. That includes *Uncertain* and *Good* variants such as `GoodClamped`, which end the run as transient.
+For a write or `call_method`, only the plain status `Good` counts as success. Every other status fails the call, including *Uncertain* and the other *Good* statuses such as `GoodClamped`. These end the run as transient.
 
 #### Waiting
 
@@ -467,7 +495,7 @@ A wait that runs out ends the run even if the script catches it, and every later
 
 #### Handling a failure yourself
 
-A call that fails ends the run on its own, with the right outcome, so a script does not need to handle failures. If you expect a call to fail, catch it with `try` and `catch`, and the script keeps running. This does not work for a `wait_until` that runs out.
+A call that fails ends the run on its own, with the outcome listed in [How a run ends](#how-a-run-ends), so a script does not need to handle failures. If you expect a call to fail, catch it with `try` and `catch`, and the script keeps running. This does not work for a `wait_until` that runs out.
 
 ```javascript
 const SETPOINT = { nodeId: "ns=2;s=Setpoint", dataType: "Int32" };
@@ -493,37 +521,43 @@ The script ends by returning one of four endings: `success`, `error_not_ready`, 
 | `return opcua.error_not_ready()` | transient | Retry later. The machine is busy or not in remote mode, which is a normal answer. |
 | `return opcua.error_transient(detail)` | transient | Retry later. |
 | `return opcua.error_persistent(detail)` | persistent | Send it to the dead-letter queue. |
-| A call failed because the machine could not be reached, the network timed out, or the session was lost. | transient | Retry later. |
+| A call failed because the machine could not be reached, the network did not answer, or the session was lost. | transient | Retry later. |
 | A call failed with a status the server would give again for the same request (listed below). | persistent | Send it to the dead-letter queue. |
-| A value could not be written, an address is wrong, the script threw an error it did not catch, or the script ended without returning an ending. | persistent | Send it to the dead-letter queue. |
+| A value could not be written, or an address is wrong. | persistent | Send it to the dead-letter queue. |
+| The script threw an error it did not catch, or ended without returning an ending. | persistent | Send it to the dead-letter queue. |
 | A `wait_until` ran out. | transient, or persistent with `{ onTimeout: "persistent" }` | Transient: retry later. Persistent: send it to the dead-letter queue. |
-| The script reached its deadline. | persistent | Send it to the dead-letter queue. The deadline is configuration, so a retry will not help. |
+| The script reached its deadline. | persistent | Send it to the dead-letter queue. The deadline is configuration, so a retry will not help. A `wait_until` that reaches the deadline ends as a wait that ran out instead. |
 | `onError` did not finish. | persistent | Send it to the dead-letter queue. The machine's state is unknown. |
 | `onSuccess` did not finish. | delivered | Nothing. The machine has the data; the failure is logged as a warning. |
 | The message is not a JSON object. | persistent | Send it to the dead-letter queue. The script never runs, and neither does a cleanup block. |
 | The output was stopping. | none | The message is handed back without an outcome. Whether it is retried after the restart depends on the bridge's input. If `onError` did not finish, the run is persistent instead. |
 
-These statuses are persistent, because the server gives them again for the same request: `BadTypeMismatch`, `BadNodeIdUnknown`, `BadNodeIdInvalid`, `BadAttributeIdInvalid`, `BadIndexRangeInvalid`, `BadIndexRangeNoData`, `BadNotWritable`, `BadNotReadable`, `BadOutOfRange`, `BadNotSupported`, `BadNotFound`, `BadObjectDeleted`, `BadWriteNotSupported`, `BadUserAccessDenied`, `BadServiceUnsupported`, `BadMethodInvalid`, `BadArgumentsMissing`, `BadInvalidArgument` and `BadTooManyArguments`. Every other status is transient.
+These statuses are persistent, because the server gives them again for the same request:
+
+`BadTypeMismatch`, `BadNodeIdUnknown`, `BadNodeIdInvalid`, `BadAttributeIdInvalid`, `BadIndexRangeInvalid`, `BadIndexRangeNoData`, `BadNotWritable`, `BadNotReadable`, `BadOutOfRange`, `BadNotSupported`, `BadNotFound`, `BadObjectDeleted`, `BadWriteNotSupported`, `BadUserAccessDenied`, `BadServiceUnsupported`, `BadMethodInvalid`, `BadArgumentsMissing`, `BadInvalidArgument` and `BadTooManyArguments`.
+
+Every other status is transient.
 
 ### Cleanup blocks
 
-Exactly one cleanup block runs after every run: `onSuccess` after a delivery, and `onError` after any other outcome. Their job is to return the machine to idle.
+Exactly one cleanup block runs after every run of the script: `onSuccess` after a delivery, and `onError` after every other run. Their job is to return the machine to idle.
 
-The blocks see only the machine. They do not see `msg` or the script's variables, and they cannot change the outcome to a delivery. They use the same four functions. They run on their own deadline, even while the output is stopping, so stopping the output can take up to `maxOnErrorRuntimeMs` longer.
+The blocks see only the machine. They do not see `msg` or the script's variables, and they cannot change the outcome to a delivery. They use the same four functions. They run on their own deadline, even while the output is stopping, so stopping the output can take up to the block's deadline longer. Keep that below the bridge's `shutdown_timeout`, or the block can be cut off.
 
 A block has not finished when:
 
 - its deadline ran out;
 - a write or `call_method` in it failed;
-- a `wait_until` in it ran out.
+- a `wait_until` in it ran out;
+- it threw an error it did not catch, a failed `read` included.
 
-Then nobody knows what state the machine is in. After a failed run, the run becomes persistent, whatever the failure was. After a delivery, the delivery stands, because the machine has the data, and the failure is logged as a warning.
+Then nobody knows what state the machine is in. After a run that was not delivered, the run becomes persistent, whatever the failure was. After a delivery, the delivery stands, because the machine has the data, and the failure is logged as a warning.
 
-A failed `read` is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on. A read inside a `wait_until` is not an exception: the wait ran out, so the rest of the block never ran.
+A failed `read` is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
 
 ### Migrating from the deprecated read-back
 
-The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000, and `timeBetweenRetriesMs` below 0 or above 3600000. Any other config that uses only the deprecated read-back behaves as before.
+The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000, and `timeBetweenRetriesMs` below 0 or above 3600000. Any other config that uses only the deprecated read-back behaves as before, with one exception: with `autoReconnect: false`, the default, a dropped session is no longer rebuilt. Set `autoReconnect: true` to keep the old behavior.
 
 When you move a config to the programmable handshake:
 
@@ -549,20 +583,24 @@ When you move a config to the programmable handshake:
 
 ## Delivery guarantees
 
-- **Delivery**: at-least-once. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. A run that ended early can still have changed the machine. Delivered means the script returned `success`, so it proves only what the script checked: a script that returns `success` without waiting for the machine proves only that the server accepted the writes. A run interrupted because the output is stopping is handed back without an outcome. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then fails without an outcome.
+- **Delivery**: at-least-once. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
 - **State**: the output keeps nothing about a message. A repeated message runs the script again from the top, and nothing recognizes the repeat. The connection and its settings last as long as the output.
-- **Time**: the output does not use the message's timestamps, and does not check time-series data. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
-- **Errors**: every run that is not delivered is handed back to the bridge with its outcome in the error text (see [How a run ends](#how-a-run-ends)). The output does not retry and does not send anything to a dead-letter queue itself. By default the bridge retries without limit, which eventually holds up later messages; [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue) shows how to limit that. An error quotes at most about 128 bytes of a value that could not be converted; other text, such as the `detail` a script passes, is not shortened. A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, the client rebuilds the session, and the next message is written without a log entry. With it off, which is the default, every later write fails until the output is restarted, so the retries cannot fix it.
+- **Time**: the output does not read or check timestamps in the message. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
+- **Errors**:
+  - Every run that ends with an outcome is handed back with the outcome in the error text (see [How a run ends](#how-a-run-ends)). A run interrupted because the output is stopping, and a message that never reached the script, are handed back without one.
+  - The output does not retry, and does not send anything to a dead-letter queue itself. The bridge's input decides, and the `uns` input loses the message (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)).
+  - An error quotes at most about 128 bytes of a value that could not be converted. Other text, such as the `detail` a script passes, is not shortened.
+  - A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, the client rebuilds the session, and the reconnect is not logged. With it off, which is the default, every later write fails until the output is restarted, so retries cannot fix it.
 - **Limits**:
   - Not suited for a machine that publishes no state the script can read (rule 9 under [Rules for a script](#rules-for-a-script)).
-  - One message is handled at a time per output. A machine with two different handshakes needs two outputs and two connections, and some servers, such as some Siemens PLCs, drop one connection when the other opens.
+  - One message is handled at a time per output. A machine with two different handshakes needs two outputs and two connections. Some servers, such as some Siemens PLCs, drop one connection when the other opens.
   - Every `read` and `write` is one round trip; nothing is batched. A recipe of 640 values costs 640 round trips. A `call_method` costs three, because it first looks up the method's input arguments.
   - Two reads in a script can come from two different PLC cycles, so the machine can change between them.
   - Not exactly-once: a message can reach the machine twice.
   - If nothing on the machine identifies a request, a repeated message can send an old recipe as the answer to a new request.
   - Nothing runs a failed cleanup block again, so the machine stays where the block left it until a person resets it.
   - A run that stopped part-way is not resumed; the message runs again from the top.
-  - The bridge cannot route on the outcome yet: the outcome is only in the error text, and the object `success` returns reaches only the debug log.
+  - The bridge cannot route on the outcome yet. The outcome is only in the error text, and the object `success` returns reaches only the debug log.
 
 ***
 
