@@ -79,7 +79,7 @@ The OPC UA output plugin supports the following commonly used data types for wri
 | **nodeMappings** (array)           | <p>List of nodes to write to, each with:<br>- <code>nodeId</code>: The OPC UA Node ID, e.g., <code>"ns=2;s=MyVariable"</code><br>- <code>valueFrom</code>: The JSON field name (string) in your message containing the final value.<br>- <code>dataType</code>: The OPC UA data type for the value (e.g., <code>"Boolean"</code>, <code>"Int32"</code>, <code>"Double"</code>, etc.)</p> |
 | **handshake**                      | (Optional) Holds either the deprecated read-back fields below or the fields of the [programmable handshake](#the-programmable-handshake), never both.                                                                                                                                                                                                                                                     |
 | **handshake.enabled**              | **Deprecated.** Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
-| **handshake.readbackTimeoutMs**    | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). A value below 1 or above 3600000 (one hour) is refused when the config loads, even with `enabled: false`: above an hour it is a unit mistake far more often than an intention.                                                                                                        |
+| **handshake.readbackTimeoutMs**    | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads: above an hour it is a unit mistake far more often than an intention. With `enabled: false` the value is not used and not checked.                                                                                                        |
 | **handshake.maxWriteAttempts**     | **Deprecated.** Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
 | **handshake.timeBetweenRetriesMs** | **Deprecated.** Delay between write attempts (default 1000 ms). A negative value or one above 3600000 (one hour) is refused when the config loads.                                                                                                                                                                                                                                                                             |
 
@@ -203,8 +203,8 @@ output:
         const APPLY  = { nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" };
         const LOADED = { nodeId: "ns=2;s=Machine.Loaded" };
 
-        // Is the machine ready? This step only reads, so a run that stops
-        // here has changed nothing. Loaded must be down: a Loaded flag left
+        // Is the machine ready? This step only reads. onError still runs
+        // after it and lowers Apply. Loaded must be down: a Loaded flag left
         // up by the last parameter set would end the wait below at once.
         // (!== means "is not exactly".)
         if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
@@ -249,6 +249,8 @@ output:
 3. The script writes each parameter to its own node, then raises `Apply`.
 4. When `Loaded` comes up within 10 seconds, the run is delivered. `onSuccess` lowers `Apply`, and the machine is ready for the next message.
 5. After every run that is not delivered, including a busy machine in step 1, `onError` lowers `Apply`. Without `onError`, the first failed run would leave `Apply` up. Step 1 would then refuse every later message until someone lowered the flag by hand. If the write in `onError` fails, the run is persistent.
+
+This example assumes two things about the machine. Only this bridge writes `Apply`, because `onError` cannot tell who raised it and lowers it in every case. And the machine latches a request once `Apply` has gone up, so lowering `Apply` early does not cancel a load in progress.
 
 If `Loaded` does not come up in time, the run is transient, and the bridge retries the message. That is safe for this machine, because loading the same parameter set twice leaves it in the same state. The next example shows a machine where it is not safe.
 
@@ -331,7 +333,7 @@ This example does not make a repeated message harmless. If the connection drops 
 
 ### Rules for a script
 
-1. **Check that the machine is ready, with reads only.** A run that stops during the check has changed nothing, so retrying it is safe. Return `error_not_ready()` when the machine is busy or not in remote mode, meaning it does not take commands from outside.
+1. **Check that the machine is ready, with reads only.** The check itself writes nothing, so retrying it is safe. `onError` still runs after it (rule 4). Return `error_not_ready()` when the machine is busy or not in remote mode, meaning it does not take commands from outside.
 2. **Require the confirmation flag to be down before you start.** A flag left up by the last message ends the next wait at once, and the run reports a delivery that never happened.
 3. **Make the committing write the last write.** The committing write is the one the machine acts on, such as `Apply` or `Ack` above. Write everything the machine needs before it, and nothing after it.
 4. **Write `onError` for the worst moment.** It runs after every outcome except a delivery, so it must be safe when the script wrote nothing, and when the machine has already acted. It returns the machine to idle. It cannot undo a write.
@@ -425,7 +427,7 @@ The output does not start, and the error says why, when:
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
 - it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
-- `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000.
+- `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000 while `handshake.enabled` is true, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000.
 
 A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
@@ -452,7 +454,7 @@ The script sees the incoming message as `msg`. A message `{"setpoint": 42}` give
 | `opcua.read(address)` | the node's value | See [Reading values](#reading-values). |
 | `opcua.write(address, value)` | nothing | Writes one value in the address's `dataType`. See [Writing values](#writing-values). |
 | `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. See [Waiting](#waiting). |
-| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or another type, and every input of a method whose declaration cannot be read, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. |
+| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or another type, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. If the declaration cannot be read for a reason a retry can fix, such as a lost connection, the method is not called and the run ends as transient. |
 
 The examples use a little JavaScript beyond these functions:
 
@@ -476,13 +478,13 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 `opcua.write` never rounds or clamps an integer. A value it cannot write ends the run as persistent, and nothing is sent:
 
 - The integer types take whole numbers only: `42.0` works, `42.5` does not. The value must fit the type.
-- Integers are exact up to 2^53 (9007199254740992), because JavaScript holds every number as a 64-bit floating-point number. A larger integer is refused, whether it came from the message or the script calculated it.
+- Integers are exact below 2^53 (9007199254740992), because JavaScript holds every number as a 64-bit floating-point number. 2^53 and every larger integer are refused, whether they came from the message or the script calculated them.
 - `Boolean` takes only `true` or `false`, and `String` only a string.
-- `DateTime` takes a date string such as `"2024-03-15T12:00:00Z"`. A string without a time zone, such as `"2024-03-15 12:00:00"` or `"2024-03-15"`, is read as UTC.
+- `DateTime` takes a date string such as `"2024-03-15T12:00:00Z"`. A string without a time zone, such as `"2024-03-15 12:00:00"` or `"2024-03-15"`, is read as UTC. The date must lie between 1677-09-21T00:12:43.145224192Z and 2262-04-11T23:47:16.854775807Z; a date outside that range is refused. A server value outside that range is read as a wrong date inside it.
 - `Double` and `Float` take any finite number and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision, so compare a `Float` you read back with a tolerance, not with `===`.
 - A node that holds an array cannot be written. A node that holds one element of an array, such as `ns=3;s="DB"."Values"[5]` on a Siemens PLC, is written like any other node.
 
-For a write or `call_method`, only the plain status `Good` counts as success. Every other status fails the call, including *Uncertain* and the other *Good* statuses such as `GoodClamped`. These end the run as transient.
+For a write or `call_method`, only the plain status `Good` counts as success. Every other status fails the call, including *Uncertain* and the other *Good* statuses such as `GoodClamped`. A status in the persistent list under [How a run ends](#how-a-run-ends), such as `BadNotWritable`, ends the run as persistent. Every other failing status ends it as transient.
 
 #### Waiting
 
@@ -557,7 +559,7 @@ A failed `read` is the exception, because a read cannot change the machine. A bl
 
 ### Migrating from the deprecated read-back
 
-The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000, and `timeBetweenRetriesMs` below 0 or above 3600000. Any other config that uses only the deprecated read-back behaves as before, with one exception: with `autoReconnect: false`, the default, a dropped session is no longer rebuilt. Set `autoReconnect: true` to keep the old behavior.
+The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000. Any other config that uses only the deprecated read-back behaves as before, with one exception: with `autoReconnect: false`, the default, a dropped session is no longer rebuilt. Set `autoReconnect: true` to keep the old behavior.
 
 When you move a config to the programmable handshake:
 
@@ -583,7 +585,7 @@ When you move a config to the programmable handshake:
 
 ## Delivery guarantees
 
-- **Delivery**: at-least-once. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
+- **Delivery**: at-least-once only if the bridge's input replays the messages the output hands back, or the output is wrapped in `retry` and `fallback`. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. The `uns` input does not replay a message: once a later message is acknowledged, the failed one is lost and can reach the machine zero times (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
 - **State**: the output keeps nothing about a message. A repeated message runs the script again from the top, and nothing recognizes the repeat. The connection and its settings last as long as the output.
 - **Time**: the output does not read or check timestamps in the message. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
 - **Errors**:
