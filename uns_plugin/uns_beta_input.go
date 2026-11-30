@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// uns_beta consumes one Kafka topic through connect's redpanda input and
-// delivers only the records whose Kafka key matches umh_topics.
+// The reliable-delivery engine consumes one Kafka topic through connect's
+// redpanda input and delivers only the records whose Kafka key matches
+// umh_topics. The uns input routes to it when the compatibility flag
+// reliable_delivery is true; otherwise it uses the legacy implementation in
+// uns_input.go. It has no plugin registration of its own.
 
 package uns_plugin
 
@@ -25,46 +28,17 @@ import (
 	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// unsBetaConfigSpec returns the ConfigSpec for the "uns_beta" input.
-func unsBetaConfigSpec() *service.ConfigSpec {
-	return service.NewConfigSpec().
-		Summary("At-least-once consumer of the Unified Namespace (preview).").
-		Description("Consumes the UNS Kafka topic and delivers only the records whose Kafka key (the UMH topic) matches umh_topics. Each message stays in flight until the pipeline acknowledges it; a rejected message is redelivered until it is accepted.").
-		Field(service.NewStringField("broker_address").
-			Description("Kafka broker address, for example \"localhost:9092\". Separate several addresses with commas.").
-			Default("localhost:9092").
-			Advanced()).
-		Field(service.NewStringField("consumer_group").
-			Description("Consumer group used when consuming the configured Kafka topic. Must be unique to this consumer.").
-			Example("analytics_reader")).
-		Field(service.NewStringField("kafka_topic").
-			Description("The Kafka topic to consume.").
-			Default("umh.messages").
-			Advanced()).
-		Field(service.NewStringListField("umh_topics").
-			Description("List of RE2 regex patterns matched against each record's Kafka key (the UMH topic). Only records whose key matches at least one pattern are delivered; records with an empty or absent key never match any pattern. Patterns are unanchored; use ^...$ to match the full key. Required; to consume the whole namespace, set it explicitly to [\".*\"].").
-			Example([]string{".*"}).
-			Example([]string{`umh\.v1\.acme\.berlin\..+`, `umh\.v1\.acme\.munich\..+`}))
-}
-
-func init() {
-	if err := service.RegisterBatchInput("uns_beta", unsBetaConfigSpec(), newUnsBeta); err != nil {
-		panic(err)
-	}
-}
-
-// newUnsBeta validates the config and builds the redpanda reader. Building it
-// does not dial the broker, so a config error fails at startup instead of on
-// every Connect retry.
-func newUnsBeta(conf *service.ParsedConfig, res *service.Resources) (service.BatchInput, error) {
-	brokerAddress, err := conf.FieldString("broker_address")
-	if err != nil {
-		return nil, err
-	}
+// newReliableDeliveryInput builds the redpanda reader from an already-parsed
+// uns config, so the public uns configuration (including its umh_topic/topic
+// aliases and metadata_format) selects the engine rather than a second schema.
+// Building it does not dial the broker, so a config error fails at startup
+// instead of on every Connect retry.
+func newReliableDeliveryInput(cfg UnsInputConfig, res *service.Resources) (service.BatchInput, error) {
 	var seedBrokers []string
-	for _, b := range strings.Split(brokerAddress, ",") {
+	for _, b := range strings.Split(cfg.brokerAddress, ",") {
 		if b = strings.TrimSpace(b); b != "" {
 			seedBrokers = append(seedBrokers, b)
 		}
@@ -73,32 +47,20 @@ func newUnsBeta(conf *service.ParsedConfig, res *service.Resources) (service.Bat
 		return nil, errors.New("broker_address must not be empty: set host:port, for example localhost:9092")
 	}
 
-	consumerGroup, err := conf.FieldString("consumer_group")
-	if err != nil {
-		return nil, err
-	}
-	if consumerGroup == "" {
+	if cfg.consumerGroup == "" {
 		return nil, errors.New("consumer_group must not be empty: set a name unique to this consumer, for example analytics_reader")
 	}
 
-	kafkaTopic, err := conf.FieldString("kafka_topic")
-	if err != nil {
-		return nil, err
-	}
-	if !legalKafkaTopicName.MatchString(kafkaTopic) || kafkaTopic == "." || kafkaTopic == ".." {
-		return nil, fmt.Errorf("kafka_topic %q is not a legal Kafka topic name: use 1-249 letters, digits, '.', '_' or '-'", kafkaTopic)
+	if !legalKafkaTopicName.MatchString(cfg.inputKafkaTopic) || cfg.inputKafkaTopic == "." || cfg.inputKafkaTopic == ".." {
+		return nil, fmt.Errorf("kafka_topic %q is not a legal Kafka topic name: use 1-249 letters, digits, '.', '_' or '-'", cfg.inputKafkaTopic)
 	}
 
-	patterns, err := conf.FieldStringList("umh_topics")
-	if err != nil {
-		return nil, err
-	}
-	keyFilter, err := newBetaKeyFilter(patterns)
+	keyFilter, err := newBetaKeyFilter(cfg.umhTopics)
 	if err != nil {
 		return nil, err
 	}
 
-	inner, err := buildUnsBetaInner(res, seedBrokers, kafkaTopic, consumerGroup, keyFilter.re.String())
+	inner, err := buildUnsBetaInner(res, seedBrokers, cfg.inputKafkaTopic, cfg.consumerGroup, keyFilter.re.String())
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +68,7 @@ func newUnsBeta(conf *service.ParsedConfig, res *service.Resources) (service.Bat
 	return &unsBetaInput{
 		inner:           inner,
 		keyFilter:       keyFilter,
+		metadataFormat:  cfg.metadataFormat,
 		keylessCounter:  res.Metrics().NewCounter("dropped_keyless"),
 		filteredCounter: res.Metrics().NewCounter("filtered_records"),
 	}, nil
@@ -116,6 +79,12 @@ type unsBetaInput struct {
 	// inner is connect's redpanda reader.
 	inner     service.BatchInput
 	keyFilter *betaKeyFilter
+
+	// metadataFormat mirrors the uns input's metadata_format field: it decides
+	// whether a Kafka header reaches the pipeline as a string or as []byte.
+	// Connect's reader always sets headers as strings, so bytes mode re-stamps
+	// them from the raw header slice it keeps alongside.
+	metadataFormat MetadataFormat
 
 	// keylessCounter counts records dropped because their key is empty.
 	// TODO(ENG-5125): a producer header named "kafka_key" overrides the record
@@ -160,10 +129,16 @@ func (i *unsBetaInput) ReadBatch(ctx context.Context) (service.MessageBatch, ser
 				continue
 			}
 			// The uns output reads umh_topic as the Kafka key and rejects a
-			// record without it. Strip connect's internal header slice so it
-			// does not round-trip into downstream Kafka headers.
+			// record without it.
 			msg.MetaSetMut("umh_topic", key)
-			msg.MetaSetMut("kafka_msg_key", key)
+			// The legacy implementation sets kafka_msg_key to the raw key, so
+			// a pipeline that reads it keeps getting []byte either way.
+			msg.MetaSetMut("kafka_msg_key", []byte(key))
+			if i.metadataFormat == MetadataFormatBytes {
+				restampHeadersAsBytes(msg)
+			}
+			// Strip connect's internal header slice so it does not round-trip
+			// into downstream Kafka headers.
 			msg.MetaDelete(rpcnKafkaHeadersKey)
 			kept = append(kept, msg)
 		}
@@ -235,3 +210,21 @@ var legalKafkaTopicName = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,249}$`)
 // stores the raw kgo header slice. It is connect-internal and may change on a
 // connect upgrade.
 const rpcnKafkaHeadersKey = "__rpcn_kafka_headers"
+
+// restampHeadersAsBytes re-sets each Kafka header as []byte, which is what the
+// legacy implementation does under metadata_format: bytes. Connect stores the
+// raw header list beside the per-key string values, so this reproduces the
+// original bytes exactly rather than converting a string back.
+func restampHeadersAsBytes(msg *service.Message) {
+	raw, ok := msg.MetaGetMut(rpcnKafkaHeadersKey)
+	if !ok {
+		return
+	}
+	headers, ok := raw.([]kgo.RecordHeader)
+	if !ok {
+		return
+	}
+	for _, h := range headers {
+		msg.MetaSetMut(h.Key, h.Value)
+	}
+}

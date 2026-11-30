@@ -27,7 +27,7 @@ import (
 	"github.com/redpanda-data/connect/v4/public/components/kafka/redpandaforward"
 )
 
-// redpandaConfigYAML translates the uns_beta fields into a redpanda input
+// redpandaConfigYAML translates the uns fields into a redpanda input
 // config. auto_replay_nacks is pinned true for at-least-once delivery, and
 // commit_period and the fetch settings are pinned so a connect default change
 // cannot alter them.
@@ -55,11 +55,11 @@ func redpandaConfigYAML(seedBrokers []string, kafkaTopic string, consumerGroup s
 func buildUnsBetaInner(res *service.Resources, seedBrokers []string, kafkaTopic string, consumerGroup string, keyPattern string) (service.BatchInput, error) {
 	conf, err := redpandaConfigYAML(seedBrokers, kafkaTopic, consumerGroup, keyPattern)
 	if err != nil {
-		return nil, fmt.Errorf("uns_beta: translating the config for the redpanda input: %w", err)
+		return nil, fmt.Errorf("uns: translating the config for the redpanda input: %w", err)
 	}
 	parsed, err := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).ParseYAML(conf, nil)
 	if err != nil {
-		return nil, fmt.Errorf("uns_beta: the redpanda input rejected the translated config: %w", err)
+		return nil, fmt.Errorf("uns: the redpanda input rejected the translated config: %w", err)
 	}
 	return redpandaforward.NewRedpandaInput(parsed, res)
 }

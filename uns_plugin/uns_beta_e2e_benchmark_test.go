@@ -145,14 +145,21 @@ func ensureTopic(b testing.TB, addr string) {
 	}
 }
 
-func benchInputYAML(plugin string, addr string, group string, topics string) string {
+// benchInputYAML builds a uns input config. reliable selects the new engine
+// through the compatibility flag; both implementations are reached through the
+// same plugin name now that uns_beta has no registration of its own.
+func benchInputYAML(reliable bool, addr string, group string, topics string) string {
+	compatibility := ""
+	if reliable {
+		compatibility = "  compatibility:\n    reliable_delivery: true\n"
+	}
 	return fmt.Sprintf(`
-%s:
-  broker_address: %q
+uns:
+%s  broker_address: %q
   consumer_group: %q
   kafka_topic: %q
   umh_topics: [%s]
-`, plugin, addr, group, testTopic, topics)
+`, compatibility, addr, group, testTopic, topics)
 }
 
 // BenchmarkE2E_DrainRedpanda compares uns and uns_beta against a real redpanda
@@ -191,7 +198,7 @@ func runDrainMatrix(b *testing.B, addr string) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					group := nextBenchGroup(pl.prefix)
-					drainOnce(b, benchInputYAML(pl.name, addr, group, sc.topics), benchCorpusSize, sc.expectedDelivered)
+					drainOnce(b, benchInputYAML(pl.name == "uns_beta", addr, group, sc.topics), benchCorpusSize, sc.expectedDelivered)
 				}
 				b.StopTimer()
 				b.ReportMetric(float64(benchCorpusSize*b.N)/b.Elapsed().Seconds(), "consumed/s")

@@ -79,6 +79,8 @@ input:
 | `broker_address` | Comma-separated bootstrap list. Default `localhost:9092`. |
 | `consumer_group` | Consumer-group ID (offset tracking). Default `uns_plugin`. |
 | `topic` | **[DEPRECATED]** Use `umh_topic` instead. Still supported for backward compatibility. |
+| `metadata_format` | `string` (default) or `bytes` — whether a Kafka header reaches the pipeline as a string or as raw bytes. |
+| `compatibility` | Opt-in behavior changes. See [Reliable delivery](#reliable-delivery). |
 
 #### 3 What the plugin does behind the scenes
 
@@ -95,25 +97,162 @@ input:
     - `umh_topic` - **UMH topic structure** from Kafka message key (e.g., "umh.v1.enterprise.plant1._historian.temperature")
     - Every Kafka header becomes `meta(...)` for processors downstream
 
-4. **Acknowledgement — read this before you rely on it.** This input does **not** redeliver a
-   message your pipeline rejects. On a rejection it logs the error and stops delivering; nothing
-   is committed, so the readings are still in Kafka, but the flow does not resume on its own and
-   nothing tells you a restart is needed. Measured 2026-11-26: with one of ten readings rejected,
-   the remaining six never arrived and the flow stayed stopped until the container was restarted,
-   which then replayed everything.
+4. **Acknowledgement — read this before you rely on it.** By default this input does **not**
+   redeliver a message your pipeline rejects. On a rejection it logs the error and stops
+   delivering; nothing is committed, so the readings are still in Kafka, but the flow does not
+   resume on its own and nothing tells you a restart is needed. Measured 2026-11-26: with one of
+   ten readings rejected, the remaining six never arrived and the flow stayed stopped until the
+   container was restarted, which then replayed everything.
 
-   A later successful acknowledgement can also commit past a rejected message (ENG-5094), which
-   loses it.
+   A later successful acknowledgement can also commit past a rejected message, which loses it.
 
-   **If you need a reading to survive a destination that rejects it, use `uns_beta`**, which
-   redelivers until the message is accepted and never commits past it. See
-   [UNS Beta (Input)](uns-beta-input.md).
+   **If you need a reading to survive a destination that rejects it**, set
+   `compatibility.reliable_delivery: true`. See [Reliable delivery](#reliable-delivery).
 
 **Performance notes**
 - A very complex regular expression can cost CPU (back-tracking). Stick to anchored, specific patterns such as
 `umh\\.v1\\.acme\\.(berlin|munich)\\..*` rather than `.*temperature.*` if throughput matters.
 
-#### 4 Typical end-to-end flow
+#### 4 Reliable delivery
+
+`compatibility.reliable_delivery: true` routes this input to an engine that keeps every message
+in flight until your pipeline acknowledges it. A rejected message is redelivered until it is
+accepted, and the committed offset never moves past it.
+
+```yaml
+input:
+  uns:
+    compatibility:
+      reliable_delivery: true
+    umh_topics:
+      - "umh\\.v1\\.acme\\.berlin\\..+"
+    consumer_group: "analytics_reader"
+```
+
+The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and
+an explicit `false` all keep the previous behavior. Your existing fields, defaults, topic
+aliases and `metadata_format` work unchanged in both modes.
+
+**What changes when you enable it**
+
+- A rejected message is redelivered instead of stopping the flow, so a destination that is
+  temporarily down no longer needs an operator to restart the container.
+- A record with an empty or absent Kafka key is dropped rather than delivered. The default `.*`
+  pattern used to pass such records through, and the `uns` output rejects them forever, so this
+  removes a way to stall your own flow.
+- **The input's metrics change names.** See [Metrics](#metrics) before you enable it on a flow
+  that has alerts or dashboards.
+
+#### 5 Delivery guarantees (reliable delivery)
+
+These describe the input with `reliable_delivery: true`.
+
+**Delivery and acknowledgement.** At-least-once. A message stays in flight until your pipeline
+acknowledges it; a rejected message is redelivered until it is accepted, and the committed
+offset never moves past it. Offsets are committed every 5 seconds, and only after the whole
+batch has been acknowledged.
+
+Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
+must tolerate:
+
+- **Duplicates can be a whole fetch.** If UMH Core stops between your output accepting a message
+  and the next commit, every message in that fetch is delivered again. In testing this was up to
+  200 messages at once. Your output must be idempotent: for time-series data the topic and the
+  timestamp are the key, so rewriting the same value is harmless.
+- **One rejected message replays its batch.** Messages the output already accepted are sent
+  again on every retry, about once a second, for as long as the failure lasts. One rejected
+  message among 500 produced roughly 36 delivery attempts per message over an 80-second outage.
+  Nothing is lost; the cost is duplicate writes at the system you forward to.
+
+**Order.** Within one delivery pass, messages for a given topic arrive in the order they were
+written. A redelivery restarts at the beginning of its batch, so a consumer that tracks the
+stream sees it go backwards and repeat. The last delivery of each topic is in order, so the
+value that ends up in the UNS is the right one — but a processor that accumulates state, such as
+a counter or a projection, must tolerate the rewind as well as the duplicates.
+
+**State.** The plugin keeps none. The read position lives in the Kafka consumer group and
+survives a restart. A new `consumer_group` always starts at the oldest available message, and
+there is no way to start from "now": a new flow on a busy topic reads the whole history first.
+On a compacted topic that history is only the latest value per topic, not every value ever
+written.
+
+**Time.** `kafka_timestamp_ms` is when the broker stored the record, not when the measurement
+was taken. Event time, if you need it, is whatever your payload carries. The plugin does not
+read, set or reorder by event time.
+
+**Errors.** There is no retry limit and no dead-letter queue. A message your pipeline rejects
+every time is redelivered forever and holds up every later message on its partition. That
+includes a message whose Kafka key is not a valid UMH topic: this input accepts any key matching
+your `umh_topics` patterns, while the `uns` output accepts only the UMH topic alphabet
+(`a-z A-Z 0-9 . _ -`), so a key outside it from a third-party producer will stall the flow until
+someone intervenes. Watch consumer-group lag to detect this.
+
+**Limits.** Inside UMH Core the UNS topic has exactly one partition, so two flows sharing a
+`consumer_group` do not share the work — one receives everything and the other receives nothing.
+A producer that sets a Kafka header literally named `kafka_key` overrides the record key, so a
+message can be delivered, and written back, under a different topic; keep `umh_topics` as narrow
+as you can, since a spoofed topic still has to match your patterns. Suited to forwarding UNS data
+to systems that tolerate duplicates. Not suited, yet, to a flow that must give up on a message it
+cannot process.
+
+#### 6 Metrics
+
+**Enabling `reliable_delivery` changes which metrics this input emits. Alerts and dashboards
+built on the names below stop receiving data, silently — an alert that never fires looks exactly
+like a system with no problems. Update them in the same change that sets the flag.**
+
+Without the flag, the input emits `input_uns_connected`, `input_uns_records_received`,
+`input_uns_records_filtered`, `input_uns_connection_errors`, `input_uns_poll_errors`,
+`input_uns_batch_processing_time`, `input_uns_connection_time` and
+`input_uns_records_commit_time`.
+
+With the flag, none of those are emitted. The engine emits the standard Redpanda Connect input
+metrics, including `redpanda_lag`, plus three counters of its own. Each counts records it drops.
+A counter that has not counted anything yet does not appear on the metrics endpoint at all, so an
+absent counter means zero:
+
+- `key_omitted_records` — a record whose key matched none of your `umh_topics` patterns, dropped
+  before a message is built for it. If it counts every record and nothing is delivered, check
+  your patterns.
+- `dropped_keyless` — a record with an empty or absent Kafka key that your patterns would
+  otherwise accept (for example under `.*`). Under narrower patterns, keyless records are counted
+  in `key_omitted_records` instead. A non-zero value means a producer is writing keyless records
+  to the topic.
+- `filtered_records` — a record whose Kafka key matched your patterns, but whose `kafka_key`
+  metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
+  overrides the record key in the metadata. Remove that header from the producer.
+
+The counters appear under these bare names, carrying the `path` and `label` labels that identify
+the emitting component, in whatever metrics exporter you configure. Delivered records increment
+none of them.
+
+There is no `input_received` equivalent for a filtered record, because the engine never builds a
+message for one — so while a flow works through a backlog that matches none of your patterns,
+`key_omitted_records` is the only number that moves.
+
+For the standard consumer metrics (throughput, latency, connection state, and consumer-group
+lag), see the Redpanda Connect
+[redpanda input](https://docs.redpanda.com/redpanda-connect/components/inputs/redpanda) and
+[metrics](https://docs.redpanda.com/redpanda-connect/components/metrics/about) documentation.
+
+#### 7 Moving a preview `uns_beta` flow
+
+`uns_beta` was the preview name for this engine and is no longer a plugin. Change the input name
+to `uns` and add the flag:
+
+```yaml
+input:
+  uns:
+    compatibility:
+      reliable_delivery: true
+    # the rest of your uns_beta configuration, unchanged
+```
+
+One difference to check: `uns_beta` required `umh_topics` and rejected an empty list. `uns`
+defaults it to `.*`, so a config that `uns_beta` refused is now accepted and reads the whole
+namespace. Set `umh_topics` explicitly if you meant something narrower.
+
+#### 8 Typical end-to-end flow
 
 ```mermaid
 graph LR
@@ -124,7 +263,7 @@ graph LR
 
 Use this pattern when you need to tap into the Unified Namespace, enrich / transform the stream, and publish the result back (or to another cluster).
 
-#### 5 FAQs / Troubleshooting
+#### 9 FAQs / Troubleshooting
 
 - **"No messages appear"** – your regex under `umh_topic:` or `umh_topics:` filtered everything out.
   Start with `.*` (or `[".*"]` for umh_topics), verify flow, then tighten the pattern.

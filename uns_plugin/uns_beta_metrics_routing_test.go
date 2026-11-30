@@ -42,7 +42,9 @@ var _ = Describe("uns_beta metrics routing", Label("uns_beta"), func() {
 
 		sb := service.NewStreamBuilder()
 		Expect(sb.AddInputYAML(fmt.Sprintf(`
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: %q
   consumer_group: %q
   umh_topics: [".*"]

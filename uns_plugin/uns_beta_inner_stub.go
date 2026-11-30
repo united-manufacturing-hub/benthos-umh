@@ -23,8 +23,8 @@ import (
 )
 
 // errUnsBetaUnavailable is returned in a binary built without the connect
-// patches, which lack the redpanda constructor uns_beta needs.
-var errUnsBetaUnavailable = errors.New("uns_beta is not included in this benthos-umh build: use an official benthos-umh release, or build with `make build`")
+// patches, which lack the redpanda constructor the reliable-delivery engine needs.
+var errUnsBetaUnavailable = errors.New("uns: compatibility.reliable_delivery is not available in this benthos-umh build: use an official benthos-umh release, or build with `make build`")
 
 func buildUnsBetaInner(_ *service.Resources, _ []string, _ string, _ string, _ string) (service.BatchInput, error) {
 	return nil, errUnsBetaUnavailable

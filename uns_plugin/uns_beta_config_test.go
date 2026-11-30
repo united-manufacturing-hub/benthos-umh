@@ -21,19 +21,27 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-var _ = Describe("uns_beta config validation", Label("uns_beta"), func() {
-	// parseAndConstruct returns the parse error or the constructor error.
+var _ = Describe("uns compatibility routing and config validation", Label("uns_beta"), func() {
+	// parseAndConstruct goes through the public uns config, which is the only
+	// way a user reaches either implementation now that uns_beta has no
+	// registration of its own.
 	parseAndConstruct := func(body string) (service.BatchInput, error) {
-		parsed, err := unsBetaConfigSpec().ParseYAML(body, nil)
+		parsed, err := RegisterConfigSpec().ParseYAML(body, nil)
 		if err != nil {
 			return nil, err
 		}
-		return newUnsBeta(parsed, service.MockResources())
+		return newUnsInput(parsed, service.MockResources())
 	}
 
-	DescribeTable("newUnsBeta rejects invalid config",
+	// reliable prefixes a config with the compatibility flag that selects the
+	// new engine.
+	reliable := func(body string) string {
+		return "compatibility:\n  reliable_delivery: true\n" + body
+	}
+
+	DescribeTable("the new engine rejects invalid config",
 		func(body string, wantErr types.GomegaMatcher) {
-			_, err := parseAndConstruct(body)
+			_, err := parseAndConstruct(reliable(body))
 			Expect(err).To(MatchError(wantErr))
 		},
 		Entry("empty consumer_group is rejected",
@@ -51,12 +59,6 @@ var _ = Describe("uns_beta config validation", Label("uns_beta"), func() {
 		Entry("illegal kafka_topic (contains colon) is rejected",
 			"consumer_group: \"g\"\numh_topics: [\".*\"]\nkafka_topic: \"a:b\"\n",
 			Equal(`kafka_topic "a:b" is not a legal Kafka topic name: use 1-249 letters, digits, '.', '_' or '-'`)),
-		Entry("missing umh_topics is rejected",
-			"consumer_group: \"g\"\n",
-			Equal(`umh_topics must not be empty: to read the whole namespace, set umh_topics: [".*"]`)),
-		Entry("empty umh_topics list is rejected",
-			"consumer_group: \"g\"\numh_topics: []\n",
-			Equal(`umh_topics must not be empty: to read the whole namespace, set umh_topics: [".*"]`)),
 		Entry("empty umh_topics element is rejected (an empty pattern wraps to (?:) matching every key)",
 			"consumer_group: \"g\"\numh_topics: [\".*\", \"\"]\n",
 			ContainSubstring("umh_topics pattern at index 1 must not be empty or whitespace-only")),
@@ -65,15 +67,41 @@ var _ = Describe("uns_beta config validation", Label("uns_beta"), func() {
 			ContainSubstring("invalid umh_topics pattern at index 0:")),
 	)
 
-	It("rejects a missing required consumer_group at parse time", func() {
-		// The framework's error text is not ours to pin, so match a substring.
-		_, err := parseAndConstruct("umh_topics: [\".*\"]\n")
-		Expect(err).To(MatchError(ContainSubstring("consumer_group")))
+	It("builds the new engine when the flag is true", func() {
+		in, err := parseAndConstruct(reliable("consumer_group: \"g\"\numh_topics: [\".*\"]\n"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(in).To(BeAssignableToTypeOf(&unsBetaInput{}))
 	})
 
-	It("accepts a valid config", func() {
-		in, err := parseAndConstruct("consumer_group: \"g\"\numh_topics: [\".*\"]\n")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(in).NotTo(BeNil())
+	DescribeTable("the legacy implementation is selected unless the flag is explicitly true",
+		func(body string) {
+			in, err := parseAndConstruct(body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(in).To(BeAssignableToTypeOf(&UnsInput{}),
+				"a config without an explicit reliable_delivery: true must keep the previous behavior")
+		},
+		Entry("no compatibility block", "consumer_group: \"g\"\numh_topics: [\".*\"]\n"),
+		Entry("empty compatibility block", "compatibility: {}\nconsumer_group: \"g\"\numh_topics: [\".*\"]\n"),
+		Entry("flag explicitly false", "compatibility:\n  reliable_delivery: false\nconsumer_group: \"g\"\numh_topics: [\".*\"]\n"),
+		Entry("only an unknown key", "compatibility:\n  some_retired_flag: true\nconsumer_group: \"g\"\numh_topics: [\".*\"]\n"),
+	)
+
+	It("rejects a non-boolean value for the flag", func() {
+		_, err := parseAndConstruct("compatibility:\n  reliable_delivery: \"yes\"\nconsumer_group: \"g\"\n")
+		Expect(err).To(MatchError(ContainSubstring("reliable_delivery")))
 	})
+
+	// The uns schema defaults umh_topics to ".*" and consumer_group to
+	// uns_plugin, so configs the preview plugin rejected are now accepted with
+	// those defaults. Preserving the uns defaults is what ENG-8183 requires.
+	DescribeTable("uns defaults survive routing to the new engine",
+		func(body string) {
+			in, err := parseAndConstruct(reliable(body))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(in).To(BeAssignableToTypeOf(&unsBetaInput{}))
+		},
+		Entry("no umh_topics falls back to the uns default of .*", "consumer_group: \"g\"\n"),
+		Entry("an empty umh_topics list falls back to the same default", "consumer_group: \"g\"\numh_topics: []\n"),
+		Entry("no consumer_group falls back to the uns default", "umh_topics: [\".*\"]\n"),
+	)
 })

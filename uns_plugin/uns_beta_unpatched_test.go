@@ -23,12 +23,12 @@ import (
 )
 
 // Runs in the unpatched lane (make test-uns), unlike the specs labeled uns_beta.
-var _ = Describe("uns_beta in an unpatched build", func() {
+var _ = Describe("uns reliable_delivery in an unpatched build", func() {
 	It("fails at construction with a message the user can act on", func() {
-		parsed, err := unsBetaConfigSpec().ParseYAML("consumer_group: \"g\"\numh_topics: [\".*\"]\n", nil)
+		parsed, err := RegisterConfigSpec().ParseYAML("compatibility:\n  reliable_delivery: true\nconsumer_group: \"g\"\numh_topics: [\".*\"]\n", nil)
 		Expect(err).NotTo(HaveOccurred())
 
-		in, err := newUnsBeta(parsed, service.MockResources())
+		in, err := newUnsInput(parsed, service.MockResources())
 		Expect(err).To(MatchError(errUnsBetaUnavailable))
 		Expect(in).To(BeNil())
 	})

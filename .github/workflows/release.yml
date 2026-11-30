@@ -130,7 +130,7 @@ jobs:
       - name: Build Binary
         run: |
           mkdir -p ./dist
-          # uns_beta needs the connect patches (see Makefile patch-connect).
+          # The uns reliable-delivery engine needs the connect patches (see Makefile patch-connect).
           GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct make patch-connect
           GOOS=${{ env.GOOS }} GOARCH=${{ env.GOARCH }} \
             CGO_ENABLED=0 GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct \

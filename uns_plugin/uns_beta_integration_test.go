@@ -402,7 +402,9 @@ var _ = Describe("uns_beta tombstone", Label("uns_beta"), func() {
 		got := make(chan seen, 4)
 
 		stop := runUnsBetaStream(GinkgoT(), `
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "`+addr+`"
   consumer_group: "`+group+`"
   umh_topics:
@@ -542,7 +544,9 @@ var _ = Describe("uns_beta keyless record carrying a kafka_key header", Label("u
 
 		sb := service.NewStreamBuilder()
 		Expect(sb.AddInputYAML(`
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "` + addr + `"
   consumer_group: "` + group + `"
   umh_topics:
@@ -585,7 +589,9 @@ uns_beta:
 
 		delivered := make(chan string, 4)
 		stop := runUnsBetaStream(GinkgoT(), `
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "`+addr+`"
   consumer_group: "`+group+`"
   umh_topics:
@@ -632,7 +638,9 @@ var _ = Describe("uns_beta key validation", Label("uns_beta"), func() {
 
 		delivered := make(chan string, 4)
 		stop := runUnsBetaStream(GinkgoT(), `
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "`+addr+`"
   consumer_group: "`+group+`"
   umh_topics:
@@ -884,7 +892,9 @@ var _ = Describe("uns_beta batch replay", Label("uns_beta"), func() {
 		var mu sync.Mutex
 
 		stop := runUnsBetaStream(GinkgoT(), `
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "`+addr+`"
   consumer_group: "`+group+`"
   umh_topics:
@@ -1049,16 +1059,18 @@ var _ = Describe("uns_beta Connect against an unreachable broker", Label("uns_be
 	It("returns a Connect error within the connect-probe bound", func() {
 		addr := closedLocalPort(GinkgoT())
 
-		// newUnsBeta builds the redpanda reader without dialing; Connect dials.
+		// The constructor builds the redpanda reader without dialing; Connect dials.
 		var input service.BatchInput
 		inputYAML := fmt.Sprintf(`
+compatibility:
+  reliable_delivery: true
 broker_address: %q
 consumer_group: "uns-beta-unreachable"
 umh_topics: [".*"]
 `, addr)
-		pConf, err := unsBetaConfigSpec().ParseYAML(inputYAML, service.GlobalEnvironment())
+		pConf, err := RegisterConfigSpec().ParseYAML(inputYAML, service.GlobalEnvironment())
 		Expect(err).NotTo(HaveOccurred(), "the reader config must parse")
-		input, err = newUnsBeta(pConf, service.MockResources())
+		input, err = newUnsInput(pConf, service.MockResources())
 		Expect(err).NotTo(HaveOccurred(), "the reader must construct against a (closed) broker")
 		defer func() {
 			// Close waits for the redpanda reader, which keeps redialing the
@@ -1211,7 +1223,9 @@ var _ = Describe("uns_beta filtered_records counter", Label("uns_beta"), func() 
 
 		sb := service.NewStreamBuilder()
 		Expect(sb.AddInputYAML(`
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "` + addr + `"
   consumer_group: "` + group + `"
   umh_topics:
@@ -1262,7 +1276,9 @@ uns_beta:
 		var delivered int
 		sb := service.NewStreamBuilder()
 		Expect(sb.AddInputYAML(`
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: "` + addr + `"
   consumer_group: "` + group + `"
   umh_topics:
@@ -1349,5 +1365,102 @@ var _ = Describe("uns_beta NACK redelivery capstone", Label("uns_beta"), func() 
 			g.Expect(ok).To(BeTrue(), "no offset committed yet")
 			g.Expect(off).To(Equal(int64(2)))
 		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+	})
+})
+
+// ENG-8183 requires the public uns configuration to keep working when it is
+// routed to the new engine: the same defaults, the same topic aliases, and the
+// same metadata types. These specs pin the parts a user can observe from a
+// pipeline.
+var _ = Describe("uns metadata parity across compatibility routing", Label("uns_beta"), func() {
+	// metaOf runs one record through the new engine and returns its metadata.
+	metaOf := func(group string, extraYAML string, record *kgo.Record) map[string]any {
+		addr := startBroker(GinkgoT())
+		produce(GinkgoT(), addr, record)
+
+		got := make(chan map[string]any, 4)
+		stop := runUnsBetaStream(GinkgoT(), `
+uns:
+  compatibility:
+    reliable_delivery: true
+  broker_address: "`+addr+`"
+  consumer_group: "`+group+`"
+`+extraYAML, func(_ context.Context, batch service.MessageBatch) error {
+			for _, msg := range batch {
+				m := map[string]any{}
+				err := msg.MetaWalkMut(func(k string, v any) error {
+					m[k] = v
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+				select {
+				case got <- m:
+				default:
+				}
+			}
+			return nil
+		})
+		defer stop()
+
+		var m map[string]any
+		EventuallyWithOffset(1, got).WithTimeout(20 * time.Second).Should(Receive(&m))
+		return m
+	}
+
+	It("delivers kafka_msg_key as []byte, as the legacy implementation does", func() {
+		m := metaOf("uns-parity-msgkey", "  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
+		Expect(m).To(HaveKey("kafka_msg_key"))
+		Expect(m["kafka_msg_key"]).To(BeAssignableToTypeOf([]byte(nil)),
+			"the legacy implementation sets kafka_msg_key to the raw record key, so a pipeline reading it must keep getting []byte after routing")
+		Expect(m["kafka_msg_key"]).To(Equal([]byte("umh.v1.acme.berlin._historian.a")))
+		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"),
+			"umh_topic stays a string: the uns output reads it as one")
+	})
+
+	It("delivers a Kafka header as a string under the default metadata_format", func() {
+		m := metaOf("uns-parity-hdr-string", "  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			&kgo.Record{
+				Key:     []byte("umh.v1.acme.berlin._historian.a"),
+				Value:   []byte(`{"v":1}`),
+				Headers: []kgo.RecordHeader{{Key: "trace_id", Value: []byte("abc")}},
+			})
+		Expect(m["trace_id"]).To(Equal("abc"))
+	})
+
+	It("delivers a Kafka header as []byte under metadata_format: bytes", func() {
+		m := metaOf("uns-parity-hdr-bytes", "  metadata_format: bytes\n  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			&kgo.Record{
+				Key:     []byte("umh.v1.acme.berlin._historian.a"),
+				Value:   []byte(`{"v":1}`),
+				Headers: []kgo.RecordHeader{{Key: "trace_id", Value: []byte("abc")}},
+			})
+		Expect(m["trace_id"]).To(BeAssignableToTypeOf([]byte(nil)),
+			"metadata_format: bytes must keep working after routing; connect hands headers over as strings, so the engine restamps them from the raw header list")
+		Expect(m["trace_id"]).To(Equal([]byte("abc")))
+	})
+
+	It("does not leak connect's internal header slice", func() {
+		m := metaOf("uns-parity-no-internal", "  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			&kgo.Record{
+				Key:     []byte("umh.v1.acme.berlin._historian.a"),
+				Value:   []byte(`{"v":1}`),
+				Headers: []kgo.RecordHeader{{Key: "trace_id", Value: []byte("abc")}},
+			})
+		Expect(m).NotTo(HaveKey(rpcnKafkaHeadersKey))
+	})
+
+	It("honours the singular umh_topic alias after routing", func() {
+		m := metaOf("uns-parity-alias-singular", "  umh_topic: \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
+		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"))
+	})
+
+	It("honours the deprecated topic alias after routing", func() {
+		m := metaOf("uns-parity-alias-topic", "  topic: \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
+		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"))
 	})
 })

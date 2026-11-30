@@ -32,7 +32,7 @@ jobs:
         uses: ./.github/actions/setup-test
       - name: Test
         run: make test-uns
-      - name: Test uns_beta (patched connect)
+      - name: Test uns reliable delivery (patched connect)
         run: make test-uns-patched
       - name: Upload test report
         if: ${{ !cancelled() }}

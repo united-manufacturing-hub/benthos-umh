@@ -36,7 +36,9 @@ import (
 // unsBetaInputYAML builds a uns_beta input config with one umh_topics pattern.
 func unsBetaInputYAML(broker, group, umhTopic string) string {
 	return fmt.Sprintf(`
-uns_beta:
+uns:
+  compatibility:
+    reliable_delivery: true
   broker_address: %q
   consumer_group: %q
   umh_topics:
