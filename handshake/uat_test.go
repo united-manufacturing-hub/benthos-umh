@@ -455,6 +455,11 @@ func TestUAT03_NeverReadyOnTimeoutPersistent(t *testing.T) {
 	res, _ := runScenario(t, cfg, m, map[string]any{"payload": map[string]any{"value": 1}})
 
 	expectOutcome(t, res, Persistent)
+	// The wait's own timeout must be the fault: a script error or the
+	// deadline is persistent too, and would pass the check above.
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+		t.Errorf("the wait's own timeout should be the fault, got %v", res.Err)
+	}
 	if m.count("write", "ns=2;s=Reset") != 1 {
 		t.Errorf("onError did not run exactly once:\n%s", m.log())
 	}
@@ -799,15 +804,27 @@ func TestUAT13_ScriptCatchesTheEndingAndCarriesOn(t *testing.T) {
 	cfg := uatConfig(`
 	const APPLY = { nodeId: "ns=2;s=Apply" };
 	opcua.write(APPLY, true);
+	let caught = false;
 	try {
-		return opcua.success({ done: true });
+		// No return: if success returned instead of throwing, the script
+		// must not leave here and let the test pass.
+		opcua.success({ done: true });
 	} catch (e) {
 		// The ending threw; a buggy script carries on.
+		caught = true;
+	}
+	if (!caught) {
+		// success did not throw. A throw would not show it: the first
+		// ending wins, so a recorded success stays Delivered. Only the
+		// run's own deadline outranks it.
+		for (;;) {}
 	}
 	opcua.write({nodeId: "ns=2;s=Extra"}, 7);
 	return opcua.success({ done: true });
 `)
 	cfg.OnSuccess = ``
+	// Short, so a success that did not throw fails the test quickly.
+	cfg.MaxScriptRuntime = 2 * time.Second
 
 	res, _ := runScenario(t, cfg, m, map[string]any{})
 

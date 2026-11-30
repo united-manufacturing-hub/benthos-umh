@@ -305,6 +305,11 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 		if err := checkWaitOptions(tree); err != nil {
 			return nil, fmt.Errorf("%s: a wait_until %w", block.name, err)
 		}
+		// An empty cleanup block may go without a budget, as above; it has
+		// no waits, and a budget it never uses cannot be exceeded.
+		if strings.TrimSpace(block.source) == "" && block.budget <= 0 {
+			continue
+		}
 		waits := literalWaitTotal(tree)
 		if waits > block.budget {
 			return nil, fmt.Errorf(
@@ -341,8 +346,18 @@ func New[UnifiedAddress any](
 	// leave Run without a Result and skip the cleanup block. A binding whose
 	// Namespace panics now panics in New, at deploy time, before any machine
 	// is touched. The script and both cleanup blocks see the same name.
-	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: p.Namespace(), blocks: blocks}, nil
+	ns := p.Namespace()
+	// Run binds the message beside the namespace, so a binding named like
+	// it would be replaced by the message, and the script would find no
+	// machine under the name it was written against.
+	if reservedGlobals[ns] {
+		return nil, fmt.Errorf("binding namespace %q is reserved: the engine binds the message under that name", ns)
+	}
+	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil
 }
+
+// reservedGlobals are the names Run binds besides the binding's namespace.
+var reservedGlobals = map[string]bool{"msg": true}
 
 // Run executes the handshake once for one message, where msg is the message as the
 // script sees it. Concurrent calls on the same Engine run one after another, because

@@ -65,8 +65,10 @@ func TestWaitUntil_ATimeoutTooLargeForADurationIsRefusedNotWrapped(t *testing.T)
 			})
 			start := time.Now()
 			res := engine.Run(t.Context(), map[string]any{})
-			if res.Outcome == Delivered {
-				t.Fatalf("a timeout of %s ms was accepted", ms)
+			// A wrong script is persistent: repeating it will not make the
+			// number smaller.
+			if res.Outcome != Persistent {
+				t.Fatalf("a timeout of %s ms ended %v, want Persistent: %v", ms, res.Outcome, res.Err)
 			}
 			if !strings.Contains(res.Err.Error(), "longer than the") {
 				t.Fatalf("refused for the wrong reason: %v", res.Err)
@@ -135,8 +137,8 @@ func TestWaitUntil_APollIntervalTooLargeForADurationIsRefusedNotWrapped(t *testi
 					pollMs)
 			})
 			res := engine.Run(t.Context(), map[string]any{})
-			if res.Outcome == Delivered {
-				t.Fatalf("a pollMs of %s was accepted", pollMs)
+			if res.Outcome != Persistent {
+				t.Fatalf("a pollMs of %s ended %v, want Persistent: %v", pollMs, res.Outcome, res.Err)
 			}
 			if !strings.Contains(res.Err.Error(), "longer than the") {
 				t.Fatalf("refused for the wrong reason: %v", res.Err)

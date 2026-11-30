@@ -65,22 +65,38 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 // One handshake, from configuration to one delivered message: a machine whose
 // apply flag must be clear before we start, a write, a wait for the machine's
 // own confirmation, and the cleanup pair that returns it to idle.
+//
+// OnError runs after every failure, including the one where Apply was already
+// set by someone else, so it clears Apply only when this bridge set it. The
+// cleanup blocks see the machine and nothing else, not msg nor the script's
+// variables, so the script marks its ownership on the machine, in Owner,
+// before it sets Apply.
 func Example() {
 	cfg := handshake.Config{
 		Script: `
 			const APPLY  = { nodeId: "ns=3;s=Params.Apply" };
 			const LOADED = { nodeId: "ns=3;s=Params.Loaded" };
+			const OWNER  = { nodeId: "ns=3;s=Params.Owner" };
 
 			if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
 				return opcua.error_not_ready();
 			}
 			opcua.write({ nodeId: "ns=3;s=Params.Value", dataType: "Int32" }, msg.payload.value);
+			opcua.write(OWNER, "benthos");
 			opcua.write(APPLY, true);
 			opcua.wait_until(LOADED, v => v === true, 5000);
 			return opcua.success({ value: msg.payload.value });
 		`,
-		OnSuccess:           `opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);`,
-		OnError:             `opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);`,
+		OnSuccess: `
+			opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);
+			opcua.write({ nodeId: "ns=3;s=Params.Owner" }, "");
+		`,
+		OnError: `
+			if (opcua.read({ nodeId: "ns=3;s=Params.Owner" }) === "benthos") {
+				opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);
+				opcua.write({ nodeId: "ns=3;s=Params.Owner" }, "");
+			}
+		`,
 		MaxScriptRuntime:    30 * time.Second,
 		MaxOnSuccessRuntime: 5 * time.Second,
 		MaxOnErrorRuntime:   5 * time.Second,
@@ -88,7 +104,7 @@ func Example() {
 	}
 
 	engine, err := handshake.New(cfg, &exampleMachine{
-		values: map[string]any{"ns=3;s=Params.Apply": false, "ns=3;s=Params.Loaded": false},
+		values: map[string]any{"ns=3;s=Params.Apply": false, "ns=3;s=Params.Loaded": false, "ns=3;s=Params.Owner": ""},
 		reads:  map[string]int{},
 	})
 	if err != nil {
