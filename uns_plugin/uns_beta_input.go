@@ -128,15 +128,21 @@ func (i *unsBetaInput) ReadBatch(ctx context.Context) (service.MessageBatch, ser
 				}
 				continue
 			}
+			// Restamp first, then the reserved keys, so a producer header
+			// named umh_topic or kafka_msg_key cannot overwrite the value
+			// taken from the record key. The legacy processor orders it the
+			// same way (uns_input_processor.go). Getting this backwards lets
+			// a record that passed the umh_topics filter be written under a
+			// topic the filter never saw.
+			if i.metadataFormat == MetadataFormatBytes {
+				restampHeadersAsBytes(msg)
+			}
 			// The uns output reads umh_topic as the Kafka key and rejects a
 			// record without it.
 			msg.MetaSetMut("umh_topic", key)
 			// The legacy implementation sets kafka_msg_key to the raw key, so
 			// a pipeline that reads it keeps getting []byte either way.
 			msg.MetaSetMut("kafka_msg_key", []byte(key))
-			if i.metadataFormat == MetadataFormatBytes {
-				restampHeadersAsBytes(msg)
-			}
 			// Strip connect's internal header slice so it does not round-trip
 			// into downstream Kafka headers.
 			msg.MetaDelete(rpcnKafkaHeadersKey)

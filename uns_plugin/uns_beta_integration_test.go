@@ -1452,6 +1452,27 @@ uns:
 		Expect(m).NotTo(HaveKey(rpcnKafkaHeadersKey))
 	})
 
+	// A producer sets headers; the record key is the broker's. If a header
+	// could overwrite umh_topic, a record that passed the umh_topics filter
+	// would be written under a topic the filter never matched. The legacy
+	// processor sets the reserved keys after the headers for this reason, and
+	// the engine must do the same under metadata_format: bytes, where it
+	// restamps headers of its own.
+	It("does not let a producer header overwrite umh_topic or kafka_msg_key", func() {
+		m := metaOf("uns-parity-reserved-keys", "  metadata_format: bytes\n  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+			&kgo.Record{
+				Key:   []byte("umh.v1.acme.berlin._historian.real"),
+				Value: []byte(`{"v":1}`),
+				Headers: []kgo.RecordHeader{
+					{Key: "umh_topic", Value: []byte("umh.v1.evil.elsewhere._historian.spoofed")},
+					{Key: "kafka_msg_key", Value: []byte("umh.v1.evil.elsewhere._historian.spoofed")},
+				},
+			})
+		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.real"),
+			"the record key decides umh_topic; a header of the same name must not win, or the umh_topics filter is bypassed")
+		Expect(m["kafka_msg_key"]).To(Equal([]byte("umh.v1.acme.berlin._historian.real")))
+	})
+
 	It("honours the singular umh_topic alias after routing", func() {
 		m := metaOf("uns-parity-alias-singular", "  umh_topic: \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
 			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
