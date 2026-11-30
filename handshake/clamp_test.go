@@ -61,9 +61,8 @@ func TestClampedWait_EndsAsAWaitHoweverSlowTheMachineIs(t *testing.T) {
 			`)
 			cfg.MaxScriptRuntime = 500 * time.Millisecond
 
-			start := time.Now()
-			res, _ := runScenario(t, cfg, m, map[string]any{"timeout": 5000})
-			took := time.Since(start)
+			// runScenario times engine.Run alone, not New, the log or Close.
+			res, took := runScenario(t, cfg, m, map[string]any{"timeout": 5000})
 
 			// The wait ran out; that is transient, and the script's own
 			// clock -- not the run's deadline -- is what ended it.

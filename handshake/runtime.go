@@ -98,10 +98,48 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	}()
 	value, err := vm.RunProgram(prog)
 	if err != nil {
-		return nil, wrapRunError(err)
+		return nil, wrapRunError(settleException(err))
 	}
 	return value.Export(), nil
 }
+
+// settleException renders a script's exception to plain text while the
+// watcher still guards the runtime. goja renders an *Exception lazily: its
+// Error() calls the thrown value's toString, which is the script's own code
+// when the script threw an object. Rendered after runProgram returns, a
+// toString that never ends would hang whoever logs Result.Err, with no
+// deadline left to stop it. Here, the interrupt still stops it, and the
+// text says the value could not be rendered.
+//
+// The error a binding's fault carries stays reachable (Unwrap), so classify
+// and a caller still find it with errors.As and errors.Is.
+func settleException(err error) error {
+	var ex *goja.Exception
+	if !errors.As(err, &ex) {
+		return err
+	}
+	return &scriptError{text: renderException(ex), cause: ex.Unwrap()}
+}
+
+// renderException is ex.Error(), or a placeholder when rendering it threw
+// or was interrupted.
+func renderException(ex *goja.Exception) (text string) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+	defer func() {
+		if recover() != nil {
+			text = "the script threw a value that could not be rendered as text"
+		}
+	}()
+	return ex.Error()
+}
+
+// A scriptError is a script's exception, rendered (settleException).
+type scriptError struct {
+	text  string
+	cause error // the Go error the exception carries, such as a *fault, or nil
+}
+
+func (e *scriptError) Error() string { return e.text }
+func (e *scriptError) Unwrap() error { return e.cause }
 
 // jsValue prepares one Go value for the boundary into the script, so every
 // message crosses as the plain JavaScript values a decoded JSON message
@@ -132,7 +170,7 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 func jsValue(v any, depth int) (any, error) {
 	if depth > maxMessageDepth {
 		return nil, fmt.Errorf(
-			"the message is nested more than %d levels deep, or contains itself", maxMessageDepth)
+			"the value is nested more than %d levels deep, or contains itself", maxMessageDepth)
 	}
 	switch t := v.(type) {
 	case nil, string, bool, int, int64, float64:
@@ -201,6 +239,19 @@ func jsValue(v any, depth int) (any, error) {
 // the message as one that contains itself.
 const maxMessageDepth = 1000
 
+// scriptValue hands a value the binding returned to the script, through
+// jsValue, so a read crosses the boundary by the same rules a message does:
+// a json.Number is a number, a typed container is a plain copy, and the
+// script never writes into the binding's own map or backing array. A value
+// jsValue refuses is thrown as a TypeError, which the script can catch.
+func scriptValue(vm *goja.Runtime, v any) goja.Value {
+	converted, err := jsValue(v, 0)
+	if err != nil {
+		panic(vm.NewTypeError("%s", err.Error()))
+	}
+	return vm.ToValue(converted)
+}
+
 // mapKey renders a map key of the given kind as an object key, or is nil
 // for a kind that has no natural object key, so the map crosses as it is.
 func mapKey(kind reflect.Kind) func(reflect.Value) string {
@@ -250,24 +301,31 @@ func wrapRunError(err error) error {
 //     records and then throws as a TypeError with goja's wording
 //     (argObject and the other arg functions).
 //
-// read is the one exempt entry: it cannot change the machine, so a
-// cleanup may probe, catch the refusal, and carry on. A read inside
-// wait_until is not exempt, because that error surfaces at the wait's
-// entry, not read's.
+// read is exempt while the block has time: it cannot change the machine,
+// so a cleanup may probe, catch the refusal, and carry on. A read the
+// block's budget cut off is evidence, because what the block meant to do
+// after it did not happen. A read inside wait_until is not exempt, because
+// that error surfaces at the wait's entry, not read's.
 func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[string]any {
 	ns := map[string]any{
 		"read": func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
-			// No cleanupEvidence: a read cannot change the machine, so its
-			// refusal, a bad argument included, is not the cleanup's failure.
+			// A read cannot change the machine, so its refusal, a bad
+			// argument included, is not the cleanup's failure. A read the
+			// block's budget cut off is: the block ran out of time, and
+			// whatever it meant to do after the read did not happen, even if
+			// it catches the error and ends before the interrupt lands.
 			raw, convErr := argObject(call, 0)
 			if convErr != nil {
 				panic(vm.NewTypeError("%s", convErr.Error()))
 			}
 			v, err := e.readOp(rs, raw)
 			if err != nil {
+				if rs.ctx.Err() != nil {
+					rs.cleanupEvidence("read", err)
+				}
 				panic(vm.NewGoError(err))
 			}
-			return vm.ToValue(v)
+			return scriptValue(vm, v)
 		},
 		"write": func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
 			own := false
@@ -318,7 +376,7 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 				own = true
 				panic(vm.NewGoError(err))
 			}
-			return vm.ToValue(v)
+			return scriptValue(vm, v)
 		},
 	}
 	if caller, ok := e.bind.(Caller[UnifiedAddress]); ok {
@@ -341,17 +399,27 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 				own = true
 				panic(vm.NewGoError(err))
 			}
-			return vm.ToValue(v)
+			return scriptValue(vm, v)
 		}
 	}
 	if endings {
 		ns["success"] = func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
-			data := call.Argument(0).Export()
-			// The data leaves the engine in Result.Data. Data that does not
-			// encode -- an object that contains itself, a NaN -- is refused
-			// here as a script mistake rather than handed to a caller whose
-			// logging or encoding would choke on it.
-			if _, err := json.Marshal(data); err != nil {
+			// The data leaves the engine in Result.Data. Export copies a
+			// script-built object, but a container a read returned, alone or
+			// nested in an object, is exported as the container itself, so
+			// a script that catches the ending could still write to it.
+			// Result.Data is a copy (jsValue) that nothing the script does
+			// later reaches.
+			//
+			// Data that does not encode -- an object that contains itself, a
+			// NaN -- is refused here as a script mistake rather than handed
+			// to a caller whose logging or encoding would choke on it. The
+			// copy is what is checked, because the copy is what leaves.
+			data, err := jsValue(call.Argument(0).Export(), 0)
+			if err == nil {
+				_, err = json.Marshal(data)
+			}
+			if err != nil {
 				panic(vm.NewTypeError("success() was given data that cannot be encoded as JSON: %v", err))
 			}
 			if rs.finish(endSuccess, nil) {
@@ -498,7 +566,7 @@ func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 			"could not convert function call parameter 1: could not convert %v to func(interface {}) bool", v)
 	}
 	return func(arg any) bool {
-		res, err := fn(goja.Undefined(), vm.ToValue(arg))
+		res, err := fn(goja.Undefined(), scriptValue(vm, arg))
 		if err != nil {
 			panic(err) // the callback's throw unwinds the entry's frame
 		}
@@ -549,7 +617,10 @@ func (e *Engine[UnifiedAddress]) readWithin(
 		// did not answer in the time the wait had, which is exactly what a
 		// wait running out means. Recording it as a binding fault would
 		// make the run persistent for a machine that was merely slow.
-		if ctx.Err() != nil && rs.ctx.Err() == nil {
+		// A refusal the binding marked persistent is a fault however late it
+		// came: repeating will not fix it, so it must not end the wait as a
+		// transient timeout.
+		if ctx.Err() != nil && rs.ctx.Err() == nil && !errors.Is(err, ErrPersistent) {
 			return nil, true, err
 		}
 		return nil, false, rs.fail("read "+e.bind.Describe(addr), err)

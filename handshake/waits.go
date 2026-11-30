@@ -15,6 +15,7 @@
 package handshake
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"time"
@@ -37,10 +38,14 @@ const (
 // literalWaitTotal sums the literal timeouts of a block's wait_until calls,
 // read from the parsed block. A call counts when its callee is named
 // wait_until, as opcua.wait_until, opcua["wait_until"], an optional call of
-// either, or bare; Validate does not know the
-// binding's namespace. A timeout counts when it is a number literal, with or
-// without a unary plus. Anything else is computed, so it is a person's to
-// check, and counts as nothing rather than refusing what it cannot read.
+// either, or bare; Validate does not know the binding's namespace. The match
+// is by name alone, on purpose: a script's own object with a wait_until
+// method counts too, so its literal timeout can make Validate refuse a
+// script whose waits would fit. That errs on the safe side, and a script
+// that needs such a method can rename it. A timeout counts when it is a
+// number literal, with or without a unary plus. Anything else is computed,
+// so it is a person's to check, and counts as nothing rather than refusing
+// what it cannot read.
 //
 // The sum saturates at maxLiteralWait rather than wrapping: a literal too
 // big for a Duration is over every budget, which is the answer the check
@@ -71,9 +76,9 @@ func literalWaitTotal(tree *ast.Program) time.Duration {
 func waitCalls(tree *ast.Program) []*ast.CallExpression {
 	var calls []*ast.CallExpression
 	seen := map[*ast.CallExpression]bool{}
-	walk(reflect.ValueOf(tree), func(call *ast.CallExpression) {
-		// A function's DeclarationList holds its var declarations a second
-		// time, beside its body, so a call can be reached twice.
+	walk(reflect.ValueOf(tree), map[visited]bool{}, func(call *ast.CallExpression) {
+		// walk descends into each node once, so this only guards the
+		// list against a call that walk might one day report twice.
 		if !seen[call] && calleeName(call.Callee) == "wait_until" {
 			seen[call] = true
 			calls = append(calls, call)
@@ -86,32 +91,49 @@ func waitCalls(tree *ast.Program) []*ast.CallExpression {
 // walker, and a hand-written one would have to list every node type; the
 // nodes are plain structs, slices and interfaces, so reflection reaches all
 // of them. The source file is skipped: it holds text, not nodes.
-func walk(v reflect.Value, visit func(*ast.CallExpression)) {
+//
+// A node can be reached more than once: a function's DeclarationList holds
+// its var declarations a second time, beside its body. Each pointer is
+// descended into once (seen), so a script of nested functions is walked in
+// time linear in its size rather than once per path to each node.
+func walk(v reflect.Value, seen map[visited]bool, visit func(*ast.CallExpression)) {
 	switch v.Kind() {
 	case reflect.Interface:
 		if !v.IsNil() {
-			walk(v.Elem(), visit)
+			walk(v.Elem(), seen, visit)
 		}
 	case reflect.Pointer:
 		if v.IsNil() || v.Type() == reflect.TypeFor[*file.File]() {
 			return
 		}
+		key := visited{typ: v.Type(), addr: v.Pointer()}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		if call, ok := v.Interface().(*ast.CallExpression); ok {
 			visit(call)
 		}
-		walk(v.Elem(), visit)
+		walk(v.Elem(), seen, visit)
 	case reflect.Struct:
 		for i := range v.NumField() {
 			if v.Type().Field(i).IsExported() {
-				walk(v.Field(i), visit)
+				walk(v.Field(i), seen, visit)
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		for i := range v.Len() {
-			walk(v.Index(i), visit)
+			walk(v.Index(i), seen, visit)
 		}
 	default:
 	}
+}
+
+// visited is one pointer walk has descended into. The type is part of the
+// key because a struct and its first field share an address.
+type visited struct {
+	typ  reflect.Type
+	addr uintptr
 }
 
 // calleeName is the name a call is made by: the property of a dot
@@ -193,12 +215,41 @@ func checkWaitOptions(tree *ast.Program) error {
 			if err := waitOptionKey(key); err != nil {
 				return err
 			}
-			if s, ok := value.(*ast.StringLiteral); ok && key == "onTimeout" {
-				if _, err := onTimeoutValue(string(s.Value)); err != nil {
+			if key == "onTimeout" {
+				if err := checkOnTimeoutLiteral(value); err != nil {
 					return err
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// checkOnTimeoutLiteral refuses an onTimeout value that is a literal and
+// cannot be "transient" or "persistent": a string literal with another
+// text, or a literal that is no string at all, such as true or 1. null
+// keeps the default, and a computed value, such as msg.mode, is left to the
+// run-time check.
+func checkOnTimeoutLiteral(value ast.Expression) error {
+	var kind string
+	switch v := value.(type) {
+	case *ast.StringLiteral:
+		_, err := onTimeoutValue(string(v.Value))
+		return err
+	case *ast.BooleanLiteral:
+		kind = "a boolean"
+	case *ast.NumberLiteral:
+		kind = "a number"
+	case *ast.ObjectLiteral:
+		kind = "an object"
+	case *ast.ArrayLiteral:
+		kind = "an array"
+	case *ast.RegExpLiteral:
+		kind = "a regular expression"
+	case *ast.FunctionLiteral, *ast.ArrowFunctionLiteral:
+		kind = "a function"
+	default:
+		return nil
+	}
+	return fmt.Errorf(`was given onTimeout as %s: it must be "transient" or "persistent"`, kind)
 }

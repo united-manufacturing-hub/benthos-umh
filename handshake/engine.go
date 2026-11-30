@@ -72,13 +72,15 @@ func (rs *runState) finish(end ending, detail any) bool {
 // classify's question.
 //
 // The operation is also recorded, to name it in the message of a run its
-// deadline stopped, but only when it failed after the run's clock ran out:
-// that is the operation the deadline cut off. A fault from before then is
-// either in the run's error, if the script did not catch it, or caught, and
-// a caught fault must not explain a stop it had no part in, nor make
-// errors.Is find the binding's error in a deadline's Result.Err.
+// deadline stopped, but only when the binding's error is the run's clock
+// running out: that is the operation the deadline cut off. Any other fault
+// is either in the run's error, if the script did not catch it, or caught,
+// and a caught fault must not explain a stop it had no part in, nor make
+// errors.Is find the binding's error in a deadline's Result.Err. Checking
+// the clock alone is not enough: it can run out after the binding returned
+// a fault of its own and before fail runs, such as during Describe.
 func (rs *runState) fail(where string, err error) error {
-	if rs.ctx.Err() != nil {
+	if ctxErr := rs.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		rs.opErr = err
 		rs.opWhere = where
 	}
@@ -120,9 +122,11 @@ func (rs *runState) failMutating(where string, err error) {
 // faults.
 //
 // errEnded is not evidence: it is the engine declining to touch the machine
-// after the run has ended, not the machine refusing. The read entry does not
-// call cleanupEvidence, because a read cannot change the machine, so a
-// cleanup may probe, catch the refusal and carry on. A read inside a
+// after the run has ended, not the machine refusing. The read entry calls
+// cleanupEvidence only for a read the block's budget cut off: a read cannot
+// change the machine, so a cleanup may probe, catch the refusal and carry
+// on, but a block that ran out of time did not do what came after. A read
+// inside a
 // wait_until is evidence, because its error surfaces at the wait's entry:
 // the wait was abandoned, so the work the block meant to do after it never
 // ran.
@@ -229,6 +233,12 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 	if c.MaxScriptRuntime <= 0 {
 		return nil, fmt.Errorf("MaxScriptRuntime must be positive, is %v", c.MaxScriptRuntime)
 	}
+	// An empty script compiles, but it cannot end, so every run would fail
+	// with the missing-ending error. A cleanup block may be empty; the
+	// script may not.
+	if strings.TrimSpace(c.Script) == "" {
+		return nil, errors.New("script is empty: it must end by calling success, error_not_ready, error_transient or error_persistent")
+	}
 	// A handshake is one machine's acknowledgement of one instruction,
 	// measured in seconds, so a budget over MaxInterval is a unit mistake,
 	// such as a value carried from somewhere that meant something else.
@@ -310,6 +320,7 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 type Engine[UnifiedAddress any] struct {
 	bind Binding[UnifiedAddress]
 	cfg  Config
+	ns   string    // the binding's Namespace, read once in New
 	_    [0]func() // not comparable
 
 	blocks map[string]*goja.Program // compiled script, onSuccess, onError
@@ -331,7 +342,12 @@ func New[UnifiedAddress any](
 	if err != nil {
 		return nil, err
 	}
-	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, blocks: blocks}, nil
+	// The namespace is read once, here, so Run never calls into the binding
+	// outside runProgram's recover: a Namespace that panicked there would
+	// leave Run without a Result and skip the cleanup block. A binding whose
+	// Namespace panics now panics in New, at deploy time, before any machine
+	// is touched. The script and both cleanup blocks see the same name.
+	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: p.Namespace(), blocks: blocks}, nil
 }
 
 // Run executes the handshake once for one message, where msg is the message as the
@@ -355,8 +371,8 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 	deadline, _ := scriptCtx.Deadline()
 	rs := &runState{ctx: scriptCtx, deadline: deadline}
 	globals := map[string]any{
-		e.bind.Namespace(): e.namespace(rs, true), // the script sees the machine
-		"msg":              msg,
+		e.ns:  e.namespace(rs, true), // the script sees the machine
+		"msg": msg,
 	}
 	_, runErr := runProgram(scriptCtx, e.blocks["script"], globals)
 	result := classify(scriptCtx, rs, runErr)
@@ -395,7 +411,7 @@ func (e *Engine[UnifiedAddress]) runCleanup(block string, budget time.Duration) 
 	}
 	cleanupDeadline, _ := ctx.Deadline()
 	rs := &runState{ctx: ctx, deadline: cleanupDeadline, cleanup: true}
-	globals := map[string]any{e.bind.Namespace(): e.namespace(rs, false)}
+	globals := map[string]any{e.ns: e.namespace(rs, false)}
 	_, err := runProgram(ctx, e.blocks[block], globals)
 	if err != nil {
 		return fmt.Errorf("%s did not finish: %w", block, err)

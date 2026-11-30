@@ -17,7 +17,10 @@ package handshake
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 // waitUntil re-reads one address until the predicate holds or the wait's
@@ -107,21 +110,24 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		}
 		// Below 1ms the conversion truncates to no pause at all, which reads
 		// the machine at wire speed; 1ms is the floor.
-		poll = max(time.Duration(ms*float64(time.Millisecond)), time.Millisecond)
+		poll = max(millis(ms), time.Millisecond)
 	}
 	persistent, err := waitOptions(opts)
 	if err != nil {
 		return nil, fmt.Errorf("wait_until on %s %w", describe, err)
 	}
 
-	timeout := time.Duration(timeoutMs) * time.Millisecond
+	timeout := millis(timeoutMs)
+	// One clock reading for both the clamp and the wait's end, so the wait
+	// cannot end after the deadline because the scheduler paused between
+	// two readings.
+	start := time.Now()
 	if !rs.deadline.IsZero() {
-		if remaining := time.Until(rs.deadline); remaining < timeout {
+		if remaining := rs.deadline.Sub(start); remaining < timeout {
 			timeout = clampWait(remaining)
 		}
 	}
 
-	start := time.Now()
 	// Each read is bounded by the wait's own end, not the run's deadline,
 	// so a read that starts near the end and overruns ends the wait as a
 	// transient timeout rather than letting the run's deadline stop the
@@ -161,6 +167,14 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		case <-time.After(next):
 		}
 	}
+}
+
+// millis converts a script's milliseconds to a Duration, multiplying
+// before the conversion, so a fractional value such as 0.5 is half a
+// millisecond and not zero. Callers bound ms by MaxInterval first, which
+// keeps the product far inside a Duration.
+func millis(ms float64) time.Duration {
+	return time.Duration(ms * float64(time.Millisecond))
 }
 
 // number reads a JS number out of an options object, in whichever Go type
@@ -244,6 +258,30 @@ func onTimeoutValue(v any) (bool, error) {
 	case "persistent":
 		return true, nil
 	default:
-		return false, fmt.Errorf(`was given onTimeout %#v: it must be "transient" or "persistent"`, v)
+		return false, fmt.Errorf(`was given onTimeout %s: it must be "transient" or "persistent"`, describeOption(v))
+	}
+}
+
+// describeOption names an option's value for an error message: a string
+// quoted, anything else by its JavaScript kind only, in the words
+// Validate uses for a literal (checkOnTimeoutLiteral). Formatting the value
+// itself with %v would recurse forever on an object that contains itself,
+// which kills the process.
+func describeOption(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strconv.Quote(t)
+	case bool:
+		return "as a boolean"
+	case int64, float64:
+		return "as a number"
+	case map[string]any:
+		return "as an object"
+	case []any:
+		return "as an array"
+	case func(goja.FunctionCall) goja.Value:
+		return "as a function"
+	default:
+		return "as a value that is not a string"
 	}
 }

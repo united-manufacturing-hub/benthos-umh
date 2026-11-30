@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // fakeBinding is one machine for tests: it records every operation in order
@@ -37,12 +38,23 @@ type fakeBinding struct {
 	// go to it, so a test can block until ctx is done and answer with ctx's
 	// own error, exactly as a binding that honors its context does.
 	blockRead func(ctx context.Context) (ReadResponse, error)
+	// parses counts ParseAddress calls by the nodeId they were given, ""
+	// for an address without one.
+	parses map[string]int
+	// readAt is when each recorded read reached the machine, by address.
+	readAt map[string][]time.Time
 }
 
 func (f *fakeBinding) Namespace() string { return "opcua" }
 
 func (f *fakeBinding) ParseAddress(raw map[string]any) (string, error) {
 	id, _ := raw["nodeId"].(string)
+	f.mu.Lock()
+	if f.parses == nil {
+		f.parses = map[string]int{}
+	}
+	f.parses[id]++
+	f.mu.Unlock()
 	if id == "" {
 		// No retry makes a typo into an address.
 		return "", fmt.Errorf("address has no nodeId: %w", ErrPersistent)
@@ -93,6 +105,12 @@ func (f *fakeBinding) Read(ctx context.Context, addr string) (ReadResponse, erro
 		return ReadResponse{}, err
 	}
 	f.log("read " + addr)
+	f.mu.Lock()
+	if f.readAt == nil {
+		f.readAt = map[string][]time.Time{}
+	}
+	f.readAt[addr] = append(f.readAt[addr], time.Now())
+	f.mu.Unlock()
 	if err := f.errFor("read", addr); err != nil {
 		return ReadResponse{}, err
 	}
@@ -143,7 +161,11 @@ type fakeCaller struct {
 	// because Read consults the embedded one.
 }
 
-func (f *fakeCaller) Call(_ context.Context, addr string, inputs []any) (CallResponse, error) {
+func (f *fakeCaller) Call(ctx context.Context, addr string, inputs []any) (CallResponse, error) {
+	// Like Read and Write: a done context means the machine was not asked.
+	if err := ctx.Err(); err != nil {
+		return CallResponse{}, err
+	}
 	f.log(fmt.Sprintf("call %s(%v)", addr, inputs))
 	f.mu.Lock()
 	f.lastCall = append([]any(nil), inputs...)

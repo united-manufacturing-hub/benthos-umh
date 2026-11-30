@@ -143,7 +143,7 @@ func TestWaitUntil_APollIntervalTooLargeForADurationIsRefusedNotWrapped(t *testi
 			}
 			// The refusal must happen before any reading, not after a
 			// flood that the wait's own end then cut short.
-			if n := b.count("read ns=2;s=A"); n > 1 {
+			if n := b.count("read ns=2;s=A"); n != 0 {
 				t.Errorf("the machine was read %d times before the pollMs was refused", n)
 			}
 		})

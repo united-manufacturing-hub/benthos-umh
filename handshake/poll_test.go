@@ -15,6 +15,7 @@
 package handshake
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +91,28 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		// gives at most 5; the configured 25ms gives about 40.
 		if n := b.count("read Loaded"); n < 6 || n > 11 {
 			t.Fatalf("pollMs override ignored or wrong rate: %d reads in 1000ms, want 6 to 11", n)
+		}
+		// The count alone lets a 150ms poll pass, so the spacing is checked
+		// too. A pause between reads is never shorter than the interval;
+		// the last one may be, because it is cut to the wait's end. A
+		// scheduler pause only makes a gap longer, so the median, not the
+		// longest gap, is held near the interval.
+		b.mu.Lock()
+		at := append([]time.Time(nil), b.readAt["Loaded"]...)
+		b.mu.Unlock()
+		gaps := make([]time.Duration, 0, len(at))
+		for i := 1; i < len(at); i++ {
+			gaps = append(gaps, at[i].Sub(at[i-1]))
+		}
+		for i, gap := range gaps[:len(gaps)-1] {
+			if gap < 100*time.Millisecond {
+				t.Fatalf("read %d came %v after the one before it, sooner than the 100ms pollMs (gaps %v)", i+2, gap, gaps)
+			}
+		}
+		sorted := slices.Clone(gaps)
+		slices.Sort(sorted)
+		if median := sorted[len(sorted)/2]; median > 130*time.Millisecond {
+			t.Fatalf("the median gap between reads is %v, want about the 100ms pollMs (gaps %v)", median, gaps)
 		}
 	})
 
@@ -292,6 +315,14 @@ func TestWaitUntil_AWaitUnderAnEndedTransactionIsRefused(t *testing.T) {
 	}
 	if strings.Contains(res2.Err.Error(), "parse address") {
 		t.Fatalf("a fault recorded after the transaction ended reached the result: %v", res2.Err)
+	}
+	// The message above omits the parse even if the parse ran and the
+	// script caught its refusal, so the parse itself is what is pinned.
+	b2.mu.Lock()
+	unparsable := b2.parses[""]
+	b2.mu.Unlock()
+	if unparsable != 0 {
+		t.Fatalf("the address was parsed %d times after the transaction ended", unparsable)
 	}
 	if !strings.Contains(res2.Err.Error(), "script stopped before it ended") {
 		t.Fatalf("Err does not name the stop: %v", res2.Err)

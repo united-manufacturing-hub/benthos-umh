@@ -50,7 +50,10 @@ func runCompat(t *testing.T, script string) (Result, int) {
 		t.Fatalf("New: %v", err)
 	}
 	defer engine.Close()
-	return engine.Run(context.Background(), map[string]any{}), m.reads
+	// Run first, then the count: Go does not order the evaluation of a
+	// field read against a call in the same return statement.
+	res := engine.Run(context.Background(), map[string]any{})
+	return res, m.reads
 }
 
 // TestWaitUntil_ATruthyPredicateSatisfiesTheWait pins JavaScript's own rule:
