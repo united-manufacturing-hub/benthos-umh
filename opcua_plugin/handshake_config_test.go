@@ -603,6 +603,32 @@ handshake:
 	}
 }
 
+// With the read-back disabled, verifyWrite never runs and its timeout is
+// never read, so the timeout is not checked: a config that disabled the
+// read-back and left any number there was accepted before the checks above
+// existed, and it still is.
+func TestHandshakeConfig_ADisabledReadbackIgnoresItsTimeout(t *testing.T) {
+	for _, value := range []string{"0", "-5000", "3600001"} {
+		output, err := parseOutputForTest(t, `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  enabled: false
+  readbackTimeoutMs: `+value+`
+`)
+		if err != nil {
+			t.Errorf("readbackTimeoutMs: %s with the read-back disabled was refused: %v", value, err)
+			continue
+		}
+		if output.HandshakeEnabled {
+			t.Errorf("readbackTimeoutMs: %s: the read-back should stay disabled", value)
+		}
+	}
+}
+
 // A script that is only whitespace or comments would end every message
 // without an ending, so it is refused at startup like a missing one.
 func TestHandshakeConfig_ABlankScriptIsRefused(t *testing.T) {

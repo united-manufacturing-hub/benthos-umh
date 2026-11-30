@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,15 +78,24 @@ func okMachine() *fakeMachine {
 // operations and the onSuccess block's, in order.
 func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 	fake := okMachine()
+	var written *ua.Variant // the value the script wrote to ns=2;s=Value
+	fake.writeFn = func(_ context.Context, req *ua.WriteRequest) (*ua.WriteResponse, error) {
+		if req.NodesToWrite[0].NodeID.String() == "ns=2;s=Value" {
+			written = req.NodesToWrite[0].Value.Value
+		}
+		return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusOK}}, nil
+	}
+	// onSuccess and onError write different nodes, so running the wrong
+	// cleanup shows in the machine's log.
 	output := newHandshakeOutput(t, fake, `
 		const READY = { nodeId: "ns=2;s=Ready" };
 		if (opcua.read(READY) !== true) { return opcua.error_not_ready(); }
 		opcua.write({ nodeId: "ns=2;s=Value", dataType: "Int32" }, msg.payload.value);
 		return opcua.success({ value: msg.payload.value });
 	`, `
-		opcua.write({ nodeId: "ns=2;s=Ack", dataType: "Boolean" }, false);
+		opcua.write({ nodeId: "ns=2;s=Done", dataType: "Boolean" }, true);
 	`, `
-		opcua.write({ nodeId: "ns=2;s=Ack", dataType: "Boolean" }, false);
+		opcua.write({ nodeId: "ns=2;s=Failed", dataType: "Boolean" }, true);
 	`)
 	defer func() { _ = output.Close(context.Background()) }()
 
@@ -98,7 +108,7 @@ func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 	want := []string{
 		"read ns=2;s=Ready",
 		"write ns=2;s=Value",
-		"write ns=2;s=Ack", // onSuccess
+		"write ns=2;s=Done", // onSuccess, not onError's ns=2;s=Failed
 	}
 	if strings.Join(fake.ops, "|") != strings.Join(want, "|") {
 		t.Errorf("the machine saw %v, want %v", fake.ops, want)
@@ -107,6 +117,12 @@ func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 	// Int32, from the message's json.Number.
 	if fake.writes != 2 {
 		t.Errorf("got %d writes, want 2", fake.writes)
+	}
+	if written == nil {
+		t.Fatal("the script's write to ns=2;s=Value carried no value")
+	}
+	if got, ok := written.Value().(int32); !ok || got != 7 {
+		t.Errorf("the script wrote %v (%T), want int32(7)", written.Value(), written.Value())
 	}
 }
 
@@ -188,31 +204,67 @@ func TestRunHandshake_RefusesAMessageThatIsNotAMap(t *testing.T) {
 	assertOutcome(t, err, "persistent")
 }
 
+// readyMachine answers every read of Ready with true and accepts every
+// write, like okMachine, and closes the returned channel at the first read:
+// the moment the script has reached the machine. A test cancels the run then,
+// so the stop lands inside the script and not before or after it.
+func readyMachine() (*fakeMachine, <-chan struct{}) {
+	reached := make(chan struct{})
+	var once sync.Once
+	fake := okMachine()
+	fake.readFn = func(_ context.Context, _ *ua.ReadRequest) (*ua.ReadResponse, error) {
+		once.Do(func() { close(reached) })
+		return &ua.ReadResponse{Results: []*ua.DataValue{
+			{Status: ua.StatusOK, Value: mustVariant(ua.NewVariant(true))},
+		}}, nil
+	}
+	return fake, reached
+}
+
+// cancelWhenReached cancels ctx once the script has reached the machine.
+func cancelWhenReached(t *testing.T, reached <-chan struct{}) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		select {
+		case <-reached:
+		case <-time.After(10 * time.Second):
+		}
+		cancel()
+	}()
+	return ctx
+}
+
 // A run cut short because the output is stopping says nothing about the
 // message, so it is handed back without the persistent class and is not
 // parked.
 func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
-	output := newHandshakeOutput(t, okMachine(), `
+	fake, reached := readyMachine()
+	output := newHandshakeOutput(t, fake, `
 		opcua.wait_until({ nodeId: "ns=2;s=Ready" }, v => v === "never", 4000);
 		return opcua.success({});
 	`, "", "")
 	defer func() { _ = output.Close(context.Background()) }()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	ctx := cancelWhenReached(t, reached)
 	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
 	if err == nil {
 		t.Fatal("an interrupted run is not a delivery")
 	}
-	if strings.Contains(err.Error(), "persistent") {
-		t.Errorf("an interrupted run must not be classed persistent: %v", err)
+	var outcome *handshake.OutcomeError
+	if errors.As(err, &outcome) {
+		t.Errorf("an interrupted run must not carry a class, it ended %s: %v", outcome.Outcome, err)
+	}
+	if !strings.Contains(err.Error(), "interrupted") || !errors.Is(err, context.Canceled) {
+		t.Errorf("the error must say the stop interrupted the run: %v", err)
 	}
 }
 
 // A stop does not hide an onError that did not finish: the machine's state is
 // unknown, so the run stays persistent and names the cleanup.
 func TestRunHandshake_AStopKeepsAFailedCleanup(t *testing.T) {
-	fake := okMachine()
+	fake, reached := readyMachine()
 	fake.writeFn = writeStatus(ua.StatusBadNotWritable)
 	output := newHandshakeOutput(t, fake, `
 		opcua.wait_until({ nodeId: "ns=2;s=Ready" }, v => v === "never", 4000);
@@ -220,12 +272,41 @@ func TestRunHandshake_AStopKeepsAFailedCleanup(t *testing.T) {
 	`, "", `opcua.write({ nodeId: "ns=2;s=Request", dataType: "Boolean" }, false);`)
 	defer func() { _ = output.Close(context.Background()) }()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	ctx := cancelWhenReached(t, reached)
 	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
 	assertOutcome(t, err, "persistent")
 	if err != nil && !strings.Contains(err.Error(), "the machine's state is unknown") {
 		t.Errorf("the error must name the cleanup that did not finish: %v", err)
+	}
+}
+
+// A script that ended persistent on its own stays persistent when the stop
+// arrives only while onError runs: the stop did not interrupt the script, so
+// the class is the script's verdict, not an artifact of the stop.
+func TestRunHandshake_AStopDuringOnErrorKeepsThePersistentClass(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake := okMachine()
+	fake.writeFn = func(context.Context, *ua.WriteRequest) (*ua.WriteResponse, error) {
+		cancel() // the output starts stopping while onError runs
+		return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusOK}}, nil
+	}
+	output := newHandshakeOutput(t, fake, `
+		return opcua.error_persistent("the machine will not take it");
+	`, "", `opcua.write({ nodeId: "ns=2;s=Request", dataType: "Boolean" }, false);`)
+	defer func() { _ = output.Close(context.Background()) }()
+
+	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
+	if ctx.Err() == nil {
+		t.Fatal("onError never wrote, so the stop never arrived and the test proves nothing")
+	}
+	assertOutcome(t, err, "persistent")
+	var outcome *handshake.OutcomeError
+	if !errors.As(err, &outcome) {
+		t.Errorf("the script's persistent ending must be handed back as an outcome: %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "the machine will not take it") {
+		t.Errorf("the error must carry the script's detail: %v", err)
 	}
 }
 

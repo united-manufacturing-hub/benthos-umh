@@ -377,13 +377,17 @@ func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfi
 	}
 
 	// verifyWrite builds its context with exactly this timeout, so a zero
-	// one fails every read-back and the message is retried forever.
-	if o.ReadbackTimeoutMs < 1 {
-		return fmt.Errorf("handshake.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
-			"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
-	}
-	if err = handshake.CheckMaxMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
-		return err
+	// one fails every read-back and the message is retried forever. The
+	// timeout is read only when the read-back is enabled, so a disabled one
+	// keeps accepting any value, as it did before these checks existed.
+	if o.HandshakeEnabled {
+		if o.ReadbackTimeoutMs < 1 {
+			return fmt.Errorf("handshake.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
+				"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
+		}
+		if err = handshake.CheckMaxMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
+			return err
+		}
 	}
 	// Write's retry loop runs MaxWriteAttempts times, so below 1 it writes
 	// nothing and reports every message delivered.
@@ -639,11 +643,15 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	}
 	// A run cut short because the pipeline is stopping says nothing about the
 	// message: the engine reports it like its own deadline, as persistent, but
-	// the message is handed back without a class so it is not parked. A
-	// cleanup that did not finish is the exception: onError runs on its own
-	// clock, so its failure is real, the machine's state is unknown, and the
-	// message must not be run again as if nothing happened.
-	if ctx.Err() != nil && result.Outcome != handshake.Delivered && result.CleanupErr == nil {
+	// the message is handed back without a class so it is not parked. Only a
+	// run the stop interrupted counts, which its error shows by wrapping the
+	// context's: a script that ended persistent on its own stays persistent
+	// even if the stop came while onError ran. A cleanup that did not finish
+	// is the other exception: onError runs on its own clock, so its failure
+	// is real, the machine's state is unknown, and the message must not be
+	// run again as if nothing happened.
+	interrupted := ctx.Err() != nil && errors.Is(result.Err, ctx.Err())
+	if interrupted && result.Outcome != handshake.Delivered && result.CleanupErr == nil {
 		return fmt.Errorf("handshake interrupted because the output is stopping: %w", result.Err)
 	}
 	if result.Outcome != handshake.Delivered {

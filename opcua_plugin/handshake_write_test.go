@@ -175,12 +175,7 @@ return opcua.success({});
 `, "")
 
 			err := writeMessage(t, out, tc.raw)
-			if err == nil {
-				t.Fatal("a message the script cannot see was acknowledged")
-			}
-			if !strings.Contains(err.Error(), "persistent") {
-				t.Errorf("the error should mark the message persistent, got %v", err)
-			}
+			assertOutcome(t, err, "persistent")
 			if n := node.Writes(); n != 0 {
 				t.Errorf("the node was written %d time(s), want none", n)
 			}
