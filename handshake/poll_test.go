@@ -57,6 +57,11 @@ func TestWaitUntil_StopsAtItsOwnTimeoutNotTheScriptDeadline(t *testing.T) {
 // however late the scheduler runs. It starts at the real time of the first
 // reading, so a clamp against the run's real deadline still applies. The
 // returned function reports the pauses asked for so far.
+//
+// Each read still runs under a real deadline at the wait's end, so a test
+// that counts reads uses waits of minutes, with a budget to match: a fake
+// pause costs nothing, and a slow runner cannot reach the wait's end in real
+// time and cut a read off.
 func fakePollClock(t *testing.T) func() []time.Duration {
 	t.Helper()
 	var (
@@ -107,9 +112,10 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
-			c.PollInterval = 25 * time.Millisecond
+			c.MaxScriptRuntime = MaxInterval
+			c.PollInterval = 25 * time.Second
 			c.Script = `
-				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 500);
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 500000);
 				return opcua.success({waited: true});
 			`
 		})
@@ -117,13 +123,13 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
 			t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
 		}
-		// Reads at t=0, 25, ..., 475; the pause after the last one ends
-		// the wait at t=500.
-		if got, want := pauses(), evenPauses(20, 25*time.Millisecond); !slices.Equal(got, want) {
+		// Reads at t=0, 25s, ..., 475s; the pause after the last one ends
+		// the wait at t=500s.
+		if got, want := pauses(), evenPauses(20, 25*time.Second); !slices.Equal(got, want) {
 			t.Fatalf("the wait paused %v, want %v", got, want)
 		}
 		if n := b.count("read Loaded"); n != 20 {
-			t.Fatalf("%d reads at a 25ms interval in 500ms, want 20", n)
+			t.Fatalf("%d reads at a 25s interval in 500s, want 20", n)
 		}
 	})
 
@@ -131,19 +137,20 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
-			c.PollInterval = 25 * time.Millisecond
+			c.MaxScriptRuntime = MaxInterval
+			c.PollInterval = 25 * time.Second
 			c.Script = `
-				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 1000, { pollMs: 100 });
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 1000000, { pollMs: 100000 });
 				return opcua.success({waited: true});
 			`
 		})
 		engine.Run(t.Context(), map[string]any{})
-		// Reads at t=0, 100, ..., 900, and none at t=1000.
-		if got, want := pauses(), evenPauses(10, 100*time.Millisecond); !slices.Equal(got, want) {
+		// Reads at t=0, 100s, ..., 900s, and none at t=1000s.
+		if got, want := pauses(), evenPauses(10, 100*time.Second); !slices.Equal(got, want) {
 			t.Fatalf("the wait paused %v, want %v", got, want)
 		}
 		if n := b.count("read Loaded"); n != 10 {
-			t.Fatalf("%d reads at a 100ms pollMs in 1000ms, want 10", n)
+			t.Fatalf("%d reads at a 100s pollMs in 1000s, want 10", n)
 		}
 	})
 
@@ -151,8 +158,9 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = MaxInterval
 			c.Script = `
-				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 250, { pollMs: 100 });
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 250000, { pollMs: 100000 });
 				return opcua.success({waited: true});
 			`
 		})
@@ -160,11 +168,11 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 		if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
 			t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
 		}
-		want := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond}
+		want := []time.Duration{100 * time.Second, 100 * time.Second, 50 * time.Second}
 		if got := pauses(); !slices.Equal(got, want) {
 			t.Fatalf("the wait paused %v, want %v", got, want)
 		}
-		// Reads at t=0, 100 and 200. The wait's end follows the cut pause,
+		// Reads at t=0, 100s and 200s. The wait's end follows the cut pause,
 		// so no read starts on a context that is already done.
 		if n := b.count("read Loaded"); n != 3 {
 			t.Fatalf("%d reads, want 3 (ops: %v)", n, b.snapshot())
@@ -391,15 +399,16 @@ func TestWaitUntil_APollIntervalOfZeroMeansTheDocumentedDefault(t *testing.T) {
 	pauses := fakePollClock(t)
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
+		c.MaxScriptRuntime = MaxInterval
 		c.PollInterval = 0
 		c.Script = `
-			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 1000);
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100000);
 			return opcua.success({waited: true});
 		`
 	})
 
 	engine.Run(t.Context(), map[string]any{})
-	if got, want := pauses(), evenPauses(10, 100*time.Millisecond); !slices.Equal(got, want) {
+	if got, want := pauses(), evenPauses(1000, 100*time.Millisecond); !slices.Equal(got, want) {
 		t.Fatalf("the wait paused %v, want the documented 100ms default: %v", got, want)
 	}
 }
@@ -413,14 +422,15 @@ func TestWaitUntil_ReadsPollMsInEveryNumericFormItCanArrive(t *testing.T) {
 		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
-			c.PollInterval = 100 * time.Millisecond // the fallback if pollMs is dropped
+			c.MaxScriptRuntime = MaxInterval
+			c.PollInterval = 100 * time.Second // the fallback if pollMs is dropped
 			c.Script = `
-				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 300, { pollMs: 12.5 });
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 300000, { pollMs: 4687.5 });
 				return opcua.success({waited: true});
 			`
 		})
 		engine.Run(t.Context(), map[string]any{})
-		if got, want := pauses(), evenPauses(24, 12500*time.Microsecond); !slices.Equal(got, want) {
+		if got, want := pauses(), evenPauses(64, 4687500*time.Microsecond); !slices.Equal(got, want) {
 			t.Fatalf("the wait paused %v, want %v: a fractional pollMs was dropped", got, want)
 		}
 	})
@@ -429,20 +439,21 @@ func TestWaitUntil_ReadsPollMsInEveryNumericFormItCanArrive(t *testing.T) {
 		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = MaxInterval
 			c.PollInterval = 0 // the fallback would be the 100ms default
 			c.Script = `
-				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 420, msg.opts);
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 420000, msg.opts);
 				return opcua.success({waited: true});
 			`
 		})
-		engine.Run(t.Context(), map[string]any{"opts": map[string]any{"pollMs": 7}})
-		if got, want := pauses(), evenPauses(60, 7*time.Millisecond); !slices.Equal(got, want) {
+		engine.Run(t.Context(), map[string]any{"opts": map[string]any{"pollMs": 7000}})
+		if got, want := pauses(), evenPauses(60, 7*time.Second); !slices.Equal(got, want) {
 			t.Fatalf("the wait paused %v, want %v: a Go int pollMs from the message was dropped", got, want)
 		}
 	})
 }
 
-// clampWait's own edge: when less than the margin remains before the
+// clampWait's own edge: when less than twice the margin remains before the
 // deadline, halving is what keeps the wait strictly inside it, because a
 // deadline that fires mid-transaction is persistent. Pinned directly, and
 // end-to-end: a computed wait with less than the margin left still ends as
@@ -455,8 +466,25 @@ func TestWaitUntil_AClampInsideTheMarginStillEndsBeforeTheDeadline(t *testing.T)
 	if got := clampWait(30 * time.Millisecond); got != 15*time.Millisecond {
 		t.Fatalf("inside the margin the clamp halves the remainder, got %v", got)
 	}
-	if got := clampWait(60 * time.Millisecond); got != 10*time.Millisecond {
-		t.Fatalf("outside the margin the clamp leaves the margin, got %v", got)
+	if got := clampWait(60 * time.Millisecond); got != 30*time.Millisecond {
+		t.Fatalf("inside twice the margin the clamp halves the remainder, got %v", got)
+	}
+	if got := clampWait(200 * time.Millisecond); got != 150*time.Millisecond {
+		t.Fatalf("outside twice the margin the clamp leaves the margin, got %v", got)
+	}
+	// More time left never gives a shorter wait, or a wait that fits would
+	// be cut because the deadline was further away. The clamp also always
+	// ends before the deadline.
+	prev := time.Duration(0)
+	for left := time.Duration(1); left <= 300*time.Millisecond; left += 100 * time.Microsecond {
+		got := clampWait(left)
+		if got < prev {
+			t.Fatalf("clampWait(%v) = %v, shorter than %v for less time left", left, got, prev)
+		}
+		if got >= left {
+			t.Fatalf("clampWait(%v) = %v, not before the deadline", left, got)
+		}
+		prev = got
 	}
 
 	b := &fakeBinding{values: map[string]any{"Never": false}}
@@ -488,18 +516,19 @@ func TestWaitUntil_APollMsStringIsConvertedLikeTheTimeout(t *testing.T) {
 	pauses := fakePollClock(t)
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
-		c.PollInterval = 100 * time.Millisecond // the fallback if pollMs is dropped
+		c.MaxScriptRuntime = MaxInterval
+		c.PollInterval = 100 * time.Second // the fallback if pollMs is dropped
 		c.Script = `
-			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 300, { pollMs: msg.pollMs });
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 300000, { pollMs: msg.pollMs });
 			return opcua.success({waited: true});
 		`
 	})
-	res := engine.Run(t.Context(), map[string]any{"pollMs": "5"})
+	res := engine.Run(t.Context(), map[string]any{"pollMs": "5000"})
 	if res.Outcome != Transient {
 		t.Fatalf("outcome %v, err %v: the wait should run out", res.Outcome, res.Err)
 	}
-	if got, want := pauses(), evenPauses(60, 5*time.Millisecond); !slices.Equal(got, want) {
-		t.Fatalf("the wait paused %v, want %v: a pollMs of \"5\" was dropped", got, want)
+	if got, want := pauses(), evenPauses(60, 5*time.Second); !slices.Equal(got, want) {
+		t.Fatalf("the wait paused %v, want %v: a pollMs of \"5000\" was dropped", got, want)
 	}
 }
 
@@ -538,26 +567,39 @@ func TestWaitUntil_RefusesAPollMsThatIsNotAPositiveNumber(t *testing.T) {
 // one ending after it. The pollMs is longer than the wait, so the wait reads
 // once and its only pause is cut to the wait's end, which is the clamped
 // timeout.
+//
+// The budget is seconds long, so a slow runner reaches the wait well before
+// its end and the one read is not cut off.
 func TestWaitUntil_AWaitEndingInsideTheMarginIsClamped(t *testing.T) {
+	const budget = 10 * time.Second
 	pauses := fakePollClock(t)
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
-		c.MaxScriptRuntime = 300 * time.Millisecond
+		c.MaxScriptRuntime = budget
 		c.Script = `
-			opcua.wait_until({nodeId: "Loaded"}, v => v === true, msg.waitMs, { pollMs: 1000 });
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, msg.waitMs, { pollMs: 20000 });
 			return opcua.success({waited: true});
 		`
 	})
-	res := engine.Run(t.Context(), map[string]any{"waitMs": 290})
+	before := time.Now()
+	res := engine.Run(t.Context(), map[string]any{"waitMs": 9990})
 	if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
 		t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
 	}
-	// Unclamped, the wait would pause its full 290ms. Clamped, it ends the
-	// margin before the deadline: 250ms less the time the run took to
-	// reach the wait.
+	// Unclamped, the wait would pause its full 9990ms. Clamped, it ends the
+	// margin before the deadline. The deadline is set between before and
+	// the wait's start, so the pause is at most the budget less the margin,
+	// and short of that by no more than the time the run took to reach the
+	// wait.
 	got := pauses()
-	if len(got) != 1 || got[0] > 250*time.Millisecond || got[0] < 200*time.Millisecond {
-		t.Fatalf("the wait paused %v, want one pause of at most the 250ms the clamp leaves", got)
+	if len(got) != 1 {
+		t.Fatalf("the wait paused %v, want one pause", got)
+	}
+	waitStarted := pollNow().Add(-got[0]) // the fake clock moved only by the pause
+	most := budget - 50*time.Millisecond
+	least := most - waitStarted.Sub(before)
+	if got[0] > most || got[0] < least {
+		t.Fatalf("the wait paused %v, want one pause in [%v, %v], the margin before the deadline", got[0], least, most)
 	}
 }
 

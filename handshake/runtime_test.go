@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"runtime"
 	"strings"
 	"testing"
@@ -599,6 +600,70 @@ func TestRun_AGoObjectIsRefusedAtTheBoundary(t *testing.T) {
 			!strings.Contains(res.Err.Error(), "TypeError") ||
 			!strings.Contains(res.Err.Error(), "handshake.recipe, which cannot cross") {
 			t.Fatalf("outcome %v, err %v: want the read refused as a TypeError", res.Outcome, res.Err)
+		}
+	})
+	// A func would run the caller's code inside the script, with the
+	// engine held.
+	t.Run("a func in the message", func(t *testing.T) {
+		called := false
+		b := &fakeBinding{values: map[string]any{"Ready": true}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.Script = `
+				opcua.read({nodeId: "Ready"});
+				msg.hook();
+				return opcua.success({});
+			`
+		})
+		res := engine.Run(t.Context(), map[string]any{"hook": func() { called = true }})
+		if res.Outcome != Persistent || res.Err == nil ||
+			!strings.Contains(res.Err.Error(), "func(), which cannot cross") {
+			t.Fatalf("outcome %v, err %v: want the func refused", res.Outcome, res.Err)
+		}
+		if called {
+			t.Fatal("the script ran the caller's func")
+		}
+		if ops := b.snapshot(); len(ops) != 0 {
+			t.Fatalf("the script ran on a message it cannot see: %v", ops)
+		}
+	})
+	// goja would bind a nil *big.Int as 0n, a number nobody sent.
+	t.Run("a nil *big.Int is null", func(t *testing.T) {
+		engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.Script = `return opcua.success({isNull: msg.n === null, big: msg.big});`
+		})
+		res := engine.Run(t.Context(), map[string]any{"n": (*big.Int)(nil), "big": big.NewInt(7)})
+		if res.Outcome != Delivered {
+			t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+		}
+		data, _ := res.Data.(map[string]any)
+		if data["isNull"] != true {
+			t.Fatalf("a nil *big.Int did not cross as null: %v", res.Data)
+		}
+		if n, ok := data["big"].(*big.Int); !ok || n.Int64() != 7 {
+			t.Fatalf("a *big.Int did not cross as it is: %#v", data["big"])
+		}
+	})
+	// What goja exports of its own is not a caller's Go value, so success
+	// does not refuse it as one: a Promise is data, and a script's function
+	// is left for the JSON check to refuse.
+	t.Run("goja's own exports still reach success", func(t *testing.T) {
+		engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.Script = `return opcua.success({p: Promise.resolve(1)});`
+		})
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.Outcome != Delivered {
+			t.Fatalf("outcome %v, err %v: a Promise was refused", res.Outcome, res.Err)
+		}
+
+		engine = newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.Script = `return opcua.success({f: function () {}});`
+		})
+		res = engine.Run(t.Context(), map[string]any{})
+		if res.Outcome != Persistent || res.Err == nil ||
+			!strings.Contains(res.Err.Error(), "cannot be encoded as JSON") ||
+			strings.Contains(res.Err.Error(), "cannot cross") {
+			t.Fatalf("outcome %v, err %v: want the JSON check to refuse the function, not the boundary",
+				res.Outcome, res.Err)
 		}
 	})
 }

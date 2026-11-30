@@ -353,11 +353,27 @@ func New[UnifiedAddress any](
 	if reservedGlobals[ns] {
 		return nil, fmt.Errorf("binding namespace %q is reserved: the engine binds the message under that name", ns)
 	}
+	// A binding named like a JavaScript global, such as JSON or Math,
+	// would replace it, and a script that uses it would break; undefined
+	// or NaN cannot be replaced at all, so the script would find no machine.
+	if builtinGlobals()[ns] {
+		return nil, fmt.Errorf("binding namespace %q is reserved: it is a JavaScript global the script may use", ns)
+	}
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil
 }
 
 // reservedGlobals are the names Run binds besides the binding's namespace.
 var reservedGlobals = map[string]bool{"msg": true}
+
+// builtinGlobals are the globals every fresh runtime defines. They are read
+// from goja once, rather than listed, so a goja that adds one is covered.
+var builtinGlobals = sync.OnceValue(func() map[string]bool {
+	names := map[string]bool{}
+	for _, name := range goja.New().GlobalObject().GetOwnPropertyNames() {
+		names[name] = true
+	}
+	return names
+})
 
 // Run executes the handshake once for one message, where msg is the message as the
 // script sees it. Concurrent calls on the same Engine run one after another, because
@@ -373,11 +389,18 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 	defer cancel()
 	deadline, _ := scriptCtx.Deadline()
 	rs := &runState{ctx: scriptCtx, deadline: deadline}
-	globals := map[string]any{
-		e.ns:  e.namespace(rs, true), // the script sees the machine
-		"msg": msg,
+	// The message is the caller's, so it crosses through jsValue; the
+	// namespace is the engine's own and is bound as it is.
+	var runErr error
+	if converted, err := jsValue(msg); err != nil {
+		runErr = fmt.Errorf("cannot bind global %q: %w", "msg", err)
+	} else {
+		globals := map[string]any{
+			e.ns:  e.namespace(rs, true), // the script sees the machine
+			"msg": converted,
+		}
+		runErr = runProgram(scriptCtx, e.blocks["script"], globals)
 	}
-	runErr := runProgram(scriptCtx, e.blocks["script"], globals)
 	result := classify(scriptCtx, rs, runErr)
 
 	// Exactly one of the two blocks runs after every run, including one the

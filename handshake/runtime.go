@@ -53,7 +53,9 @@ func compile(name string, source string) (*goja.Program, *ast.Program, error) {
 }
 
 // runProgram binds globals into a fresh goja runtime and executes prog, so
-// nothing a script leaves behind reaches the next run. The deadline comes
+// nothing a script leaves behind reaches the next run. The globals are
+// bound as they are: they are the engine's own, such as the namespace's
+// functions, and a caller's message has been through jsValue first. The deadline comes
 // from ctx: the watcher goroutine interrupts the runtime when ctx is done,
 // and the returned error wraps ctx.Err(). The runtime is discarded after
 // the run, so an interrupt that arrives late cannot hurt the next one.
@@ -75,11 +77,7 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	}()
 	vm := goja.New()
 	for name, value := range globals {
-		converted, convErr := jsValue(value)
-		if convErr != nil {
-			return fmt.Errorf("cannot bind global %q: %w", name, convErr)
-		}
-		if bindErr := vm.Set(name, converted); bindErr != nil {
+		if bindErr := vm.Set(name, value); bindErr != nil {
 			return fmt.Errorf("cannot bind global %q: %w", name, bindErr)
 		}
 	}
@@ -163,15 +161,17 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //   - A float64 or float32 that is not finite crosses as the JavaScript
 //     number it is: Infinity, -Infinity or NaN. success refuses to return
 //     one, because it cannot be encoded as JSON.
-//   - A Go struct, a pointer, a channel or a map with other keys is refused
-//     with an error. goja would bind it by reflection: the script could
-//     write the caller's own fields, and success would hand back the
+//   - A Go struct, a pointer, a channel, a func or a map with other keys is
+//     refused with an error. goja would bind it by reflection: the script
+//     could write the caller's own fields, and success would hand back the
 //     caller's object itself, so Result.Data would change with every later
 //     write. Copying it through JSON instead would run the caller's
 //     MarshalJSON while Run holds the engine, where nothing stops one that
-//     never returns. A time.Time and a *big.Int cross as they are: goja
-//     copies both, and a script cannot write either. A decoded JSON message
-//     holds none of these.
+//     never returns. A func would run the caller's code inside the script,
+//     with the engine held. A time.Time and a *big.Int cross as they are:
+//     goja copies both, and a script cannot write either. A nil *big.Int is
+//     null: goja would make it 0n, a number nobody sent. A decoded JSON
+//     message holds none of these.
 //   - A value nested deeper than maxMessageDepth is refused with an error.
 //     A message that contains itself, such as a map holding itself, would
 //     otherwise be copied until the Go stack overflows, which kills the
@@ -183,7 +183,7 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     shared parts, the same map under two keys at each of 30 levels,
 //     would take 2^30 copies, and the depth limit does not see it.
 //
-// Everything else, such as a func, crosses as it is.
+// Everything else, such as a uint8 or a float32, crosses as it is.
 func jsValue(v any) (any, error) {
 	c := copier{left: maxMessageValues, refuseGo: true}
 	return c.copy(v, 0)
@@ -192,8 +192,8 @@ func jsValue(v any) (any, error) {
 // copyExport copies a value the script exported, such as the data it gave
 // success, by jsValue's rules but without refusing Go values. jsValue
 // refused every Go value a script could write into, so a Go value here is
-// one goja exports of its own, such as a *goja.Promise, and success leaves
-// its encoding to json.Marshal as before.
+// one goja exports of its own, such as a *goja.Promise or a script's
+// function, and success leaves its encoding to json.Marshal as before.
 func copyExport(v any) (any, error) {
 	c := copier{left: maxMessageValues}
 	return c.copy(v, 0)
@@ -248,7 +248,14 @@ func (c *copier) copy(v any, depth int) (any, error) {
 			"the value is nested more than %d levels deep, or contains itself", maxMessageDepth)
 	}
 	switch t := v.(type) {
-	case nil, string, bool, int, int64, float64, time.Time, *big.Int:
+	case nil, string, bool, int, int64, float64, time.Time:
+		return v, nil
+	case *big.Int:
+		// goja would bind a nil *big.Int as 0n, a number the caller never
+		// sent.
+		if t == nil {
+			return nil, nil
+		}
 		return v, nil
 	case json.Number:
 		if i, err := t.Int64(); err == nil {
@@ -317,7 +324,7 @@ func (c *copier) copy(v any, depth int) (any, error) {
 			out[i] = conv
 		}
 		return out, nil
-	case reflect.Struct, reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+	case reflect.Struct, reflect.Pointer, reflect.Chan, reflect.UnsafePointer, reflect.Func:
 		return c.goValue(v)
 	default:
 		return v, nil

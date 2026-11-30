@@ -214,13 +214,13 @@ func number(v any) (float64, bool) {
 
 // clampWait leaves a margin so the wait ends strictly before the deadline,
 // never on it: a deadline that fires mid-transaction is persistent, and the
-// clamp exists so it never does.
+// clamp exists so it never does. Close to the deadline the margin shrinks to
+// half of what is left, so the wait still gets the other half. The result
+// grows with the time left: a wait that fits must never be cut shorter
+// because more time remained.
 func clampWait(remaining time.Duration) time.Duration {
 	const margin = 50 * time.Millisecond
-	if remaining <= margin {
-		return remaining / 2
-	}
-	return remaining - margin
+	return max(remaining/2, remaining-margin)
 }
 
 // waitRanOut ends a wait that did not see what it was waiting for. In the

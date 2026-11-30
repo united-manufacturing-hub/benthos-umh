@@ -39,6 +39,15 @@ func TestNew_RefusesABindingNamedLikeTheMessage(t *testing.T) {
 		t.Errorf("the refusal must name the namespace: %v", err)
 	}
 
+	// A JavaScript global would be replaced, or, for undefined, could not
+	// be replaced at all.
+	for _, ns := range []string{"JSON", "Math", "Object", "undefined", "globalThis"} {
+		_, err := New(validConfig(), Binding[string](namedBinding{&fakeBinding{}, ns}))
+		if err == nil || !strings.Contains(err.Error(), "JavaScript global") {
+			t.Errorf("New accepted a binding whose namespace is the global %s: %v", ns, err)
+		}
+	}
+
 	cfg := validConfig()
 	cfg.Script = `return s7.success({});`
 	engine, err := New(cfg, Binding[string](namedBinding{&fakeBinding{}, "s7"}))
