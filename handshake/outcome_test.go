@@ -718,7 +718,7 @@ func TestOutcomeError(t *testing.T) {
 	if !errors.As(err, &oe) || oe.Outcome != Persistent {
 		t.Errorf("errors.As: got %v", oe)
 	}
-	if errs := (&OutcomeError{Outcome: Transient, Err: fault}).Unwrap(); len(errs) != 1 {
+	if errs := (&OutcomeError{Outcome: Transient, Err: fault}).Unwrap(); len(errs) != 1 || errs[0] != fault {
 		t.Errorf("Unwrap without a cleanup error: got %v, want only the fault", errs)
 	}
 }

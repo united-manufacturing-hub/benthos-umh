@@ -68,7 +68,7 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 func Example() {
 	cfg := handshake.Config{
 		Script: `
-			const APPLY  = { nodeId: "ns=2;s=Machine.Apply" };
+			const APPLY  = { nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" };
 			const LOADED = { nodeId: "ns=2;s=Machine.Loaded" };
 
 			if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
@@ -79,8 +79,8 @@ func Example() {
 			opcua.wait_until(LOADED, v => v === true, 5000);
 			return opcua.success({ value: msg.payload.value });
 		`,
-		OnSuccess:           `opcua.write({ nodeId: "ns=2;s=Machine.Apply" }, false);`,
-		OnError:             `opcua.write({ nodeId: "ns=2;s=Machine.Apply" }, false);`,
+		OnSuccess:           `opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);`,
+		OnError:             `opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);`,
 		MaxScriptRuntime:    30 * time.Second,
 		MaxOnSuccessRuntime: 5 * time.Second,
 		MaxOnErrorRuntime:   5 * time.Second,

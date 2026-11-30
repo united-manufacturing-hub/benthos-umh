@@ -59,6 +59,13 @@ func TestFault_AWriteTheMachineNeverApplies(t *testing.T) {
 	}, map[string]any{})
 
 	assertOutcome(t, err, "persistent")
+	// The error has to carry the script's own detail. Without it, a run
+	// that failed persistent for any other reason -- a write the binding
+	// refused, a read that did not convert -- would pass as the read-back
+	// catching the machine.
+	if err != nil && !strings.Contains(err.Error(), "the machine did not take the setpoint") {
+		t.Errorf("the failure should be the script's read-back detail, got %v", err)
+	}
 	assertFired(t, fault, "AcceptWriteNeverApply on Setpoint")
 }
 
@@ -107,17 +114,20 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 // machine is working; it is just not finished yet.
 func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
-	fault := srv.RaiseFlagLate(node, false, 500*time.Millisecond)
+	// The 500ms window starts when the fault is armed, so it is armed after
+	// the client has connected: connection setup must not eat the window.
+	var fault *faultopcua.Fault
+	arm := func() { fault = srv.RaiseFlagLate(node, false, 500*time.Millisecond) }
 
 	start := time.Now()
-	err := runFaultHandshake(t, srv, handshake.Config{
+	err := runFaultHandshakeArmed(t, srv, handshake.Config{
 		Script: `
 			opcua.wait_until({ nodeId: "` + node.ID() + `" }, v => v === true, 5000, { pollMs: 50 });
 			return opcua.success({});
 		`,
 		MaxScriptRuntime: 10 * time.Second,
 		PollInterval:     50 * time.Millisecond,
-	}, map[string]any{})
+	}, map[string]any{}, arm)
 
 	assertOutcome(t, err, "delivered")
 	if waited := time.Since(start); waited < 400*time.Millisecond {
@@ -199,6 +209,14 @@ func startFaultServer(t *testing.T, name string, value any) (*faultopcua.Server,
 // gopcua client on a real socket.
 func runFaultHandshake(t *testing.T, srv *faultopcua.Server, cfg handshake.Config, msg map[string]any) error {
 	t.Helper()
+	return runFaultHandshakeArmed(t, srv, cfg, msg, nil)
+}
+
+// runFaultHandshakeArmed is runFaultHandshake with arm called once the
+// client has connected and before the message runs, for a fault whose
+// timing starts when it is armed.
+func runFaultHandshakeArmed(t *testing.T, srv *faultopcua.Server, cfg handshake.Config, msg map[string]any, arm func()) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -224,6 +242,10 @@ func runFaultHandshake(t *testing.T, srv *faultopcua.Server, cfg handshake.Confi
 	// afterwards, which Close tolerates.
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	t.Cleanup(func() { _ = srv.Close() })
+
+	if arm != nil {
+		arm()
+	}
 
 	engine, err := handshake.New(cfg, newBinding(conn))
 	if err != nil {
