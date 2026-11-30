@@ -147,8 +147,9 @@ func TestRunHandshake_TransientIsHandedBack(t *testing.T) {
 	if err == nil {
 		t.Fatal("a transient run must be handed back as an error")
 	}
-	if !strings.Contains(err.Error(), "transient") {
-		t.Errorf("the error must say the run was transient: %v", err)
+	var outcome *handshake.OutcomeError
+	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Transient {
+		t.Errorf("the run must be handed back as a transient outcome: %v", err)
 	}
 }
 
@@ -175,8 +176,9 @@ func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
 	if err == nil {
 		t.Fatal("a persistent run must be handed back as an error")
 	}
-	if !strings.Contains(err.Error(), "persistent") {
-		t.Errorf("the error must say the run was persistent: %v", err)
+	var outcome *handshake.OutcomeError
+	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Persistent {
+		t.Errorf("the run must be handed back as a persistent outcome: %v", err)
 	}
 	if !strings.Contains(err.Error(), "onError did not finish") {
 		t.Errorf("a cleanup that did not finish must be named: %v", err)
@@ -307,6 +309,50 @@ func TestRunHandshake_AStopDuringOnErrorKeepsThePersistentClass(t *testing.T) {
 	}
 	if err != nil && !strings.Contains(err.Error(), "the machine will not take it") {
 		t.Errorf("the error must carry the script's detail: %v", err)
+	}
+}
+
+// A script its own deadline stopped stays persistent when the caller's
+// context runs out of time only while onError runs: both deadlines end with
+// context.DeadlineExceeded, but only the caller's is a stop, and it did not
+// interrupt the script.
+func TestRunHandshake_ACallerDeadlineDuringOnErrorKeepsThePersistentClass(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	fake := okMachine()
+	fake.writeFn = func(context.Context, *ua.WriteRequest) (*ua.WriteResponse, error) {
+		<-ctx.Done() // the caller's deadline passes while onError runs
+		return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusOK}}, nil
+	}
+	engine, err := handshake.New(handshake.Config{
+		Script:            `while (true) {}`,
+		OnError:           `opcua.write({ nodeId: "ns=2;s=Request", dataType: "Boolean" }, false);`,
+		MaxScriptRuntime:  50 * time.Millisecond,
+		MaxOnErrorRuntime: 5 * time.Second,
+		PollInterval:      10 * time.Millisecond,
+	}, &binding{client: func() opcuaClient { return fake }})
+	if err != nil {
+		t.Fatalf("build the engine: %v", err)
+	}
+	output := &OPCUAOutput{
+		OPCUAConnection: &OPCUAConnection{Log: service.MockResources().Logger()},
+		handshakeEngine: engine,
+	}
+	defer func() { _ = output.Close(context.Background()) }()
+
+	err = output.runHandshake(ctx, structuredMessage(map[string]any{}))
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatal("the caller's deadline never passed, so the test proves nothing")
+	}
+	var outcome *handshake.OutcomeError
+	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Persistent {
+		t.Fatalf("the script's own deadline must keep the persistent class: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the error must carry the script's deadline: %v", err)
+	}
+	if outcome.CleanupErr != nil {
+		t.Errorf("onError finished, so no cleanup failure is expected: %v", outcome.CleanupErr)
 	}
 }
 

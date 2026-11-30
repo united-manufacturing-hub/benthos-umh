@@ -941,6 +941,66 @@ func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 			t.Errorf("input 0: got %T(%v), want a float64 double", got[0].Value(), got[0].Value())
 		}
 	})
+
+	t.Run("the Go-type mapping keeps Int64 and Double for numbers it can send exactly", func(t *testing.T) {
+		var got []*ua.Variant
+		fake := &fakeMachine{callFn: func(_ context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+			got = req.InputArguments
+			return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+		}}
+		if _, err := newTestBinding(fake).Call(ctx, method, []any{int64(42), 2.5, int64(maxExactInt - 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 3 || got[0].Type() != ua.TypeIDInt64 || got[1].Type() != ua.TypeIDDouble || got[2].Type() != ua.TypeIDInt64 {
+			t.Errorf("inputs: got %v, want Int64, Double, Int64", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"Infinity", math.Inf(1)},
+		{"-Infinity", math.Inf(-1)},
+		{"NaN", math.NaN()},
+		{"an int64 of 2^53", int64(maxExactInt)},
+		{"an int64 of -2^53", int64(-maxExactInt)},
+		{"a whole float64 above 2^53, as goja exports 2^53+1", float64(maxExactInt) * 2},
+		{"a whole float64 of -1e20", -1e20},
+	} {
+		t.Run("the Go-type mapping refuses "+tc.name+" as persistent and sends nothing", func(t *testing.T) {
+			fake := &fakeMachine{}
+			_, err := newTestBinding(fake).Call(ctx, method, []any{tc.value})
+			if err == nil || !errors.Is(err, handshake.ErrPersistent) {
+				t.Fatalf("expected a persistent error, got %v", err)
+			}
+			for _, op := range fake.ops {
+				if strings.HasPrefix(op, "call ") {
+					t.Errorf("nothing may reach the machine: %v", fake.ops)
+				}
+			}
+		})
+	}
+
+	t.Run("a server type in another namespace that reuses a built-in id keeps the Go-type mapping", func(t *testing.T) {
+		// ns=2;i=7 is not UInt32 (ns=0;i=7); converting to UInt32 would
+		// refuse 2.5 as not an integer.
+		declared := []*ua.Argument{{Name: "custom", DataType: ua.NewNumericNodeID(2, 7), ValueRank: -1}}
+		var got []*ua.Variant
+		fake := &typedMethodFake{fakeMachine: &fakeMachine{
+			readFn: methodReadArguments(declared),
+			callFn: func(_ context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+				got = req.InputArguments
+				return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+			},
+		}, declared: declared}
+		if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5}); err != nil {
+			t.Fatalf("an unrecognized declared type must keep the Go-type mapping: %v", err)
+		}
+		if len(got) != 1 || got[0].Type() != ua.TypeIDDouble || got[0].Value() != 2.5 {
+			t.Errorf("inputs: got %v, want one Double 2.5", got)
+		}
+	})
 }
 
 // A method input declared as an array (ValueRank >= 0) has no single value
@@ -1008,6 +1068,7 @@ type pagedMethodFake struct {
 	*fakeMachine
 	pages     [][]*ua.ReferenceDescription
 	browseErr error         // returned by Browse when set
+	nextErr   error         // returned by a BrowseNext that follows a point, when set
 	empty     bool          // Browse answers without a result
 	status    ua.StatusCode // the first page's status; Good when zero
 	released  []string      // continuation points the client released
@@ -1043,6 +1104,9 @@ func (f *pagedMethodFake) BrowseNext(ctx context.Context, req *ua.BrowseNextRequ
 		return &ua.BrowseNextResponse{Results: []*ua.BrowseResult{{StatusCode: ua.StatusOK}}}, nil
 	}
 	f.record(ctx, "browse next "+point)
+	if f.nextErr != nil {
+		return nil, f.nextErr
+	}
 	var i int
 	if _, err := fmt.Sscanf(point, "page %d", &i); err != nil || i >= len(f.pages) {
 		return &ua.BrowseNextResponse{Results: []*ua.BrowseResult{{StatusCode: ua.StatusBadContinuationPointInvalid}}}, nil
@@ -1105,6 +1169,25 @@ func TestCall_FollowsBrowseContinuationPoints(t *testing.T) {
 		}
 		if len(fake.released) != 0 {
 			t.Errorf("the last page has no point to release, released %q", fake.released)
+		}
+	})
+
+	t.Run("a BrowseNext that fails releases the point it asked for and sends nothing", func(t *testing.T) {
+		fake := &pagedMethodFake{
+			fakeMachine: &fakeMachine{},
+			pages:       [][]*ua.ReferenceDescription{{propertyRef("Description")}, {propertyRef("InputArguments")}},
+			nextErr:     errors.New("connection reset"),
+		}
+		if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5}); err == nil {
+			t.Fatal("a failed lookup must fail the call")
+		}
+		if want := []string{"page 1"}; !reflect.DeepEqual(fake.released, want) {
+			t.Errorf("released: got %q, want %q", fake.released, want)
+		}
+		for _, op := range fake.ops {
+			if strings.HasPrefix(op, "call ") {
+				t.Errorf("nothing may reach the machine: %v", fake.ops)
+			}
 		}
 	})
 

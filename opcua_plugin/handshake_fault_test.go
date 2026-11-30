@@ -148,15 +148,17 @@ func TestFault_AMachineThatAnswersTooLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Ready", true)
 	fault := srv.AnswerLate(node, 3*time.Second)
 
-	start := time.Now()
-	err := runFaultHandshake(t, srv, handshake.Config{
+	// start is taken just before the message runs, so connection setup and
+	// compiling the script do not count towards the deadline.
+	var start time.Time
+	err := runFaultHandshakeArmed(t, srv, handshake.Config{
 		Script: `
 			opcua.read({ nodeId: "` + node.ID() + `" });
 			return opcua.success({});
 		`,
 		MaxScriptRuntime: 700 * time.Millisecond,
 		PollInterval:     50 * time.Millisecond,
-	}, map[string]any{})
+	}, map[string]any{}, func() { start = time.Now() })
 
 	assertOutcome(t, err, "persistent")
 	if waited := time.Since(start); waited > 2500*time.Millisecond {
@@ -218,8 +220,8 @@ func runFaultHandshake(t *testing.T, srv *faultopcua.Server, cfg handshake.Confi
 }
 
 // runFaultHandshakeArmed is runFaultHandshake with arm called once the
-// client has connected and before the message runs, for a fault whose
-// timing starts when it is armed.
+// client has connected and the engine is built, just before the message
+// runs, for a fault or a measurement whose timing starts when it is armed.
 func runFaultHandshakeArmed(t *testing.T, srv *faultopcua.Server, cfg handshake.Config, msg map[string]any, arm func()) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -248,15 +250,15 @@ func runFaultHandshakeArmed(t *testing.T, srv *faultopcua.Server, cfg handshake.
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	t.Cleanup(func() { _ = srv.Close() })
 
-	if arm != nil {
-		arm()
-	}
-
 	engine, err := handshake.New(cfg, newBinding(conn))
 	if err != nil {
 		t.Fatalf("build the handshake engine: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Close() })
+
+	if arm != nil {
+		arm()
+	}
 
 	out := &OPCUAOutput{OPCUAConnection: conn, handshakeEngine: engine}
 	return out.runHandshake(ctx, structuredMessage(msg))

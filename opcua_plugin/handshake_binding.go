@@ -432,6 +432,9 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 			ContinuationPoints: [][]byte{result.ContinuationPoint},
 		})
 		if err != nil {
+			// A failed request leaves the point's state unknown: the server
+			// may still hold it. Releasing one it already freed is harmless.
+			releaseContinuationPoint(ctx, bc, result.ContinuationPoint)
 			return nil, fmt.Errorf("browse the method's next page: %w", requestErr(err))
 		}
 		results = next.Results
@@ -485,7 +488,7 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 			return nil, persistentErr("InputArguments entry %d is not an argument", i)
 		}
 		if arg.ValueRank < 0 { // a scalar
-			types[i] = dataTypeName(arg.DataType.IntID())
+			types[i] = dataTypeName(arg.DataType)
 		}
 	}
 	return types, nil
@@ -664,9 +667,20 @@ func unsupportedDataTypeErr(name string) error {
 		name, strings.Join(supportedDataTypeNames(), ", "))
 }
 
-// dataTypeName returns the name of the built-in type with the numeric data
-// type id, or "" for one the binding does not convert.
-func dataTypeName(id uint32) string {
+// dataTypeName returns the name of the built-in type with the data type
+// NodeID, or "" for one the binding does not convert. The built-in types live
+// in namespace 0 with a numeric id; a server's own type in another namespace
+// may reuse the number, such as ns=2;i=7, and is not the built-in one.
+func dataTypeName(nodeID *ua.NodeID) string {
+	if nodeID == nil || nodeID.Namespace() != 0 {
+		return ""
+	}
+	switch nodeID.Type() {
+	case ua.NodeIDTypeTwoByte, ua.NodeIDTypeFourByte, ua.NodeIDTypeNumeric:
+	default:
+		return ""
+	}
+	id := nodeID.IntID()
 	for _, t := range uaTypes {
 		if uint32(t.id) == id {
 			return t.name
@@ -894,22 +908,33 @@ var dateTimeFormats = []string{
 // ua.Buffer.WriteTime encodes a time through time.Time.UnixNano, which is
 // only defined between these two instants (an int64 of nanoseconds since
 // 1970); outside them the ticks it sends wrap around to some other date.
+// Each bound is the outermost whole 100 ns tick inside that range, because
+// a time between ticks is refused too.
 var (
-	minEncodableDateTime = time.Unix(0, math.MinInt64).UTC()
-	maxEncodableDateTime = time.Unix(0, math.MaxInt64).UTC()
+	minEncodableDateTime = time.Unix(0, math.MinInt64/dateTimeTick*dateTimeTick).UTC()
+	maxEncodableDateTime = time.Unix(0, math.MaxInt64/dateTimeTick*dateTimeTick).UTC()
 )
+
+// dateTimeTick is the resolution of an OPC UA DateTime: 100 ns.
+const dateTimeTick = 100
 
 // parseDateTime parses a DateTime the script passed as a string. A date the
 // encoder would send as a different date is refused, as persistent: writing
-// it would put a wrong, valid-looking date on the machine. The zero time
-// (0001-01-01T00:00:00Z) is kept: the encoder sends it as tick 0, the OPC UA
-// minimum DateTime.
+// it would put a wrong, valid-looking date on the machine. That includes a
+// time finer than one 100 ns tick, which the encoder would move to a
+// neighbouring tick. The zero time (0001-01-01T00:00:00Z) is kept: the encoder
+// sends it as tick 0, the OPC UA minimum DateTime.
 func parseDateTime(s string) (time.Time, error) {
 	for _, format := range dateTimeFormats {
 		if t, err := time.Parse(format, s); err == nil {
 			if !t.IsZero() && (t.Before(minEncodableDateTime) || t.After(maxEncodableDateTime)) {
 				return time.Time{}, persistentErr("value %q is outside the DateTime range the OPC UA output can send, %s to %s",
 					clipped(s), formatTime(minEncodableDateTime), formatTime(maxEncodableDateTime))
+			}
+			// A whole second is a whole number of ticks, so the
+			// nanoseconds within the second decide the alignment.
+			if t.Nanosecond()%dateTimeTick != 0 {
+				return time.Time{}, persistentErr("value %q is finer than the 100 ns an OPC UA DateTime holds, so it cannot be written exactly", clipped(s))
 			}
 			return t, nil
 		}
@@ -921,9 +946,30 @@ func parseDateTime(s string) (time.Time, error) {
 // the variant its Go type names: bool, int64, float64 or string. A method
 // whose declared input type is narrower needs the declared-type conversion in
 // Call; this fallback serves the lenient server.
+//
+// A number gets the same checks as the declared-type conversion: an int64
+// from 2^53 on may be a rounded one, and NaN or Infinity is no setpoint, so
+// each is refused, as persistent, before anything is sent.
 func variantForValue(value any) (*ua.Variant, error) {
-	switch value.(type) {
-	case bool, int64, float64, string:
+	switch v := value.(type) {
+	case int64:
+		if err := refuseAmbiguousInt(v); err != nil {
+			return nil, err
+		}
+		return ua.NewVariant(v)
+	case float64:
+		if _, err := float64Value(v); err != nil {
+			return nil, err
+		}
+		// goja exports a whole number from 2^53 on as a float64, so this
+		// is where 2^53+1 arrives, already rounded.
+		if v == math.Trunc(v) {
+			if err := refuseAmbiguousInteger(v); err != nil {
+				return nil, err
+			}
+		}
+		return ua.NewVariant(v)
+	case bool, string:
 		return ua.NewVariant(value)
 	default:
 		return nil, typeErr(value, "a bool, number or string")
