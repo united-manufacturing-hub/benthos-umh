@@ -133,17 +133,27 @@ func TestParseAddress(t *testing.T) {
 		{
 			name: "a nodeId alone",
 			raw:  map[string]any{"nodeId": "ns=2;s=Ready"},
-			want: mustAddress("ns=2;s=Ready", "", ""),
+			want: address{nodeID: "ns=2;s=Ready", node: ua.NewStringNodeID(2, "Ready")},
 		},
 		{
 			name: "nodeId with dataType",
 			raw:  map[string]any{"nodeId": "ns=2;s=Setpoint", "dataType": "Int32"},
-			want: mustAddress("ns=2;s=Setpoint", "Int32", ""),
+			want: address{nodeID: "ns=2;s=Setpoint", dataType: "Int32", node: ua.NewStringNodeID(2, "Setpoint")},
 		},
 		{
 			name: "an objectId for a method call",
 			raw:  map[string]any{"nodeId": "ns=2;s=Start", "objectId": "ns=2;s=Machine"},
-			want: mustAddress("ns=2;s=Start", "", "ns=2;s=Machine"),
+			want: address{
+				nodeID: "ns=2;s=Start", node: ua.NewStringNodeID(2, "Start"),
+				objectID: "ns=2;s=Machine", object: ua.NewStringNodeID(2, "Machine"),
+			},
+		},
+		{
+			// gopcua stores a numeric id in the smallest encoding that holds
+			// it: four bytes for a namespace below 256 and an id below 65536.
+			name: "a numeric nodeId",
+			raw:  map[string]any{"nodeId": "ns=3;i=1001"},
+			want: address{nodeID: "ns=3;i=1001", node: ua.NewFourByteNodeID(3, 1001)},
 		},
 		{
 			name:    "no nodeId",
@@ -175,7 +185,7 @@ func TestParseAddress(t *testing.T) {
 			// ids in namespace 0, so a bare word is a node id.
 			name: "a bare word is a ns=0 string id",
 			raw:  map[string]any{"nodeId": "Ready"},
-			want: mustAddress("Ready", "", ""),
+			want: address{nodeID: "Ready", node: ua.NewStringNodeID(0, "Ready")},
 		},
 		{
 			name:    "an unknown dataType",
@@ -195,7 +205,7 @@ func TestParseAddress(t *testing.T) {
 		{
 			name: "unknown keys are left alone",
 			raw:  map[string]any{"nodeId": "ns=2;s=Ready", "futureOption": true},
-			want: mustAddress("ns=2;s=Ready", "", ""),
+			want: address{nodeID: "ns=2;s=Ready", node: ua.NewStringNodeID(2, "Ready")},
 		},
 	}
 	for _, tc := range cases {
@@ -403,9 +413,9 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"string to DateTime", "DateTime", "2024-03-15T12:00:00Z", time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC)},
 		{"float64 just below 2^53 to Int64", "Int64", 9007199254740991.0, int64(9007199254740991)},
 		{"float64 just below 2^53 to UInt64", "UInt64", 9007199254740991.0, uint64(9007199254740991)},
-		{"int64 MaxInt64 to Int64", "Int64", int64(math.MaxInt64), int64(math.MaxInt64)},
-		{"int64 MinInt64 to Int64", "Int64", int64(math.MinInt64), int64(math.MinInt64)},
-		{"int64 MaxInt64 to UInt64", "UInt64", int64(math.MaxInt64), uint64(math.MaxInt64)},
+		{"int64 just below 2^53 to Int64", "Int64", int64(1<<53 - 1), int64(1<<53 - 1)},
+		{"int64 just above -2^53 to Int64", "Int64", int64(-(1 << 53) + 1), int64(-(1 << 53) + 1)},
+		{"int64 just below 2^53 to UInt64", "UInt64", int64(1<<53 - 1), uint64(1<<53 - 1)},
 		{"int64 MaxInt8 to SByte", "SByte", int64(127), int8(127)},
 		{"int64 MinInt32 to Int32", "Int32", int64(math.MinInt32), int32(math.MinInt32)},
 		{"int64 MaxUint32 to UInt32", "UInt32", int64(math.MaxUint32), uint32(math.MaxUint32)},
@@ -425,7 +435,10 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 	// From 2^53 on, a float64 cannot say which integer the message carried:
 	// MinInt64 and MinInt64+1 are the same float64, as are 2^53 and 2^53+1.
 	// Converting either would write a number nobody asked for, so both are
-	// refused. A script that needs these carries them as a string.
+	// refused. A script that needs these carries them as a string. goja
+	// turns a whole float64 up to 2^53 back into an int64, so 2^53+1 rounded
+	// to 2^53 also arrives as int64(2^53), and the int64 bound is the
+	// float64 one. No exact int64 beyond 2^53 comes out of a script.
 	inexact := []struct {
 		name     string
 		dataType string
@@ -433,6 +446,12 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 	}{
 		{"float64 2^53+2 to Int64", "Int64", 9007199254740994.0},
 		{"float64 MinInt64 boundary to Int64", "Int64", -9223372036854775808.0},
+		{"int64 2^53 to Int64", "Int64", int64(1 << 53)},
+		{"int64 -2^53 to Int64", "Int64", int64(-(1 << 53))},
+		{"int64 2^53 to UInt64", "UInt64", int64(1 << 53)},
+		{"int64 MaxInt64 to Int64", "Int64", int64(math.MaxInt64)},
+		{"int64 MinInt64 to Int64", "Int64", int64(math.MinInt64)},
+		{"int64 MaxInt64 to UInt64", "UInt64", int64(math.MaxInt64)},
 	}
 	for _, tc := range inexact {
 		t.Run(tc.name+" is refused", func(t *testing.T) {
@@ -440,6 +459,8 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 				t.Error("converted a value whose digits JavaScript had already lost")
 			} else if !strings.Contains(err.Error(), "cannot be written exactly") {
 				t.Errorf("refused for the wrong reason: %v", err)
+			} else if !errors.Is(err, handshake.ErrPersistent) {
+				t.Errorf("an ambiguous integer is persistent: %v", err)
 			}
 		})
 	}
@@ -466,9 +487,9 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"float64 at 2^64 to UInt64", "UInt64", 18446744073709551616.0},
 		{"float64 far above the range to UInt64", "UInt64", 1.8446744073709552e19},
 		// A float64 of 2^53 is what both 2^53 and 2^53+1 arrive as, so it is
-		// ambiguous, not merely large. Through the engine an exact 2^53
-		// arrives as int64, because goja exports every integer up to 2^53
-		// that way; only a float64 that already lost digits reaches here.
+		// ambiguous, not merely large. goja exports a whole number up to
+		// 2^53 as int64, so a float64 this large has already lost digits;
+		// the int64 2^53 is refused with the inexact cases above.
 		{"float64 at 2^53 to Int64", "Int64", 9007199254740992.0},
 		{"float64 at -2^53 to Int64", "Int64", -9007199254740992.0},
 		{"float64 at 2^53 to UInt64", "UInt64", 9007199254740992.0},
@@ -824,6 +845,11 @@ func (f *typedMethodFake) Browse(ctx context.Context, req *ua.BrowseRequest) (*u
 	}}}, nil
 }
 
+func (f *typedMethodFake) BrowseNext(ctx context.Context, _ *ua.BrowseNextRequest) (*ua.BrowseNextResponse, error) {
+	f.record(ctx, "browse next")
+	return nil, errors.New("typedMethodFake: the first page holds every reference")
+}
+
 // methodReadArguments answers the read of the InputArguments property with
 // the fake's declared argument list.
 func methodReadArguments(declared []*ua.Argument) func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
@@ -975,6 +1001,189 @@ func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 	})
 }
 
+// pagedMethodFake is a server that splits the method's references into
+// pages, handing out a continuation point per further page, and records
+// which points the client releases.
+type pagedMethodFake struct {
+	*fakeMachine
+	pages     [][]*ua.ReferenceDescription
+	browseErr error    // returned by Browse when set
+	released  []string // continuation points the client released
+}
+
+func (f *pagedMethodFake) page(i int) *ua.BrowseResult {
+	r := &ua.BrowseResult{StatusCode: ua.StatusOK, References: f.pages[i]}
+	if i+1 < len(f.pages) {
+		r.ContinuationPoint = []byte(fmt.Sprintf("page %d", i+1))
+	}
+	return r
+}
+
+func (f *pagedMethodFake) Browse(ctx context.Context, req *ua.BrowseRequest) (*ua.BrowseResponse, error) {
+	f.record(ctx, "browse "+req.NodesToBrowse[0].NodeID.String())
+	if f.browseErr != nil {
+		return nil, f.browseErr
+	}
+	return &ua.BrowseResponse{Results: []*ua.BrowseResult{f.page(0)}}, nil
+}
+
+func (f *pagedMethodFake) BrowseNext(ctx context.Context, req *ua.BrowseNextRequest) (*ua.BrowseNextResponse, error) {
+	point := string(req.ContinuationPoints[0])
+	if req.ReleaseContinuationPoints {
+		f.record(ctx, "release "+point)
+		f.released = append(f.released, point)
+		return &ua.BrowseNextResponse{Results: []*ua.BrowseResult{{StatusCode: ua.StatusOK}}}, nil
+	}
+	f.record(ctx, "browse next "+point)
+	var i int
+	if _, err := fmt.Sscanf(point, "page %d", &i); err != nil || i >= len(f.pages) {
+		return &ua.BrowseNextResponse{Results: []*ua.BrowseResult{{StatusCode: ua.StatusBadContinuationPointInvalid}}}, nil
+	}
+	return &ua.BrowseNextResponse{Results: []*ua.BrowseResult{f.page(i)}}, nil
+}
+
+// propertyRef is a HasProperty reference of the given name.
+func propertyRef(name string) *ua.ReferenceDescription {
+	return &ua.ReferenceDescription{
+		NodeID:     ua.NewExpandedNodeID(ua.NewStringNodeID(2, "Start."+name), "", 0),
+		BrowseName: &ua.QualifiedName{Name: name},
+		NodeClass:  ua.NodeClassVariable,
+	}
+}
+
+// A server may page a method's references; the declaration on a later page
+// still converts the inputs, and the point left over once it is found is
+// released.
+func TestCall_FollowsBrowseContinuationPoints(t *testing.T) {
+	ctx := context.Background()
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
+	declared := []*ua.Argument{{Name: "UInt32 value", DataType: ua.NewNumericNodeID(0, 7), ValueRank: -1}}
+	fake := &pagedMethodFake{
+		fakeMachine: &fakeMachine{readFn: methodReadArguments(declared), callFn: strictCall(declared, nil)},
+		pages: [][]*ua.ReferenceDescription{
+			{propertyRef("Description")},
+			{propertyRef("InputArguments")},
+			{propertyRef("OutputArguments")},
+		},
+	}
+	if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{int64(3)}); err != nil {
+		t.Fatalf("the declaration on the second page must convert the input: %v", err)
+	}
+	want := []string{
+		"browse ns=2;s=Start",
+		"browse next page 1",
+		"release page 2",
+		"read ns=2;s=Start.InputArguments",
+		"call ns=2;s=Start on ns=2;s=Machine",
+	}
+	if !reflect.DeepEqual(fake.ops, want) {
+		t.Errorf("ops: got %q, want %q", fake.ops, want)
+	}
+
+	t.Run("a method without InputArguments on any page keeps the Go-type mapping", func(t *testing.T) {
+		var got []*ua.Variant
+		fake := &pagedMethodFake{
+			fakeMachine: &fakeMachine{callFn: func(_ context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+				got = req.InputArguments
+				return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+			}},
+			pages: [][]*ua.ReferenceDescription{{propertyRef("Description")}, {propertyRef("OutputArguments")}},
+		}
+		if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Type() != ua.TypeIDDouble {
+			t.Errorf("inputs: got %v, want one Double", got)
+		}
+		if len(fake.released) != 0 {
+			t.Errorf("the last page has no point to release, released %q", fake.released)
+		}
+	})
+}
+
+// A lookup that failed for a reason a retry can fix is transient, and the
+// call is not sent: mapped by Go type, the inputs could reach a strict server
+// as variants it refuses. A lookup the server will refuse again, such as one
+// without the Browse service, keeps the Go-type mapping.
+func TestCall_InputTypeLookupFailures(t *testing.T) {
+	ctx := context.Background()
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
+	okCall := func(_ context.Context, _ *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+		return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+	}
+	called := func(ops []string) bool {
+		for _, op := range ops {
+			if strings.HasPrefix(op, "call ") {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name      string
+		browseErr error
+		readFn    func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error)
+	}{
+		{name: "a browse that lost the connection", browseErr: errors.New("connection reset")},
+		{name: "a browse that timed out", browseErr: ua.StatusBadTimeout},
+		{
+			name: "a read of InputArguments that lost the connection",
+			readFn: func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
+				return nil, errors.New("connection reset")
+			},
+		},
+		{name: "a read of InputArguments with a Bad communication status", readFn: readValue(ua.StatusBadCommunicationError, nil)},
+	} {
+		t.Run(tc.name+" is transient and sends no call", func(t *testing.T) {
+			fake := &pagedMethodFake{
+				fakeMachine: &fakeMachine{readFn: tc.readFn, callFn: okCall},
+				pages:       [][]*ua.ReferenceDescription{{propertyRef("InputArguments")}},
+				browseErr:   tc.browseErr,
+			}
+			_, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{int64(1)})
+			if err == nil || errors.Is(err, handshake.ErrPersistent) {
+				t.Fatalf("want a transient error, got %v", err)
+			}
+			if called(fake.ops) {
+				t.Errorf("nothing may be called: %v", fake.ops)
+			}
+		})
+	}
+
+	t.Run("a server without the Browse service keeps the Go-type mapping", func(t *testing.T) {
+		fake := &pagedMethodFake{
+			fakeMachine: &fakeMachine{callFn: okCall},
+			pages:       [][]*ua.ReferenceDescription{nil},
+			browseErr:   ua.StatusBadServiceUnsupported,
+		}
+		if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{int64(1)}); err != nil {
+			t.Fatal(err)
+		}
+		if !called(fake.ops) {
+			t.Errorf("the call must be sent: %v", fake.ops)
+		}
+	})
+}
+
+// A call without inputs has nothing to convert, so it does not look up the
+// declaration.
+func TestCall_WithoutInputsSkipsTheLookup(t *testing.T) {
+	fake := &pagedMethodFake{
+		fakeMachine: &fakeMachine{callFn: func(_ context.Context, _ *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+			return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+		}},
+		pages: [][]*ua.ReferenceDescription{{propertyRef("InputArguments")}},
+	}
+	method := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
+	if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(context.Background(), method, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"call ns=2;s=Start on ns=2;s=Machine"}; !reflect.DeepEqual(fake.ops, want) {
+		t.Errorf("ops: got %q, want %q", fake.ops, want)
+	}
+}
+
 // gopcua decodes a Byte array into ua.ByteArray, a defined type, so a Go
 // type switch's `case []uint8` does not match it; the test decodes real wire
 // bytes for that reason. A ByteString decodes to a plain []uint8 and is
@@ -1082,7 +1291,7 @@ func TestVariantToValue_TheDecodersOwnDefinedTypesConvert(t *testing.T) {
 			if err != nil {
 				t.Fatalf("refused: %v", err)
 			}
-			if fmt.Sprintf("%v", got) != fmt.Sprintf("%v", tc.want) {
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %T(%v), want %T(%v)", got, got, tc.want, tc.want)
 			}
 		})
@@ -1127,10 +1336,25 @@ func TestVariantToValue_RefusesIntegersTheScriptCannotHoldExactly(t *testing.T) 
 			t.Errorf("%T %v: want a persistent refusal, got %v", v, v, err)
 		}
 	}
-	for _, v := range []any{int64(1 << 53), int64(-(1 << 53)), uint64(1 << 53)} {
-		variant, _ := ua.NewVariant(v)
-		if _, err := variantToValue(variant); err != nil {
-			t.Errorf("%T %v: an exact integer must pass, got %v", v, v, err)
+	for _, tc := range []struct {
+		value any
+		want  int64
+	}{
+		{int64(1 << 53), 1 << 53},
+		{int64(-(1 << 53)), -(1 << 53)},
+		{uint64(1 << 53), 1 << 53},
+	} {
+		variant, err := ua.NewVariant(tc.value)
+		if err != nil {
+			t.Fatalf("NewVariant(%v): %v", tc.value, err)
+		}
+		got, err := variantToValue(variant)
+		if err != nil {
+			t.Errorf("%T %v: an exact integer must pass, got %v", tc.value, tc.value, err)
+			continue
+		}
+		if got != any(tc.want) {
+			t.Errorf("%T %v: got %T(%v), want int64(%d)", tc.value, tc.value, got, got, tc.want)
 		}
 	}
 }

@@ -76,8 +76,10 @@ type opcuaClient interface {
 // A browser is a client that can browse the address space. *opcua.Client is
 // one; the binding asks for the interface rather than assuming it, so a
 // client that cannot browse keeps the Go-type mapping of method inputs.
+// BrowseNext follows a result the server split into pages.
 type browser interface {
 	Browse(ctx context.Context, req *ua.BrowseRequest) (*ua.BrowseResponse, error)
+	BrowseNext(ctx context.Context, req *ua.BrowseNextRequest) (*ua.BrowseNextResponse, error)
 }
 
 // newBinding binds the handshake engine to one OPC UA connection. The
@@ -285,8 +287,14 @@ func (b *binding) call(ctx context.Context, a address, inputs []any) ([]any, err
 	// A strict server, opc-plc among them, refuses a call whose variants are
 	// not the types the method declares, so each input is converted to its
 	// declared type. An input without one keeps the Go-type mapping, which a
-	// lenient server accepts.
-	types := b.declaredInputTypes(ctx, c, a)
+	// lenient server accepts. A call without inputs has nothing to convert,
+	// so it skips the lookup.
+	var types []string
+	if len(inputs) > 0 {
+		if types, err = b.declaredInputTypes(ctx, c, a); err != nil {
+			return nil, err
+		}
+	}
 	args := make([]*ua.Variant, len(inputs))
 	for i, input := range inputs {
 		var dataType string
@@ -337,26 +345,48 @@ func typeSuffix(dataType string) string {
 
 // declaredInputTypes returns the types the method at a declares for its
 // inputs, in declaration order, with "" for an input the binding cannot
-// convert to its declared type. It returns nil when the declaration cannot be
-// read, and Call then maps every input by its Go type.
-func (b *binding) declaredInputTypes(ctx context.Context, c opcuaClient, a address) []string {
+// convert to its declared type. It returns nil, and Call then maps every
+// input by its Go type, when the client cannot browse, when the method
+// declares no InputArguments, or when the declaration cannot be read for good
+// (a persistent fault, such as a server without the Browse service). A
+// lookup that failed for a reason a retry can fix, such as a lost
+// connection, is returned as a transient error, and no call is sent: the
+// Go-type mapping would send a strict server variants it refuses.
+func (b *binding) declaredInputTypes(ctx context.Context, c opcuaClient, a address) ([]string, error) {
 	bc, ok := c.(browser)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	property, err := inputArgumentsNode(ctx, bc, a.node)
+	if errors.Is(err, errNoInputArguments) {
+		return nil, nil
+	}
 	var types []string
 	if err == nil {
 		types, err = argumentTypes(ctx, c, property)
 	}
 	if err != nil {
+		if !errors.Is(err, handshake.ErrPersistent) {
+			return nil, fmt.Errorf("look up the method's input types: %w", err)
+		}
 		b.log.Debugf("call %s: inputs keep the Go-type mapping: %v", b.Describe(a), err)
-		return nil
+		return nil, nil
 	}
-	return types
+	return types, nil
 }
 
-// inputArgumentsNode finds the InputArguments property of a method.
+// errNoInputArguments is a method that declares no InputArguments property.
+var errNoInputArguments = errors.New("the method has no InputArguments property")
+
+// maxBrowsePages bounds how many BrowseNext pages the lookup follows, so a
+// server that keeps returning continuation points cannot hold a call that
+// has no deadline. A method has a handful of properties; a real server fits
+// them on the first page.
+const maxBrowsePages = 16
+
+// inputArgumentsNode finds the InputArguments property of a method,
+// following the continuation points of a server that pages its references,
+// and releasing the one it no longer needs once the property is found.
 func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua.NodeID, error) {
 	resp, err := bc.Browse(ctx, &ua.BrowseRequest{
 		NodesToBrowse: []*ua.BrowseDescription{{
@@ -368,36 +398,77 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 		}},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("browse the method: %w", err)
+		return nil, fmt.Errorf("browse the method: %w", requestErr(err))
 	}
-	if len(resp.Results) == 0 {
-		return nil, errors.New("browse the method: no result")
-	}
-	for _, ref := range resp.Results[0].References {
-		if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
-			return ref.NodeID.NodeID, nil
+	results := resp.Results
+	for page := 0; ; page++ {
+		if len(results) == 0 || results[0] == nil {
+			return nil, fmt.Errorf("browse the method: %w", errNoResult)
 		}
+		result := results[0]
+		if isBadStatus(result.StatusCode) {
+			return nil, fmt.Errorf("browse the method: %w", statusErr(result.StatusCode))
+		}
+		for _, ref := range result.References {
+			if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
+				if len(result.ContinuationPoint) > 0 {
+					releaseContinuationPoint(ctx, bc, result.ContinuationPoint)
+				}
+				return ref.NodeID.NodeID, nil
+			}
+		}
+		if len(result.ContinuationPoint) == 0 {
+			return nil, errNoInputArguments
+		}
+		if page+1 >= maxBrowsePages {
+			releaseContinuationPoint(ctx, bc, result.ContinuationPoint)
+			return nil, persistentErr("browse the method: no InputArguments in the first %d pages", maxBrowsePages)
+		}
+		next, err := bc.BrowseNext(ctx, &ua.BrowseNextRequest{
+			ContinuationPoints: [][]byte{result.ContinuationPoint},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("browse the method's next page: %w", requestErr(err))
+		}
+		results = next.Results
 	}
-	return nil, errors.New("the method has no InputArguments property")
+}
+
+// releaseContinuationPoint tells the server to free a continuation point the
+// lookup will not follow. A server holds only a few per session, so an
+// abandoned one could starve the next browse until it times out. Its failure
+// changes nothing for the call, so it is not returned.
+func releaseContinuationPoint(ctx context.Context, bc browser, point []byte) {
+	_, _ = bc.BrowseNext(ctx, &ua.BrowseNextRequest{
+		ReleaseContinuationPoints: true,
+		ContinuationPoints:        [][]byte{point},
+	})
 }
 
 // argumentTypes reads an InputArguments property and returns the type name
 // of each argument, or "" for an array argument or a type the binding does
 // not convert. An array has no single value form, so its declared element
-// type cannot guide the conversion.
+// type cannot guide the conversion. A property that holds no argument list
+// is persistent: the server would answer the same way again.
 func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]string, error) {
 	resp, err := c.Read(ctx, &ua.ReadRequest{NodesToRead: []*ua.ReadValueID{
 		{NodeID: property, AttributeID: ua.AttributeIDValue},
 	}})
 	if err != nil {
-		return nil, fmt.Errorf("read InputArguments: %w", err)
+		return nil, fmt.Errorf("read InputArguments: %w", requestErr(err))
 	}
-	if len(resp.Results) == 0 || resp.Results[0].Value == nil {
-		return nil, errors.New("read InputArguments: no value")
+	if len(resp.Results) == 0 || resp.Results[0] == nil {
+		return nil, fmt.Errorf("read InputArguments: %w", errNoResult)
+	}
+	if isBadStatus(resp.Results[0].Status) {
+		return nil, fmt.Errorf("read InputArguments: %w", statusErr(resp.Results[0].Status))
+	}
+	if resp.Results[0].Value == nil {
+		return nil, persistentErr("read InputArguments: no value")
 	}
 	eos, ok := resp.Results[0].Value.Value().([]*ua.ExtensionObject)
 	if !ok {
-		return nil, fmt.Errorf("InputArguments is %T, not an argument list", resp.Results[0].Value.Value())
+		return nil, persistentErr("InputArguments is %T, not an argument list", resp.Results[0].Value.Value())
 	}
 	types := make([]string, len(eos))
 	for i, eo := range eos {
@@ -406,7 +477,7 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 			arg, _ = eo.Value.(*ua.Argument)
 		}
 		if arg == nil || arg.DataType == nil {
-			return nil, fmt.Errorf("InputArguments entry %d is not an argument", i)
+			return nil, persistentErr("InputArguments entry %d is not an argument", i)
 		}
 		if arg.ValueRank < 0 { // a scalar
 			types[i] = dataTypeName(arg.DataType.IntID())
@@ -726,6 +797,20 @@ func wholeFloat(v float64) error {
 // maxInt64Float is 2^63, the smallest float64 no int64 holds.
 const maxInt64Float = 1 << 63
 
+// refuseAmbiguousInt is refuseAmbiguousInteger for an int64. goja keeps a
+// number as an int64 only up to 2^53 and turns a whole float64 back into
+// one, so an int64 of 2^53 is what a script holds after 2^53+1 was rounded
+// to it, and is as ambiguous as the float64. No exact int64 beyond 2^53
+// reaches the binding through a script: a message's larger integer becomes
+// a float64 on its way into the script, and a BigInt exports as *big.Int,
+// which no type takes.
+func refuseAmbiguousInt(v int64) error {
+	if v >= maxExactInt || v <= -maxExactInt {
+		return persistentErr("value %d cannot be written exactly: a JavaScript number this large has lost its integer digits", v)
+	}
+	return nil
+}
+
 // int64Value reads a value as an int64, refusing what is not one. A float64
 // outside the int64 range is refused before the conversion, because Go
 // leaves an out-of-range float-to-int conversion implementation-defined:
@@ -734,6 +819,9 @@ const maxInt64Float = 1 << 63
 func int64Value(value any) (int64, error) {
 	switch v := value.(type) {
 	case int64:
+		if err := refuseAmbiguousInt(v); err != nil {
+			return 0, err
+		}
 		return v, nil
 	case float64:
 		if err := wholeFloat(v); err != nil {
@@ -760,6 +848,9 @@ func uint64Value(value any) (uint64, error) {
 	case int64:
 		if v < 0 {
 			return 0, outOfRangeErr(value)
+		}
+		if err := refuseAmbiguousInt(v); err != nil {
+			return 0, err
 		}
 		return uint64(v), nil
 	case float64:
@@ -804,10 +895,27 @@ var dateTimeFormats = []string{
 	"2006-01-02",
 }
 
-// parseDateTime parses a DateTime the script passed as a string.
+// The DateTimes the OPC UA encoder sends unchanged. gopcua v0.9.1's
+// ua.Buffer.WriteTime encodes a time through time.Time.UnixNano, which is
+// only defined between these two instants (an int64 of nanoseconds since
+// 1970); outside them the ticks it sends wrap around to some other date.
+var (
+	minEncodableDateTime = time.Unix(0, math.MinInt64).UTC()
+	maxEncodableDateTime = time.Unix(0, math.MaxInt64).UTC()
+)
+
+// parseDateTime parses a DateTime the script passed as a string. A date the
+// encoder would send as a different date is refused, as persistent: writing
+// it would put a wrong, valid-looking date on the machine. The zero time
+// (0001-01-01T00:00:00Z) is kept: the encoder sends it as tick 0, the OPC UA
+// minimum DateTime.
 func parseDateTime(s string) (time.Time, error) {
 	for _, format := range dateTimeFormats {
 		if t, err := time.Parse(format, s); err == nil {
+			if !t.IsZero() && (t.Before(minEncodableDateTime) || t.After(maxEncodableDateTime)) {
+				return time.Time{}, persistentErr("value %q is outside the DateTime range the OPC UA output can send, %s to %s",
+					clipped(s), formatTime(minEncodableDateTime), formatTime(maxEncodableDateTime))
+			}
 			return t, nil
 		}
 	}
@@ -941,6 +1049,11 @@ func scalarToValue(v any) (any, error) {
 	}
 }
 
+// formatTime renders a DateTime the server holds for a script. The time
+// comes decoded: gopcua v0.9.1's ua.Buffer.ReadTime converts the wire's ticks
+// to int64 nanoseconds since 1970, so a DateTime before 1677-09-21 or after
+// 2262-04-11 arrives as some other date in that range, and the binding cannot
+// tell it from a real one. gopcua v0.9.2 decodes the full range.
 func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
 
 // widen converts a slice of any narrower integer type into int64s.
