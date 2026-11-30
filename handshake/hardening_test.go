@@ -311,10 +311,15 @@ func TestRun_SuccessDataIsACopyTheScriptCannotChangeLater(t *testing.T) {
 // so a thrown object whose toString never ends cannot hang whoever logs
 // Result.Err.
 func TestRun_AThrownValueThatCannotBeRenderedDoesNotHang(t *testing.T) {
-	engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
-		c.MaxScriptRuntime = 200 * time.Millisecond
-		c.Script = `throw { toString() { for (;;) { } } };`
-	})
+	// Not newTestEngine: its cleanup calls Close, which waits for a Run
+	// that hung, so the watchdog's failure would hang the test anyway.
+	cfg := validConfig()
+	cfg.MaxScriptRuntime = 200 * time.Millisecond
+	cfg.Script = `throw { toString() { for (;;) { } } };`
+	engine, err := New[string](cfg, &fakeBinding{})
+	if err != nil {
+		t.Fatalf("New refused a valid config: %v", err)
+	}
 	done := make(chan Result, 1)
 	go func() {
 		res := engine.Run(t.Context(), map[string]any{})
@@ -393,7 +398,7 @@ func TestRunCleanup_ABudgetCutOffReadTheBlockCatchesIsReported(t *testing.T) {
 	rs.ctx = ctx
 	rs.deadline, _ = ctx.Deadline()
 	globals := map[string]any{engine.ns: engine.namespace(rs, false)}
-	if _, err := runProgram(context.Background(), engine.blocks["onError"], globals); err != nil {
+	if err := runProgram(context.Background(), engine.blocks["onError"], globals); err != nil {
 		t.Fatalf("the block did not finish on its own: %v", err)
 	}
 	if !errors.Is(rs.mutErr, context.DeadlineExceeded) || rs.mutWhere != "read Idle" {

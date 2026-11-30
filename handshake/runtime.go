@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"time"
@@ -56,7 +57,11 @@ func compile(name string, source string) (*goja.Program, *ast.Program, error) {
 // from ctx: the watcher goroutine interrupts the runtime when ctx is done,
 // and the returned error wraps ctx.Err(). The runtime is discarded after
 // the run, so an interrupt that arrives late cannot hurt the next one.
-func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any) (result any, err error) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+//
+// The script's return value is discarded, not exported: exporting an
+// object runs its getters, and a getter that throws would fail a block
+// that finished. What a script hands back goes through success.
+func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any) (err error) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
 	// No panic from a script or a binding leaves Run: a binding is protocol
 	// code that can blow up on a machine's bad answer, and in Benthos an
 	// escaped panic ends the process, with the machine left armed and
@@ -65,18 +70,17 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	// other.
 	defer func() {
 		if r := recover(); r != nil {
-			result = nil
 			err = fmt.Errorf("the script or a binding panicked: %v", r)
 		}
 	}()
 	vm := goja.New()
 	for name, value := range globals {
-		converted, convErr := jsValue(value, 0)
+		converted, convErr := jsValue(value)
 		if convErr != nil {
-			return nil, fmt.Errorf("cannot bind global %q: %w", name, convErr)
+			return fmt.Errorf("cannot bind global %q: %w", name, convErr)
 		}
 		if bindErr := vm.Set(name, converted); bindErr != nil {
-			return nil, fmt.Errorf("cannot bind global %q: %w", name, bindErr)
+			return fmt.Errorf("cannot bind global %q: %w", name, bindErr)
 		}
 	}
 	stop := make(chan struct{})
@@ -96,11 +100,10 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 		close(stop)
 		<-watchDone
 	}()
-	value, err := vm.RunProgram(prog)
-	if err != nil {
-		return nil, wrapRunError(settleException(err))
+	if _, runErr := vm.RunProgram(prog); runErr != nil {
+		return wrapRunError(settleException(runErr))
 	}
-	return value.Export(), nil
+	return nil
 }
 
 // settleException renders a script's exception to plain text while the
@@ -160,20 +163,92 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //   - A float64 or float32 that is not finite crosses as the JavaScript
 //     number it is: Infinity, -Infinity or NaN. success refuses to return
 //     one, because it cannot be encoded as JSON.
+//   - A Go struct, a pointer, a channel or a map with other keys is refused
+//     with an error. goja would bind it by reflection: the script could
+//     write the caller's own fields, and success would hand back the
+//     caller's object itself, so Result.Data would change with every later
+//     write. Copying it through JSON instead would run the caller's
+//     MarshalJSON while Run holds the engine, where nothing stops one that
+//     never returns. A time.Time and a *big.Int cross as they are: goja
+//     copies both, and a script cannot write either. A decoded JSON message
+//     holds none of these.
 //   - A value nested deeper than maxMessageDepth is refused with an error.
 //     A message that contains itself, such as a map holding itself, would
 //     otherwise be copied until the Go stack overflows, which kills the
 //     process and cannot be recovered. A decoded JSON message cannot
 //     contain itself and is never nested that deep.
+//   - A value whose copy would visit more than maxMessageValues maps,
+//     slices and elements is refused with an error. A map or slice is
+//     copied once for every path that reaches it, so a message built of
+//     shared parts, the same map under two keys at each of 30 levels,
+//     would take 2^30 copies, and the depth limit does not see it.
 //
-// Everything else crosses as it is. depth is how many containers enclose v.
-func jsValue(v any, depth int) (any, error) {
+// Everything else, such as a func, crosses as it is.
+func jsValue(v any) (any, error) {
+	c := copier{left: maxMessageValues, refuseGo: true}
+	return c.copy(v, 0)
+}
+
+// copyExport copies a value the script exported, such as the data it gave
+// success, by jsValue's rules but without refusing Go values. jsValue
+// refused every Go value a script could write into, so a Go value here is
+// one goja exports of its own, such as a *goja.Promise, and success leaves
+// its encoding to json.Marshal as before.
+func copyExport(v any) (any, error) {
+	c := copier{left: maxMessageValues}
+	return c.copy(v, 0)
+}
+
+// maxMessageDepth is how deeply jsValue nests containers before it refuses
+// the message as one that contains itself.
+const maxMessageDepth = 1000
+
+// maxMessageValues is how many maps, slices and elements one copy may
+// visit. It bounds the work, not the message: a handshake's message is a
+// few fields, and a decoded JSON message of a million values is megabytes,
+// far beyond anything a machine handshake carries. A message of shared
+// parts hits it in milliseconds rather than running for hours with the
+// engine held.
+const maxMessageValues = 1_000_000
+
+// A copier is one jsValue or copyExport copy, and what it may still spend.
+type copier struct {
+	left     int  // maps, slices and elements the copy may still visit
+	refuseGo bool // refuse a Go value a script could write into (jsValue)
+}
+
+// charge spends n of the copy's budget. A container is charged for itself
+// and its elements before it is allocated or walked.
+func (c *copier) charge(n int) error {
+	if n > c.left {
+		return fmt.Errorf(
+			"the value takes more than %d values to copy, or holds the same map or slice many times",
+			maxMessageValues)
+	}
+	c.left -= n
+	return nil
+}
+
+// goValue is a Go value goja would bind by reflection: refused by jsValue,
+// passed on as it is by copyExport. The error names the type only, because
+// formatting the value could recurse on one that contains itself.
+func (c *copier) goValue(v any) (any, error) {
+	if c.refuseGo {
+		return nil, fmt.Errorf(
+			"the value holds a Go %T, which cannot cross into the script; "+
+				"pass plain data: maps, slices, numbers, strings and booleans", v)
+	}
+	return v, nil
+}
+
+// copy is one step of a copy. depth is how many containers enclose v.
+func (c *copier) copy(v any, depth int) (any, error) {
 	if depth > maxMessageDepth {
 		return nil, fmt.Errorf(
 			"the value is nested more than %d levels deep, or contains itself", maxMessageDepth)
 	}
 	switch t := v.(type) {
-	case nil, string, bool, int, int64, float64:
+	case nil, string, bool, int, int64, float64, time.Time, *big.Int:
 		return v, nil
 	case json.Number:
 		if i, err := t.Int64(); err == nil {
@@ -184,23 +259,29 @@ func jsValue(v any, depth int) (any, error) {
 		}
 		return t.String(), nil
 	case map[string]any:
+		if err := c.charge(1 + len(t)); err != nil {
+			return nil, err
+		}
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			c, err := jsValue(e, depth+1)
+			conv, err := c.copy(e, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out[k] = c
+			out[k] = conv
 		}
 		return out, nil
 	case []any:
+		if err := c.charge(1 + len(t)); err != nil {
+			return nil, err
+		}
 		out := make([]any, len(t))
 		for i, e := range t {
-			c, err := jsValue(e, depth+1)
+			conv, err := c.copy(e, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = c
+			out[i] = conv
 		}
 		return out, nil
 	}
@@ -209,35 +290,39 @@ func jsValue(v any, depth int) (any, error) {
 	case reflect.Map:
 		key := mapKey(rv.Type().Key().Kind())
 		if key == nil {
-			return v, nil
+			return c.goValue(v)
+		}
+		if err := c.charge(1 + rv.Len()); err != nil {
+			return nil, err
 		}
 		out := make(map[string]any, rv.Len())
 		for it := rv.MapRange(); it.Next(); {
-			c, err := jsValue(it.Value().Interface(), depth+1)
+			conv, err := c.copy(it.Value().Interface(), depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out[key(it.Key())] = c
+			out[key(it.Key())] = conv
 		}
 		return out, nil
 	case reflect.Slice, reflect.Array:
+		if err := c.charge(1 + rv.Len()); err != nil {
+			return nil, err
+		}
 		out := make([]any, rv.Len())
 		for i := range out {
-			c, err := jsValue(rv.Index(i).Interface(), depth+1)
+			conv, err := c.copy(rv.Index(i).Interface(), depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = c
+			out[i] = conv
 		}
 		return out, nil
+	case reflect.Struct, reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		return c.goValue(v)
 	default:
 		return v, nil
 	}
 }
-
-// maxMessageDepth is how deeply jsValue nests containers before it refuses
-// the message as one that contains itself.
-const maxMessageDepth = 1000
 
 // scriptValue hands a value the binding returned to the script, through
 // jsValue, so a read crosses the boundary by the same rules a message does:
@@ -245,7 +330,7 @@ const maxMessageDepth = 1000
 // script never writes into the binding's own map or backing array. A value
 // jsValue refuses is thrown as a TypeError, which the script can catch.
 func scriptValue(vm *goja.Runtime, v any) goja.Value {
-	converted, err := jsValue(v, 0)
+	converted, err := jsValue(v)
 	if err != nil {
 		panic(vm.NewTypeError("%s", err.Error()))
 	}
@@ -408,14 +493,15 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			// script-built object, but a container a read returned, alone or
 			// nested in an object, is exported as the container itself, so
 			// a script that catches the ending could still write to it.
-			// Result.Data is a copy (jsValue) that nothing the script does
-			// later reaches.
+			// Result.Data is a copy (copyExport) that nothing the script does
+			// later reaches. A Go object the script could write into never
+			// reaches it, because jsValue refused it on the way in.
 			//
 			// Data that does not encode -- an object that contains itself, a
 			// NaN -- is refused here as a script mistake rather than handed
 			// to a caller whose logging or encoding would choke on it. The
 			// copy is what is checked, because the copy is what leaves.
-			data, err := jsValue(call.Argument(0).Export(), 0)
+			data, err := copyExport(call.Argument(0).Export())
 			if err == nil {
 				_, err = json.Marshal(data)
 			}

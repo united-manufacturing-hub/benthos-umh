@@ -362,7 +362,7 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 		e.ns:  e.namespace(rs, true), // the script sees the machine
 		"msg": msg,
 	}
-	_, runErr := runProgram(scriptCtx, e.blocks["script"], globals)
+	runErr := runProgram(scriptCtx, e.blocks["script"], globals)
 	result := classify(scriptCtx, rs, runErr)
 
 	// Exactly one of the two blocks runs after every run, including one the
@@ -400,7 +400,7 @@ func (e *Engine[UnifiedAddress]) runCleanup(block string, budget time.Duration) 
 	cleanupDeadline, _ := ctx.Deadline()
 	rs := &runState{ctx: ctx, deadline: cleanupDeadline, cleanup: true}
 	globals := map[string]any{e.ns: e.namespace(rs, false)}
-	_, err := runProgram(ctx, e.blocks[block], globals)
+	err := runProgram(ctx, e.blocks[block], globals)
 	if err != nil {
 		return fmt.Errorf("%s did not finish: %w", block, err)
 	}

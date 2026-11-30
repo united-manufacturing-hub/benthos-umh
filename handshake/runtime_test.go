@@ -165,7 +165,7 @@ func TestRuntime_TheRealRuntimeStopsWhenItsContextIsDone(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	_, runErr := runProgram(ctx, program, nil)
+	runErr := runProgram(ctx, program, nil)
 	if runErr == nil || !errors.Is(runErr, context.DeadlineExceeded) {
 		t.Fatalf("a run under an expired context must stop with ctx's own error, got %v", runErr)
 	}
@@ -335,6 +335,11 @@ func TestCallMethod_AnOmittedInputsArgumentMeansNoInputs(t *testing.T) {
 	if caller.lastCall != nil {
 		t.Fatalf("the binding received inputs %v, want none", caller.lastCall)
 	}
+	// nil, not an empty slice: the omitted argument converts to nil
+	// (argInputs), and the binding sees that, not a substitute.
+	if !caller.lastNil {
+		t.Fatalf("the binding received an empty inputs slice, want nil for an omitted argument")
+	}
 }
 
 // The other half of the inputs conversion: an argument that is present but
@@ -399,7 +404,7 @@ func TestRuntime_APanickingBindingDoesNotLeakTheWatcher(t *testing.T) {
 
 	before := runtime.NumGoroutine()
 	for range 20 {
-		if _, runErr := runProgram(context.Background(), program, globals); runErr == nil ||
+		if runErr := runProgram(context.Background(), program, globals); runErr == nil ||
 			!strings.Contains(runErr.Error(), "panicked") {
 			t.Fatalf("the panic must come back as an error, got %v", runErr)
 		}
@@ -540,6 +545,149 @@ func TestRun_AMessageThatContainsItselfIsRefusedNotACrash(t *testing.T) {
 			}
 			if ops := b.snapshot(); len(ops) != 0 {
 				t.Fatalf("the script ran on a message it cannot see: %v", ops)
+			}
+		})
+	}
+}
+
+// recipe is a Go object a caller might put into a message by mistake.
+type recipe struct {
+	Setpoint float64
+}
+
+// A Go object cannot cross into the script, in a message or in what a read
+// returns. goja would bind it by reflection: the script could write the
+// caller's fields, and success would hand back the object itself, so
+// Result.Data would change with every later write.
+func TestRun_AGoObjectIsRefusedAtTheBoundary(t *testing.T) {
+	t.Run("in the message", func(t *testing.T) {
+		r := &recipe{Setpoint: 1}
+		b := &fakeBinding{values: map[string]any{"Ready": true}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = 300 * time.Millisecond
+			c.Script = `
+				opcua.read({nodeId: "Ready"});
+				try { opcua.success(msg.recipe); } catch (e) { }
+				msg.recipe.Setpoint = 99;
+				return opcua.success({});
+			`
+		})
+		res := engine.Run(t.Context(), map[string]any{"recipe": r})
+		if res.Outcome != Persistent || res.Err == nil ||
+			!strings.Contains(res.Err.Error(), "*handshake.recipe, which cannot cross") {
+			t.Fatalf("outcome %v, err %v: want the Go object refused", res.Outcome, res.Err)
+		}
+		if r.Setpoint != 1 {
+			t.Fatalf("the script wrote into the caller's object: %v", r.Setpoint)
+		}
+		if ops := b.snapshot(); len(ops) != 0 {
+			t.Fatalf("the script ran on a message it cannot see: %v", ops)
+		}
+	})
+	t.Run("in a read", func(t *testing.T) {
+		b := &fakeBinding{values: map[string]any{"Recipe": []any{recipe{Setpoint: 1}}}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.Script = `
+				try { opcua.read({nodeId: "Recipe"}); } catch (e) {
+					return opcua.error_persistent(String(e));
+				}
+				return opcua.success({});
+			`
+		})
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.Outcome != Persistent || res.Err == nil ||
+			!strings.Contains(res.Err.Error(), "TypeError") ||
+			!strings.Contains(res.Err.Error(), "handshake.recipe, which cannot cross") {
+			t.Fatalf("outcome %v, err %v: want the read refused as a TypeError", res.Outcome, res.Err)
+		}
+	})
+}
+
+// blockingJSON is a Go value whose MarshalJSON does not return until the
+// test ends.
+type blockingJSON struct {
+	release <-chan struct{}
+}
+
+func (b blockingJSON) MarshalJSON() ([]byte, error) {
+	<-b.release
+	return []byte(`"released"`), nil
+}
+
+// An ending's detail is rendered after the script, with the engine held
+// and no clock left, so it must not run a caller's code. A Go value is
+// refused before the script sees it, so its MarshalJSON never runs.
+func TestRun_AnEndingsDetailNeverRunsACallersMarshalJSON(t *testing.T) {
+	release := make(chan struct{})
+	engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
+		c.Script = `return opcua.error_transient(msg.detail);`
+	})
+	t.Cleanup(func() { close(release) }) // runs before Close, so a hung Run returns
+	done := make(chan Result, 1)
+	go func() { done <- engine.Run(t.Context(), map[string]any{"detail": blockingJSON{release: release}}) }()
+	select {
+	case res := <-done:
+		if res.Outcome != Persistent || res.Err == nil || !strings.Contains(res.Err.Error(), "cannot cross") {
+			t.Fatalf("outcome %v, err %v: want the Go value refused", res.Outcome, res.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run hung on the detail's MarshalJSON")
+	}
+}
+
+// The script's return value is discarded, not exported: exporting runs an
+// object's getters, and a getter that throws must not fail a block that
+// finished.
+func TestRun_AReturnValueWithAThrowingGetterIsNotAnError(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `return opcua.success({});`
+		c.OnSuccess = `opcua.write({nodeId: "Reset"}, true); return {get x() { throw new Error("boom"); }};`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered || res.CleanupErr != nil {
+		t.Fatalf("outcome %v, cleanup %v: a block that finished is not a failure", res.Outcome, res.CleanupErr)
+	}
+}
+
+// sharedParts is a message of depth levels, each holding the level below
+// under two keys, so a copy that follows every path visits 2^depth maps.
+func sharedParts(depth int) map[string]any {
+	m := map[string]any{"leaf": 1}
+	for range depth {
+		m = map[string]any{"a": m, "b": m}
+	}
+	return m
+}
+
+// A value built of shared parts is refused once its copy has visited
+// maxMessageValues values, in a message or in what a read returns, rather
+// than copied for hours with the engine held. The depth limit does not see
+// it: 30 levels is shallow.
+func TestRun_AValueOfSharedPartsIsRefusedQuickly(t *testing.T) {
+	shared := sharedParts(30)
+	for _, tc := range []struct {
+		name   string
+		values map[string]any
+		msg    map[string]any
+		script string
+	}{
+		{"in the message", map[string]any{}, map[string]any{"shared": shared},
+			`return opcua.success({});`},
+		{"in a read", map[string]any{"Shared": shared}, map[string]any{},
+			`opcua.read({nodeId: "Shared"}); return opcua.success({});`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newTestEngine(t, &fakeBinding{values: tc.values}, func(c *Config) { c.Script = tc.script })
+			done := make(chan Result, 1)
+			go func() { done <- engine.Run(t.Context(), tc.msg) }()
+			select {
+			case res := <-done:
+				if res.Outcome != Persistent || res.Err == nil || !strings.Contains(res.Err.Error(), "values to copy") {
+					t.Fatalf("outcome %v, err %v: want the value refused", res.Outcome, res.Err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("copying a value of shared parts did not stop")
 			}
 		})
 	}
