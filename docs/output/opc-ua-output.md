@@ -424,7 +424,7 @@ The output does not start, and the error says why, when:
 - a deadline is below 1 or above 3600000;
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
-- it sets `onTimeout` to a text other than `"transient"` and `"persistent"`;
+- it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
 - `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000.
 
 A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
@@ -553,7 +553,7 @@ A block has not finished when:
 
 Then nobody knows what state the machine is in. After a run that was not delivered, the run becomes persistent, whatever the failure was. After a delivery, the delivery stands, because the machine has the data, and the failure is logged as a warning.
 
-A failed `read` is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
+A failed `read` is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on, unless the block's deadline cut the read off: then the block did not finish, even if it caught the error. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
 
 ### Migrating from the deprecated read-back
 
