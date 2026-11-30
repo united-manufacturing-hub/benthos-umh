@@ -17,6 +17,7 @@
 package handshake
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,16 +62,39 @@ func TestClampedWait_EndsAsAWaitHoweverSlowTheMachineIs(t *testing.T) {
 			`)
 			cfg.MaxScriptRuntime = 500 * time.Millisecond
 
-			// runScenario times engine.Run alone, not New, the log or Close.
-			res, took := runScenario(t, cfg, m, map[string]any{"timeout": 5000})
+			res, _ := runScenario(t, cfg, m, map[string]any{"timeout": 5000})
 
-			// The wait ran out; that is transient, and the script's own
-			// clock -- not the run's deadline -- is what ended it.
+			// The wait ran out; that is transient, and the wait's own clock
+			// -- not the run's deadline -- is what ended it.
 			expectOutcome(t, res, Transient)
-			if took >= cfg.MaxScriptRuntime {
-				t.Errorf("the run took %v and the budget is %v: it blocked to the deadline "+
-					"instead of returning at the clamped timeout", took.Round(time.Millisecond),
-					cfg.MaxScriptRuntime)
+			if res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+				t.Errorf("the wait's timeout did not end the run: %v", res.Err)
+			}
+			// Every read ran under the wait's one clamped end. The clamp puts
+			// it 50ms before the run's deadline, which falls 500ms after the
+			// recorder's clock started, right before Run; an unclamped read
+			// would carry the run's deadline itself.
+			var reads []rec
+			for _, r := range m.ops() {
+				if r.Op == "read" && r.Addr == "ns=2;s=Loaded" {
+					reads = append(reads, r)
+				}
+			}
+			if len(reads) == 0 {
+				t.Fatalf("the wait never read:\n%s", m.log())
+			}
+			m.mu.Lock()
+			start := m.start
+			m.mu.Unlock()
+			for _, r := range reads {
+				if !r.Deadline.Equal(reads[0].Deadline) {
+					t.Errorf("read %d ran under %v, not the wait's one end %v", r.Seq,
+						r.Deadline.Format(time.StampMilli), reads[0].Deadline.Format(time.StampMilli))
+				}
+			}
+			if end := reads[0].Deadline.Sub(start); end < 400*time.Millisecond || end >= cfg.MaxScriptRuntime {
+				t.Errorf("the reads ran under an end %v after Run started, want the clamp's, "+
+					"inside the %v budget", end, cfg.MaxScriptRuntime)
 			}
 		})
 	}

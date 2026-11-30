@@ -39,6 +39,15 @@ type Binding[UnifiedAddress any] interface {
 	// wrap ctx.Err(): the engine names the operation a deadline cut off only
 	// when it does.
 	//
+	// Inside wait_until, a read error counts as the wait running out only
+	// when the wait's end has passed, the run itself still has time, and
+	// the error wraps ctx.Err() (context.DeadlineExceeded) and does not wrap
+	// ErrPersistent. An error that wraps ErrPersistent is a binding fault
+	// however late it came. So is a transport's own deadline error that
+	// does not wrap ctx.Err(), such as os.ErrDeadlineExceeded from a socket
+	// deadline set from ctx: wrap ctx.Err() to have it count as the wait
+	// running out.
+	//
 	// Read returns what the machine currently holds for one address.
 	Read(ctx context.Context, address UnifiedAddress) (ReadResponse, error)
 

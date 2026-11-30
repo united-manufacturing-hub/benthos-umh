@@ -46,7 +46,7 @@ func (m *exampleMachine) Read(ctx context.Context, addr string) (handshake.ReadR
 		return handshake.ReadResponse{}, err
 	}
 	m.reads[addr]++
-	if addr == "ns=2;s=Machine.Loaded" && m.reads[addr] > 1 {
+	if addr == "ns=3;s=Params.Loaded" && m.reads[addr] > 1 {
 		return handshake.ReadResponse{Value: true}, nil
 	}
 	return handshake.ReadResponse{Value: m.values[addr]}, nil
@@ -65,22 +65,45 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 // One handshake, from configuration to one delivered message: a machine whose
 // apply flag must be clear before we start, a write, a wait for the machine's
 // own confirmation, and the cleanup pair that returns it to idle.
+//
+// OnError runs after every failure, including the one where Apply was already
+// set by someone else, so it clears Apply only when this bridge set it. The
+// cleanup blocks see the machine and nothing else, not msg nor the script's
+// variables, so the script marks its ownership on the machine, in Owner,
+// before it sets Apply.
+//
+// The example assumes one bridge per machine. "benthos" names this bridge
+// only because no other bridge writes Owner: a second bridge that wrote the
+// same marker would look like this one to OnError, which would then clear
+// that bridge's Apply. Bridges that share a machine need a marker of their
+// own each, and a machine-side lock, because reading Owner and then
+// clearing Apply is two operations another bridge can come between.
 func Example() {
 	cfg := handshake.Config{
 		Script: `
-			const APPLY  = { nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" };
-			const LOADED = { nodeId: "ns=2;s=Machine.Loaded" };
+			const APPLY  = { nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" };
+			const LOADED = { nodeId: "ns=3;s=Params.Loaded" };
+			const OWNER  = { nodeId: "ns=3;s=Params.Owner", dataType: "String" };
 
 			if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
 				return opcua.error_not_ready();
 			}
-			opcua.write({ nodeId: "ns=2;s=Machine.Value", dataType: "Int32" }, msg.payload.value);
+			opcua.write({ nodeId: "ns=3;s=Params.Value", dataType: "Int32" }, msg.payload.value);
+			opcua.write(OWNER, "benthos");
 			opcua.write(APPLY, true);
 			opcua.wait_until(LOADED, v => v === true, 5000);
 			return opcua.success({ value: msg.payload.value });
 		`,
-		OnSuccess:           `opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);`,
-		OnError:             `opcua.write({ nodeId: "ns=2;s=Machine.Apply", dataType: "Boolean" }, false);`,
+		OnSuccess: `
+			opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+			opcua.write({ nodeId: "ns=3;s=Params.Owner", dataType: "String" }, "");
+		`,
+		OnError: `
+			if (opcua.read({ nodeId: "ns=3;s=Params.Owner" }) === "benthos") {
+				opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+				opcua.write({ nodeId: "ns=3;s=Params.Owner", dataType: "String" }, "");
+			}
+		`,
 		MaxScriptRuntime:    30 * time.Second,
 		MaxOnSuccessRuntime: 5 * time.Second,
 		MaxOnErrorRuntime:   5 * time.Second,
@@ -88,7 +111,7 @@ func Example() {
 	}
 
 	engine, err := handshake.New(cfg, &exampleMachine{
-		values: map[string]any{"ns=2;s=Machine.Apply": false, "ns=2;s=Machine.Loaded": false},
+		values: map[string]any{"ns=3;s=Params.Apply": false, "ns=3;s=Params.Loaded": false, "ns=3;s=Params.Owner": ""},
 		reads:  map[string]int{},
 	})
 	if err != nil {

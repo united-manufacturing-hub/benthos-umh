@@ -16,6 +16,7 @@ package handshake
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -75,10 +76,14 @@ func TestWaitUntil_ATruthyPredicateSatisfiesTheWait(t *testing.T) {
 		}
 	}
 	// The control: a falsy result must still not satisfy it.
-	res, _ := runCompat(t, `opcua.wait_until({nodeId:"Busy"}, function(v){ return 0; }, 60);
+	// It reads, then runs out: Transient, with the wait's own diagnostic.
+	res, reads := runCompat(t, `opcua.wait_until({nodeId:"Busy"}, function(v){ return 0; }, 60);
 		opcua.success({ok:1});`)
-	if res.Outcome == Delivered {
-		t.Error("a falsy predicate satisfied the wait")
+	if res.Outcome != Transient || res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+		t.Errorf("a falsy predicate: outcome %v, err %v; want the wait's transient timeout", res.Outcome, res.Err)
+	}
+	if reads == 0 {
+		t.Error("a falsy predicate: the wait never read the machine")
 	}
 }
 

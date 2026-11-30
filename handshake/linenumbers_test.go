@@ -32,7 +32,7 @@ func TestCompile_AUsersFirstLineIsLineOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	_, runErr := runProgram(t.Context(), prog, nil)
+	runErr := runProgram(t.Context(), prog, nil)
 	if runErr == nil {
 		t.Fatal("the script was supposed to throw")
 	}
@@ -45,7 +45,7 @@ func TestCompile_AUsersFirstLineIsLineOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	if _, runErr := runProgram(t.Context(), prog, nil); runErr == nil ||
+	if runErr := runProgram(t.Context(), prog, nil); runErr == nil ||
 		!strings.Contains(runErr.Error(), "script:3:") {
 		t.Errorf("a user's third line should report as line 3, got %v", runErr)
 	}

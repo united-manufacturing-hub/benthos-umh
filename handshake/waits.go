@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/dop251/goja/ast"
@@ -63,7 +64,9 @@ func literalWaitTotal(tree *ast.Program) time.Duration {
 		if ms >= maxLiteralMillis {
 			return maxLiteralWait
 		}
-		d := time.Duration(ms) * time.Millisecond
+		// The run-time conversion, so a fractional literal such as 1.5
+		// counts as the 1.5ms the wait will take, not 1ms.
+		d := millis(ms)
 		if total > maxLiteralWait-d {
 			return maxLiteralWait
 		}
@@ -188,6 +191,11 @@ func literalMillis(arg ast.Expression) (float64, bool) {
 // other than "transient" or "persistent". It applies the same rules
 // waitUntil applies at run time (waitOptions); a computed key or value is
 // left to that check.
+//
+// onTimeout is checked by its last property in source order, because a
+// later property replaces an earlier one: {onTimeout() {}, onTimeout:
+// "transient"} runs with "transient". A computed key or a spread after it
+// could replace it too, so then it is left to the run-time check.
 func checkWaitOptions(tree *ast.Program) error {
 	for _, call := range waitCalls(tree) {
 		if len(call.ArgumentList) < 4 {
@@ -197,32 +205,65 @@ func checkWaitOptions(tree *ast.Program) error {
 		if !ok {
 			continue
 		}
+		var onTimeout ast.Expression // the last onTimeout property's value
+		named, replaced := false, false
 		for _, prop := range opts.Value {
 			var key string
 			var value ast.Expression
 			switch p := prop.(type) {
 			case *ast.PropertyKeyed:
-				k, ok := p.Key.(*ast.StringLiteral)
-				if !ok || p.Computed {
+				if p.Computed {
+					replaced = named
 					continue
 				}
-				key, value = string(k.Value), p.Value
+				switch k := p.Key.(type) {
+				case *ast.StringLiteral:
+					key = string(k.Value)
+				case *ast.NumberLiteral:
+					// {1: true} has the key "1" at run time, which is no
+					// option, so it is refused here too.
+					key = numberKey(k)
+				default:
+					continue
+				}
+				// A getter or setter is not the option's value: run time
+				// reads the property, which is whatever the getter
+				// returns, so its value is left to the run-time check.
+				// A method, onTimeout() {}, is a function value.
+				if p.Kind == ast.PropertyKindValue || p.Kind == ast.PropertyKindMethod {
+					value = p.Value
+				}
 			case *ast.PropertyShort:
 				key = string(p.Name.Name)
 			default:
+				// A spread, ...opts.
+				replaced = named
 				continue
 			}
 			if err := waitOptionKey(key); err != nil {
 				return err
 			}
 			if key == "onTimeout" {
-				if err := checkOnTimeoutLiteral(value); err != nil {
-					return err
-				}
+				onTimeout, named, replaced = value, true, false
+			}
+		}
+		if named && !replaced {
+			if err := checkOnTimeoutLiteral(onTimeout); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+// numberKey renders a number literal used as a property key as the key it
+// is at run time where that is plain, such as 0x10 as "16", and as the
+// literal otherwise. Either way it names no option.
+func numberKey(n *ast.NumberLiteral) string {
+	if v, ok := n.Value.(int64); ok {
+		return strconv.FormatInt(v, 10)
+	}
+	return n.Literal
 }
 
 // checkOnTimeoutLiteral refuses an onTimeout value that is a literal and

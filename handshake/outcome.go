@@ -107,6 +107,10 @@ func detailErr(what string, detail any) error {
 	}
 	// JSON, not %v: a script can pass an object that contains itself, and
 	// %v recurses on it until the Go runtime dies, which recover cannot stop.
+	// Marshal runs here, with the engine held and no clock, so it must not
+	// run a caller's code: a detail holds only what goja exports of its
+	// own, because jsValue refuses a Go value, and with it a MarshalJSON
+	// that could block, before the script sees it.
 	if text, ok := detail.(string); ok {
 		return fmt.Errorf("%s: %s", what, text)
 	}

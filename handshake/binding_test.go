@@ -156,6 +156,7 @@ type fakeCaller struct {
 	callErr  error
 	outputs  []any
 	lastCall []any
+	lastNil  bool // Call was given a nil inputs slice, not an empty one
 	// flipAfter and reads live on the embedded fakeBinding only. A copy
 	// here would shadow them: a test setting it would configure nothing,
 	// because Read consults the embedded one.
@@ -168,6 +169,7 @@ func (f *fakeCaller) Call(ctx context.Context, addr string, inputs []any) (CallR
 	}
 	f.log(fmt.Sprintf("call %s(%v)", addr, inputs))
 	f.mu.Lock()
+	f.lastNil = inputs == nil
 	f.lastCall = append([]any(nil), inputs...)
 	f.mu.Unlock()
 	if f.callErr != nil {
