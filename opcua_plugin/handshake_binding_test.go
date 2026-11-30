@@ -1007,12 +1007,17 @@ func TestCall_DeclaredArrayInputKeepsTheGoTypeMapping(t *testing.T) {
 type pagedMethodFake struct {
 	*fakeMachine
 	pages     [][]*ua.ReferenceDescription
-	browseErr error    // returned by Browse when set
-	released  []string // continuation points the client released
+	browseErr error         // returned by Browse when set
+	empty     bool          // Browse answers without a result
+	status    ua.StatusCode // the first page's status; Good when zero
+	released  []string      // continuation points the client released
 }
 
 func (f *pagedMethodFake) page(i int) *ua.BrowseResult {
 	r := &ua.BrowseResult{StatusCode: ua.StatusOK, References: f.pages[i]}
+	if i == 0 && f.status != 0 {
+		r.StatusCode = f.status
+	}
 	if i+1 < len(f.pages) {
 		r.ContinuationPoint = []byte(fmt.Sprintf("page %d", i+1))
 	}
@@ -1023,6 +1028,9 @@ func (f *pagedMethodFake) Browse(ctx context.Context, req *ua.BrowseRequest) (*u
 	f.record(ctx, "browse "+req.NodesToBrowse[0].NodeID.String())
 	if f.browseErr != nil {
 		return nil, f.browseErr
+	}
+	if f.empty {
+		return &ua.BrowseResponse{}, nil
 	}
 	return &ua.BrowseResponse{Results: []*ua.BrowseResult{f.page(0)}}, nil
 }
@@ -1099,6 +1107,26 @@ func TestCall_FollowsBrowseContinuationPoints(t *testing.T) {
 			t.Errorf("the last page has no point to release, released %q", fake.released)
 		}
 	})
+
+	t.Run("a server that pages past the cap is released and keeps the Go-type mapping", func(t *testing.T) {
+		var got []*ua.Variant
+		fake := &pagedMethodFake{fakeMachine: &fakeMachine{callFn: func(_ context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+			got = req.InputArguments
+			return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+		}}}
+		for i := 0; i < maxBrowsePages+4; i++ {
+			fake.pages = append(fake.pages, []*ua.ReferenceDescription{propertyRef(fmt.Sprintf("Property%d", i))})
+		}
+		if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{2.5}); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{fmt.Sprintf("page %d", maxBrowsePages)}; !reflect.DeepEqual(fake.released, want) {
+			t.Errorf("released: got %q, want %q", fake.released, want)
+		}
+		if len(got) != 1 || got[0].Type() != ua.TypeIDDouble {
+			t.Errorf("inputs: got %v, want one Double", got)
+		}
+	})
 }
 
 // A lookup that failed for a reason a retry can fix is transient, and the
@@ -1123,8 +1151,10 @@ func TestCall_InputTypeLookupFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		browseErr error
+		status    ua.StatusCode
 		readFn    func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error)
 	}{
+		{name: "a browse result with a Bad communication status", status: ua.StatusBadCommunicationError},
 		{name: "a browse that lost the connection", browseErr: errors.New("connection reset")},
 		{name: "a browse that timed out", browseErr: ua.StatusBadTimeout},
 		{
@@ -1140,6 +1170,7 @@ func TestCall_InputTypeLookupFailures(t *testing.T) {
 				fakeMachine: &fakeMachine{readFn: tc.readFn, callFn: okCall},
 				pages:       [][]*ua.ReferenceDescription{{propertyRef("InputArguments")}},
 				browseErr:   tc.browseErr,
+				status:      tc.status,
 			}
 			_, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{int64(1)})
 			if err == nil || errors.Is(err, handshake.ErrPersistent) {
@@ -1147,6 +1178,36 @@ func TestCall_InputTypeLookupFailures(t *testing.T) {
 			}
 			if called(fake.ops) {
 				t.Errorf("nothing may be called: %v", fake.ops)
+			}
+		})
+	}
+
+	// A server that answers the lookup without a result would answer every
+	// call's lookup that way; blocking on it would stop every call.
+	for _, tc := range []struct {
+		name   string
+		empty  bool
+		readFn func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error)
+	}{
+		{name: "a browse without a result", empty: true},
+		{
+			name: "a read of InputArguments without a result",
+			readFn: func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
+				return &ua.ReadResponse{}, nil
+			},
+		},
+	} {
+		t.Run(tc.name+" keeps the Go-type mapping", func(t *testing.T) {
+			fake := &pagedMethodFake{
+				fakeMachine: &fakeMachine{readFn: tc.readFn, callFn: okCall},
+				pages:       [][]*ua.ReferenceDescription{{propertyRef("InputArguments")}},
+				empty:       tc.empty,
+			}
+			if _, err := (&binding{client: func() opcuaClient { return fake }}).Call(ctx, method, []any{int64(1)}); err != nil {
+				t.Fatal(err)
+			}
+			if !called(fake.ops) {
+				t.Errorf("the call must be sent: %v", fake.ops)
 			}
 		})
 	}

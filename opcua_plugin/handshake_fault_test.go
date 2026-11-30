@@ -116,10 +116,15 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
 	// The 500ms window starts when the fault is armed, so it is armed after
 	// the client has connected: connection setup must not eat the window.
+	// start is taken when the fault is armed too, so connection time does
+	// not count towards the wait.
 	var fault *faultopcua.Fault
-	arm := func() { fault = srv.RaiseFlagLate(node, false, 500*time.Millisecond) }
+	var start time.Time
+	arm := func() {
+		fault = srv.RaiseFlagLate(node, false, 500*time.Millisecond)
+		start = time.Now()
+	}
 
-	start := time.Now()
 	err := runFaultHandshakeArmed(t, srv, handshake.Config{
 		Script: `
 			opcua.wait_until({ nodeId: "` + node.ID() + `" }, v => v === true, 5000, { pollMs: 50 });

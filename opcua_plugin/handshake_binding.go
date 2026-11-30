@@ -403,7 +403,11 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 	results := resp.Results
 	for page := 0; ; page++ {
 		if len(results) == 0 || results[0] == nil {
-			return nil, fmt.Errorf("browse the method: %w", errNoResult)
+			// Unlike an operation's missing result, which is transient, a
+			// lookup that keeps coming back empty must not block every
+			// call: it is persistent, and the inputs keep the Go-type
+			// mapping.
+			return nil, persistentError{fmt.Errorf("browse the method: %w", errNoResult)}
 		}
 		result := results[0]
 		if isBadStatus(result.StatusCode) {
@@ -458,7 +462,8 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 		return nil, fmt.Errorf("read InputArguments: %w", requestErr(err))
 	}
 	if len(resp.Results) == 0 || resp.Results[0] == nil {
-		return nil, fmt.Errorf("read InputArguments: %w", errNoResult)
+		// Persistent, as in inputArgumentsNode.
+		return nil, persistentError{fmt.Errorf("read InputArguments: %w", errNoResult)}
 	}
 	if isBadStatus(resp.Results[0].Status) {
 		return nil, fmt.Errorf("read InputArguments: %w", statusErr(resp.Results[0].Status))
@@ -794,9 +799,6 @@ func wholeFloat(v float64) error {
 	return refuseAmbiguousInteger(v)
 }
 
-// maxInt64Float is 2^63, the smallest float64 no int64 holds.
-const maxInt64Float = 1 << 63
-
 // refuseAmbiguousInt is refuseAmbiguousInteger for an int64. goja keeps a
 // number as an int64 only up to 2^53 and turns a whole float64 back into
 // one, so an int64 of 2^53 is what a script holds after 2^53+1 was rounded
@@ -811,11 +813,10 @@ func refuseAmbiguousInt(v int64) error {
 	return nil
 }
 
-// int64Value reads a value as an int64, refusing what is not one. A float64
-// outside the int64 range is refused before the conversion, because Go
-// leaves an out-of-range float-to-int conversion implementation-defined:
-// arm64 saturates to MaxInt64, amd64 lands on MinInt64, and either would put
-// a clamped value on the machine and report success.
+// int64Value reads a value as an int64, refusing what is not one. wholeFloat
+// refuses a float64 from 2^53 on, so the float-to-int conversion never sees
+// one outside the int64 range, which Go leaves implementation-defined (arm64
+// saturates, amd64 lands on MinInt64).
 func int64Value(value any) (int64, error) {
 	switch v := value.(type) {
 	case int64:
@@ -827,22 +828,16 @@ func int64Value(value any) (int64, error) {
 		if err := wholeFloat(v); err != nil {
 			return 0, err
 		}
-		if v >= maxInt64Float || v < -maxInt64Float {
-			return 0, outOfRangeErr(value)
-		}
 		return int64(v), nil
 	default:
 		return 0, typeErr(value, "an integer")
 	}
 }
 
-// maxUint64Float is 2^64, the smallest float64 no uint64 holds.
-const maxUint64Float = 1 << 64
-
-// uint64Value reads a value as a uint64, refusing what is not one. It checks
-// the uint64 range rather than the int64 one, so a value between MaxInt64
-// and MaxUint64, legal for a UInt64 tag, still converts; the float-to-int
-// reasoning of int64Value applies.
+// uint64Value reads a value as a uint64, refusing what is not one: a
+// negative value, or one from 2^53 on, as int64Value does. Above 2^53 no
+// script value is exact, so the range between MaxInt64 and MaxUint64 a
+// UInt64 tag holds is refused too.
 func uint64Value(value any) (uint64, error) {
 	switch v := value.(type) {
 	case int64:
@@ -857,7 +852,7 @@ func uint64Value(value any) (uint64, error) {
 		if err := wholeFloat(v); err != nil {
 			return 0, err
 		}
-		if v < 0 || v >= maxUint64Float {
+		if v < 0 {
 			return 0, outOfRangeErr(value)
 		}
 		return uint64(v), nil
@@ -1066,8 +1061,11 @@ func widen[S ~[]E, E int8 | int16 | int32 | uint8 | uint16 | uint32 | ua.StatusC
 }
 
 // exactInt passes a read integer the script holds exactly and refuses one it
-// cannot. Unlike refuseAmbiguousInteger the bound excludes 2^53: here the
-// integer is exact, and 2^53 is a float64 that names only it.
+// cannot. Unlike refuseAmbiguousInteger and refuseAmbiguousInt, which refuse
+// ±2^53 on a write, the bound here lets ±2^53 through: a read integer is
+// exact, and the number 2^53 the script then holds names only it. A write
+// cannot tell a script's 2^53 from a rounded 2^53+1, so the asymmetry is on
+// purpose.
 func exactInt(v int64) (int64, error) {
 	if v > maxExactInt || v < -maxExactInt {
 		return 0, inexactReadErr(v)

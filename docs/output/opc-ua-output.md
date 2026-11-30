@@ -470,7 +470,7 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 `opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds an array.
 
 - A *Bad* status ends the run. An *Uncertain* status still returns the value, because KEPServerEX, for example, answers the first read of a healthy tag that way.
-- An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly.
+- An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly. A read returns ±2^53 itself, but a write refuses it: the write cannot tell 2^53 from a larger number that was rounded down to it.
 - A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText` or a structure, ends the run as persistent.
 
 #### Writing values
@@ -480,7 +480,7 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 - The integer types take whole numbers only: `42.0` works, `42.5` does not. The value must fit the type.
 - Integers are exact below 2^53 (9007199254740992), because JavaScript holds every number as a 64-bit floating-point number. 2^53 and every larger integer are refused, whether they came from the message or the script calculated them.
 - `Boolean` takes only `true` or `false`, and `String` only a string.
-- `DateTime` takes a date string such as `"2024-03-15T12:00:00Z"`. A string without a time zone, such as `"2024-03-15 12:00:00"` or `"2024-03-15"`, is read as UTC. The date must lie between 1677-09-21T00:12:43.145224192Z and 2262-04-11T23:47:16.854775807Z; a date outside that range is refused. A server value outside that range is read as a wrong date inside it.
+- `DateTime` takes a date string such as `"2024-03-15T12:00:00Z"`. A string without a time zone, such as `"2024-03-15 12:00:00"` or `"2024-03-15"`, is read as UTC. The date must lie between 1677-09-21T00:12:43.145224192Z and 2262-04-11T23:47:16.854775807Z; a date outside that range is refused. A server value outside that range is read as a wrong date inside it. The one exception is `0001-01-01T00:00:00Z`, which is written and read as the lowest OPC UA DateTime.
 - `Double` and `Float` take any finite number and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision, so compare a `Float` you read back with a tolerance, not with `===`.
 - A node that holds an array cannot be written. A node that holds one element of an array, such as `ns=3;s="DB"."Values"[5]` on a Siemens PLC, is written like any other node.
 
@@ -585,7 +585,7 @@ When you move a config to the programmable handshake:
 
 ## Delivery guarantees
 
-- **Delivery**: at-least-once only if the bridge's input replays the messages the output hands back, or the output is wrapped in `retry` and `fallback`. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. The `uns` input does not replay a message: once a later message is acknowledged, the failed one is lost and can reach the machine zero times (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
+- **Delivery**: at-least-once only if the bridge's input replays the messages the output hands back, or the output is wrapped in a `retry` without a limit. With a `fallback` to a dead-letter output, each message either reaches the machine or lands in the dead-letter output. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. The `uns` input does not replay a message: once a later message is acknowledged, the failed one is lost and can reach the machine zero times (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
 - **State**: the output keeps nothing about a message. A repeated message runs the script again from the top, and nothing recognizes the repeat. The connection and its settings last as long as the output.
 - **Time**: the output does not read or check timestamps in the message. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
 - **Errors**:
