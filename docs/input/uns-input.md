@@ -4,7 +4,7 @@
 > Inside UMH Core you can leave the block empty — `uns: {}`.
 > If you run the plugin elsewhere, at minimum set `broker_address`.
 
-#### 1 Quick-start (99 % of users)
+## 1 Quick-start (99 % of users)
 
 **Single topic pattern:**
 ```yaml
@@ -50,7 +50,7 @@ output:
 | **Consumer group** | `uns_plugin` |
 | **Filter regex** | `.*` → receive all keys; override with `umh_topic:` (single pattern) or `umh_topics:` (multiple patterns) to limit what you pull |
 
-#### 2 Optional overrides
+## 2 Optional overrides
 
 **Single topic pattern:**
 ```yaml
@@ -82,7 +82,7 @@ input:
 | `metadata_format` | `string` (default) or `bytes` — whether a Kafka header reaches the pipeline as a string or as raw bytes. |
 | `compatibility` | Opt-in behavior changes. See [Reliable delivery](#reliable-delivery). |
 
-#### 3 What the plugin does behind the scenes
+## 3 What the plugin does behind the scenes
 
 1. **Poll** `umh.messages` continuously.
 
@@ -113,7 +113,7 @@ input:
 - A very complex regular expression can cost CPU (back-tracking). Stick to anchored, specific patterns such as
 `umh\\.v1\\.acme\\.(berlin|munich)\\..*` rather than `.*temperature.*` if throughput matters.
 
-#### 4 Reliable delivery
+## 4 Reliable delivery
 
 `compatibility.reliable_delivery: true` routes this input to an engine that keeps every message
 in flight until your pipeline acknowledges it. A rejected message is redelivered until it is
@@ -143,7 +143,7 @@ aliases and `metadata_format` work unchanged in both modes.
 - **The input's metrics change names.** See [Metrics](#metrics) before you enable it on a flow
   that has alerts or dashboards.
 
-#### 5 Delivery guarantees (reliable delivery)
+## 5 Delivery guarantees (reliable delivery)
 
 These describe the input with `reliable_delivery: true`.
 
@@ -173,12 +173,14 @@ a counter or a projection, must tolerate the rewind as well as the duplicates.
 **State.** The plugin keeps none. The read position lives in the Kafka consumer group and
 survives a restart. A new `consumer_group` always starts at the oldest available message, and
 there is no way to start from "now": a new flow on a busy topic reads the whole history first.
-On a compacted topic that history is only the latest value per topic, not every value ever
-written.
+On a compacted topic, compaction removes older values in the background, so the history holds
+the latest value per topic and possibly some older ones. Do not treat it as a snapshot of the
+current state.
 
-**Time.** `kafka_timestamp_ms` is when the broker stored the record, not when the measurement
-was taken. Event time, if you need it, is whatever your payload carries. The plugin does not
-read, set or reorder by event time.
+**Time.** `kafka_timestamp_ms` is the Kafka record timestamp, not when the measurement was
+taken. Under the topic's default `CreateTime` the producer sets it when it sends the record;
+under `LogAppendTime` it is when the broker stored the record. Event time, if you need it, is
+whatever your payload carries. The plugin does not read, set or reorder by event time.
 
 **Errors.** There is no retry limit and no dead-letter queue. A message your pipeline rejects
 every time is redelivered forever and holds up every later message on its partition. That
@@ -195,7 +197,7 @@ as you can, since a spoofed topic still has to match your patterns. Suited to fo
 to systems that tolerate duplicates. Not suited, yet, to a flow that must give up on a message it
 cannot process.
 
-#### 6 Metrics
+## 6 Metrics
 
 **Enabling `reliable_delivery` changes which metrics this input emits. Alerts and dashboards
 built on the names below stop receiving data, silently — an alert that never fires looks exactly
@@ -235,7 +237,7 @@ lag), see the Redpanda Connect
 [redpanda input](https://docs.redpanda.com/redpanda-connect/components/inputs/redpanda) and
 [metrics](https://docs.redpanda.com/redpanda-connect/components/metrics/about) documentation.
 
-#### 7 Moving a preview `uns_beta` flow
+## 7 Moving a preview `uns_beta` flow
 
 `uns_beta` was the preview name for this engine and is no longer a plugin. Change the input name
 to `uns` and add the flag:
@@ -252,7 +254,7 @@ One difference to check: `uns_beta` required `umh_topics` and rejected an empty 
 defaults it to `.*`, so a config that `uns_beta` refused is now accepted and reads the whole
 namespace. Set `umh_topics` explicitly if you meant something narrower.
 
-#### 8 Typical end-to-end flow
+## 8 Typical end-to-end flow
 
 ```mermaid
 graph LR
@@ -263,7 +265,7 @@ graph LR
 
 Use this pattern when you need to tap into the Unified Namespace, enrich / transform the stream, and publish the result back (or to another cluster).
 
-#### 9 FAQs / Troubleshooting
+## 9 FAQs / Troubleshooting
 
 - **"No messages appear"** – your regex under `umh_topic:` or `umh_topics:` filtered everything out.
   Start with `.*` (or `[".*"]` for umh_topics), verify flow, then tighten the pattern.
