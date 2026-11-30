@@ -237,6 +237,10 @@ test-downsampler:
 test-pkg-umh-topic:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/umh/topic/...
 
+.PHONY: test-pkg-compat
+test-pkg-compat:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compat/...
+
 .PHONY: bench-pkg-umh-topic
 bench-pkg-umh-topic:
 	go test -bench=. -benchmem ./pkg/umh/topic/...
@@ -277,7 +281,8 @@ changelog: $(CHANGIE)
 	$(CHANGIE) new
 
 # Batches the fragments into .changelog/<version>.md, moves them to .changelog/<version>/ and regenerates CHANGELOG.md.
-# The release workflow copies .changelog/<version>/ into umh-core. Fails if that version file already exists.
+# prepare-release.yml runs it for the release PR; the release workflow copies .changelog/<version>/ into umh-core.
+# Fails if that version file already exists.
 .PHONY: release-changelog
 release-changelog: $(CHANGIE)
 ifndef VERSION
