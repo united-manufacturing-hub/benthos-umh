@@ -601,7 +601,9 @@ func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (Unif
 // readWithin is readOp bounded by the caller's own deadline rather than the
 // run's. It reports whether the read was cut off by that bound while the run
 // still had time, which is a wait running out rather than a machine fault --
-// and so is NOT recorded as one.
+// and so is NOT recorded as one. A reply that arrives at or after the bound
+// is cut off too, even with a value: a binding that does not stop at its
+// context must not let a late answer confirm the wait.
 func (e *Engine[UnifiedAddress]) readWithin(
 	rs *runState, raw map[string]any, bound time.Time,
 ) (value any, cutOff bool, err error) { //nolint:nonamedreturns // three results, and the middle one is the question
@@ -612,18 +614,25 @@ func (e *Engine[UnifiedAddress]) readWithin(
 	ctx, cancel := context.WithDeadline(rs.ctx, bound)
 	defer cancel()
 	resp, err := e.bind.Read(ctx, addr)
+	// The wait's own bound passed during the read and the run's did not.
+	// While the run's context is live, the child ends only at the bound.
+	late := rs.ctx.Err() == nil && (ctx.Err() != nil || !pollNow().Before(bound))
 	if err != nil {
-		// The wait's own bound expired and the run's did not: the machine
-		// did not answer in the time the wait had, which is exactly what a
-		// wait running out means. Recording it as a binding fault would
-		// make the run persistent for a machine that was merely slow.
-		// A refusal the binding marked persistent is a fault however late it
-		// came: repeating will not fix it, so it must not end the wait as a
-		// transient timeout.
-		if ctx.Err() != nil && rs.ctx.Err() == nil && !errors.Is(err, ErrPersistent) {
+		// The machine did not answer in the time the wait had, which is
+		// exactly what a wait running out means. Recording it as a binding
+		// fault would make the run persistent for a machine that was merely
+		// slow. Only the bound's own error says that: any other error is
+		// the binding's fault however late it came, and a wait told
+		// onTimeout persistent must not turn a transient fault into a
+		// persistent timeout. A refusal the binding marked persistent is a
+		// fault too: repeating will not fix it.
+		if late && errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrPersistent) {
 			return nil, true, err
 		}
 		return nil, false, rs.fail("read "+e.bind.Describe(addr), err)
+	}
+	if late {
+		return nil, true, nil
 	}
 	return resp.Value, false, nil
 }

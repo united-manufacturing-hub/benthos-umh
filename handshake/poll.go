@@ -31,6 +31,13 @@ import (
 // unless the call passed { onTimeout: "persistent" }. Inside a cleanup
 // block, which has no ending, a failed wait is recorded as the cleanup's
 // failure instead (cleanupEvidence).
+//
+// The wait's end is one instant, and a read counts only if it starts and
+// returns before it. A read that returns in time is evaluated, even when the
+// end passes while the predicate runs. A reply that arrives at or after the
+// end is the wait running out, whatever its value, because the machine did
+// not confirm within the time the wait had (readWithin). No read starts at
+// or after the end: its context would already be done.
 func (e *Engine[UnifiedAddress]) waitUntil(
 	rs *runState, raw map[string]any, pred func(any) bool,
 	timeoutMs float64, pollMs *float64, opts map[string]any,
@@ -119,10 +126,12 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 	// One clock reading for both the clamp and the wait's end, so the wait
 	// cannot end after the deadline because the scheduler paused between
 	// two readings.
-	start := time.Now()
+	start := pollNow()
 	if !rs.deadline.IsZero() {
-		if remaining := rs.deadline.Sub(start); remaining < timeout {
-			timeout = clampWait(remaining)
+		// Compared after the margin, so a wait that would end inside the
+		// margin before the deadline is clamped too.
+		if clamped := clampWait(rs.deadline.Sub(start)); clamped < timeout {
+			timeout = clamped
 		}
 	}
 
@@ -138,7 +147,7 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		value, cutOff, err := e.readWithin(rs, raw, waitEnds)
 		if cutOff {
 			// The machine did not answer within the time the wait had.
-			return nil, e.waitRanOut(rs, describe, time.Since(start), persistent)
+			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent)
 		}
 		if err != nil {
 			// readWithin recorded the refused read. The read is not
@@ -149,7 +158,7 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		if pred(value) {
 			return value, nil
 		}
-		elapsed := time.Since(start)
+		elapsed := pollNow().Sub(start)
 		if elapsed >= timeout {
 			return nil, e.waitRanOut(rs, describe, elapsed, persistent)
 		}
@@ -162,10 +171,24 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 			// A cancellation ends the run as a deadline does; the run is
 			// classed from the context, not from here.
 			return nil, rs.ctx.Err()
-		case <-time.After(next):
+		case <-pollAfter(next):
+		}
+		// The last pause is cut to the wait's end, so after it the wait has
+		// run out. A read started now would run on a context that is
+		// already done.
+		if elapsed := pollNow().Sub(start); elapsed >= timeout {
+			return nil, e.waitRanOut(rs, describe, elapsed, persistent)
 		}
 	}
 }
+
+// pollNow and pollAfter are the wait's clock. Tests replace them to check
+// the intervals a wait asks for without depending on how late the
+// scheduler wakes it.
+var (
+	pollNow   = time.Now
+	pollAfter = time.After
+)
 
 // millis converts a script's milliseconds to a Duration, multiplying
 // before the conversion, so a fractional value such as 0.5 is half a

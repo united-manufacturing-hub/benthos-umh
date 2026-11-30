@@ -373,18 +373,34 @@ func TestRunCleanup_ABudgetCutOffReadTheBlockCatchesIsReported(t *testing.T) {
 			if (idle) { opcua.write({nodeId: "Reset"}, false); }
 		`
 	})
-	// The read returning and the watcher's interrupt race at the budget's
-	// end; when the interrupt wins, the block is reported unfinished even
-	// without the read's evidence. Repeating the run makes the case where
-	// the block ends first certain to occur.
-	for i := range 40 {
-		res := engine.Run(t.Context(), map[string]any{})
-		if res.CleanupErr == nil || !errors.Is(res.CleanupErr, context.DeadlineExceeded) {
-			t.Fatalf("run %d: CleanupErr is %v: a read the budget cut off must be reported", i, res.CleanupErr)
-		}
-		if res.Outcome != Persistent {
-			t.Fatalf("run %d: outcome %v: an unfinished cleanup makes the run persistent", i, res.Outcome)
-		}
+	// End to end, the read returning and the watcher's interrupt race at
+	// the budget's end, and either way the block is reported unfinished.
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.CleanupErr == nil || !errors.Is(res.CleanupErr, context.DeadlineExceeded) {
+		t.Fatalf("CleanupErr is %v: a read the budget cut off must be reported", res.CleanupErr)
+	}
+	if res.Outcome != Persistent {
+		t.Fatalf("outcome %v: an unfinished cleanup makes the run persistent", res.Outcome)
+	}
+
+	// The path the race hides: the block catches the read's error and ends
+	// before any interrupt. The block runs under a runtime whose watcher
+	// never fires, so it always finishes, and only the read entry's
+	// evidence can report it.
+	rs := &runState{cleanup: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	rs.ctx = ctx
+	rs.deadline, _ = ctx.Deadline()
+	globals := map[string]any{engine.ns: engine.namespace(rs, false)}
+	if _, err := runProgram(context.Background(), engine.blocks["onError"], globals); err != nil {
+		t.Fatalf("the block did not finish on its own: %v", err)
+	}
+	if !errors.Is(rs.mutErr, context.DeadlineExceeded) || rs.mutWhere != "read Idle" {
+		t.Fatalf("dispatch recorded %q: %v, want the cut-off read Idle", rs.mutWhere, rs.mutErr)
+	}
+	if n := b.count("write Reset=false"); n != 0 {
+		t.Fatalf("the block wrote Reset after a read it never got (ops: %v)", b.snapshot())
 	}
 }
 

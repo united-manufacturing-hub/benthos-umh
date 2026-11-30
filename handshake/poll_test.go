@@ -15,8 +15,12 @@
 package handshake
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -47,14 +51,60 @@ func TestWaitUntil_StopsAtItsOwnTimeoutNotTheScriptDeadline(t *testing.T) {
 	}
 }
 
-// The interval is the configured one, or the call's { pollMs }.
-//
-// A sleep never ends early, so each read count has a hard upper bound, which
-// catches a wait that polls faster than it was told. The lower bounds are
-// generous, because a loaded runner under -race oversleeps; each one still
-// sits above what half the rate would produce.
+// fakePollClock replaces the wait's clock for one test. The clock stands
+// still while the wait reads and moves only by the pauses the wait asks
+// for, which return at once, so the test sees the exact intervals asked for
+// however late the scheduler runs. It starts at the real time of the first
+// reading, so a clamp against the run's real deadline still applies. The
+// returned function reports the pauses asked for so far.
+func fakePollClock(t *testing.T) func() []time.Duration {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		now    time.Time
+		pauses []time.Duration
+	)
+	pollNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if now.IsZero() {
+			now = time.Now()
+		}
+		return now
+	}
+	pollAfter = func(d time.Duration) <-chan time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		pauses = append(pauses, d)
+		now = now.Add(d)
+		ch := make(chan time.Time, 1)
+		ch <- now
+		return ch
+	}
+	t.Cleanup(func() { pollNow, pollAfter = time.Now, time.After })
+	return func() []time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(pauses)
+	}
+}
+
+// evenPauses is n pauses of d each.
+func evenPauses(n int, d time.Duration) []time.Duration {
+	out := make([]time.Duration, n)
+	for i := range out {
+		out[i] = d
+	}
+	return out
+}
+
+// The interval is the configured one, or the call's { pollMs }. The wait's
+// clock is faked (fakePollClock), so the pauses and the read count are
+// exact: a read at t=0 and after each pause, the last pause cut to the
+// wait's end, and no read once the wait's end is reached.
 func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 	t.Run("at the configured interval", func(t *testing.T) {
+		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
 			c.PollInterval = 25 * time.Millisecond
@@ -63,17 +113,22 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 				return opcua.success({waited: true});
 			`
 		})
-		engine.Run(t.Context(), map[string]any{})
-		// 20 reads at a 25ms interval in 500ms (t=0,25,...,475; a read
-		// starting at t=500 has no time left). The bound is 21: one read of
-		// slack on top of the 20, the read at t=0 that the 500/25 count
-		// leaves out. Half the rate gives at most 10.
-		if n := b.count("read Loaded"); n < 11 || n > 21 {
-			t.Fatalf("%d reads at a 25ms interval in 500ms: not the configured rate", n)
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+			t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
+		}
+		// Reads at t=0, 25, ..., 475; the pause after the last one ends
+		// the wait at t=500.
+		if got, want := pauses(), evenPauses(20, 25*time.Millisecond); !slices.Equal(got, want) {
+			t.Fatalf("the wait paused %v, want %v", got, want)
+		}
+		if n := b.count("read Loaded"); n != 20 {
+			t.Fatalf("%d reads at a 25ms interval in 500ms, want 20", n)
 		}
 	})
 
 	t.Run("overridden per call", func(t *testing.T) {
+		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
 			c.PollInterval = 25 * time.Millisecond
@@ -83,36 +138,36 @@ func TestWaitUntil_PollsAtTheConfiguredInterval(t *testing.T) {
 			`
 		})
 		engine.Run(t.Context(), map[string]any{})
-		// 10 reads at a 100ms poll in 1000ms: t=0, 100, ..., 900. There is
-		// no read at t=1000, because each read is bounded by the wait's own
-		// end and a read starting then has no time to complete. The bound is 11:
-		// one read of slack, the read at t=0 that the 1000/100 count
-		// leaves out. Half the rate
-		// gives at most 5; the configured 25ms gives about 40.
-		if n := b.count("read Loaded"); n < 6 || n > 11 {
-			t.Fatalf("pollMs override ignored or wrong rate: %d reads in 1000ms, want 6 to 11", n)
+		// Reads at t=0, 100, ..., 900, and none at t=1000.
+		if got, want := pauses(), evenPauses(10, 100*time.Millisecond); !slices.Equal(got, want) {
+			t.Fatalf("the wait paused %v, want %v", got, want)
 		}
-		// The count alone lets a 150ms poll pass, so the spacing is checked
-		// too. A pause between reads is never shorter than the interval;
-		// the last one may be, because it is cut to the wait's end. A
-		// scheduler pause only makes a gap longer, so the median, not the
-		// longest gap, is held near the interval.
-		b.mu.Lock()
-		at := append([]time.Time(nil), b.readAt["Loaded"]...)
-		b.mu.Unlock()
-		gaps := make([]time.Duration, 0, len(at))
-		for i := 1; i < len(at); i++ {
-			gaps = append(gaps, at[i].Sub(at[i-1]))
+		if n := b.count("read Loaded"); n != 10 {
+			t.Fatalf("%d reads at a 100ms pollMs in 1000ms, want 10", n)
 		}
-		for i, gap := range gaps[:len(gaps)-1] {
-			if gap < 100*time.Millisecond {
-				t.Fatalf("read %d came %v after the one before it, sooner than the 100ms pollMs (gaps %v)", i+2, gap, gaps)
-			}
+	})
+
+	t.Run("the last pause is cut to the wait's end", func(t *testing.T) {
+		pauses := fakePollClock(t)
+		b := &fakeBinding{values: map[string]any{"Loaded": false}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.Script = `
+				opcua.wait_until({nodeId: "Loaded"}, v => v === true, 250, { pollMs: 100 });
+				return opcua.success({waited: true});
+			`
+		})
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+			t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
 		}
-		sorted := slices.Clone(gaps)
-		slices.Sort(sorted)
-		if median := sorted[len(sorted)/2]; median > 130*time.Millisecond {
-			t.Fatalf("the median gap between reads is %v, want about the 100ms pollMs (gaps %v)", median, gaps)
+		want := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond}
+		if got := pauses(); !slices.Equal(got, want) {
+			t.Fatalf("the wait paused %v, want %v", got, want)
+		}
+		// Reads at t=0, 100 and 200. The wait's end follows the cut pause,
+		// so no read starts on a context that is already done.
+		if n := b.count("read Loaded"); n != 3 {
+			t.Fatalf("%d reads, want 3 (ops: %v)", n, b.snapshot())
 		}
 	})
 
@@ -333,6 +388,7 @@ func TestWaitUntil_AWaitUnderAnEndedTransactionIsRefused(t *testing.T) {
 // a config that does not set it must get the documented default, not a
 // zero interval (a busy loop against the machine) and not silence.
 func TestWaitUntil_APollIntervalOfZeroMeansTheDocumentedDefault(t *testing.T) {
+	pauses := fakePollClock(t)
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
 		c.PollInterval = 0
@@ -343,11 +399,8 @@ func TestWaitUntil_APollIntervalOfZeroMeansTheDocumentedDefault(t *testing.T) {
 	})
 
 	engine.Run(t.Context(), map[string]any{})
-	// At most 10 reads at the 100ms default in 1000ms (t=0,100,...,900). A
-	// poll of 300ms gives at most 4, a poll of 0 or 1ms gives hundreds; both
-	// fail these bounds. The lower bound leaves room for a loaded runner.
-	if n := b.count("read Loaded"); n < 5 || n > 11 {
-		t.Fatalf("%d reads in 1000ms: PollInterval 0 does not mean the documented 100ms default", n)
+	if got, want := pauses(), evenPauses(10, 100*time.Millisecond); !slices.Equal(got, want) {
+		t.Fatalf("the wait paused %v, want the documented 100ms default: %v", got, want)
 	}
 }
 
@@ -355,12 +408,9 @@ func TestWaitUntil_APollIntervalOfZeroMeansTheDocumentedDefault(t *testing.T) {
 // exports as int64 or float64, and a value that rode in from the message can
 // be a plain Go int, because jsValue copies the message's containers but
 // leaves an int as it is.
-//
-// The fallback interval is far slower than pollMs in both cases, so the lower
-// bounds can leave a loaded runner plenty of room and still tell a dropped
-// pollMs apart.
 func TestWaitUntil_ReadsPollMsInEveryNumericFormItCanArrive(t *testing.T) {
 	t.Run("a fractional JS number exports as float64", func(t *testing.T) {
+		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
 			c.PollInterval = 100 * time.Millisecond // the fallback if pollMs is dropped
@@ -370,14 +420,13 @@ func TestWaitUntil_ReadsPollMsInEveryNumericFormItCanArrive(t *testing.T) {
 			`
 		})
 		engine.Run(t.Context(), map[string]any{})
-		// At most 24 reads at a 12.5ms poll in 300ms; at most 3 at the
-		// fallback.
-		if n := b.count("read Loaded"); n < 8 {
-			t.Fatalf("%d reads in 300ms: a fractional pollMs was dropped", n)
+		if got, want := pauses(), evenPauses(24, 12500*time.Microsecond); !slices.Equal(got, want) {
+			t.Fatalf("the wait paused %v, want %v: a fractional pollMs was dropped", got, want)
 		}
 	})
 
 	t.Run("an int that rode in from the message", func(t *testing.T) {
+		pauses := fakePollClock(t)
 		b := &fakeBinding{values: map[string]any{"Loaded": false}}
 		engine := newTestEngine(t, b, func(c *Config) {
 			c.PollInterval = 0 // the fallback would be the 100ms default
@@ -387,9 +436,8 @@ func TestWaitUntil_ReadsPollMsInEveryNumericFormItCanArrive(t *testing.T) {
 			`
 		})
 		engine.Run(t.Context(), map[string]any{"opts": map[string]any{"pollMs": 7}})
-		// At most 60 reads at a 7ms poll in 420ms; at most 5 at the default.
-		if n := b.count("read Loaded"); n < 15 {
-			t.Fatalf("%d reads in 420ms: a Go int pollMs from the message was dropped", n)
+		if got, want := pauses(), evenPauses(60, 7*time.Millisecond); !slices.Equal(got, want) {
+			t.Fatalf("the wait paused %v, want %v: a Go int pollMs from the message was dropped", got, want)
 		}
 	})
 }
@@ -435,9 +483,9 @@ func TestWaitUntil_AClampInsideTheMarginStillEndsBeforeTheDeadline(t *testing.T)
 }
 
 // A pollMs converts like the timeout does, so a numeric string from a
-// message is the interval it spells. The fallback is far slower than the
-// interval asked for, so a dropped pollMs falls below the lower bound.
+// message is the interval it spells.
 func TestWaitUntil_APollMsStringIsConvertedLikeTheTimeout(t *testing.T) {
+	pauses := fakePollClock(t)
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
 	engine := newTestEngine(t, b, func(c *Config) {
 		c.PollInterval = 100 * time.Millisecond // the fallback if pollMs is dropped
@@ -450,9 +498,8 @@ func TestWaitUntil_APollMsStringIsConvertedLikeTheTimeout(t *testing.T) {
 	if res.Outcome != Transient {
 		t.Fatalf("outcome %v, err %v: the wait should run out", res.Outcome, res.Err)
 	}
-	// At most 60 reads at a 5ms poll in 300ms; at most 3 at the fallback.
-	if n := b.count("read Loaded"); n < 10 {
-		t.Fatalf("%d reads in 300ms: a pollMs of \"5\" was dropped", n)
+	if got, want := pauses(), evenPauses(60, 5*time.Millisecond); !slices.Equal(got, want) {
+		t.Fatalf("the wait paused %v, want %v: a pollMs of \"5\" was dropped", got, want)
 	}
 }
 
@@ -480,6 +527,110 @@ func TestWaitUntil_RefusesAPollMsThatIsNotAPositiveNumber(t *testing.T) {
 			}
 			if n := b.count("read Loaded"); n != 0 {
 				t.Fatalf("a refused wait read the machine %d time(s)", n)
+			}
+		})
+	}
+}
+
+// A wait that would end inside the clamp's margin before the script deadline
+// is clamped too: the margin is what keeps the deadline from firing
+// mid-transaction, so a wait ending 10ms before the deadline is as wrong as
+// one ending after it. The pollMs is longer than the wait, so the wait reads
+// once and its only pause is cut to the wait's end, which is the clamped
+// timeout.
+func TestWaitUntil_AWaitEndingInsideTheMarginIsClamped(t *testing.T) {
+	pauses := fakePollClock(t)
+	b := &fakeBinding{values: map[string]any{"Loaded": false}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.MaxScriptRuntime = 300 * time.Millisecond
+		c.Script = `
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, msg.waitMs, { pollMs: 1000 });
+			return opcua.success({waited: true});
+		`
+	})
+	res := engine.Run(t.Context(), map[string]any{"waitMs": 290})
+	if res.Outcome != Transient || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+		t.Fatalf("outcome %v, err %v: want the wait's own timeout", res.Outcome, res.Err)
+	}
+	// Unclamped, the wait would pause its full 290ms. Clamped, it ends the
+	// margin before the deadline: 250ms less the time the run took to
+	// reach the wait.
+	got := pauses()
+	if len(got) != 1 || got[0] > 250*time.Millisecond || got[0] < 200*time.Millisecond {
+		t.Fatalf("the wait paused %v, want one pause of at most the 250ms the clamp leaves", got)
+	}
+}
+
+// A reply that arrives after the wait's end is the wait running out, even
+// with the value the predicate waits for. The binding here answers true only
+// once the wait's own bound has fired, as one that ignores its context
+// would; the run's context is still live.
+func TestWaitUntil_AReplyAfterTheWaitsEndIsATimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, opts string
+		want       Outcome
+	}{
+		{"transient by default", ``, Transient},
+		{"persistent when the call said so", `, { onTimeout: "persistent" }`, Persistent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBinding{values: map[string]any{"Loaded": false}}
+			b.blockRead = func(ctx context.Context) (ReadResponse, error) {
+				<-ctx.Done()
+				return ReadResponse{Value: true}, nil
+			}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 50` + tc.opts + `);
+					return opcua.success({waited: true});`
+			})
+			res := engine.Run(t.Context(), map[string]any{})
+			if res.Outcome != tc.want || res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+				t.Fatalf("outcome %v, err %v: want %v and the wait's timeout", res.Outcome, res.Err, tc.want)
+			}
+			if n := b.count("read Loaded"); n != 1 {
+				t.Fatalf("%d reads, want the one that answered late (ops: %v)", n, b.snapshot())
+			}
+		})
+	}
+}
+
+// Only the wait's own bound ends a read as the wait running out. A binding
+// error of its own that comes back after the bound is still a binding fault:
+// unmarked, it is transient, even under onTimeout persistent, which is about
+// a machine that never confirms and not about a flaky connection.
+func TestWaitUntil_ALateBindingFaultIsNotATimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		readErr func(ctx context.Context) error
+		want    Outcome
+		errSays string
+	}{
+		{
+			name:    "an unmarked fault of the binding's own",
+			readErr: func(context.Context) error { return errors.New("connection reset by peer") },
+			want:    Transient,
+			errSays: "connection reset by peer",
+		},
+		{
+			name:    "the bound's own error, wrapped",
+			readErr: func(ctx context.Context) error { return fmt.Errorf("read timed out: %w", ctx.Err()) },
+			want:    Persistent,
+			errSays: "wait_until timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBinding{values: map[string]any{"Loaded": false}}
+			b.blockRead = func(ctx context.Context) (ReadResponse, error) {
+				<-ctx.Done()
+				return ReadResponse{}, tc.readErr(ctx)
+			}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 50, { onTimeout: "persistent" });
+					return opcua.success({waited: true});`
+			})
+			res := engine.Run(t.Context(), map[string]any{})
+			if res.Outcome != tc.want || res.Err == nil || !strings.Contains(res.Err.Error(), tc.errSays) {
+				t.Fatalf("outcome %v, err %v: want %v naming %q", res.Outcome, res.Err, tc.want, tc.errSays)
 			}
 		})
 	}
