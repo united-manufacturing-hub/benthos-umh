@@ -191,6 +191,11 @@ func literalMillis(arg ast.Expression) (float64, bool) {
 // other than "transient" or "persistent". It applies the same rules
 // waitUntil applies at run time (waitOptions); a computed key or value is
 // left to that check.
+//
+// onTimeout is checked by its last property in source order, because a
+// later property replaces an earlier one: {onTimeout() {}, onTimeout:
+// "transient"} runs with "transient". A computed key or a spread after it
+// could replace it too, so then it is left to the run-time check.
 func checkWaitOptions(tree *ast.Program) error {
 	for _, call := range waitCalls(tree) {
 		if len(call.ArgumentList) < 4 {
@@ -200,12 +205,15 @@ func checkWaitOptions(tree *ast.Program) error {
 		if !ok {
 			continue
 		}
+		var onTimeout ast.Expression // the last onTimeout property's value
+		named, replaced := false, false
 		for _, prop := range opts.Value {
 			var key string
 			var value ast.Expression
 			switch p := prop.(type) {
 			case *ast.PropertyKeyed:
 				if p.Computed {
+					replaced = named
 					continue
 				}
 				switch k := p.Key.(type) {
@@ -228,15 +236,20 @@ func checkWaitOptions(tree *ast.Program) error {
 			case *ast.PropertyShort:
 				key = string(p.Name.Name)
 			default:
+				// A spread, ...opts.
+				replaced = named
 				continue
 			}
 			if err := waitOptionKey(key); err != nil {
 				return err
 			}
 			if key == "onTimeout" {
-				if err := checkOnTimeoutLiteral(value); err != nil {
-					return err
-				}
+				onTimeout, named, replaced = value, true, false
+			}
+		}
+		if named && !replaced {
+			if err := checkOnTimeoutLiteral(onTimeout); err != nil {
+				return err
 			}
 		}
 	}

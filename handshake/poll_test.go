@@ -677,3 +677,41 @@ func TestWaitUntil_ALateBindingFaultIsNotATimeout(t *testing.T) {
 		})
 	}
 }
+
+// dispatchCounter counts every Read the engine dispatches, before the fake
+// binding looks at its context: the fake returns early on an expired
+// context without logging, so its log alone cannot show a read was skipped.
+type dispatchCounter struct {
+	*fakeBinding
+	mu    sync.Mutex
+	reads int
+}
+
+func (d *dispatchCounter) Read(ctx context.Context, addr string) (ReadResponse, error) {
+	d.mu.Lock()
+	d.reads++
+	d.mu.Unlock()
+	return d.fakeBinding.Read(ctx, addr)
+}
+
+// A wait whose end has already passed when its read would be sent, such as
+// one with a timeout of 0, times out without dispatching the read: a read
+// sent then could not count.
+func TestWaitUntil_AWaitThatHasEndedSendsNoRead(t *testing.T) {
+	d := &dispatchCounter{fakeBinding: &fakeBinding{values: map[string]any{"Loaded": true}}}
+	engine := newTestEngine(t, d, func(c *Config) {
+		c.Script = `
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 0);
+			return opcua.success({});
+		`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Transient || res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
+		t.Fatalf("outcome %v, err %v: want the wait timed out", res.Outcome, res.Err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.reads != 0 {
+		t.Fatalf("the engine dispatched %d reads for a wait that had ended", d.reads)
+	}
+}

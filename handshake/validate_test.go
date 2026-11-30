@@ -144,3 +144,34 @@ func TestConfig_ValidateCountsAFractionalLiteralWaitInFull(t *testing.T) {
 		t.Fatalf("a 1ms literal wait did not fit a 1ms budget: %v", err)
 	}
 }
+
+// onTimeout is checked by its last property, which is the one the run sees:
+// a later property replaces an earlier one. A computed key or a spread after
+// it could replace it too, so then the check is left to run time.
+func TestConfig_ValidateChecksTheEffectiveOnTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		opts string
+		want string // "" when Validate accepts the options
+	}{
+		{`onTimeout() {}, onTimeout: "transient"`, ""},
+		{`onTimeout: "transient", onTimeout() {}`, "a function"},
+		{`onTimeout: "transient", onTimeout: "persitent"`, "persitent"},
+		{`onTimeout() {}, [k]: "transient"`, ""},
+		{`onTimeout() {}, ...o`, ""},
+		{`[k]: "transient", onTimeout() {}`, "a function"},
+		{`...o, onTimeout() {}`, "a function"},
+	} {
+		t.Run(tc.opts, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Script = `const k = "onTimeout", o = {};
+				opcua.wait_until({nodeId: "A"}, v => v, 100, {` + tc.opts + `}); return opcua.success({});`
+			err := cfg.Validate()
+			if tc.want == "" && err != nil {
+				t.Fatalf("Validate refused options the run accepts: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("Validate did not refuse the effective onTimeout with %q: %v", tc.want, err)
+			}
+		})
+	}
+}

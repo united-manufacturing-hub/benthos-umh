@@ -71,6 +71,13 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 // cleanup blocks see the machine and nothing else, not msg nor the script's
 // variables, so the script marks its ownership on the machine, in Owner,
 // before it sets Apply.
+//
+// The example assumes one bridge per machine. "benthos" names this bridge
+// only because no other bridge writes Owner: a second bridge that wrote the
+// same marker would look like this one to OnError, which would then clear
+// that bridge's Apply. Bridges that share a machine need a marker of their
+// own each, and a machine-side lock, because reading Owner and then
+// clearing Apply is two operations another bridge can come between.
 func Example() {
 	cfg := handshake.Config{
 		Script: `

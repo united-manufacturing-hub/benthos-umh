@@ -63,7 +63,7 @@ func compile(name string, source string) (*goja.Program, *ast.Program, error) {
 // The script's return value is discarded, not exported: exporting an
 // object runs its getters, and a getter that throws would fail a block
 // that finished. What a script hands back goes through success.
-func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any) (err error) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any) (err error) {
 	// No panic from a script or a binding leaves Run: a binding is protocol
 	// code that can blow up on a machine's bad answer, and in Benthos an
 	// escaped panic ends the process, with the machine left armed and
@@ -182,21 +182,29 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     copied once for every path that reaches it, so a message built of
 //     shared parts, the same map under two keys at each of 30 levels,
 //     would take 2^30 copies, and the depth limit does not see it.
+//   - A value of a named scalar type, such as a type Mode string, crosses
+//     as its plain value, a string here. goja would bind it by reflection,
+//     and success would hand back the caller's typed value, whose own
+//     MarshalJSON then runs with the engine held. A complex number is
+//     refused like a struct.
 //
 // Everything else, such as a uint8 or a float32, crosses as it is.
 func jsValue(v any) (any, error) {
-	c := copier{left: maxMessageValues, refuseGo: true}
+	c := copier{left: maxMessageValues}
 	return c.copy(v, 0)
 }
 
 // copyExport copies a value the script exported, such as the data it gave
-// success, by jsValue's rules but without refusing Go values. jsValue
-// refused every Go value a script could write into, so a Go value here is
-// one goja exports of its own, such as a *goja.Promise or a script's
-// function, and success leaves its encoding to json.Marshal as before.
+// success, by jsValue's rules, refusals included. Besides what jsValue
+// refused on the way in, a Go value here is one goja exports of its own,
+// holding a live handle into the VM or the engine: a *goja.Promise, whose
+// state the script can still settle after success, a goja.Proxy or an
+// ArrayBuffer, a script's function, or the Go error a caught binding error
+// carries in its value property. Result.Data holds plain data only. The
+// binding error itself is still the run's error on the Go side, for
+// errors.Is and errors.As.
 func copyExport(v any) (any, error) {
-	c := copier{left: maxMessageValues}
-	return c.copy(v, 0)
+	return jsValue(v)
 }
 
 // maxMessageDepth is how deeply jsValue nests containers before it refuses
@@ -213,8 +221,7 @@ const maxMessageValues = 1_000_000
 
 // A copier is one jsValue or copyExport copy, and what it may still spend.
 type copier struct {
-	left     int  // maps, slices and elements the copy may still visit
-	refuseGo bool // refuse a Go value a script could write into (jsValue)
+	left int // maps, slices and elements the copy may still visit
 }
 
 // charge spends n of the copy's budget. A container is charged for itself
@@ -229,16 +236,33 @@ func (c *copier) charge(n int) error {
 	return nil
 }
 
-// goValue is a Go value goja would bind by reflection: refused by jsValue,
-// passed on as it is by copyExport. The error names the type only, because
-// formatting the value could recurse on one that contains itself.
-func (c *copier) goValue(v any) (any, error) {
-	if c.refuseGo {
-		return nil, fmt.Errorf(
-			"the value holds a Go %T, which cannot cross into the script; "+
-				"pass plain data: maps, slices, numbers, strings and booleans", v)
-	}
-	return v, nil
+// goValue refuses a Go value goja would bind by reflection. The error names
+// the type only, because formatting the value could recurse on one that
+// contains itself.
+func goValue(v any) (any, error) {
+	return nil, fmt.Errorf(
+		"the value holds a Go %T, which cannot cross into or out of the script; "+
+			"pass plain data: maps, slices, numbers, strings and booleans", v)
+}
+
+// plainTypes maps each scalar kind to its plain Go type, so a value of a
+// named scalar type converts to the plain value goja copies.
+var plainTypes = map[reflect.Kind]reflect.Type{
+	reflect.Bool:    reflect.TypeFor[bool](),
+	reflect.String:  reflect.TypeFor[string](),
+	reflect.Int:     reflect.TypeFor[int](),
+	reflect.Int8:    reflect.TypeFor[int8](),
+	reflect.Int16:   reflect.TypeFor[int16](),
+	reflect.Int32:   reflect.TypeFor[int32](),
+	reflect.Int64:   reflect.TypeFor[int64](),
+	reflect.Uint:    reflect.TypeFor[uint](),
+	reflect.Uint8:   reflect.TypeFor[uint8](),
+	reflect.Uint16:  reflect.TypeFor[uint16](),
+	reflect.Uint32:  reflect.TypeFor[uint32](),
+	reflect.Uint64:  reflect.TypeFor[uint64](),
+	reflect.Uintptr: reflect.TypeFor[uintptr](),
+	reflect.Float32: reflect.TypeFor[float32](),
+	reflect.Float64: reflect.TypeFor[float64](),
 }
 
 // copy is one step of a copy. depth is how many containers enclose v.
@@ -297,7 +321,7 @@ func (c *copier) copy(v any, depth int) (any, error) {
 	case reflect.Map:
 		key := mapKey(rv.Type().Key().Kind())
 		if key == nil {
-			return c.goValue(v)
+			return goValue(v)
 		}
 		if err := c.charge(1 + rv.Len()); err != nil {
 			return nil, err
@@ -324,10 +348,12 @@ func (c *copier) copy(v any, depth int) (any, error) {
 			out[i] = conv
 		}
 		return out, nil
-	case reflect.Struct, reflect.Pointer, reflect.Chan, reflect.UnsafePointer, reflect.Func:
-		return c.goValue(v)
 	default:
-		return v, nil
+		if plain, ok := plainTypes[rv.Kind()]; ok {
+			return rv.Convert(plain).Interface(), nil
+		}
+		// A struct, a pointer, a channel, a func, a complex number.
+		return goValue(v)
 	}
 }
 
@@ -501,8 +527,8 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			// nested in an object, is exported as the container itself, so
 			// a script that catches the ending could still write to it.
 			// Result.Data is a copy (copyExport) that nothing the script does
-			// later reaches. A Go object the script could write into never
-			// reaches it, because jsValue refused it on the way in.
+			// later reaches, of plain data only: copyExport refuses a Go
+			// value, such as a Promise, by jsValue's rules.
 			//
 			// Data that does not encode -- an object that contains itself, a
 			// NaN -- is refused here as a script mistake rather than handed
@@ -703,6 +729,16 @@ func (e *Engine[UnifiedAddress]) readWithin(
 	addr, err := e.address(rs, raw)
 	if err != nil {
 		return nil, false, err
+	}
+	// Parsing takes time too. A run that ended meanwhile reports its own
+	// end, as address does, and a wait whose end has passed, such as one
+	// with a timeout of 0, is over without a read: a read sent now could
+	// not count.
+	if rs.ctx.Err() != nil {
+		return nil, false, rs.ctx.Err()
+	}
+	if !pollNow().Before(bound) {
+		return nil, true, nil
 	}
 	ctx, cancel := context.WithDeadline(rs.ctx, bound)
 	defer cancel()

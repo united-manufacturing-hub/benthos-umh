@@ -643,30 +643,54 @@ func TestRun_AGoObjectIsRefusedAtTheBoundary(t *testing.T) {
 			t.Fatalf("a *big.Int did not cross as it is: %#v", data["big"])
 		}
 	})
-	// What goja exports of its own is not a caller's Go value, so success
-	// does not refuse it as one: a Promise is data, and a script's function
-	// is left for the JSON check to refuse.
-	t.Run("goja's own exports still reach success", func(t *testing.T) {
-		engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
-			c.Script = `return opcua.success({p: Promise.resolve(1)});`
-		})
-		res := engine.Run(t.Context(), map[string]any{})
-		if res.Outcome != Delivered {
-			t.Fatalf("outcome %v, err %v: a Promise was refused", res.Outcome, res.Err)
+	// What goja exports of its own is refused from success too, so
+	// Result.Data holds plain data only: a Promise the script could still
+	// settle after success, a script's function, and the Go error a caught
+	// binding error carries in its value property.
+	t.Run("goja's own exports are refused from success", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, script, want string
+		}{
+			{"a Promise", `return opcua.success({p: new Promise(() => {})});`, "*goja.Promise, which cannot cross"},
+			{"a function", `return opcua.success({f: function () {}});`, "which cannot cross"},
+			{
+				"a caught binding error", `
+				try { opcua.read({nodeId: "Missing"}); } catch (e) { return opcua.success({e: e.value}); }`,
+				"which cannot cross",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				engine := newTestEngine(t, &fakeBinding{values: map[string]any{}}, func(c *Config) { c.Script = tc.script })
+				res := engine.Run(t.Context(), map[string]any{})
+				if res.Outcome == Delivered || res.Err == nil || !strings.Contains(res.Err.Error(), tc.want) {
+					t.Fatalf("outcome %v, data %#v, err %v: want success refused with %q",
+						res.Outcome, res.Data, res.Err, tc.want)
+				}
+			})
 		}
-
-		engine = newTestEngine(t, &fakeBinding{}, func(c *Config) {
-			c.Script = `return opcua.success({f: function () {}});`
+	})
+	// A value of a named scalar type crosses as its plain value, so success
+	// hands back plain data rather than the caller's typed value.
+	t.Run("a named scalar crosses as its plain value", func(t *testing.T) {
+		engine := newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.Script = `return opcua.success({mode: msg.mode, isString: typeof msg.mode === "string"});`
 		})
-		res = engine.Run(t.Context(), map[string]any{})
-		if res.Outcome != Persistent || res.Err == nil ||
-			!strings.Contains(res.Err.Error(), "cannot be encoded as JSON") ||
-			strings.Contains(res.Err.Error(), "cannot cross") {
-			t.Fatalf("outcome %v, err %v: want the JSON check to refuse the function, not the boundary",
-				res.Outcome, res.Err)
+		res := engine.Run(t.Context(), map[string]any{"mode": mode("auto")})
+		if res.Outcome != Delivered {
+			t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+		}
+		data, _ := res.Data.(map[string]any)
+		if data["isString"] != true {
+			t.Fatalf("a named string did not cross as a string: %#v", res.Data)
+		}
+		if _, ok := data["mode"].(string); !ok {
+			t.Fatalf("Result.Data holds %T, want a plain string", data["mode"])
 		}
 	})
 }
+
+// mode is a named scalar type a caller might put into a message.
+type mode string
 
 // blockingJSON is a Go value whose MarshalJSON does not return until the
 // test ends.
@@ -728,19 +752,29 @@ func sharedParts(depth int) map[string]any {
 // A value built of shared parts is refused once its copy has visited
 // maxMessageValues values, in a message or in what a read returns, rather
 // than copied for hours with the engine held. The depth limit does not see
-// it: 30 levels is shallow.
+// it: 18 levels is shallow. 18 levels is just above the limit (about 1.3
+// million values), so without the limit the copy still finishes in moments
+// and the test fails on the missing refusal rather than hanging in Close.
 func TestRun_AValueOfSharedPartsIsRefusedQuickly(t *testing.T) {
-	shared := sharedParts(30)
+	shared := sharedParts(18)
 	for _, tc := range []struct {
 		name   string
 		values map[string]any
 		msg    map[string]any
 		script string
 	}{
-		{"in the message", map[string]any{}, map[string]any{"shared": shared},
-			`return opcua.success({});`},
-		{"in a read", map[string]any{"Shared": shared}, map[string]any{},
-			`opcua.read({nodeId: "Shared"}); return opcua.success({});`},
+		{
+			"in the message",
+			map[string]any{},
+			map[string]any{"shared": shared},
+			`return opcua.success({});`,
+		},
+		{
+			"in a read",
+			map[string]any{"Shared": shared},
+			map[string]any{},
+			`opcua.read({nodeId: "Shared"}); return opcua.success({});`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := newTestEngine(t, &fakeBinding{values: tc.values}, func(c *Config) { c.Script = tc.script })
