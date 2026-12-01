@@ -158,10 +158,15 @@ batch has been acknowledged.
 Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
 must tolerate:
 
-- **Duplicates can be a whole fetch.** If UMH Core stops between your output accepting a message
-  and the next commit, every message in that fetch is delivered again. In testing this was up to
-  200 messages at once. Your output must be idempotent: for time-series data the topic and the
-  timestamp are the key, so rewriting the same value is harmless.
+- **A restart redelivers everything since the last commit.** Offsets are committed every 5
+  seconds, and only after a whole batch has been acknowledged, so at any moment the messages
+  your output has already accepted but which are not yet committed will all be delivered again
+  if UMH Core stops. That is not one fetch. In testing, 600 messages had been accepted
+  downstream with nothing committed, and a restart at that point redelivered all 600; two
+  restarts close together delivered some messages three times. Reason about five seconds of your
+  throughput, not about a batch size. Your output must be idempotent on the *n*th arrival, not
+  just the second: for time-series data the topic and the timestamp are the key, so rewriting
+  the same value is harmless, but anything that counts or appends is not safe.
 - **One rejected message replays its batch.** Messages the output already accepted are sent
   again on every retry, about once a second, for as long as the failure lasts. One rejected
   message among 500 produced roughly 36 delivery attempts per message over an 80-second outage.
