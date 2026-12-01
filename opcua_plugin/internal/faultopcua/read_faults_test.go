@@ -48,21 +48,15 @@ func TestFault_RefusesAReadWithTheStatusItWasGiven(t *testing.T) {
 			{"the machine may answer next time", ua.StatusBadCommunicationError},
 			{"it never will", ua.StatusBadNodeIDUnknown},
 		} {
-			status := tc.status
 			t.Run(tc.name, func(t *testing.T) {
 				srv, client, v := startServer(t, "Flag", true)
-				f := srv.RefuseRead(v, status)
+				f := srv.RefuseRead(v, tc.status)
 				id := nodeID(t, v)
 
-				if got := readStatus(t, client, id); got != status {
-					t.Errorf("the read answered %v, want %v", got, status)
+				if got := readStatus(t, client, id); got != tc.status {
+					t.Errorf("the read answered %v, want %v", got, tc.status)
 				}
-				if n := v.Reads(); n == 0 {
-					t.Errorf("the read never reached the node, so this test proved nothing")
-				}
-				if !f.Fired() {
-					t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-				}
+				requireFired(t, f, "read", v.Reads())
 			})
 		}
 	})
@@ -76,7 +70,7 @@ func TestFault_FlapsTheValue(t *testing.T) {
 		_, client, v := startServer(t, "Loaded", true)
 		id := nodeID(t, v)
 
-		for i := 0; i < 4; i++ {
+		for i := range 4 {
 			if got := readValue(t, client, id); got != true {
 				t.Fatalf("read %v on look %d, want true every time", got, i+1)
 			}
@@ -102,9 +96,6 @@ func TestFault_FlapsTheValue(t *testing.T) {
 		}
 		if n := f.Count(); n < len(want) {
 			t.Errorf("the fault took effect %d times, want at least %d: it is not firing on every read", n, len(want))
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this test proved nothing")
 		}
 	})
 }
@@ -145,12 +136,7 @@ func TestFault_AnswersLate(t *testing.T) {
 		} else if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("the read failed with %v, want the caller's own deadline", err)
 		}
-		if n := v.Reads(); n == 0 {
-			t.Errorf("the read never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "read", v.Reads())
 	})
 
 	t.Run("a write lands only after the delay", func(t *testing.T) {
@@ -171,12 +157,7 @@ func TestFault_AnswersLate(t *testing.T) {
 		if got := readValue(t, client, id); got != int32(4200) {
 			t.Errorf("read back %v, want 4200: a late write is still supposed to be applied", got)
 		}
-		if n := v.Writes(); n == 0 {
-			t.Errorf("the write never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "write", v.Writes())
 	})
 }
 
@@ -209,18 +190,13 @@ func TestFault_NeverAnswers(t *testing.T) {
 
 		select {
 		case err := <-done:
-			if err == nil {
-				t.Error("the read returned a value from a machine that never answered")
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("the read ended with %v, want the caller's own deadline: a machine that never answers neither answers nor refuses", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("the read did not come back at all: the caller is waiting on the socket, not on its own clock")
 		}
-		if n := v.Reads(); n == 0 {
-			t.Errorf("the read never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "read", v.Reads())
 	})
 
 	t.Run("a write never comes back, and never lands", func(t *testing.T) {
@@ -230,8 +206,8 @@ func TestFault_NeverAnswers(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
-		if _, err := writeWithContext(ctx, client, id, int32(4200)); err == nil {
-			t.Fatal("the write was answered by a machine that never answers")
+		if _, err := writeWithContext(ctx, client, id, int32(4200)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the write ended with %v, want the caller's own deadline: a machine that never answers neither answers nor refuses", err)
 		}
 
 		// The half-state an error handler exists for: the caller cannot find
@@ -240,12 +216,7 @@ func TestFault_NeverAnswers(t *testing.T) {
 		if got := v.Value(); got != int32(7) {
 			t.Errorf("the node holds %v server-side, want the original 7: the write was applied by a machine that never answered", got)
 		}
-		if n := v.Writes(); n == 0 {
-			t.Errorf("the write never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "write", v.Writes())
 	})
 }
 
@@ -270,12 +241,7 @@ func TestFault_RaisesTheFlagLate(t *testing.T) {
 		if got := readValue(t, client, id); got != false {
 			t.Fatalf("the flag read %v straight away, want false: it was supposed to be held down", got)
 		}
-		if n := v.Reads(); n == 0 {
-			t.Errorf("the read never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Fatalf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "read", v.Reads())
 
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {

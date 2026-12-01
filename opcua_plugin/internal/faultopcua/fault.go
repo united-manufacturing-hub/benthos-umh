@@ -22,45 +22,27 @@ import (
 	"github.com/gopcua/opcua/ua"
 )
 
-// A Fault is one armed misbehavior. The method that armed it returns one, and the
-// test asserts on it: a fault that silently failed to inject reads exactly like a
-// fault the client handled, and a test that cannot tell those apart proves nothing.
+// A Fault is one armed misbehavior. The method that armed it returns it, and
+// the test asserts that it fired: a fault that failed to inject looks exactly
+// like a fault the client handled.
 type Fault struct {
-	// kind is which way this fault makes the machine misbehave. The namespace
-	// is the only place it is interpreted.
 	kind faultKind
 
-	// node is the node's identifier within the server's namespace, the form
-	// a NodeID's StringID carries -- "Setpoint", not "ns=2;s=Setpoint".
+	// node is the node's StringID, e.g. "Setpoint" rather than
+	// "ns=2;s=Setpoint".
 	node string
 
-	// status is the refusal RefuseWrite and RefuseRead answer with.
-	status ua.StatusCode
+	status  ua.StatusCode // RefuseWrite's and RefuseRead's answer
+	delay   time.Duration // how late AnswerLate answers
+	after   time.Duration // how long RaiseFlagLate serves its value, from armedAt
+	served  any           // the value FlapValue and RaiseFlagLate answer instead of the node's
+	armedAt time.Time
 
-	// delay is how much later than it should AnswerLate answer.
-	delay time.Duration
-
-	// after is how long RaiseFlagLate serves its value instead of the
-	// node's, measured from the moment the fault was armed.
-	after time.Duration
-
-	// served is the value the fault answers with instead of the node's:
-	// RaiseFlagLate's while it is holding, FlapValue's on every other read.
-	served any
-
-	// flap is this fault's own phase, which FlapValue flips on every read
-	// that meets it. It lives on the fault and not on the namespace because
-	// two flapping nodes are two machines misbehaving independently: a
-	// shared phase would make them toggle in lockstep -- one answering the
-	// fault's value every time and the other the real value every time --
-	// and neither node would alternate.
+	// flap is FlapValue's phase. It is per fault, so two flapping nodes
+	// alternate independently.
 	flap bool
 
-	// armed is when the arm method took this fault, which is what after
-	// counts from.
-	armed time.Time
-
-	// ns disarms the fault: it is the namespace the fault's node lives in.
+	// ns is the namespace the fault is armed in; nil if it was never armed.
 	ns *faultNamespace
 
 	// disarmed is closed by Disarm, and releases a request that
@@ -75,8 +57,7 @@ type Fault struct {
 // Fired reports whether the fault took effect at least once.
 func (f *Fault) Fired() bool { return f.Count() > 0 }
 
-// Count is how many times the fault took effect. A flap that fired once and a flap
-// that fired on every read are different machines.
+// Count is how many times the fault took effect.
 func (f *Fault) Count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -84,37 +65,32 @@ func (f *Fault) Count() int {
 }
 
 // Disarm stops the fault, leaving an honest machine and freeing the node for
-// another fault. A request the fault is holding is answered at once: AnswerLate's
-// with the real answer, NeverAnswer's with BadServerHalted. Its record is kept,
-// so a scenario can disarm and still prove the fault fired earlier.
+// another fault. A request the fault is holding is answered at once:
+// AnswerLate's with the real answer, NeverAnswer's with BadServerHalted. The
+// count is kept, so a test can disarm and still assert that the fault fired.
 func (f *Fault) Disarm() {
 	if f.ns == nil {
-		return // never armed: the arm method refused it
+		return // never armed
 	}
 	f.disarmOnce.Do(func() { close(f.disarmed) })
 	f.ns.mu.Lock()
 	defer f.ns.mu.Unlock()
-	// Only let go of the node if this fault is still the one holding it:
-	// once it is disarmed another fault can be armed on the node, and a
-	// second Disarm of this one must not disarm the newcomer.
+	// A fault armed on the node after this one was disarmed is not ours
+	// to remove.
 	if f.ns.faults[f.node] == f {
 		delete(f.ns.faults, f.node)
 	}
 }
 
-// tookEffect is the evidence. Called once for every request the fault answered,
-// from the namespace, at the moment the misbehavior happens: a fault whose
-// branch ran without this is a fault the test cannot distinguish from one the
-// client handled.
+// tookEffect records one request the fault answered.
 func (f *Fault) tookEffect() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hits++
 }
 
-// toggle flips this fault's flap phase, under the fault's own lock, because a
-// background read -- gopcua answers monitored items from its own goroutine --
-// can race the service loop for it.
+// toggle flips the flap phase under f.mu and returns it. gopcua reads
+// monitored items from its own goroutine, concurrently with the service loop.
 func (f *Fault) toggle() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,132 +98,128 @@ func (f *Fault) toggle() bool {
 	return f.flap
 }
 
-// --- the eight faults, one per way a real machine goes wrong ---
-//
-// Each takes the node it is armed against and nothing but its own parameters. A
-// fault cannot be armed against a node this server does not have, because there is
-// no way to name one, and it cannot be armed without the value it needs, because
-// there is no field to leave at its zero value.
-//
-// An arm method that refuses its arguments calls Fatalf on the test passed to New,
-// so call it from that test's goroutine, not from a subtest or a goroutine of its own.
+// The arm methods below each take the node and the fault's own parameters.
+// An arm method that refuses its arguments calls Fatalf on the test passed to
+// New, so call it from that test's goroutine, not from a subtest or another
+// goroutine.
 
-// AcceptWriteNeverApply answers a write with Good and leaves the node holding its
-// old value. Some machine controllers do this when they are in a state that does
-// not take the parameter, without saying so, and it is the reason the handshake
-// reads a value back after writing it.
+// AcceptWriteNeverApply answers a write with Good and leaves the node holding
+// its old value, as some controllers do in a state that does not take the
+// parameter. Only a read-back finds it.
 func (s *Server) AcceptWriteNeverApply(v *Variable) *Fault {
+	s.t.Helper()
 	return s.arm(v, &Fault{kind: faultAcceptWriteNeverApply})
 }
 
-// RefuseWrite answers a write with status and changes nothing. It is the commonest
-// persistent fault a plant produces, and the one a simulator never produces,
-// because a simulator takes everything.
+// RefuseWrite answers a write with status and changes nothing. status must
+// not be Good.
 func (s *Server) RefuseWrite(v *Variable, status ua.StatusCode) *Fault {
-	if !s.refuseASuccessStatus("RefuseWrite", status) {
-		return &Fault{kind: faultRefuseWrite}
+	s.t.Helper()
+	if isGood(status) {
+		return s.refuse("faultopcua: RefuseWrite: status must not be Good, got %v", status)
 	}
 	return s.arm(v, &Fault{kind: faultRefuseWrite, status: status})
 }
 
-// RefuseRead answers a read with status instead of a value. The status decides what
-// the client should do, so this is the fault that separates "try again later" from
-// "park it".
+// RefuseRead answers a read with status instead of a value. status must not
+// be Good.
 func (s *Server) RefuseRead(v *Variable, status ua.StatusCode) *Fault {
-	if !s.refuseASuccessStatus("RefuseRead", status) {
-		return &Fault{kind: faultRefuseRead}
+	s.t.Helper()
+	if isGood(status) {
+		return s.refuse("faultopcua: RefuseRead: status must not be Good, got %v", status)
 	}
 	return s.arm(v, &Fault{kind: faultRefuseRead, status: status})
 }
 
-// FlapValue alternates the node between its real value and other on every read. A
-// flag that is up when the script looks and down when it looks again is how a
-// machine with two controllers behaves, and it is what a single-read check mistakes
-// for a confirmation.
+// FlapValue alternates the node between other and its real value on every
+// read, starting with other, as a machine with two controllers does.
 func (s *Server) FlapValue(v *Variable, other any) *Fault {
+	s.t.Helper()
 	return s.arm(v, &Fault{kind: faultFlapValue, served: other})
 }
 
-// AnswerLate answers correctly, delay too late, on reads and on writes alike. It
-// tests a deadline: the client must stop waiting and its cleanup must still run,
-// while the machine is answering normally the whole time. A delay of zero is
-// refused: a fault that delays nothing answers the way an honest machine does
-// while reporting that it fired.
+// AnswerLate answers reads and writes correctly, but delay late. A write it
+// is holding when the server closes is answered BadServerHalted and not
+// stored. delay must be positive.
 func (s *Server) AnswerLate(v *Variable, delay time.Duration) *Fault {
 	s.t.Helper()
 	if delay <= 0 {
-		s.t.Fatalf("faultopcua: AnswerLate: delay must be positive, got %v: "+
-			"a fault that delays nothing answers the way an honest machine does while reporting that it fired", delay)
-		return &Fault{kind: faultAnswerLate}
+		return s.refuse("faultopcua: AnswerLate: delay must be positive, got %v", delay)
 	}
 	return s.arm(v, &Fault{kind: faultAnswerLate, delay: delay})
 }
 
-// NeverAnswer does not answer at all, on reads or writes, until the fault is
-// disarmed or the server closes.
-// A client that waits on a socket rather than on its own clock hangs here forever,
-// which is the failure this fault exists to find.
+// NeverAnswer does not answer reads or writes until the fault is disarmed or
+// the server closes.
 func (s *Server) NeverAnswer(v *Variable) *Fault {
+	s.t.Helper()
 	return s.arm(v, &Fault{kind: faultNeverAnswer})
 }
 
-// RaiseFlagLate answers until instead of the node's value for after, then lets the real value
-// through. A machine that confirms late rather than never is the ordinary case a
-// wait exists for, and the one a test using a flag that is already up never
-// exercises. An after of zero is refused: a fault that is over before it is armed
-// records nothing, and reads as a fault that never fired.
+// RaiseFlagLate answers until instead of the node's value for after, then
+// lets the real value through: a machine that confirms late rather than
+// never. after must be positive.
 func (s *Server) RaiseFlagLate(v *Variable, until any, after time.Duration) *Fault {
 	s.t.Helper()
 	if after <= 0 {
-		s.t.Fatalf("faultopcua: RaiseFlagLate: after must be positive, got %v: "+
-			"a fault that is over before it is armed records nothing and reads as a fault that never fired", after)
-		return &Fault{kind: faultRaiseFlagLate}
+		return s.refuse("faultopcua: RaiseFlagLate: after must be positive, got %v", after)
 	}
 	return s.arm(v, &Fault{kind: faultRaiseFlagLate, served: until, after: after})
 }
 
-// DropSession closes the connection underneath the client at the moment the node is
-// touched. It is the half-state an error handler exists for: the write may have
-// landed, and the read-back that would have said so can no longer be asked.
+// DropSession closes the client's connection when it touches the node. On a
+// write, the value is never stored, but the client cannot tell whether the
+// write landed.
 func (s *Server) DropSession(v *Variable) *Fault {
+	s.t.Helper()
 	return s.arm(v, &Fault{kind: faultDropSession})
 }
 
-// arm fills in where the fault lives, publishes it against v's node, and
-// returns it.
+// arm publishes f against v's node and returns it. f must be complete: once
+// it is in the map, the request handlers can read it.
 //
-// The fault must arrive complete, and every arm method builds it that way:
-// the moment it is in the namespace's map the server's request handlers can
-// find it, so a parameter set after arm returns is a parameter a request can
-// miss, and a data race besides.
-//
-// A node holds one armed fault, and arming a second fails the test: replacing
-// the first would leave its *Fault in the caller's hand, never firing again,
-// with no diagnostic. Disarm the first fault before arming another.
+// A node holds one armed fault. Arming a second fails the test, because
+// replacing the first would leave it in the caller's hand, never firing.
 func (s *Server) arm(v *Variable, f *Fault) *Fault {
 	s.t.Helper()
-	if v == nil || v.ns == nil {
-		s.t.Fatalf("faultopcua: cannot arm a fault against a node this server does not have")
-		return f
+	if v == nil {
+		return s.refuse("faultopcua: %s: nil Variable", f.kind)
+	}
+	if v.ns != s.ns {
+		return s.refuse("faultopcua: %s: the Variable was not added by this Server", f.kind)
 	}
 	f.node = v.id.StringID()
-	f.ns = v.ns
-	f.armed = time.Now()
+	f.ns = s.ns
+	f.armedAt = time.Now()
 	f.disarmed = make(chan struct{})
-	v.ns.mu.Lock()
-	defer v.ns.mu.Unlock()
-	if other := v.ns.faults[f.node]; other != nil {
-		s.t.Fatalf("faultopcua: cannot arm %s against %q: %s is already armed there and would be silently replaced, so the first fault would stop firing with no diagnostic -- Disarm the first fault before arming another",
-			f.kind, f.node, other.kind)
-		return f
+	s.ns.mu.Lock()
+	other := s.ns.faults[f.node]
+	if other == nil {
+		s.ns.faults[f.node] = f
 	}
-	v.ns.faults[f.node] = f
+	s.ns.mu.Unlock()
+	if other != nil {
+		return s.refuse("faultopcua: %s: %q already has %s armed; Disarm it first",
+			f.kind, f.node, other.kind)
+	}
 	return f
 }
 
-// String names a fault the way it is armed, which is how the guards speak: a
-// refusal that did not say which faults it was about would leave a scenario
-// to find out by elimination.
+// refuse fails the test, and returns an unarmed fault for a TB whose Fatalf
+// returns.
+func (s *Server) refuse(format string, args ...any) *Fault {
+	s.t.Helper()
+	s.t.Fatalf(format, args...)
+	return &Fault{}
+}
+
+// isGood reports whether status is Good: both severity bits, the top two,
+// are clear. Uncertain and Bad statuses are not Good.
+func isGood(status ua.StatusCode) bool {
+	const severity ua.StatusCode = 0xC0000000
+	return status&severity == 0
+}
+
 func (k faultKind) String() string {
 	switch k {
 	case faultAcceptWriteNeverApply:
@@ -269,24 +241,4 @@ func (k faultKind) String() string {
 	default:
 		return fmt.Sprintf("faultKind(%d)", uint8(k))
 	}
-}
-
-// statusSeverity is the top two bits of an OPC UA status code, which carry the
-// severity. Both clear means Good: the operation succeeded.
-const statusSeverity ua.StatusCode = 0xC0000000
-
-// refuseASuccessStatus fails the test rather than arming a refusal that answers
-// with success: such a fault would answer the way an honest machine does and
-// still record a firing, so the evidence would corroborate the wrong behavior.
-// It reports whether status means failure, so the caller arms nothing when
-// Fatalf returns.
-func (s *Server) refuseASuccessStatus(method string, status ua.StatusCode) bool {
-	s.t.Helper()
-	if status&statusSeverity == 0 {
-		s.t.Fatalf("faultopcua: %s: %v is a Good status, which means success; "+
-			"a fault that refuses with it answers the way an honest machine does "+
-			"while reporting that it misbehaved -- arm it with a status that means failure", method, status)
-		return false
-	}
-	return true
 }

@@ -63,12 +63,7 @@ func TestFault_AcceptsAWriteAndNeverAppliesIt(t *testing.T) {
 			t.Errorf("the node holds %v server-side, want the original 7: the write was applied after all", got)
 		}
 
-		if n := v.Writes(); n == 0 {
-			t.Errorf("the write never reached the node, so this test proved nothing")
-		}
-		if !f.Fired() {
-			t.Errorf("the fault never fired, so this test proved nothing; it took effect %d times", f.Count())
-		}
+		requireFired(t, f, "write", v.Writes())
 	})
 }
 
@@ -101,16 +96,15 @@ func TestFault_RefusesAWriteWithTheStatusItWasGiven(t *testing.T) {
 			{"the machine may take it next time", ua.StatusBadCommunicationError},
 			{"it never will", ua.StatusBadNotWritable},
 		} {
-			status := tc.status
 			t.Run(tc.name, func(t *testing.T) {
 				srv, client, v := startServer(t, "Setpoint", int32(7))
-				f := srv.RefuseWrite(v, status)
+				f := srv.RefuseWrite(v, tc.status)
 				id := nodeID(t, v)
 
 				// The refusal, with the status the scenario asked for and
 				// not some stand-in.
-				if st := writeValue(t, client, id, int32(4200)); st != status {
-					t.Fatalf("the write was answered with %v, want %v", st, status)
+				if st := writeValue(t, client, id, int32(4200)); st != tc.status {
+					t.Fatalf("the write was answered with %v, want %v", st, tc.status)
 				}
 
 				// And nothing changed, in the machine and on the wire.
@@ -121,12 +115,7 @@ func TestFault_RefusesAWriteWithTheStatusItWasGiven(t *testing.T) {
 					t.Errorf("read back %v, want the original 7: a refused write was applied after all", got)
 				}
 
-				if n := v.Writes(); n == 0 {
-					t.Errorf("the write never reached the node, so this test proved nothing")
-				}
-				if !f.Fired() {
-					t.Errorf("the fault never fired, so this test proved nothing; it took effect %d times", f.Count())
-				}
+				requireFired(t, f, "write", v.Writes())
 			})
 		}
 	})

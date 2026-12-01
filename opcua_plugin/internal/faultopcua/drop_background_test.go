@@ -77,6 +77,14 @@ func TestDropSession_RefusesToFireWithoutAConnectionToCut(t *testing.T) {
 			t.Fatal("the monitored item never fired the fault, so this scenario proved nothing")
 		}
 
+		// The fault records its firing before the drop that refuses it, so
+		// wait for the refusal too: a child that got ahead of it would fail
+		// on the Cuts check below instead, without the refusal the parent
+		// looks for.
+		for !t.Failed() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
 		// The invariant, with no arm-time guard able to reach it: a fault
 		// that fired must have closed something.
 		if srv.Cuts() == 0 {

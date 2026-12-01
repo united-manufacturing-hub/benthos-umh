@@ -79,7 +79,7 @@ func TestFault_DropsTheSessionOnAWrite(t *testing.T) {
 		}
 
 		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing; it took effect %d times", f.Count())
+			t.Errorf("the fault never fired, so this test proved nothing")
 		}
 		if n := srv.Cuts(); n != 1 {
 			t.Errorf("%d connections were closed by the drop, want exactly 1: Cuts is the independent witness beside Fault.Count", n)
@@ -134,7 +134,7 @@ func TestFault_DropsTheSessionOnAWrite(t *testing.T) {
 		}
 
 		if !f.Fired() {
-			t.Errorf("the fault never fired, so this proved nothing")
+			t.Errorf("the fault never fired, so this test proved nothing")
 		}
 		if n := srv.Cuts(); n != 1 {
 			t.Errorf("%d connections were closed by the drop, want exactly 1: a bystander's session is not drop evidence", n)

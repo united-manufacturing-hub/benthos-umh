@@ -16,22 +16,24 @@ package faultopcua
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 
 	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
+	"github.com/gopcua/opcua/uasc"
 )
 
-// TB is the part of a test the server reports to. *testing.T satisfies it, and
-// so does Ginkgo's GinkgoT(), so the server works in a plain Go test and in a
-// Ginkgo spec alike.
+// TB is the part of a test the server reports to. *testing.T and Ginkgo's
+// GinkgoT() both satisfy it.
 //
-// The server calls Fatalf on the caller's goroutine when it cannot be built or a
-// fault cannot be armed, and expects it not to return, as both of the above do.
-// It calls Errorf from its own goroutines when a fault catches itself reporting
-// a firing it did not perform.
+// The server calls Fatalf on the caller's goroutine when it cannot be built
+// or a fault cannot be armed, and expects Fatalf not to return. It calls
+// Errorf from its own goroutines when a fault has recorded a firing it did
+// not perform.
 type TB interface {
 	Helper()
 	Cleanup(func())
@@ -48,26 +50,34 @@ type Server struct {
 	host  string
 	port  int // where the OPC UA server listens, behind the proxy
 
-	// mu guards cancel, which Start sets and Close calls.
+	// mu serializes Start and Close and guards the fields below. gopcua's
+	// Start publishes its listener without a lock and its Close reads it,
+	// so a Close during Start could leave the listener open.
 	mu sync.Mutex
 
 	// cancel ends the context gopcua's accept and service loops run under.
-	// gopcua's own Close closes the listener and the secure channels but
-	// leaves the service loop waiting on that context, so without the
-	// cancel every server would leave its goroutines behind.
+	// gopcua's Close does not end the service loop, so Close calls cancel.
 	cancel context.CancelFunc
+
+	// stopOnDone unregisters the Close that Start arranges for when its
+	// context ends.
+	stopOnDone func() bool
+
+	// started is set once Start succeeds; a running server does not start
+	// again.
+	started bool
+
+	// closed is set by Close; a closed server does not start again.
+	closed bool
 }
 
-// New builds a server with no faults armed: an honest machine, which is the
-// control every fault test needs beside it. Clients can use it once Start has
-// returned. New fails the test rather than returning an error, because a fixture
-// that could not be built is not a condition a test handles, and it registers
-// Close with t.Cleanup so a forgotten teardown cannot leak the listeners or the
-// server's goroutines into the next test.
+// New builds a server with no faults armed, which is the honest control a
+// fault test runs beside. New fails the test if the server cannot be built,
+// and registers Close with t.Cleanup.
 //
-// The server's port is taken from the operating system here rather than on Start,
-// so several servers can run at once without a test picking a number. The proxy
-// in front of the server listens from New on, so Endpoint is valid before Start.
+// The server's port is chosen here rather than on Start, so several servers
+// can run at once. The proxy in front of the server listens from New on, so
+// Endpoint is valid before Start.
 func New(t TB) *Server {
 	t.Helper()
 	port, err := freePort()
@@ -90,36 +100,31 @@ func New(t TB) *Server {
 		closed:         make(chan struct{}),
 	}
 
-	// The namespace the server dispatches to must be the wrapper, whose
-	// Attribute and SetAttribute are where the faults live, and not the
-	// NodeNameSpace inside it. gopcua's constructor registers that one on
-	// its own, at index 1. The wrapper takes index 2, and because the
-	// wrapper embeds the inner namespace, that also renumbers the inner
-	// one: every node is added as ns=2, and index 1 is left holding no
-	// variables. The wrapper reports its own name, so a namespace URI
-	// resolves to index 2 and not to the empty index before it.
+	// The server must dispatch to the wrapper, not to the NodeNameSpace
+	// inside it, which gopcua's constructor registered at index 1. The
+	// wrapper takes index 2, and because it embeds the inner namespace,
+	// every node is added as ns=2. The wrapper reports its own name, so its
+	// URI resolves to index 2.
 	_ = s.srv.AddNamespace(s.ns)
 
-	// The read and write services are ours rather than gopcua's, registered
-	// before Start so the server keeps them: gopcua's own registration will
-	// not overwrite a handler that is already there. Everything they do is
-	// what gopcua's do, plus one thing gopcua cannot offer any other way --
-	// telling the namespace which connection is touching a node, which is
-	// how a session drop cuts the client that touched the node rather than
-	// every client there is.
-	s.srv.RegisterHandler(idReadRequest, s.read)
-	s.srv.RegisterHandler(idWriteRequest, s.write)
+	// Handlers registered before Start are kept: gopcua does not overwrite
+	// an existing one. Read and write carry the caller's connection to the
+	// namespace. Discovery names the proxy, so a client that follows it
+	// does not go around the proxy.
+	s.srv.RegisterHandler(idReadRequest, s.serveRead)
+	s.srv.RegisterHandler(idWriteRequest, s.serveWrite)
+	s.srv.RegisterHandler(idGetEndpointsRequest, s.getEndpoints)
+	s.srv.RegisterHandler(idFindServersRequest, s.findServers)
 
-	// Every client reaches the server through the proxy, so a session drop
-	// is a real socket close rather than a polite error, and there is one
-	// code path whether or not a drop is armed.
-	px, err := newProxy(fmt.Sprintf("%s:%d", s.host, s.port))
+	// Every client connects through the proxy, so a session drop is a real
+	// socket close.
+	px, err := newProxy(net.JoinHostPort(s.host, strconv.Itoa(s.port)))
 	if err != nil {
 		t.Fatalf("faultopcua: proxy: %v", err)
 		return nil
 	}
 	s.proxy = px
-	s.ns.onDrop = func(port int) int { return px.cutPort(port) }
+	s.ns.onDrop = px.cutPort
 	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
@@ -135,64 +140,129 @@ func (s *Server) AddVariable(name string, value any) *Variable {
 	return v
 }
 
-// Endpoint is the URL a client connects to: the proxy's address, not the server's.
-// Valid as soon as New has returned. It is the string an operator would paste into
-// the plugin's config, so a test exercises the real address path.
+// Endpoint is the URL a client connects to: the proxy's address, not the
+// server's. It is valid as soon as New has returned.
 func (s *Server) Endpoint() string {
-	return fmt.Sprintf("opc.tcp://%s:%d", s.host, s.proxy.port())
+	return "opc.tcp://" + net.JoinHostPort(s.host, strconv.Itoa(s.proxy.port()))
 }
 
-// Dials reports how many connections clients have opened. It is evidence about the
-// client, not about a fault: a reconnect is invisible from inside a client that
-// hides it, and visible here.
+// Dials reports how many connections clients have opened, which is how a test
+// sees a client reconnect.
 func (s *Server) Dials() int { return s.proxy.dialCount() }
 
-// Cuts reports how many connections a DropSession fault actually closed. It is the
-// independent witness beside Fault.Count: Count says the fault's branch ran, Cuts
-// says a socket died. Shutting the server down does not change it.
+// Cuts reports how many connections a DropSession fault actually closed. It
+// is the witness beside Fault.Count: Count says the fault ran, Cuts says a
+// socket closed. Closing the server does not change it.
 func (s *Server) Cuts() int { return s.proxy.cutCount() }
 
-// Start listens and serves until Close is called. Canceling ctx stops gopcua's
-// accept and service loops too, but only Close releases the requests a fault is
-// holding and shuts the proxy down, so a test closes the server either way.
+// Start listens and serves until Close is called or ctx ends, which closes the
+// server as Close does. A server starts once: Start on a running or closed
+// server returns an error. A Start that failed can be retried.
 func (s *Server) Start(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	// Stored before gopcua starts, so a Close that runs while Start is still
-	// starting finds the cancel and stops the loops.
 	s.mu.Lock()
-	s.cancel = cancel
-	s.mu.Unlock()
-	if err := s.srv.Start(ctx); err != nil {
-		cancel()
-		return fmt.Errorf("faultopcua: start: %w", err)
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("faultopcua: Start: the server is closed")
 	}
+	// gopcua's Start on a bound port replaces its listener with nil, and
+	// its Close would then leave the first listener open.
+	if s.started {
+		return errors.New("faultopcua: Start: the server is already running")
+	}
+	// gopcua's loops get a context that only Close ends, so they stop in
+	// the order Close stops them.
+	loops, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if err := s.srv.Start(loops); err != nil {
+		cancel()
+		return fmt.Errorf("faultopcua: Start: %w", err)
+	}
+	s.started = true
+	s.cancel = cancel
+	s.stopOnDone = context.AfterFunc(ctx, func() { _ = s.Close() })
 	return nil
 }
 
 // Close stops the server and releases any request a fault is holding. New
-// registers it with t.Cleanup; calling it by hand as well is safe.
+// registers it with t.Cleanup; calling it again is safe.
 //
-// It cancels the context Start handed to gopcua, which is what ends gopcua's
-// accept and service loops; gopcua's own Close does not. The loops do not
-// report when they have finished, so Close cannot wait for them, but neither
-// can outlive the cancel: the accept loop's listener is closed by gopcua's
-// Close, and the service loop is either waiting on the context or inside one
-// of this package's handlers, which releasing the faults lets go.
+// The order matters. Releasing the faults lets the service loop out of any
+// request they hold, and the handlers serve and store nothing more once the
+// server is closing. gopcua's Close then closes the listener and the secure
+// channels and waits for the goroutines that read them. Those hand their requests to
+// the service loop over a channel with no way out, so the loop must run until
+// they are gone. Only then does cancel end the service loop.
 func (s *Server) Close() error {
-	s.ns.release()
 	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
 	}
-	// Not cutPort. The proxy's connections are torn down here without being
-	// counted, because a shutdown is not a session drop and must not read as
-	// one: Cuts is evidence about a fault, and closing the server is not a
-	// fault.
-	s.proxy.shutdown()
-	return s.srv.Close()
+	s.closed = true
+	if s.stopOnDone != nil {
+		s.stopOnDone()
+	}
+	s.ns.release()
+	s.proxy.shutdown() // not counted as cuts: closing is not a session drop
+	err := s.srv.Close()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return err
+}
+
+// getEndpoints answers with every endpoint the server has, each naming the
+// proxy. gopcua's handler answers only endpoints whose URL equals the one the
+// client asked about, and its endpoints name the listener, so a client asking
+// about Endpoint() would get none.
+func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+	req, ok := r.(*ua.GetEndpointsRequest)
+	if !ok {
+		return nil, ua.StatusBadRequestTypeInvalid
+	}
+	return &ua.GetEndpointsResponse{
+		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
+		Endpoints:      s.advertised(),
+	}, nil
+}
+
+// findServers answers with the server's description, whose discovery URL
+// names the proxy.
+func (s *Server) findServers(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+	req, ok := r.(*ua.FindServersRequest)
+	if !ok {
+		return nil, ua.StatusBadRequestTypeInvalid
+	}
+	var servers []*ua.ApplicationDescription
+	if eps := s.advertised(); len(eps) > 0 {
+		servers = []*ua.ApplicationDescription{eps[0].Server}
+	}
+	return &ua.FindServersResponse{
+		ResponseHeader: responseHeader(req.RequestHeader.RequestHandle, ua.StatusOK),
+		Servers:        servers,
+	}, nil
+}
+
+// advertised is copies of gopcua's endpoints with the proxy's address in
+// place of the listener's.
+//
+// Only discovery is rewritten. CreateSession is gopcua's, and its
+// ServerEndpoints lists only endpoints whose URL is the one the client asked
+// for, which through the proxy is none. gopcua's client accepts that; a
+// client that checks the list against discovery would not.
+func (s *Server) advertised() []*ua.EndpointDescription {
+	url := s.Endpoint()
+	eps := s.srv.Endpoints()
+	for i, ep := range eps {
+		c := *ep
+		c.EndpointURL = url
+		if ep.Server != nil {
+			app := *ep.Server
+			app.DiscoveryURLs = []string{url}
+			c.Server = &app
+		}
+		eps[i] = &c
+	}
+	return eps
 }
 
 // innerNamespaceName and namespaceName are the URIs of the namespace gopcua
@@ -206,8 +276,8 @@ const (
 func (ns *faultNamespace) Name() string { return namespaceName }
 
 // freePort asks the operating system for a port and gives it straight back.
-// Another process can take it in between; a test that cannot bind should say
-// so rather than retry forever, so the window is left visible here.
+// Another process can take it in between, and Start then fails rather than
+// retrying.
 func freePort() (int, error) {
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
