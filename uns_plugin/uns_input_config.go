@@ -174,6 +174,7 @@ func ParseFromBenthos(conf *service.ParsedConfig, logger *service.Logger) (UnsIn
 // RegisterConfigSpec registers the Benthos configuration specification for the UNS input plugin
 func RegisterConfigSpec() *service.ConfigSpec {
 	return service.NewConfigSpec().
+		Field(compatibility.Field()).
 		Summary("Consumes messsages from the UMH platform's Kafka messaging system").
 		Description(`
 	The uns_plugin input consumes messages from the United Manufacturing Hub's kafka messaging system.
