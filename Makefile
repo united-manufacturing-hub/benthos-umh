@@ -29,6 +29,24 @@ BENTHOS_BIN := tmp/bin/benthos
 LOG_LEVEL ?= INFO
 CONFIG ?= ./config/opcua-hex-test.yaml
 
+# Two patches to the pinned redpanda Connect module, so a plugin of ours can
+# build connect's own redpanda input: connect-redpanda-forward.patch exports
+# the input's constructor and config fields, and connect-key-filter.patch adds
+# an opt-in key_pattern field that drops records whose key does not match
+# before a message is built for them. Neither changes behaviour without a
+# caller, and the forward patch does not compile without the key-filter patch.
+# patch-connect applies them to a copy in .connect-patched/ and points a side
+# modfile (go.patched.mod) at it, so the committed go.mod never changes. A
+# connect bump that moves the patched code fails patch-connect rather than
+# dropping the patch. Build with GOFLAGS="$(PATCHED_GOFLAGS)".
+CONNECT_PKG := github.com/redpanda-data/connect/v4
+CONNECT_KEY_FILTER_PATCH := patches/connect-key-filter.patch
+CONNECT_FORWARD_PATCH := patches/connect-redpanda-forward.patch
+CONNECT_VENDOR := .connect-patched
+PATCHED_MODFILE := go.patched.mod
+PATCHED_SUMFILE := go.patched.sum
+PATCHED_GOFLAGS := -modfile=$(PATCHED_MODFILE) -tags=connect_patched
+
 .PHONY: all
 all: clean build
 
@@ -40,18 +58,40 @@ clean:
 	rm -rf tmp/bin tmp/benthos-*.zip .tools/*
 
 .PHONY: run
-run:
-	go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
+run: patch-connect
+	GOFLAGS="$(PATCHED_GOFLAGS)" go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
 
 .PHONY: build
-build:
+build: patch-connect
 	@mkdir -p $(dir $(BENTHOS_BIN))
-	@go build \
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go build \
        -ldflags "-s -w \
        -X github.com/redpanda-data/benthos/v4/internal/cli.Version=temp \
        -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
        -o $(BENTHOS_BIN) \
        cmd/benthos/main.go
+
+.PHONY: patch-connect
+patch-connect:
+	@GOFLAGS= go mod download $(CONNECT_PKG) && \
+	CONNECT_SRC=$$(GOFLAGS= go list -m -f '{{.Dir}}' $(CONNECT_PKG)) && \
+	test -n "$$CONNECT_SRC" && \
+	rm -rf $(CONNECT_VENDOR) $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && mkdir -p $(CONNECT_VENDOR) && \
+	cp -R "$$CONNECT_SRC"/. $(CONNECT_VENDOR)/ && \
+	chmod -R u+w $(CONNECT_VENDOR) && \
+	( cd $(CONNECT_VENDOR) && git init -q && \
+	  git apply -p1 ../$(CONNECT_KEY_FILTER_PATCH) && \
+	  git apply -p1 ../$(CONNECT_FORWARD_PATCH) ) && \
+	cp go.mod $(PATCHED_MODFILE) && cp go.sum $(PATCHED_SUMFILE) && \
+	go mod edit -replace $(CONNECT_PKG)=./$(CONNECT_VENDOR) $(PATCHED_MODFILE) && \
+	echo "patched $(CONNECT_PKG) -> ./$(CONNECT_VENDOR); committed go.mod untouched." && \
+	echo "build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""
+
+.PHONY: unpatch-connect
+unpatch-connect:
+	@rm -f $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && \
+	rm -rf $(CONNECT_VENDOR) && \
+	echo "removed $(PATCHED_MODFILE)/$(PATCHED_SUMFILE) and $(CONNECT_VENDOR); committed go.mod was never touched"
 
 .PHONY: lint
 lint: $(LINT)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
+FROM golang:1.27.4@sha256:205c7636d74e0ffbe3d007162df7d74f859f5a8c8322dfb9f907977686c126cf AS build
 
 RUN useradd -u 10001 benthos
 
@@ -22,6 +22,11 @@ ENV GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct
 
 COPY go.mod go.sum ./
 RUN go mod download
+
+# Build against patched redpanda Connect (see Makefile patch-connect).
+COPY Makefile Makefile.Common ./
+COPY ./patches ./patches
+RUN make patch-connect
 
 COPY ./pkg ./pkg
 COPY ./cmd ./cmd
@@ -43,7 +48,7 @@ COPY ./snowflake_put_plugin ./snowflake_put_plugin
 COPY ./historian_plugin ./historian_plugin
 
 ENV CGO_ENABLED=0
-RUN go build \
+RUN GOFLAGS="-modfile=go.patched.mod -tags=connect_patched" go build \
     -ldflags "-s -w \
     -X github.com/redpanda-data/benthos/v4/internal/cli.Version=${APP_VERSION} \
     -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

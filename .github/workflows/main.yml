@@ -19,7 +19,8 @@ on:
   push:
     branches: [staging]
   pull_request:
-    branches: [staging]
+    # eng-* bases let a stacked pull request be gated (see ci.yml).
+    branches: [staging, 'eng-*']
 
 jobs:
   build-docker:
