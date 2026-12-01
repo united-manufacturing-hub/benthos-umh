@@ -143,9 +143,12 @@ aliases and `metadata_format` work unchanged in both modes.
 - **The input's metrics change names.** See [Metrics](#metrics) before you enable it on a flow
   that has alerts or dashboards.
 
-## 5 Delivery guarantees (reliable delivery)
+## 5 Delivery guarantees
 
-These describe the input with `reliable_delivery: true`.
+The input has two engines and their guarantees differ. This section describes both:
+`reliable_delivery: true` first, then the default.
+
+### With `reliable_delivery: true`
 
 **Delivery and acknowledgement.** At-least-once. A message stays in flight until your pipeline
 acknowledges it; a rejected message is redelivered until it is accepted, and the committed
@@ -196,6 +199,24 @@ message can be delivered, and written back, under a different topic; keep `umh_t
 as you can, since a spoofed topic still has to match your patterns. Suited to forwarding UNS data
 to systems that tolerate duplicates. Not suited, yet, to a flow that must give up on a message it
 cannot process.
+
+### Without `reliable_delivery`
+
+This is what the input does by default, and what every flow that does not set the flag keeps
+doing.
+
+**Delivery and acknowledgement.** At-most-once. The input acknowledges a message to Kafka on its
+own schedule rather than when your pipeline finishes with it, so a reading your output refuses
+has already been committed and is never redelivered. That reading is lost.
+
+**After a rejection.** The input stops delivering and does not resume (ENG-8191). Restart the
+flow to recover. This is not fixed on this path; `reliable_delivery: true` is the fix.
+
+**Duplicates.** None in normal operation, because nothing is redelivered.
+
+**Order.** Messages for a given topic arrive in the order they were written.
+
+The counters in section 6 that describe redelivery do not move on this path.
 
 ## 6 Metrics
 
