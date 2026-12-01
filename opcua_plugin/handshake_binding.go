@@ -193,9 +193,11 @@ func (b *binding) opErr(op string, a address, err error) error {
 	return &opError{op: op, addr: b.Describe(a), err: err}
 }
 
-// Read returns the node's value. A Bad status is returned as an error; Good
-// and Uncertain both return the value, because an Uncertain is how
-// KEPServerEX answers the first read of a healthy tag.
+// Read returns the node's value. Only a Good status returns it. Bad and
+// Uncertain are errors: an Uncertain value may be wrong, and a script must
+// not decide from it. KEPServerEX answers the first read of a healthy tag
+// with Uncertain, so that read ends the run as transient and the retry finds
+// the value Good.
 func (b *binding) Read(ctx context.Context, a address) (handshake.ReadResponse, error) {
 	value, err := b.read(ctx, a)
 	if err != nil {
@@ -215,11 +217,11 @@ func (b *binding) read(ctx context.Context, a address) (any, error) {
 	if err != nil {
 		return nil, requestErr(err)
 	}
-	if len(resp.Results) == 0 {
+	if len(resp.Results) == 0 || resp.Results[0] == nil {
 		return nil, errNoResult
 	}
 	dv := resp.Results[0]
-	if isBadStatus(dv.Status) {
+	if !isGoodStatus(dv.Status) {
 		return nil, statusErr(dv.Status)
 	}
 	return variantToValue(dv.Value)
@@ -410,7 +412,7 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 			return nil, persistentError{fmt.Errorf("browse the method: %w", errNoResult)}
 		}
 		result := results[0]
-		if isBadStatus(result.StatusCode) {
+		if !isGoodStatus(result.StatusCode) {
 			return nil, fmt.Errorf("browse the method: %w", statusErr(result.StatusCode))
 		}
 		for _, ref := range result.References {
@@ -468,7 +470,7 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 		// Persistent, as in inputArgumentsNode.
 		return nil, persistentError{fmt.Errorf("read InputArguments: %w", errNoResult)}
 	}
-	if isBadStatus(resp.Results[0].Status) {
+	if !isGoodStatus(resp.Results[0].Status) {
 		return nil, fmt.Errorf("read InputArguments: %w", statusErr(resp.Results[0].Status))
 	}
 	if resp.Results[0].Value == nil {
@@ -515,14 +517,15 @@ const (
 	// statusSeverityMask reads the two bits that say how a status went: 00
 	// Good, 01 Uncertain, 10 Bad.
 	statusSeverityMask = ua.StatusCode(0xC0000000)
-	// statusSeverityBad is the severity bits of a Bad status.
-	statusSeverityBad = ua.StatusCode(0x80000000)
+	// statusSeverityGood is the severity bits of a Good status.
+	statusSeverityGood = ua.StatusCode(0)
 )
 
-// isBadStatus reports whether the server answered Bad, as opposed to Good or
-// Uncertain; both of those carry a value.
-func isBadStatus(code ua.StatusCode) bool {
-	return code&statusSeverityMask == statusSeverityBad
+// isGoodStatus reports whether the server answered Good, including a Good
+// with a sub-code such as GoodLocalOverride. Uncertain is not Good: its value
+// may be wrong, so it fails like Bad.
+func isGoodStatus(code ua.StatusCode) bool {
+	return code&statusSeverityMask == statusSeverityGood
 }
 
 // recurringStatuses are the ones the server will give again for the same

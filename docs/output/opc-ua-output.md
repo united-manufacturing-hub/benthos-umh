@@ -458,7 +458,7 @@ The script sees the incoming message as `msg`. A message `{"setpoint": 42}` give
 | `opcua.read(address)` | the node's value | See [Reading values](#reading-values). |
 | `opcua.write(address, value)` | nothing | Writes one value in the address's `dataType`. See [Writing values](#writing-values). |
 | `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. See [Waiting](#waiting). |
-| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. If the declaration cannot be read for a reason a retry can fix, such as a lost connection, the method is not called and the run ends as transient. |
+| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. If the declaration cannot be read for a reason a retry can fix, such as a lost connection or an *Uncertain* status, the method is not called and the run ends as transient. |
 
 The examples use a little JavaScript beyond these functions:
 
@@ -473,7 +473,9 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 
 `opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds an array.
 
-- A *Bad* status ends the run. An *Uncertain* status still returns the value, because KEPServerEX, for example, answers the first read of a healthy tag that way.
+- Only a *Good* status returns the value. A *Bad* or *Uncertain* status ends the run. An *Uncertain* value may be wrong, so the script never gets it to decide from. *Uncertain* is transient, and so is every *Bad* status not in the persistent list under [How a run ends](#how-a-run-ends).
+- Some servers answer *Uncertain* while a value is not confirmed yet. KEPServerEX, for example, answers the first read of a healthy tag that way after it connects to the device. The run then ends as transient, and the bridge retries the message. By then the server usually answers *Good*. So expect the first message after the server connects to the device to fail once with a status such as `StatusUncertain`. A tag that stays *Uncertain* fails every retry, until the bridge's retry limit sends the message to the dead-letter queue.
+- An *Uncertain* read in `onError` or `onSuccess` is a failed read, too. If the block does not catch it, the block did not finish (see [Cleanup blocks](#cleanup-blocks)), and after `onError` that makes the run persistent.
 - An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly. A read returns ±2^53 itself, but a write refuses it: the write cannot tell 2^53 from a larger number that was rounded down to it.
 - A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText` or a structure, ends the run as persistent.
 
@@ -496,6 +498,8 @@ For a write or `call_method`, only the plain status `Good` counts as success. Ev
 
 - `{ pollMs: 20 }` reads more often, for a fast machine. A larger value loads a slow server less.
 - `{ onTimeout: "persistent" }` makes a wait that runs out end the run as persistent instead of transient. Use it when a wait that runs out leaves the machine in an unknown state, as in the second example.
+
+A read that fails ends the wait at once, the same way it ends a `read`, and `onTimeout` does not apply. This includes a read with an *Uncertain* status. The wait does not read again; the bridge's retry of the message does.
 
 A wait that runs out ends the run even if the script catches it, and every later call in that run fails. Inside `onSuccess` and `onError`, `onTimeout` is ignored: a wait that runs out there means the block did not finish (see [Cleanup blocks](#cleanup-blocks)).
 
@@ -559,7 +563,7 @@ A block has not finished when:
 
 Then nobody knows what state the machine is in. After a run that was not delivered, the run becomes persistent, whatever the failure was. After a delivery, the delivery stands, because the machine has the data, and the failure is logged as a warning.
 
-A failed `read` is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on, unless the block's deadline cut the read off: then the block did not finish, even if it caught the error. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
+A failed `read`, an *Uncertain* one included, is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on, unless the block's deadline cut the read off: then the block did not finish, even if it caught the error. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
 
 ### Migrating from the deprecated read-back
 

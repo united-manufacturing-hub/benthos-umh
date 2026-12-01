@@ -295,9 +295,10 @@ func TestStatusErr_MarksRecurringStatusesPersistent(t *testing.T) {
 		{ua.StatusBadDeviceFailure, false, "the device behind the node failed; it may be repaired"},
 		{ua.StatusBadOutOfService, false, "the data source is not operational right now"},
 		{ua.StatusBadNotExecutable, false, "the method's executable attribute says whether it can run *currently*; the machine may allow it later"},
-		// Never classified at all: these carry a value.
-		{ua.StatusOK, false, "Good carries a value"},
-		{ua.StatusUncertain, false, "Uncertain carries a value — how KEPServerEX answers the first read of a healthy tag"},
+		// Not in the map: Good is not an error, and Uncertain is transient,
+		// because the value is not confirmed yet.
+		{ua.StatusOK, false, "Good is not an error"},
+		{ua.StatusUncertain, false, "the value may be wrong right now; KEPServerEX answers the first read of a healthy tag this way, and the retry reads it Good"},
 	}
 	seen := map[ua.StatusCode]bool{}
 	for _, tc := range cases {
@@ -532,8 +533,24 @@ func TestBinding_Read(t *testing.T) {
 		}
 	})
 
-	t.Run("an Uncertain is still a value", func(t *testing.T) {
-		fake := &fakeMachine{readFn: readValue(ua.StatusUncertain, mustVariant(ua.NewVariant(true)))}
+	t.Run("an Uncertain is a transient error, not a value", func(t *testing.T) {
+		for _, status := range []ua.StatusCode{ua.StatusUncertain, ua.StatusUncertainLastUsableValue} {
+			fake := &fakeMachine{readFn: readValue(status, mustVariant(ua.NewVariant(true)))}
+			resp, err := newTestBinding(fake).Read(ctx, node)
+			if err == nil || errors.Is(err, handshake.ErrPersistent) {
+				t.Fatalf("%s: want a transient error, got %v", status, err)
+			}
+			if !errors.Is(err, status) {
+				t.Errorf("%s: the error must carry the status: %v", status, err)
+			}
+			if resp.Value != nil {
+				t.Errorf("%s: got %#v, want no value", status, resp.Value)
+			}
+		}
+	})
+
+	t.Run("a Good with a sub-code is a value", func(t *testing.T) {
+		fake := &fakeMachine{readFn: readValue(ua.StatusGoodLocalOverride, mustVariant(ua.NewVariant(true)))}
 		resp, err := newTestBinding(fake).Read(ctx, node)
 		if err != nil {
 			t.Fatal(err)
@@ -1238,6 +1255,7 @@ func TestCall_InputTypeLookupFailures(t *testing.T) {
 		readFn    func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error)
 	}{
 		{name: "a browse result with a Bad communication status", status: ua.StatusBadCommunicationError},
+		{name: "a browse result with an Uncertain status", status: ua.StatusUncertain},
 		{name: "a browse that lost the connection", browseErr: errors.New("connection reset")},
 		{name: "a browse that timed out", browseErr: ua.StatusBadTimeout},
 		{
@@ -1247,6 +1265,7 @@ func TestCall_InputTypeLookupFailures(t *testing.T) {
 			},
 		},
 		{name: "a read of InputArguments with a Bad communication status", readFn: readValue(ua.StatusBadCommunicationError, nil)},
+		{name: "a read of InputArguments with an Uncertain status", readFn: readValue(ua.StatusUncertain, nil)},
 	} {
 		t.Run(tc.name+" is transient and sends no call", func(t *testing.T) {
 			fake := &pagedMethodFake{
