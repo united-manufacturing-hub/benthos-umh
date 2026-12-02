@@ -15,6 +15,7 @@
 package handshake
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -143,24 +144,42 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 	// machine whose first read after a connect is slow and whose second
 	// read is ready.
 	waitEnds := start.Add(timeout)
+	// The last read that answered without a reading, so a wait that runs out
+	// names what the machine kept saying instead of only how long it took.
+	var lastNoReading error
 	for {
 		value, cutOff, err := e.readWithin(rs, raw, waitEnds)
 		if cutOff {
 			// The machine did not answer within the time the wait had.
-			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent)
+			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent, lastNoReading)
 		}
-		if err != nil {
-			// readWithin recorded the refused read. The read is not
-			// retried; inside a cleanup block, the dispatch boundary
-			// records it as the cleanup's failure (cleanupEvidence).
+		switch {
+		case err == nil:
+			if pred(value) {
+				return value, nil
+			}
+		case errors.Is(err, ErrPersistent):
+			// The machine answered, and what it answered holds until
+			// something changes at the machine. Waiting cannot clear it, so
+			// the wait ends now with the binding's own error rather than
+			// spending its timeout on a reading that will not come.
 			return nil, err
-		}
-		if pred(value) {
-			return value, nil
+		case errors.Is(err, ErrNoReading):
+			// The machine answered without a reading in it, and the
+			// condition is one that clears. That is a poll that did not
+			// pass, not a fault: pause and read again.
+			lastNoReading = err
+		default:
+			// A fault of the binding's own, such as the connection going
+			// away. The wait is over, but it ends through waitRanOut so the
+			// onTimeout the script asked for still decides the run, and the
+			// message names the fault rather than reading as a plain
+			// timeout.
+			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent, err)
 		}
 		elapsed := pollNow().Sub(start)
 		if elapsed >= timeout {
-			return nil, e.waitRanOut(rs, describe, elapsed, persistent)
+			return nil, e.waitRanOut(rs, describe, elapsed, persistent, lastNoReading)
 		}
 		next := poll
 		if left := timeout - elapsed; left < next {
@@ -177,7 +196,7 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 		// run out. A read started now would run on a context that is
 		// already done.
 		if elapsed := pollNow().Sub(start); elapsed >= timeout {
-			return nil, e.waitRanOut(rs, describe, elapsed, persistent)
+			return nil, e.waitRanOut(rs, describe, elapsed, persistent, lastNoReading)
 		}
 	}
 }
@@ -233,16 +252,32 @@ func clampWait(remaining time.Duration) time.Duration {
 // a wait-for-idle followed by a reset has the reset as its point. The
 // recorded failure still makes the run persistent, so a human looks at the
 // machine.
+// cause is what ended the wait, or nil when nothing but the clock did: the
+// last read that answered with no reading, or the binding fault that cut the
+// wait short. It is named in the message and wrapped, so a reader of the log
+// and errors.Is both find it.
 func (e *Engine[UnifiedAddress]) waitRanOut(
-	rs *runState, describe string, elapsed time.Duration, persistent bool,
+	rs *runState, describe string, elapsed time.Duration, persistent bool, cause error,
 ) error {
-	err := fmt.Errorf("wait_until timed out after %v on %s",
-		elapsed.Round(time.Millisecond), describe)
+	took := elapsed.Round(time.Millisecond)
+	var err error
+	switch {
+	case cause == nil:
+		err = fmt.Errorf("wait_until timed out after %v on %s", took, describe)
+	case errors.Is(cause, ErrNoReading):
+		err = fmt.Errorf("wait_until timed out after %v on %s, and the last read returned no value: %w",
+			took, describe, cause)
+	default:
+		err = fmt.Errorf("wait_until on %s ended after %v: %w", describe, took, cause)
+	}
 	if rs.cleanup {
 		return err
 	}
 	if rs.finish(endWaitTimeout, describe) {
 		rs.waitPersistent = persistent
+		// The run reports the same sentence the script was thrown, so the
+		// cause reaches the log rather than stopping at the script.
+		rs.waitErr = err
 	}
 	return err
 }

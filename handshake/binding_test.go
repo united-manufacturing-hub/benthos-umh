@@ -34,6 +34,14 @@ type fakeBinding struct {
 	// flipAfter makes one address answer false until its nth read, then true.
 	flipAfter map[string]int
 	reads     map[string]int
+	// noReadingFor makes one address answer ErrNoReading for its first n
+	// reads, then its table value: a status that clears while the script
+	// waits. A negative n never clears.
+	noReadingFor map[string]int
+	// noReadingHolds marks the same answer as one that will not clear, the
+	// way a binding marks a status that holds until someone acts.
+	noReadingHolds map[string]bool
+	noReadings     map[string]int
 	// blockRead, when set, replaces the table lookup: one address's reads
 	// go to it, so a test can block until ctx is done and answer with ctx's
 	// own error, exactly as a binding that honors its context does.
@@ -114,6 +122,9 @@ func (f *fakeBinding) Read(ctx context.Context, addr string) (ReadResponse, erro
 	if err := f.errFor("read", addr); err != nil {
 		return ReadResponse{}, err
 	}
+	if err := f.noReading(addr); err != nil {
+		return ReadResponse{}, err
+	}
 	f.mu.Lock()
 	block := f.blockRead
 	f.mu.Unlock()
@@ -136,6 +147,29 @@ func (f *fakeBinding) Read(ctx context.Context, addr string) (ReadResponse, erro
 		return ReadResponse{Value: false}, nil
 	}
 	return ReadResponse{Value: value}, nil
+}
+
+// noReading answers as a machine that replied without a reading in it, for
+// as long as noReadingFor says.
+func (f *fakeBinding) noReading(addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, set := f.noReadingFor[addr]
+	if !set {
+		return nil
+	}
+	if f.noReadings == nil {
+		f.noReadings = map[string]int{}
+	}
+	if n >= 0 && f.noReadings[addr] >= n {
+		return nil
+	}
+	f.noReadings[addr]++
+	err := fmt.Errorf("the server returned status UncertainLastUsableValue: %w", ErrNoReading)
+	if f.noReadingHolds[addr] {
+		return fmt.Errorf("%w: %w", err, ErrPersistent)
+	}
+	return err
 }
 
 func (f *fakeBinding) Write(ctx context.Context, addr string, value any) error {
