@@ -624,6 +624,11 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 	// backoff, and without a pause the input would open a new session as
 	// fast as the PLC drops it. The input waits one poll interval before it
 	// asks to reconnect.
+	//
+	// DropOnGetAttribute drops every read, not only the device-property
+	// queries of the first Connect: gologix asks for the controller's
+	// firmware revision, a Get Attribute Single, before it reads a tag, and
+	// caches only an answer. So each session drops on its first read.
 	It("reconnects at most once per poll interval", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		drop := srv.DropOnGetAttribute()
