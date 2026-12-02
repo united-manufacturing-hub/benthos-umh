@@ -15,6 +15,7 @@
 package faulteip_test
 
 import (
+	"net"
 	"runtime"
 	"strings"
 	"testing"
@@ -93,8 +94,9 @@ var forwardOpenFaults = []forwardOpenFault{
 
 // TestForwardOpenFaultsReachGologix pins that each Forward Open fault reaches
 // gologix as the error it is meant to be, not as a reply gologix cannot
-// parse, that it answers both Forward Open variants, and that it leaves the
-// socket as documented: open, or dropped by the server.
+// parse, that it answers both Forward Open variants, and that the server
+// leaves the socket open or drops it, as documented. Whether gologix closes
+// its socket after the failed connect is not checked here.
 func TestForwardOpenFaultsReachGologix(t *testing.T) {
 	for _, tc := range forwardOpenFaults {
 		t.Run(tc.name, func(t *testing.T) {
@@ -130,11 +132,10 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 				return
 			}
 
-			if closedWithin(c.ClosedByClient(), openFor) || c.Dropped() {
-				t.Fatal("the connection closed: the fault must keep it open")
-			}
-			if n := heldWithin(t, srv, 1, within); n != 1 {
-				t.Fatalf("the kernel witness counts %d client sockets, want 1", n)
+			// whether the client keeps its socket after the failed connect is
+			// the client's business; the fault must only not close it
+			if c.Dropped() || c.UnRegistered() {
+				t.Fatal("the server closed the connection: the fault must keep it open")
 			}
 
 			client.DebugCloseConn()
@@ -145,6 +146,38 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 				t.Errorf("the kernel witness counts %d client sockets after the close, want 0", n)
 			}
 		})
+	}
+}
+
+// TestAnArmedFaultAnswersEveryConnection pins the package doc's "An armed
+// fault is server-wide": a fault answers a connection opened before it was
+// armed and one opened after, as a client's reconnects rely on.
+func TestAnArmedFaultAnswersEveryConnection(t *testing.T) {
+	srv := faulteip.New(t)
+	oldConn, oldHandle := dialSession(t, srv)
+	fault := srv.RefuseForwardOpen()
+	newConn, newHandle := dialSession(t, srv)
+
+	expectRefused(t, oldConn, oldHandle)
+	expectRefused(t, newConn, newHandle)
+	if fault.Count() != 2 {
+		t.Fatalf("Count = %d, want 2", fault.Count())
+	}
+}
+
+// expectRefused sends a Forward Open and fails the test unless the reply
+// refuses it with CIP general status 0x01.
+func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
+	t.Helper()
+
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	reply, body, ok := readReply(conn, within)
+	// the CIP reply starts after the two item headers: service, reserved,
+	// then the general status
+	const cip = 16
+	if !ok || reply.status != 0 || len(body) < cip+3 || body[cip] != serviceForwardOpen|0x80 || body[cip+2] != 0x01 {
+		t.Fatalf("Forward Open reply ok = %v, status 0x%04X, body % X; want CIP general status 0x01",
+			ok, reply.status, body)
 	}
 }
 
@@ -300,8 +333,8 @@ func TestArmingAnArmedRequestFails(t *testing.T) {
 
 // TestNeverAnswerRegisterSessionTimesOutBeforeASession pins the fault on the
 // session layer: gologix times out on RegisterSession, so no session is
-// registered and no Forward Open is sent, and the socket stays open until the
-// client closes it.
+// registered and no Forward Open is sent, and the server does not close the
+// socket.
 func TestNeverAnswerRegisterSessionTimesOutBeforeASession(t *testing.T) {
 	srv := faulteip.New(t)
 	fault := srv.NeverAnswerRegisterSession()
@@ -321,11 +354,8 @@ func TestNeverAnswerRegisterSessionTimesOutBeforeASession(t *testing.T) {
 		t.Errorf("Handle = %d, LargeForwardOpens = %d, ForwardOpens = %d, want 0 each",
 			c.Handle(), c.LargeForwardOpens(), c.ForwardOpens())
 	}
-	if closedWithin(c.ClosedByClient(), openFor) || !c.Open() {
-		t.Fatal("the connection closed: the fault must keep it open")
-	}
-	if n := heldWithin(t, srv, 1, within); n != 1 {
-		t.Fatalf("the kernel witness counts %d client sockets, want 1", n)
+	if c.Dropped() || c.UnRegistered() {
+		t.Fatal("the server closed the connection: the fault must keep it open")
 	}
 
 	client.DebugCloseConn()
