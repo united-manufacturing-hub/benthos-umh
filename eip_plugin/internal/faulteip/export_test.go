@@ -31,6 +31,14 @@ func Goroutines() []string {
 	}
 }
 
+// OnServeExit makes every serve goroutine of s call exit as it ends.
+func OnServeExit(s *Server, exit func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.serveExit = exit
+}
+
 // CountHeld exposes countHeld, the parser of the kernel socket table.
 var CountHeld = countHeld
 

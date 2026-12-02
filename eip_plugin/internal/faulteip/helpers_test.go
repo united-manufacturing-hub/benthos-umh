@@ -33,8 +33,8 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// The specs in eip_plugin rest on what this server reports, so this
-// package's tests pin each claim the package doc makes about it.
+// A client's tests rest on what this server reports, so this package's tests
+// pin each claim the package doc makes about it.
 
 // A Ginkgo spec builds its server with GinkgoT(), so the interface New takes
 // must be one GinkgoT() satisfies, beside *testing.T.
@@ -86,7 +86,7 @@ func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.Conn {
 
 	conns := srv.Conns()
 	if len(conns) != 1 {
-		t.Fatalf("got %d connections, want 1", len(conns))
+		t.Fatalf("could not set the test up: got %d connections, want 1", len(conns))
 	}
 
 	return conns[0]
@@ -311,10 +311,10 @@ func cpf(addrType uint16, addr []byte, dataType uint16, data []byte) []byte {
 	return append(out, data...)
 }
 
-// openCIP sends a Forward Open with T->O id to and returns the O->T id the
-// reply carries, failing the test unless the reply accepts the connection
-// and echoes to.
-func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32) uint32 {
+// openCIP sends a Forward Open with T->O id to and returns the O->T and T->O
+// ids the reply carries, failing the test unless the reply accepts the
+// connection.
+func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32) (uint32, uint32) {
 	t.Helper()
 
 	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to)})
@@ -323,12 +323,9 @@ func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32
 	// general status, extended status size, then the O->T and T->O ids
 	const cip = 16
 	if !ok || reply.status != 0 || len(body) < cip+12 || body[cip] != service|0x80 || body[cip+2] != 0 {
-		t.Fatalf("Forward Open 0x%02X: reply ok = %v, status 0x%04X, body % X; want an accepted Forward Open",
+		t.Fatalf("could not set the test up: Forward Open 0x%02X: reply ok = %v, status 0x%04X, body % X; want an accepted Forward Open",
 			service, ok, reply.status, body)
 	}
-	if got := binary.LittleEndian.Uint32(body[cip+8:]); got != to {
-		t.Fatalf("Forward Open 0x%02X: reply T->O id 0x%08X, want the request's 0x%08X", service, got, to)
-	}
 
-	return binary.LittleEndian.Uint32(body[cip+4:])
+	return binary.LittleEndian.Uint32(body[cip+4:]), binary.LittleEndian.Uint32(body[cip+8:])
 }

@@ -16,6 +16,7 @@ package faulteip_test
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,13 +45,36 @@ func TestServerCloseIsNotAClientClose(t *testing.T) {
 }
 
 // TestCloseLeavesNoGoroutines pins that Close waits for every goroutine the
-// server started.
+// server started. A serve goroutine is held open as it ends, so a Close that
+// does not wait returns while it is held.
 func TestCloseLeavesNoGoroutines(t *testing.T) {
 	srv := faulteip.New(t)
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	// runs before the Close that New registers, so a failed test cannot
+	// leave that Close waiting on the held goroutine
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	faulteip.OnServeExit(srv, func() {
+		close(held)
+		<-release
+	})
 	_ = dialRegistered(t, srv)
 	_ = waitForConn(t, srv)
 
-	if err := srv.Close(); err != nil {
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+	if !closedWithin(held, within) {
+		t.Fatal("could not set the test up: the serve goroutine never ended")
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a serve goroutine was still running")
+	case <-time.After(openFor):
+	}
+
+	once.Do(func() { close(release) })
+	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
 	for _, g := range faulteip.Goroutines() {

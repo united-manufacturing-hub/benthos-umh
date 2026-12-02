@@ -363,7 +363,10 @@ func TestSpec_3_3_7_1_1_ConnectionIDs(t *testing.T) {
 	for i, service := range []byte{0x54, 0x5B, 0x54} {
 		to := uint32(0xCAFE0000 + i)
 		who := fmt.Sprintf("raw Forward Open %d (0x%02X)", i, service)
-		ot := openCIP(t, conn, handle, service, to)
+		ot, echoed := openCIP(t, conn, handle, service, to)
+		if echoed != to {
+			t.Fatalf("%s: reply T->O id 0x%08X, want the request's 0x%08X", who, echoed, to)
+		}
 		unique(ot, who)
 
 		send(t, conn, request{cmd: cmdSendUnitData, handle: handle, body: unitData(ot, 0x4C)})

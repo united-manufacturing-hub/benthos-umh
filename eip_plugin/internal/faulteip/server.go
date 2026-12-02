@@ -63,6 +63,9 @@ type Server struct {
 	// and toIDs maps each one's O->T network connection id to its T->O id.
 	cipCount uint32
 	toIDs    map[uint32]uint32
+	// serveExit, if set, runs as each serve goroutine ends, so a test can
+	// hold one open across Close.
+	serveExit func()
 }
 
 // New starts a server with no faults armed on a free loopback port. New fails
@@ -197,6 +200,14 @@ func (s *Server) accept() {
 
 func (s *Server) serve(c *Conn) {
 	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		exit := s.serveExit
+		s.mu.Unlock()
+		if exit != nil {
+			exit()
+		}
+	}()
 
 	for {
 		var hdr header
