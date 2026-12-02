@@ -16,6 +16,7 @@ package eip_plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,6 +46,15 @@ type EIPInput struct {
 
 	// EIP client for communicatino
 	CIP CIPReader
+
+	// set once the device properties were queried, see Connect
+	queriedDeviceProperties bool
+
+	// set once the current session delivered a read, see ReadBatch
+	sessionDelivered bool
+
+	// zero means socketTimeoutDefault; only tests set it
+	socketTimeout time.Duration
 	//	Client *gologix.Client
 	Log *service.Logger
 }
@@ -204,22 +214,31 @@ func init() {
 	}
 }
 
-// keep-alive stays off because the poll loop already holds the session open
-func (g *EIPInput) newCIPClient() *gologix.Client {
-	return &gologix.Client{
+// newCIPClient returns a client with keep-alive off, because the poll loop
+// already holds the session open, and with AutoConnect off, so that every
+// reconnect goes through Connect and gologixClient's cleanup. gologix's own
+// reconnect inside a read would skip that cleanup and leak the session of a
+// refused reconnect.
+func (g *EIPInput) newCIPClient() CIPReader {
+	timeout := g.socketTimeout
+	if timeout == 0 {
+		timeout = socketTimeoutDefault
+	}
+
+	return gologixClient{&gologix.Client{
 		Controller:         *g.Controller,
 		VendorId:           vendorIdDefault,
 		ConnectionSize:     connSizeLargeDefault,
-		AutoConnect:        true,
+		AutoConnect:        false,
 		KeepAliveAutoStart: false,
 		KeepAliveFrequency: keepAliveFreq,
 		KeepAliveProps:     []gologix.CIPAttribute{1, 2, 3, 4, 10},
 		// this is the Request Packet Interval
 		RPI:           g.PollRate,
-		SocketTimeout: socketTimeoutDefault,
+		SocketTimeout: timeout,
 		KnownTags:     make(map[string]gologix.KnownTag),
 		Logger:        cipLogger{log: g.Log},
-	}
+	}}
 }
 
 func (g *EIPInput) Connect(_ context.Context) error {
@@ -231,16 +250,34 @@ func (g *EIPInput) Connect(_ context.Context) error {
 		return nil
 	}
 
+	g.sessionDelivered = false
+
+	// Benthos logs the returned error once per attempt
 	err := g.CIP.Connect()
 	if err != nil {
-		g.Log.Errorf("Failed to connect to EIP controller: %v", err)
 		return err
 	}
 
-	// just an example which works for WAGO maybe reproducible for other devices
-	err = g.logDeviceProperties()
-	if err != nil {
-		g.Log.Warnf("Unable to get device properties: %v", err)
+	// query once per input: a device that drops the session on these
+	// queries would otherwise never get past Connect
+	if !g.queriedDeviceProperties {
+		g.queriedDeviceProperties = true
+
+		// just an example which works for WAGO maybe reproducible for other devices
+		err = g.logDeviceProperties()
+
+		// gologix disconnects on a transport error; returning nil would
+		// report a connection that is gone
+		if !g.CIP.Connected() {
+			if err == nil {
+				return errors.New("lost connection while reading device properties")
+			}
+
+			return fmt.Errorf("lost connection while reading device properties: %w", err)
+		}
+		if err != nil {
+			g.Log.Warnf("Unable to get device properties: %v", err)
+		}
 	}
 
 	g.Log.Infof("EIP connection established at %s", g.Controller.IpAddress)
@@ -314,6 +351,19 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				g.Log.Errorf("Lost connection to EIP controller: %v", err)
 				g.disconnect()
 
+				// the next Connect usually succeeds, so Benthos's connect
+				// backoff does not apply: without the pause, a PLC that
+				// drops every read would get a new session per round trip.
+				// A session that delivered may have hit an idle timeout
+				// behind a long pollRate, and pausing then would skip every
+				// other poll.
+				if !g.sessionDelivered {
+					err = g.pause(ctx)
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+
 				return nil, nil, service.ErrNotConnected
 			}
 
@@ -339,6 +389,10 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 		}
 
 		return nil, nil, service.ErrNotConnected
+	}
+
+	if len(msgs) > 0 {
+		g.sessionDelivered = true
 	}
 
 	err := g.pause(ctx)
