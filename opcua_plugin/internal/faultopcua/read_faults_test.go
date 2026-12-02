@@ -220,6 +220,43 @@ func TestFault_NeverAnswers(t *testing.T) {
 	})
 }
 
+// TestFault_RefusesReadsForAWhile covers the status a server clears by
+// itself: the device has not sent its first value yet, every read is refused
+// until it does, and then the node answers like any other. A wait is supposed
+// to ride that out, so a test that only ever sees a permanent refusal cannot
+// tell a client that waits from one that gives up.
+func TestFault_RefusesReadsForAWhile(t *testing.T) {
+	t.Run("control: the honest server answers the value straight away", func(t *testing.T) {
+		_, client, v := startServer(t, "Level", int32(42))
+		if got := readValue(t, client, nodeID(t, v)); got != int32(42) {
+			t.Fatalf("the node read %v straight away, want 42", got)
+		}
+	})
+
+	t.Run("the status clears and the value comes through", func(t *testing.T) {
+		srv, client, v := startServer(t, "Level", int32(42))
+		f := srv.RefuseReadFor(v, ua.StatusBadWaitingForInitialData, 400*time.Millisecond)
+		id := nodeID(t, v)
+
+		if got := readStatus(t, client, id); got != ua.StatusBadWaitingForInitialData {
+			t.Fatalf("the first read answered %v, want BadWaitingForInitialData: the device has not sent a value yet", got)
+		}
+		requireFired(t, f, "read", v.Reads())
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if readStatus(t, client, id) == ua.StatusOK {
+				if got := readValue(t, client, id); got != int32(42) {
+					t.Fatalf("the node cleared to %v, want 42", got)
+				}
+				return // it cleared, which is the whole point
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Error("the status never cleared, so this fault is a permanent refusal rather than one that settles")
+	})
+}
+
 // TestFault_RaisesTheFlagLate is the ordinary case a client's wait exists for: the
 // machine confirms, just not yet. A test whose flag is already up when it
 // looks never exercises the waiting at all.
