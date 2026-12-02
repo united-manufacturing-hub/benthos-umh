@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -169,8 +170,10 @@ var (
 		err: "i/o timeout",
 	}
 	droppedOnForwardOpen = refusal{
-		arm:     (*faulteip.Server).DropOnForwardOpen,
-		err:     "EOF",
+		arm: (*faulteip.Server).DropOnForwardOpen,
+		// gologix wraps both EOF and, on macOS sometimes, a connection
+		// reset in this text
+		err:     "problem reading header from socket",
 		dropped: true,
 	}
 	noSession = refusal{
@@ -271,15 +274,18 @@ func expectClientSockets(srv *faulteip.Server, want int, why string) {
 		Should(Equal(want), "the kernel: %s", why)
 }
 
-// runStream runs stream until the returned stop is called, which cancels it
-// and waits for it to return. A spec calls stop before its last assertions;
-// the cleanup calls it too, for a spec that failed earlier.
+// runStream runs stream until the returned stop is called, which stops it
+// and waits for Run to return. A spec calls stop before its last assertions;
+// the cleanup calls it too, for a spec that failed earlier. Canceling Run's
+// context alone returns from Run but leaves the stream, and so the input,
+// running.
 func runStream(ctx context.Context, stream *service.Stream) func() {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- stream.Run(runCtx) }()
 
 	stop := sync.OnceFunc(func() {
+		Expect(stream.StopWithin(5 * time.Second)).To(Succeed())
 		cancel()
 		Eventually(done).WithTimeout(5*time.Second).Should(Receive(), "the stream did not stop")
 	})
@@ -692,19 +698,64 @@ var _ = Describe("ethernetip input whose session delivered a read and then dropp
 		start := time.Now()
 		_, _, err = input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected))
+		Expect(mock.Connected()).To(BeFalse(), "the read did not drop the session, so this spec proved nothing")
+		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(time.Since(start)).To(BeNumerically("<", longPoll/5),
 			"the input paused a poll interval after a session that delivered")
-		Expect(mock.Connected()).To(BeFalse(), "the read did not drop the session, so this spec proved nothing")
 
 		// the new session never delivers, so this is the storm the pause guards
 		const shortPoll = 300 * time.Millisecond
 		input.PollRate = shortPoll
-		Expect(input.Connect(ctx)).To(Succeed())
 		start = time.Now()
 		_, _, err = input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected))
+		// Benthos reports the lost connection only once ReadBatch returns
+		Expect(time.Since(start)).To(BeNumerically("<", shortPoll),
+			"ReadBatch held a lost connection for the pause")
+		start = time.Now()
+		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(time.Since(start)).To(BeNumerically(">=", shortPoll),
 			"the input reconnected without a pause after a session that never delivered")
+	})
+})
+
+var _ = Describe("ethernetip input that shuts down during a pause", func() {
+	// a pause lasts a pollRate, which can be a minute; a shutdown must not
+	// wait for it
+	const longPoll = 5 * time.Second
+
+	mockInput := func(mock *MockCIPReader) *EIPInput {
+		input := inputFor(controllerAt("127.0.0.1", 0))
+		input.PollRate = longPoll
+		input.Items = []*CIPReadItem{{TagName: "Counter", CIPDatatype: gologix.CIPTypeDINT}}
+		input.CIP = mock
+
+		return input
+	}
+
+	It("ends the pause before a reconnect", func(ctx SpecContext) {
+		input := mockInput(&MockCIPReader{ReadErr: io.EOF})
+		Expect(input.Connect(ctx)).To(Succeed())
+		_, _, err := input.ReadBatch(ctx)
+		Expect(err).To(MatchError(service.ErrNotConnected))
+
+		connectCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		Expect(input.Connect(connectCtx)).To(MatchError(context.DeadlineExceeded))
+		Expect(time.Since(start)).To(BeNumerically("<", longPoll/5), "the pause ignored the shutdown")
+	})
+
+	It("ends the pause between polls", func(ctx SpecContext) {
+		input := mockInput(&MockCIPReader{Tags: map[string]any{"Counter": int32(42)}})
+		Expect(input.Connect(ctx)).To(Succeed())
+
+		readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, _, err := input.ReadBatch(readCtx)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(time.Since(start)).To(BeNumerically("<", longPoll/5), "the pause ignored the shutdown")
 	})
 })
 
