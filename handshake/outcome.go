@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // classify turns how the script ended into the outcome half of a Result.
@@ -83,9 +84,9 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 			// The outcome follows the fault, not whether the script
 			// returned it or a call threw it.
 			if errors.Is(f.err, ErrPersistent) {
-				return failed(Persistent, fmt.Errorf("%s failed: %w", f.where, f.err))
+				return failed(Persistent, faultMessage(f))
 			}
-			return failed(Transient, fmt.Errorf("%s failed: %w", f.where, f.err))
+			return failed(Transient, faultMessage(f))
 		}
 		// A script fault: an uncaught exception, or a call to a name the
 		// protocol does not offer. A fault the script caught does not
@@ -96,6 +97,28 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 			"script ended without calling success, error_not_ready, error_transient or error_persistent"))
 	}
 }
+
+// faultMessage names the operation that failed, once. A binding that names
+// the operation and the address in its own error, as the OPC UA one does so
+// that a script catching the throw can tell which node it was, would
+// otherwise have them said twice in the same line, which reads as two
+// failures rather than one.
+func faultMessage(f *fault) error {
+	if rest, cut := strings.CutPrefix(f.err.Error(), f.where+": "); cut {
+		return prefixedFault{msg: f.where + " failed: " + rest, err: f.err}
+	}
+	return fmt.Errorf("%s failed: %w", f.where, f.err)
+}
+
+// A prefixedFault carries a message of its own while errors.Is and
+// errors.As still reach the binding's error underneath.
+type prefixedFault struct {
+	msg string
+	err error
+}
+
+func (p prefixedFault) Error() string { return p.msg }
+func (p prefixedFault) Unwrap() error { return p.err }
 
 // failed builds the Result of a run that did not deliver.
 func failed(outcome Outcome, err error) Result {
