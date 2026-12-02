@@ -52,6 +52,10 @@ type EIPInput struct {
 	// set once the current session delivered a read, see ReadBatch
 	sessionDelivered bool
 
+	// set by ReadBatch when it gives up a session; the next Connect waits a
+	// pollRate first, see ReadBatch
+	pauseBeforeConnect bool
+
 	// zero means socketTimeoutDefault; only tests set it
 	socketTimeout time.Duration
 
@@ -240,13 +244,22 @@ func (g *EIPInput) newCIPClient() CIPReader {
 	}}
 }
 
-func (g *EIPInput) Connect(_ context.Context) error {
+func (g *EIPInput) Connect(ctx context.Context) error {
 	if g.CIP == nil {
 		g.CIP = g.newCIPClient()
 	}
 
 	if g.CIP.Connected() {
 		return nil
+	}
+
+	if g.pauseBeforeConnect {
+		g.pauseBeforeConnect = false
+
+		err := g.pause(ctx)
+		if err != nil {
+			return err
+		}
 	}
 
 	g.sessionDelivered = false
@@ -347,18 +360,15 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				g.disconnect()
 
 				// the next Connect usually succeeds, so Benthos waits only
-				// its fixed 100 ms, not its connect backoff: without the
+				// its fixed 100 ms, not its connect backoff: without a
 				// pause, a PLC that drops every read would get many new
 				// sessions per second, whatever the pollRate.
 				// A session that delivered may have hit an idle timeout
 				// behind a long pollRate, and pausing then would skip every
 				// other poll.
-				if !g.sessionDelivered {
-					err = g.pause(ctx)
-					if err != nil {
-						return nil, nil, err
-					}
-				}
+				// The pause is in Connect, not here: Benthos reports the
+				// lost connection only once ReadBatch returns.
+				g.pauseBeforeConnect = !g.sessionDelivered
 
 				return nil, nil, service.ErrNotConnected
 			}
@@ -378,11 +388,7 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 	if len(msgs) == 0 && failed > 0 {
 		g.Log.Errorf("None of the %d configured items could be read, requesting reconnect", failed)
 		g.disconnect()
-
-		err := g.pause(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
+		g.pauseBeforeConnect = true
 
 		return nil, nil, service.ErrNotConnected
 	}
