@@ -21,9 +21,8 @@ import (
 	"github.com/danomagnum/gologix"
 )
 
-// NOTE: Abstraction for the CIP calls so we can potentially mock them
-// possibly add some more calls here later on. The gologix.Client implements this
-// interface for our main functionality.
+// CIPReader is the part of a CIP client the input uses, so tests can replace
+// it. gologixClient implements it in production.
 type CIPReader interface {
 	Connect() error
 	Disconnect() error
