@@ -16,6 +16,7 @@ package faultopcua
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,11 +56,20 @@ func TestProxy_TheCountIsSettledBeforeACloseIsObservable(t *testing.T) {
 	read := make(chan int, 1)
 	go func() { read <- p.cutCount() }()
 
-	select {
-	case n := <-read:
-		t.Fatalf("cutCount returned %d while the close that it must count was still in flight: a test asking here is told nothing was closed", n)
-	case <-time.After(100 * time.Millisecond):
-		// Correct: the reader waits for the cut to finish.
+	// Correct is the reader waiting on the cut. It is seen waiting rather
+	// than inferred from how long it has taken to answer, so a slow
+	// scheduler cannot pass a reader that never asked.
+	deadline := time.Now().Add(5 * time.Second)
+	for !blockedIn("faultopcua.(*proxy).cutCount") {
+		select {
+		case n := <-read:
+			t.Fatalf("cutCount returned %d while the close that it must count was still in flight: a test asking here is told nothing was closed", n)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the reader never reached cutCount, so this test proved nothing")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	close(c.release)
@@ -69,6 +79,16 @@ func TestProxy_TheCountIsSettledBeforeACloseIsObservable(t *testing.T) {
 	if n := <-read; n != 1 {
 		t.Fatalf("cutCount reported %d after the cut finished, want 1", n)
 	}
+}
+
+// blockedIn reports whether a goroutine is waiting on a lock inside fn.
+func blockedIn(fn string) bool {
+	for _, g := range Goroutines() {
+		if strings.Contains(g, fn) && strings.Contains(g, "sync.(*Mutex).Lock") {
+			return true
+		}
+	}
+	return false
 }
 
 // The count accumulates across cuts, counts only the socket underneath the

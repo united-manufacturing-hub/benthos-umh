@@ -16,6 +16,7 @@ package faultopcua_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -127,6 +128,19 @@ func nodeID(t *testing.T, v *faultopcua.Variable) *ua.NodeID {
 	return id
 }
 
+// requireFired stops the test unless reached requests of kind what, "read"
+// or "write", reached the node and f took effect: without both, the test
+// proved nothing.
+func requireFired(t *testing.T, f *faultopcua.Fault, what string, reached int) {
+	t.Helper()
+	if reached == 0 {
+		t.Fatalf("the %s never reached the node, so this test proved nothing", what)
+	}
+	if !f.Fired() {
+		t.Fatal("the fault never fired, so this test proved nothing")
+	}
+}
+
 func writeValue(t *testing.T, c *opcua.Client, id *ua.NodeID, value any) ua.StatusCode {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -194,4 +208,44 @@ func readWithContext(ctx context.Context, c *opcua.Client, id *ua.NodeID) (*ua.R
 	return c.Read(ctx, &ua.ReadRequest{
 		NodesToRead: []*ua.ReadValueID{{NodeID: id, AttributeID: ua.AttributeIDValue}},
 	})
+}
+
+// TestValue_IsSafeBesideAWrite pins that a test can watch the server-side
+// truth while a client writes it: Value runs on the test's goroutine and the
+// write on the server's, and the race detector fails this test if the two
+// touch the stored value without a lock between them.
+func TestValue_IsSafeBesideAWrite(t *testing.T) {
+	_, client, v := startServer(t, "Setpoint", int32(0))
+	id := nodeID(t, v)
+
+	done := make(chan error, 1)
+	go func() {
+		for i := int32(1); i <= 20; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			resp, err := writeWithContext(ctx, client, id, i)
+			cancel()
+			if err == nil && resp.Results[0] != ua.StatusOK {
+				err = resp.Results[0]
+			}
+			if err != nil {
+				done <- fmt.Errorf("write %d: %w", i, err)
+				return
+			}
+		}
+		done <- nil
+	}()
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := v.Value(); got != int32(20) {
+				t.Fatalf("the node holds %v after the last write, want 20", got)
+			}
+			return
+		default:
+			_ = v.Value()
+		}
+	}
 }

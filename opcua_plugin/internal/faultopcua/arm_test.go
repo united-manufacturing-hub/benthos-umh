@@ -30,7 +30,7 @@ import (
 //
 // A fault published before its parameters are set is met, by a write that
 // arrives in between, with its status still at the zero value: RefuseWrite
-// answers Good -- the lie refuseASuccessStatus exists to prevent, reached
+// answers Good -- the lie the isGood guard exists to prevent, reached
 // around the guard -- and records a firing. Setting the parameters after
 // publishing is also a data race on every request the fault then answers.
 //

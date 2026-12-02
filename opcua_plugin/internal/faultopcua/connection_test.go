@@ -93,7 +93,7 @@ func TestDropSession_ABackgroundReadCutsNoOnesConnection(t *testing.T) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		srv.ns.read(&request{port: 4242}, slow.id, ua.AttributeIDValue)
+		srv.ns.read(&caller{port: 4242}, slow.id, ua.AttributeIDValue)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for slow.Reads() == 0 && time.Now().Before(deadline) {
@@ -134,7 +134,7 @@ func TestDropSession_ConcurrentDropsCutTheirOwnConnections(t *testing.T) {
 	var want []int
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < n; i++ {
+	for i := range n {
 		port := 5000 + i
 		want = append(want, port)
 		v := srv.AddVariable(fmt.Sprintf("Doomed%d", i), int32(i))
@@ -144,9 +144,9 @@ func TestDropSession_ConcurrentDropsCutTheirOwnConnections(t *testing.T) {
 			defer wg.Done()
 			<-start
 			if i%2 == 0 {
-				srv.ns.read(&request{port: port}, v.id, ua.AttributeIDValue)
+				srv.ns.read(&caller{port: port}, v.id, ua.AttributeIDValue)
 			} else {
-				srv.ns.write(&request{port: port}, v.id, ua.AttributeIDValue, dataValueOf(int32(-1)))
+				srv.ns.write(&caller{port: port}, v.id, ua.AttributeIDValue, dataValueOf(int32(-1)))
 			}
 		}()
 	}
