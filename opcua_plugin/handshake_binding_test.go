@@ -203,9 +203,14 @@ func TestParseAddress(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "unknown keys are left alone",
-			raw:  map[string]any{"nodeId": "ns=2;s=Ready", "futureOption": true},
-			want: address{nodeID: "ns=2;s=Ready", node: ua.NewStringNodeID(2, "Ready")},
+			// Reverses an earlier rule that ignored a field it did not
+			// know. A misspelled acceptStatusCodes read as nothing leaves
+			// the script failing every read while its author looks at the
+			// option they believe they set, and no retry makes a typo into
+			// a field.
+			name:    "an unknown key is refused",
+			raw:     map[string]any{"nodeId": "ns=2;s=Ready", "futureOption": true},
+			wantErr: true,
 		},
 	}
 	for _, tc := range cases {
@@ -295,10 +300,11 @@ func TestStatusErr_MarksRecurringStatusesPersistent(t *testing.T) {
 		{ua.StatusBadDeviceFailure, false, "the device behind the node failed; it may be repaired"},
 		{ua.StatusBadOutOfService, false, "the data source is not operational right now"},
 		{ua.StatusBadNotExecutable, false, "the method's executable attribute says whether it can run *currently*; the machine may allow it later"},
-		// Not in the map: Good is not an error, and Uncertain is transient,
-		// because the value is not confirmed yet.
+		// Not in the map: Good is not an error, and a bare Uncertain is
+		// transient. The Uncertain statuses a read can get are classified
+		// in readStatusErr, which this map does not cover.
 		{ua.StatusOK, false, "Good is not an error"},
-		{ua.StatusUncertain, false, "the value may be wrong right now; KEPServerEX answers the first read of a healthy tag this way, and the retry reads it Good"},
+		{ua.StatusUncertain, false, "a bare Uncertain gives no reason, so the next read may well be Good; readStatusErr classifies the Uncertain statuses a read gets"},
 	}
 	seen := map[ua.StatusCode]bool{}
 	for _, tc := range cases {
@@ -1678,6 +1684,270 @@ func TestSupportedDataTypeNames_ArePinned(t *testing.T) {
 		// The value is wrong for every type; only the refusal's reason matters.
 		if _, err := output.convertToVariant(struct{}{}, name); err != nil && strings.Contains(err.Error(), "unsupported data type") {
 			t.Errorf("convertToVariant does not support %s, which nodeMappings accept: %v", name, err)
+		}
+	}
+}
+
+// Every Uncertain status a server can answer a read with is classified, and
+// the classification carries its reason here. None of them is defined by the
+// specification as clearing on its own, so the default is the condition that
+// holds: the message then names the status to put in acceptStatusCodes,
+// instead of the message spending its retry budget on a node nobody is going
+// to touch.
+func TestReadStatusErr_ClassifiesEveryUncertainStatus(t *testing.T) {
+	a := mustAddress("ns=2;s=Ready", "", "")
+	cases := []struct {
+		status ua.StatusCode
+		clears bool
+		why    string
+	}{
+		{ua.StatusUncertain, true, "no reason given, so the benefit of the doubt: the next read may be Good"},
+		{ua.StatusUncertainLastUsableValue, true, "whatever was updating the node has stopped; it resumes"},
+		{ua.StatusUncertainNoCommunicationLastUsableValue, true, "the server cannot reach the device right now; the device comes back"},
+		{ua.StatusUncertainSubstituteValue, false, "an operator wrote the value by hand; it stands until they undo it"},
+		{ua.StatusUncertainTransducerInManual, false, "the transducer is in manual; a person put it there"},
+		{ua.StatusUncertainSimulatedValue, false, "the node is simulated, which is a commissioning decision"},
+		{ua.StatusUncertainInitialValue, false, "the node is out of service while it is configured"},
+		{ua.StatusUncertainSensorNotAccurate, false, "the value is at a sensor limit; the process has to move"},
+		{ua.StatusUncertainSensorCalibration, false, "the sensor needs calibrating, which is an engineer with a tool"},
+		{ua.StatusUncertainEngineeringUnitsExceeded, false, "outside the range configured for the parameter"},
+		{ua.StatusUncertainSubNormal, false, "fewer Good sources than the node requires"},
+		{ua.StatusUncertainDataSubNormal, false, "fewer Good sources than the node requires"},
+		{ua.StatusUncertainConfigurationError, false, "a configuration issue at the server"},
+		{ua.StatusUncertainDominantValueChanged, false, "an engineering unit changed and has not been applied"},
+		{ua.StatusUncertainDependentValueChanged, false, "an engineering unit changed and has not been applied"},
+		{ua.StatusUncertainNotAllNodesAvailable, false, "a node the server needs is missing; someone restores it"},
+		{ua.StatusUncertainReferenceNotDeleted, false, "an address space edit the server would not fully make"},
+		{ua.StatusUncertainReferenceOutOfServer, false, "the reference points outside this server"},
+	}
+	seen := map[ua.StatusCode]bool{}
+	for _, tc := range cases {
+		if seen[tc.status] {
+			t.Errorf("%s appears twice in the table", tc.status)
+		}
+		seen[tc.status] = true
+		err := readStatusErr(a, tc.status)
+		if !errors.Is(err, handshake.ErrNoReading) {
+			t.Errorf("%s: the machine answered, so the read has no reading in it rather than having failed (%s): %v",
+				statusName(tc.status), tc.why, err)
+		}
+		if got := errors.Is(err, handshake.ErrPersistent); got == tc.clears {
+			t.Errorf("%s: persistent=%v, want %v (%s)", statusName(tc.status), got, !tc.clears, tc.why)
+		}
+		if !errors.Is(err, tc.status) {
+			t.Errorf("%s: the error must still carry the status: %v", statusName(tc.status), err)
+		}
+	}
+	// A status the specification adds later must be classified here rather
+	// than falling into whichever branch happens to catch it.
+	for code := range ua.StatusCodes {
+		if isUncertainStatus(code) && !seen[code] {
+			t.Errorf("%s is an Uncertain status with no row in the table; classify it with its reason", statusName(code))
+		}
+	}
+}
+
+// The two Bad statuses that mean "the first value has not arrived yet" are
+// the ones a wait exists to poll through. The specification puts that state
+// in Bad, not in Uncertain.
+func TestStatusErr_MarksWaitingStatusesNoReading(t *testing.T) {
+	a := mustAddress("ns=2;s=Level", "", "")
+	for _, status := range []ua.StatusCode{ua.StatusBadWaitingForInitialData, ua.StatusBadNoCommunication} {
+		err := readStatusErr(a, status)
+		if !errors.Is(err, handshake.ErrNoReading) {
+			t.Errorf("%s: want a read with no reading in it, so a wait polls through it: %v", statusName(status), err)
+		}
+		if errors.Is(err, handshake.ErrPersistent) {
+			t.Errorf("%s: want transient, because the value is on its way: %v", statusName(status), err)
+		}
+	}
+	// A Bad status that is not one of those is a plain failure: waiting
+	// cannot produce a value the server says does not exist.
+	err := readStatusErr(a, ua.StatusBadNodeIDUnknown)
+	if errors.Is(err, handshake.ErrNoReading) {
+		t.Errorf("BadNodeIdUnknown: a wait must not poll through a node that is not there: %v", err)
+	}
+	if !errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("BadNodeIdUnknown: want persistent: %v", err)
+	}
+}
+
+// The error is where this feature is taught, so it names the status and the
+// one remedy that applies to it, and never two. The product has already
+// decided which remedy that is; a user who has to look it up has been handed
+// that work back.
+func TestReadError_SuggestsTheOneRemedyThatApplies(t *testing.T) {
+	a := mustAddress("ns=2;s=Ready", "", "")
+	cases := []struct {
+		name    string
+		status  ua.StatusCode
+		says    []string
+		saysNot []string
+	}{
+		{
+			name:    "a status that clears sends the reader to wait_until",
+			status:  ua.StatusUncertainLastUsableValue,
+			says:    []string{"UncertainLastUsableValue", "clears by itself", "opcua.wait_until({ nodeId: \"ns=2;s=Ready\" }"},
+			saysNot: []string{"acceptStatusCodes"},
+		},
+		{
+			name:    "a status that holds sends the reader to acceptStatusCodes, spelled out",
+			status:  ua.StatusUncertainSensorNotAccurate,
+			says:    []string{"UncertainSensorNotAccurate", "holds until the condition at the server changes", `acceptStatusCodes: ["UncertainSensorNotAccurate"]`},
+			saysNot: []string{"wait_until"},
+		},
+		{
+			name:    "a Bad status offers neither, because neither would work",
+			status:  ua.StatusBadNodeIDUnknown,
+			says:    []string{"BadNodeIdUnknown", "A Bad status carries no value"},
+			saysNot: []string{"wait_until", "acceptStatusCodes"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := readStatusErr(a, tc.status).Error()
+			for _, want := range tc.says {
+				if !strings.Contains(got, want) {
+					t.Errorf("the error does not say %q:\n%s", want, got)
+				}
+			}
+			for _, unwanted := range tc.saysNot {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("the error offers %q as well, and one remedy applies:\n%s", unwanted, got)
+				}
+			}
+		})
+	}
+}
+
+// An address that named a status answers the same shape from every read,
+// Good ones included. A shape that followed the server's answer could not be
+// written against: the script would have to test which one it got.
+func TestRead_AcceptStatusCodesReturnsTheSameShapeForEveryStatus(t *testing.T) {
+	a, err := parseAddress(map[string]any{
+		"nodeId":            "ns=2;s=Oven.Temp",
+		"acceptStatusCodes": []any{"UncertainSensorNotAccurate"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status ua.StatusCode
+		want   string
+	}{
+		{ua.StatusUncertainSensorNotAccurate, "UncertainSensorNotAccurate"},
+		{ua.StatusOK, "Good"},
+	} {
+		fake := &fakeMachine{readFn: readValue(tc.status, mustVariant(ua.NewVariant(float64(212.4))))}
+		resp, err := newTestBinding(fake).Read(context.Background(), a)
+		if err != nil {
+			t.Fatalf("%s: %v", statusName(tc.status), err)
+		}
+		got, ok := resp.Value.(map[string]any)
+		if !ok {
+			t.Fatalf("%s: got %#v, want an object with value and status", statusName(tc.status), resp.Value)
+		}
+		if got["value"] != float64(212.4) || got["status"] != tc.want {
+			t.Errorf("%s: got %#v, want value 212.4 and status %q", statusName(tc.status), got, tc.want)
+		}
+	}
+}
+
+// A Bad status is never accepted, however the address is written. The
+// specification requires the server to send no value with one, so there is
+// nothing to accept.
+func TestRead_AcceptStatusCodesDoesNotApplyToBad(t *testing.T) {
+	a, err := parseAddress(map[string]any{
+		"nodeId":            "ns=2;s=Oven.Temp",
+		"acceptStatusCodes": []any{"UncertainSensorNotAccurate"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeMachine{readFn: readValue(ua.StatusBadNodeIDUnknown, mustVariant(ua.NewVariant(true)))}
+	resp, readErr := newTestBinding(fake).Read(context.Background(), a)
+	if readErr == nil {
+		t.Fatalf("the read returned %#v, want a failure", resp.Value)
+	}
+	if !errors.Is(readErr, handshake.ErrPersistent) {
+		t.Errorf("want persistent: %v", readErr)
+	}
+}
+
+// A name that cannot do what the script expects of it is refused where the
+// script is loaded, not on the first read against the machine.
+func TestParseAddress_RefusesUnknownOrInapplicableStatusCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list any
+		says string
+	}{
+		{"a misspelling", []any{"UncertainSensorNotAcurate"}, "not an OPC UA status code"},
+		{"a Good status, which already returns its value", []any{"Good"}, "not an Uncertain status"},
+		{"a Bad status, which carries no value to accept", []any{"BadNodeIdUnknown"}, "not an Uncertain status"},
+		{"a number where a name belongs", []any{int64(3)}, "not a status name"},
+		{"a bare string instead of a list", "UncertainSensorNotAccurate", "not a list of status names"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseAddress(map[string]any{"nodeId": "ns=2;s=Oven.Temp", "acceptStatusCodes": tc.list})
+			if err == nil {
+				t.Fatal("the address was accepted")
+			}
+			if !errors.Is(err, handshake.ErrPersistent) {
+				t.Errorf("a bad address is persistent: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("the error does not say %q: %v", tc.says, err)
+			}
+		})
+	}
+}
+
+// A write the server accepted is a write that succeeded, whatever Good
+// sub-status it answered with. GoodClamped and GoodCompletesAsynchronously
+// are Write result codes in the specification's own table, so failing them
+// dead-letters a setpoint the machine took.
+func TestWrite_AcceptsEveryGoodSeverityStatus(t *testing.T) {
+	a := mustAddress("ns=2;s=Setpoint", "Int32", "")
+	for _, status := range []ua.StatusCode{ua.StatusOK, ua.StatusGoodClamped, ua.StatusGoodCompletesAsynchronously} {
+		fake := &fakeMachine{writeFn: writeStatus(status)}
+		if err := newTestBinding(fake).Write(context.Background(), a, int64(7)); err != nil {
+			t.Errorf("%s: %v", statusName(status), err)
+		}
+	}
+	// Uncertain and Bad still fail: the machine did not say it took the value.
+	for _, status := range []ua.StatusCode{ua.StatusUncertain, ua.StatusBadNotWritable} {
+		fake := &fakeMachine{writeFn: writeStatus(status)}
+		if err := newTestBinding(fake).Write(context.Background(), a, int64(7)); err == nil {
+			t.Errorf("%s: the write was treated as a success", statusName(status))
+		}
+	}
+}
+
+func TestCall_AcceptsEveryGoodSeverityStatus(t *testing.T) {
+	a := mustAddress("ns=2;s=Start", "", "ns=2;s=Machine")
+	for _, status := range []ua.StatusCode{ua.StatusOK, ua.StatusGoodCompletesAsynchronously} {
+		fake := &fakeMachine{callFn: func(context.Context, *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+			return &ua.CallMethodResult{StatusCode: status}, nil
+		}}
+		if _, err := newTestBinding(fake).Call(context.Background(), a, nil); err != nil {
+			t.Errorf("%s: %v", statusName(status), err)
+		}
+	}
+}
+
+// A name the error prints is a name acceptStatusCodes takes. If the two
+// spellings drifted apart, the product would show a user a name and then
+// refuse it when they pasted it back.
+func TestStatusName_RoundTripsThroughAcceptStatusCodes(t *testing.T) {
+	for code := range ua.StatusCodes {
+		if !isUncertainStatus(code) {
+			continue
+		}
+		name := statusName(code)
+		got, known := statusByName(name)
+		if !known || got != code {
+			t.Errorf("the error prints %q, which acceptStatusCodes does not take (known=%v)", name, known)
 		}
 	}
 }

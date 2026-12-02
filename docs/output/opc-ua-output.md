@@ -329,28 +329,36 @@ output:
 4. If a recipe write fails, the run ends before `Ack` goes up, so the machine does not take the recipe. `Request` is already down, so each retry ends with `error_not_ready()` until the machine asks again.
 5. If `Ack` stays up, the run ends as persistent, and the message goes to the dead-letter queue.
 
-This example does not make a repeated message harmless. If the connection drops after `Ack` went up, the run is transient, and the bridge retries it. If the machine has meanwhile asked for its next recipe, the retry sends the old recipe as the answer. To prevent that, send an idempotency key with the recipe, as rule 8 below shows.
+This example does not make a repeated message harmless. If the connection drops after `Ack` went up, the run is transient, and the bridge retries it. If the machine has meanwhile asked for its next recipe, the retry sends the old recipe as the answer. To prevent that, send an idempotency key with the recipe, as rule 10 below shows.
 
 ### Rules for a script
 
-1. **Check that the machine is ready, with reads only.** The check itself writes nothing, so retrying it is safe. `onError` still runs after it (rule 4). Return `error_not_ready()` when the machine is busy or not in remote mode, meaning it does not take commands from outside.
-2. **Require the confirmation flag to be down before you start.** A flag left up by the last message ends the next wait at once, and the run reports a delivery that never happened.
-3. **Make the committing write the last write.** The committing write is the one the machine acts on, such as `Apply` or `Ack` above. Write everything the machine needs before it, and nothing after it.
-4. **Write `onError` for the worst moment.** It runs after every outcome except a delivery, so it must be safe when the script wrote nothing, and when the machine has already acted. It returns the machine to idle. It cannot undo a write.
-5. **Keep each deadline well above the waits.** The deadline only stops a script that hangs. A script stopped at its deadline in the middle of a transfer ends as persistent.
-6. **Do not let the message choose the node.** Take node IDs and data types from a fixed list, as the first example does. Otherwise, whoever writes the message chooses which node is written.
-7. **Catch only the failures you expect.** See [Handling a failure yourself](#handling-a-failure-yourself).
-8. **Make a repeated message harmless.** A message can arrive twice, for example after a restart, and the script then runs again from the top. One way is a run that writes the same values each time, as in the first example. The other is an idempotency key: an ID, such as an order number, that stays the same when the message is repeated. The script writes the key with the values. The machine copies it into a field of its own once it has taken the values. Before it writes anything, the script compares that field with the key from the message:
+1. **Wait for a state, read for a value.** Use `wait_until` when you are waiting for the machine to be in a state, such as ready or finished. Use `read` when you want a value to compare or carry, such as an idempotency key. A read before the committing write costs nothing when it fails: nothing has been written, and the bridge re-runs the script from the top.
+2. **Start with a wait.** A server that has just connected to its device answers the first read or two under a status that clears. Whichever operation goes first absorbs that, so make it the readiness wait and the rest of the run talks to a settled server.
+3. **Check that the machine is ready, with reads only.** The check itself writes nothing, so retrying it is safe. `onError` still runs after it (rule 6). Return `error_not_ready()` when the machine is busy or not in remote mode, meaning it does not take commands from outside.
+4. **Require the confirmation flag to be down before you start.** A flag left up by the last message ends the next wait at once, and the run reports a delivery that never happened.
+5. **Make the committing write the last write.** The committing write is the one the machine acts on, such as `Apply` or `Ack` above. Write everything the machine needs before it, and nothing after it.
+6. **Write `onError` for the worst moment.** It runs after every outcome except a delivery, so it must be safe when the script wrote nothing, and when the machine has already acted. It returns the machine to idle. It cannot undo a write.
+7. **Keep each deadline well above the waits.** The deadline only stops a script that hangs. A script stopped at its deadline in the middle of a transfer ends as persistent.
+8. **Do not let the message choose the node.** Take node IDs and data types from a fixed list, as the first example does. Otherwise, whoever writes the message chooses which node is written.
+9. **Catch only the failures you expect.** See [Handling a failure yourself](#handling-a-failure-yourself).
+10. **Make a repeated message harmless.** A message can arrive twice, for example after a restart, and the script then runs again from the top. One way is a run that writes the same values each time, as in the first example. The other is an idempotency key: an ID, such as an order number, that stays the same when the message is repeated. The script writes the key with the values. The machine copies it into a field of its own once it has taken the values. Before it writes anything, the script compares that field with the key from the message:
 
    ```javascript
+   const READY         = { nodeId: "ns=2;s=Machine.Ready",        dataType: "Boolean" };
    const ORDER_ID      = { nodeId: "ns=2;s=Machine.OrderId",      dataType: "Int32" };
    const LAST_ORDER_ID = { nodeId: "ns=2;s=Machine.LastOrderId", dataType: "Int32" };
 
-   // The machine already took this order: nothing to do.
+   // The wait goes first, so it absorbs a server that has just connected
+   // to its device (rule 2).
+   opcua.wait_until(READY, v => v === true, 5000);
+
+   // The machine already took this order: nothing to do. A plain read,
+   // because this is a value to compare and nothing has been written yet.
    if (opcua.read(LAST_ORDER_ID) === msg.orderId) {
      return opcua.success({ orderId: msg.orderId, repeated: true });
    }
-   // ... readiness check and values as above ...
+   // ... values as above ...
    opcua.write(ORDER_ID, msg.orderId);
    // ... committing write and wait ...
    ```
@@ -358,7 +366,7 @@ This example does not make a repeated message harmless. If the connection drops 
    The check in the script is not enough on its own. If the machine finishes order A between the read of `LastOrderId` and the readiness check, a retry of A passes both and sends A again. So the machine must also refuse, at the committing write, an order whose key equals its `LastOrderId`. Only then is a repeated order harmless.
 
    This recognizes only a repeat of the last order. If order B arrives between two copies of order A, the second A is loaded again. If your order numbers only grow, the script can also refuse a key below the last one as persistent.
-9. **Agree on the machine's side with the PLC programmer.** The machine must publish flags the script can read for rules 1 and 2. Without them, no script can tell a busy machine from a ready one, and the handshake is not safe to use. If the script clears a request flag, as in the second example, the machine must raise it again when no recipe arrives within a time the PLC sets. Otherwise, a failed transfer leaves the machine waiting forever.
+11. **Agree on the machine's side with the PLC programmer.** The machine must publish flags the script can read for rules 3 and 4. Without them, no script can tell a busy machine from a ready one, and the handshake is not safe to use. If the script clears a request flag, as in the second example, the machine must raise it again when no recipe arrives within a time the PLC sets. Otherwise, a failed transfer leaves the machine waiting forever.
 
 ### Retries and the dead-letter queue
 
@@ -446,8 +454,9 @@ Every function takes an address, which is a JavaScript object:
 - `nodeId` (required): the node, written as in any OPC UA client, such as `ns=2;s=MyVariable`, `ns=3;i=1000` or `i=85`.
 - `dataType` (required for `write`, optional otherwise): one of the types listed under **Supported Data Types** above. On a Siemens PLC, `INT` is `Int16`, `DINT` is `Int32`, `REAL` is `Float` and `LREAL` is `Double`.
 - `objectId` (required for `call_method`): the object the method belongs to. `nodeId` is then the method.
+- `acceptStatusCodes` (optional, `read` only): the *Uncertain* statuses you will take a value under. See [Reading under a status that holds](#reading-under-a-status-that-holds).
 
-Other fields in an address are ignored, so a script keeps working when a later release adds one.
+A field the address does not take is refused when the script runs, naming the field. A misspelled `acceptStatusCodes` would otherwise be ignored, and every read would fail while the option looked set.
 
 ### Functions
 
@@ -458,7 +467,7 @@ The script sees the incoming message as `msg`. A message `{"setpoint": 42}` give
 | `opcua.read(address)` | the node's value | See [Reading values](#reading-values). |
 | `opcua.write(address, value)` | nothing | Writes one value in the address's `dataType`. See [Writing values](#writing-values). |
 | `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. See [Waiting](#waiting). |
-| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. If the declaration cannot be read for a reason a retry can fix, such as a lost connection or an *Uncertain* status, the method is not called and the run ends as transient. |
+| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. If the declaration cannot be read for a reason a retry can fix, such as a lost connection or a status that clears, the method is not called and the run ends as transient. |
 
 The examples use a little JavaScript beyond these functions:
 
@@ -473,8 +482,38 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 
 `opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds an array.
 
-- Only a *Good* status returns the value. A *Bad* or *Uncertain* status ends the run. An *Uncertain* value may be wrong, so the script never gets it to decide from. *Uncertain* is transient, and so is every *Bad* status not in the persistent list under [How a run ends](#how-a-run-ends).
-- Some servers answer *Uncertain* while a value is not confirmed yet. KEPServerEX, for example, answers the first read of a healthy tag that way after it connects to the device. The run then ends as transient, and the bridge retries the message. By then the server usually answers *Good*. So expect the first message after the server connects to the device to fail once with a status such as `StatusUncertain`. A tag that stays *Uncertain* fails every retry, until the bridge's retry limit sends the message to the dead-letter queue.
+**Only a *Good* status returns a value.** Any other status ends the run, and the error names the status and what to do about it. You will see one of these:
+
+```
+read ns=2;s=Tank.Level failed: the server returned status UncertainLastUsableValue. Only a Good status returns a value.
+This status normally clears by itself. Wait for the node instead of reading it:
+wait_until re-reads until the status is Good and your check passes, or the timeout runs out.
+
+    opcua.wait_until({ nodeId: "ns=2;s=Tank.Level" }, v => v === true, 5000)
+```
+
+```
+read ns=2;s=Oven.Temp failed: the server returned status UncertainSensorNotAccurate. Only a Good status returns a value.
+This status holds until the condition at the server changes, so waiting will not clear it.
+To read the value under this status, name the status on the address:
+
+    { nodeId: "ns=2;s=Oven.Temp", acceptStatusCodes: ["UncertainSensorNotAccurate"] }
+```
+
+You do not need to know in advance which status a node will return. Write the script, and the error tells you which of the two the node is.
+
+**A read before you have written anything is fine as a read.** Nothing is on the machine yet, so a run that ends there costs nothing: the bridge retries the message and the script starts again from the top. Leave it a `read`, and let the error tell you what the node does.
+
+You may be tempted to write a wait with a check that is always true, to get a read that re-reads:
+
+```javascript
+const last = opcua.wait_until(LAST_ORDER_ID, () => true, 5000);   // don't
+```
+
+Use `read` there. A check that is always true says you are not waiting for anything, and the wait then hides a failure inside one run that the bridge would otherwise handle by retrying the whole message.
+
+The rest of what `read` refuses:
+
 - An *Uncertain* read in `onError` or `onSuccess` is a failed read, too. If the block does not catch it, the block did not finish (see [Cleanup blocks](#cleanup-blocks)), and after `onError` that makes the run persistent.
 - An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly. A read returns ±2^53 itself, but a write refuses it: the write cannot tell 2^53 from a larger number that was rounded down to it.
 - A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText` or a structure, ends the run as persistent.
@@ -490,7 +529,14 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 - `Double` and `Float` take any finite number and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision, so compare a `Float` you read back with a tolerance, not with `===`.
 - A node that holds an array cannot be written. A node that holds one element of an array, such as `ns=3;s="DB"."Values"[5]` on a Siemens PLC, is written like any other node.
 
-For a write or `call_method`, only the plain status `Good` counts as success. Every other status fails the call, including *Uncertain* and the other *Good* statuses such as `GoodClamped`. A status in the persistent list under [How a run ends](#how-a-run-ends), such as `BadNotWritable`, ends the run as persistent. Every other failing status ends it as transient.
+A write and a `call_method` succeed on any *Good* status, not only on plain `Good`. Two of them say something you may want to know, and both are logged with the node and the status:
+
+| Status | What the server is telling you |
+|---|---|
+| `GoodClamped` | the value was accepted and changed to fit the node's range, so the machine now holds a different number from the one you sent |
+| `GoodCompletesAsynchronously` | the server took the value but has not written it to the device yet, so the machine may not have it |
+
+An *Uncertain* or *Bad* status fails the call. A status in the persistent list under [How a run ends](#how-a-run-ends), such as `BadNotWritable`, ends the run as persistent. Every other failing status ends it as transient.
 
 #### Waiting
 
@@ -499,9 +545,54 @@ For a write or `call_method`, only the plain status `Good` counts as success. Ev
 - `{ pollMs: 20 }` reads more often, for a fast machine. A larger value loads a slow server less.
 - `{ onTimeout: "persistent" }` makes a wait that runs out end the run as persistent instead of transient. Use it when a wait that runs out leaves the machine in an unknown state, as in the second example.
 
-A read that fails ends the wait at once, the same way it ends a `read`, and `onTimeout` does not apply. This includes a read with an *Uncertain* status. The wait does not read again; the bridge's retry of the message does.
+`opcua.wait_until` re-reads the node until the status is *Good* **and** your check passes. A status that has not cleared yet is not an answer, so the wait keeps going. Your check never sees a value from a non-Good read.
+
+A status that holds rather than clears ends the wait at once rather than running it to the timeout, because the next read answers the same way. The error names the status, as it does for a `read`.
+
+**When the timeout runs out, the run ends transient** and the bridge retries the whole message. `{ onTimeout: "persistent" }` ends it persistent instead, and the message goes to the dead-letter queue. Use that when a wait that does not finish leaves the machine mid-transaction and a blind retry would make it worse. The error names the status the machine kept answering, so a wait that ran out against a node that was answering all along does not read as a silent machine.
+
+**If the connection drops during a wait, the wait ends there.** The run ends the way your `onTimeout` says, and the error names the connection fault rather than a timeout. The bridge retries the message and the script starts again from the top; a handshake is never picked up half way. Whether the next attempt finds a working connection is the connection's own behaviour, under [Delivery guarantees](#delivery-guarantees).
 
 A wait that runs out ends the run even if the script catches it, and every later call in that run fails. Inside `onSuccess` and `onError`, `onTimeout` is ignored: a wait that runs out there means the block did not finish (see [Cleanup blocks](#cleanup-blocks)).
+
+Do not put `acceptStatusCodes` on an address you pass to `wait_until`. The check would receive the object rather than the value, so `v => v === true` would never match.
+
+#### Reading under a status that holds
+
+Some nodes carry a non-Good status permanently: a sensor past its calibration limit, a node left in manual, a simulated node on a line still being commissioned. Waiting for one of those never ends. To read the value anyway, name the status on the address:
+
+```javascript
+const TEMP = { nodeId: "ns=2;s=Oven.Temp",
+               acceptStatusCodes: ["UncertainSensorNotAccurate"] };
+
+const r = opcua.read(TEMP);   // { value: 212.4, status: "UncertainSensorNotAccurate" }
+```
+
+An address with `acceptStatusCodes` returns that object from every read, including a *Good* one, so the script reads the same way whatever the server answers. Name only the statuses you mean: `acceptStatusCodes: ["UncertainSubstituteValue"]` accepts an operator's manual override, and nothing else. A name that is not an OPC UA status, or that names a *Good* or *Bad* status, is refused when the script runs.
+
+A *Bad* status is never accepted. The specification requires the server to send no value with one.
+
+#### The statuses
+
+| Status | What it means | Clears by itself? |
+|---|---|---|
+| `UncertainLastUsableValue` | whatever was updating the node has stopped | yes, when it resumes |
+| `UncertainNoCommunicationLastUsableValue` | the server cannot reach the device; this is the last good value | yes, when the device returns |
+| `Uncertain` | no reason given | yes, treated as clearing |
+| `BadWaitingForInitialData` | the first value has not arrived yet | yes |
+| `BadNoCommunication` | no value received yet from the data source | yes |
+| `UncertainSubstituteValue` | an operator overwrote the value by hand | no |
+| `UncertainTransducerInManual` | the transducer is in manual mode | no |
+| `UncertainSimulatedValue` | the value is simulated | no |
+| `UncertainInitialValue` | the node is out of service, still being configured | no |
+| `UncertainSensorNotAccurate` | the value is at a sensor limit | no |
+| `UncertainSensorCalibration` | a sensor calibration fault | no |
+| `UncertainEngineeringUnitsExceeded` | outside the range defined for the parameter | no |
+| `UncertainSubNormal`, `UncertainDataSubNormal` | fewer Good sources than the node requires | no |
+| `UncertainConfigurationError` | a configuration issue at the server | no |
+| `UncertainDominantValueChanged`, `UncertainDependentValueChanged` | an engineering unit changed and has not been applied | no |
+
+A status in the first group ends the run as transient, so the bridge retries the message. A status in the second ends it as persistent and the message goes to the dead-letter queue, because the next read answers the same way. An *Uncertain* status not listed here is treated as one that holds: none of them is defined as clearing on its own, so the error names it and tells you to put it in `acceptStatusCodes` if the value is one you can act on.
 
 #### Handling a failure yourself
 
@@ -602,7 +693,7 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
   - An error quotes at most about 128 bytes of a value that could not be converted. Other text, such as the `detail` a script passes, is not shortened.
   - A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, the client rebuilds the session, and the reconnect is not logged. With it off, which is the default, every later write fails until the output is restarted, so retries cannot fix it.
 - **Limits**:
-  - Not suited for a machine that publishes no state the script can read (rule 9 under [Rules for a script](#rules-for-a-script)).
+  - Not suited for a machine that publishes no state the script can read (rule 11 under [Rules for a script](#rules-for-a-script)).
   - One message is handled at a time per output. A machine with two different handshakes needs two outputs and two connections. Some servers, such as some Siemens PLCs, drop one connection when the other opens.
   - Every `read` and `write` is one round trip; nothing is batched. A recipe of 640 values costs 640 round trips. A `call_method` without inputs costs one. A `call_method` with inputs first looks up the method's input arguments, with a browse and a read, so it usually costs three. Each further page of the browse adds one, and so does releasing a page it no longer needs.
   - Two reads in a script can come from two different PLC cycles, so the machine can change between them.

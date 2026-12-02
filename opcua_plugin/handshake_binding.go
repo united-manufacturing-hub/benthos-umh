@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +51,13 @@ type address struct {
 	nodeID   string
 	dataType string
 	objectID string
+
+	// accept names the statuses the script said it will take a value
+	// under, by OPC UA's own names. nil when the address carried no
+	// acceptStatusCodes; non-nil, possibly empty, when it did, because an
+	// address that carried the field returns the same object shape from
+	// every read.
+	accept map[ua.StatusCode]bool
 
 	node   *ua.NodeID // nodeID, parsed
 	object *ua.NodeID // objectID, parsed; nil when the address has none
@@ -149,7 +158,75 @@ func parseAddress(raw map[string]any) (address, error) {
 			return address{}, persistentErr("objectId %q is not a node id: %v", a.objectID, err)
 		}
 	}
+	if a.accept, err = acceptedStatuses(raw); err != nil {
+		return address{}, err
+	}
+	if err = refuseUnknownKeys(raw); err != nil {
+		return address{}, err
+	}
 	return a, nil
+}
+
+// addressKeys are the fields an address takes. A key outside this set is
+// refused rather than ignored: a misspelled acceptStatusCodes read as
+// nothing leaves the script failing every read while its author is looking
+// at the option they thought they had set.
+var addressKeys = map[string]bool{
+	"nodeId": true, "dataType": true, "objectId": true, "acceptStatusCodes": true,
+}
+
+func refuseUnknownKeys(raw map[string]any) error {
+	unknown := make([]string, 0, len(raw))
+	for key := range raw {
+		if !addressKeys[key] {
+			unknown = append(unknown, strconv.Quote(key))
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	return persistentErr("address has the unknown field %s: it takes nodeId, dataType, objectId and acceptStatusCodes",
+		strings.Join(unknown, ", "))
+}
+
+// acceptedStatuses reads acceptStatusCodes: the OPC UA statuses the script
+// will take a value under. It returns nil when the address does not carry
+// the field, and a map, possibly empty, when it does.
+//
+// Only an Uncertain status can be named. A Good one is already a value, and
+// the specification requires a server to send no value with a Bad one, so
+// naming either is a mistake worth saying out loud rather than a setting
+// that quietly does nothing.
+func acceptedStatuses(raw map[string]any) (map[ua.StatusCode]bool, error) {
+	v, exists := raw["acceptStatusCodes"]
+	if !exists || v == nil {
+		return nil, nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return nil, persistentErr(
+			`address field "acceptStatusCodes" is %T, not a list of status names, for example ["UncertainSensorNotAccurate"]`, v)
+	}
+	accept := make(map[ua.StatusCode]bool, len(list))
+	for i, item := range list {
+		name, ok := item.(string)
+		if !ok {
+			return nil, persistentErr(
+				`acceptStatusCodes[%d] is %T, not a status name, for example "UncertainSensorNotAccurate"`, i, item)
+		}
+		code, known := statusByName(name)
+		switch {
+		case !known:
+			return nil, persistentErr(
+				"acceptStatusCodes names %q, which is not an OPC UA status code: the failed read's error names the one you want", name)
+		case !isUncertainStatus(code):
+			return nil, persistentErr(
+				"acceptStatusCodes names %q, which is not an Uncertain status: a Good status already returns its value, and a Bad status carries none", name)
+		}
+		accept[code] = true
+	}
+	return accept, nil
 }
 
 // addressString reads one string field of an address object, refusing the
@@ -193,11 +270,11 @@ func (b *binding) opErr(op string, a address, err error) error {
 	return &opError{op: op, addr: b.Describe(a), err: err}
 }
 
-// Read returns the node's value. Only a Good status returns it. Bad and
-// Uncertain are errors: an Uncertain value may be wrong, and a script must
-// not decide from it. KEPServerEX answers the first read of a healthy tag
-// with Uncertain, so that read ends the run as transient and the retry finds
-// the value Good.
+// Read returns the node's value. Only a Good status returns it, unless the
+// address named the status under acceptStatusCodes. An Uncertain value may
+// be wrong, and a script must not decide from one without saying so; a Bad
+// status carries no value at all, because the specification requires the
+// server to send none.
 func (b *binding) Read(ctx context.Context, a address) (handshake.ReadResponse, error) {
 	value, err := b.read(ctx, a)
 	if err != nil {
@@ -221,10 +298,20 @@ func (b *binding) read(ctx context.Context, a address) (any, error) {
 		return nil, errNoResult
 	}
 	dv := resp.Results[0]
-	if !isGoodStatus(dv.Status) {
-		return nil, statusErr(dv.Status)
+	if !isGoodStatus(dv.Status) && !a.accept[dv.Status] {
+		return nil, readStatusErr(a, dv.Status)
 	}
-	return variantToValue(dv.Value)
+	value, err := variantToValue(dv.Value)
+	if err != nil {
+		return nil, err
+	}
+	if a.accept == nil {
+		return value, nil
+	}
+	// An address that named any status answers the same shape every time,
+	// Good reads included. A shape that followed the status could not be
+	// written against: the script would have to test which one it got.
+	return map[string]any{"value": value, "status": statusName(dv.Status)}, nil
 }
 
 // Write sends one value, converted to the address's declared type. A value
@@ -260,9 +347,11 @@ func (b *binding) write(ctx context.Context, a address, value any) error {
 	if len(resp.Results) == 0 {
 		return errNoResult
 	}
-	if code := resp.Results[0]; code != ua.StatusOK {
+	code := resp.Results[0]
+	if !isGoodStatus(code) {
 		return statusErr(code)
 	}
+	b.noteGoodSubStatus("write", a, code)
 	return nil
 }
 
@@ -315,9 +404,10 @@ func (b *binding) call(ctx context.Context, a address, inputs []any) ([]any, err
 	if err != nil {
 		return nil, requestErr(err)
 	}
-	if result.StatusCode != ua.StatusOK {
+	if !isGoodStatus(result.StatusCode) {
 		return nil, statusErr(result.StatusCode)
 	}
+	b.noteGoodSubStatus("call", a, result.StatusCode)
 	outputs := make([]any, len(result.OutputArguments))
 	for i, variant := range result.OutputArguments {
 		if outputs[i], err = variantToValue(variant); err != nil {
@@ -496,6 +586,18 @@ func argumentTypes(ctx context.Context, c opcuaClient, property *ua.NodeID) ([]s
 	return types, nil
 }
 
+// noteGoodSubStatus logs a Good status that is not plain Good. The server
+// accepted the operation, so the run goes on, but GoodClamped means the
+// machine now holds a different number from the one the script sent, and
+// GoodCompletesAsynchronously means it has not reached the device yet.
+// Neither is a failure and neither should pass unsaid.
+func (b *binding) noteGoodSubStatus(op string, a address, code ua.StatusCode) {
+	if code == ua.StatusOK || code == ua.StatusGood || b.log == nil {
+		return
+	}
+	b.log.Infof("%s %s: the server answered %s", op, b.Describe(a), statusName(code))
+}
+
 // conn returns the connection the next operation runs on. A missing
 // connection is transient: the plugin reconnects, and the flow may ask again.
 func (b *binding) conn() (opcuaClient, error) {
@@ -519,6 +621,8 @@ const (
 	statusSeverityMask = ua.StatusCode(0xC0000000)
 	// statusSeverityGood is the severity bits of a Good status.
 	statusSeverityGood = ua.StatusCode(0)
+	// statusSeverityUncertain is the severity bits of an Uncertain status.
+	statusSeverityUncertain = ua.StatusCode(0x40000000)
 )
 
 // isGoodStatus reports whether the server answered Good, including a Good
@@ -570,6 +674,130 @@ func requestErr(err error) error {
 	return err
 }
 
+// clearingStatuses are the Uncertain statuses that go away on their own once
+// the plant does: the thing feeding the node comes back, and the next read is
+// Good. Every other Uncertain status describes a condition that holds until a
+// person changes something at the server, so an unlisted one is treated as
+// holding. None of the Uncertain codes is defined by the specification as
+// clearing, so the conservative default is the one that fails fast and tells
+// the user which status to name.
+var clearingStatuses = map[ua.StatusCode]bool{
+	ua.StatusUncertainNoCommunicationLastUsableValue: true,
+	ua.StatusUncertainLastUsableValue:                true,
+	ua.StatusUncertain:                               true,
+}
+
+// waitingStatuses are the Bad statuses that mean the first value has not
+// arrived from the device yet. The specification puts that state in Bad, not
+// in Uncertain: Part 8 maps the fieldbus waiting state to Bad_NoCommunication,
+// and open62541 answers BadWaitingForInitialData for a value not yet
+// received. They are what a wait exists to poll through.
+var waitingStatuses = map[ua.StatusCode]bool{
+	ua.StatusBadWaitingForInitialData: true,
+	ua.StatusBadNoCommunication:       true,
+}
+
+// readStatusErr turns a status the server answered a read with into the
+// error the script and the log see. It names the status and the one remedy
+// that applies to it, because the product has already decided which that is
+// and a user who has to look it up has been handed that work back.
+func readStatusErr(a address, code ua.StatusCode) error {
+	return withStatus(code, readStatusMessage(a, code))
+}
+
+// readStatusMessage is the sentence readStatusErr wraps, split out so the
+// status code is attached in one place.
+func readStatusMessage(a address, code ua.StatusCode) error {
+	name := statusName(code)
+	switch {
+	case isUncertainStatus(code) && clearingStatuses[code]:
+		return noReadingErr(
+			"the server returned status %s. Only a Good status returns a value.\n"+
+				"This status normally clears by itself. Wait for the node instead of reading it:\n"+
+				"wait_until re-reads until the status is Good and your check passes, or the timeout runs out.\n\n"+
+				"    opcua.wait_until({ nodeId: %q }, v => v === true, 5000)",
+			name, a.nodeID)
+	case isUncertainStatus(code):
+		return noReadingErr("%w",
+			persistentErr(
+				"the server returned status %s. Only a Good status returns a value.\n"+
+					"This status holds until the condition at the server changes, so waiting will not clear it.\n"+
+					"To read the value under this status, name the status on the address:\n\n"+
+					"    { nodeId: %q, acceptStatusCodes: [%q] }",
+				name, a.nodeID, name))
+	case waitingStatuses[code]:
+		return noReadingErr(
+			"the server returned status %s. A Bad status carries no value.\n"+
+				"The device has not sent its first value yet, and this clears when it does. Wait for the node instead of reading it:\n"+
+				"wait_until re-reads until the status is Good and your check passes, or the timeout runs out.\n\n"+
+				"    opcua.wait_until({ nodeId: %q }, v => v === true, 5000)",
+			name, a.nodeID)
+	case recurringStatuses[code]:
+		return persistentErr("the server returned status %s. A Bad status carries no value.", name)
+	default:
+		return fmt.Errorf("the server returned status %s. A Bad status carries no value.", name)
+	}
+}
+
+// A statusError keeps the status reachable through errors.Is while the
+// message stays the one we wrote. gopcua's own text for a code is a
+// sentence of its own, and appending it would say the same thing twice.
+type statusError struct {
+	code ua.StatusCode
+	err  error
+}
+
+func (e statusError) Error() string   { return e.err.Error() }
+func (e statusError) Unwrap() []error { return []error{e.err, e.code} }
+
+// withStatus attaches the status a message is about.
+func withStatus(code ua.StatusCode, err error) error {
+	return statusError{code: code, err: err}
+}
+
+// isUncertainStatus reports whether the severity bits say Uncertain: the
+// server answered, and what it answered may be wrong.
+func isUncertainStatus(code ua.StatusCode) bool {
+	return code&statusSeverityMask == statusSeverityUncertain
+}
+
+// statusName is the status as the OPC UA specification writes it, which is
+// also what a script puts in acceptStatusCodes and what a vendor's client
+// shows. gopcua's name carries a Status prefix no specification page has,
+// and spells the three initialisms in Go's style.
+func statusName(code ua.StatusCode) string {
+	if d, ok := ua.StatusCodes[code]; ok && d.Name != "" {
+		return specSpelling.Replace(strings.TrimPrefix(d.Name, "Status"))
+	}
+	return fmt.Sprintf("0x%08X", uint32(code))
+}
+
+// specSpelling turns gopcua's initialisms into the specification's, as in
+// BadNodeIDUnknown to BadNodeIdUnknown. Both spellings are accepted when
+// reading a name back, so a name copied from either source works.
+var specSpelling = strings.NewReplacer("ID", "Id", "TCP", "Tcp", "URI", "Uri", "URL", "Url")
+
+// statusByName is statusName backwards, for reading acceptStatusCodes.
+func statusByName(name string) (ua.StatusCode, bool) {
+	code, ok := statusCodeByName[name]
+	return code, ok
+}
+
+// statusCodeByName indexes gopcua's table, which is keyed by code, under
+// both the specification's spelling and gopcua's own.
+var statusCodeByName = func() map[string]ua.StatusCode {
+	byName := make(map[string]ua.StatusCode, 2*len(ua.StatusCodes))
+	for code, desc := range ua.StatusCodes {
+		name := strings.TrimPrefix(desc.Name, "Status")
+		if name == "" {
+			continue
+		}
+		byName[name] = code
+		byName[specSpelling.Replace(name)] = code
+	}
+	return byName
+}()
+
 // statusErr returns a status the server sent as an error, marking the ones
 // it will give again persistent.
 func statusErr(code ua.StatusCode) error {
@@ -591,6 +819,22 @@ func (e persistentError) Is(target error) bool { return target == handshake.ErrP
 // persistentErr builds a fault that repeating cannot fix.
 func persistentErr(format string, args ...any) error {
 	return persistentError{fmt.Errorf(format, args...)}
+}
+
+// A noReadingError marks a read the machine answered without a reading in
+// it: errors.Is matches it to handshake.ErrNoReading, and to
+// handshake.ErrPersistent as well when the error it wraps is one. Like
+// persistentError it adds no text, so the marker never lands in the middle
+// of a message.
+type noReadingError struct{ err error }
+
+func (e noReadingError) Error() string        { return e.err.Error() }
+func (e noReadingError) Unwrap() error        { return e.err }
+func (e noReadingError) Is(target error) bool { return target == handshake.ErrNoReading }
+
+// noReadingErr builds a read the machine answered with no reading in it.
+func noReadingErr(format string, args ...any) error {
+	return noReadingError{fmt.Errorf(format, args...)}
 }
 
 // maxShownValue bounds how much of a value an error quotes. The error is

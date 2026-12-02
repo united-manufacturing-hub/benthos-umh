@@ -96,13 +96,16 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 			}, map[string]any{})
 
 			assertOutcome(t, err, tc.want)
-			// The error has to name the status the machine answered with.
-			// Without this, a binding that ignored the status entirely
-			// still failed the run -- the empty value would not convert --
-			// and the scenario passed for a reason that has nothing to do
-			// with what it is testing. A mutation proved exactly that.
-			if err != nil && !strings.Contains(err.Error(), tc.status.Error()) {
-				t.Errorf("the failure should name %v, got %v", tc.status, err)
+			// The error has to name the status the machine answered with,
+			// in the spelling the specification uses, because that is the
+			// name the user searches for and the name acceptStatusCodes
+			// takes. Without this, a binding that ignored the status
+			// entirely still failed the run -- the empty value would not
+			// convert -- and the scenario passed for a reason that has
+			// nothing to do with what it is testing. A mutation proved
+			// exactly that.
+			if name := statusName(tc.status); err != nil && !strings.Contains(err.Error(), name) {
+				t.Errorf("the failure should name %s, got %v", name, err)
 			}
 			assertFired(t, fault, "RefuseRead on Ready")
 		})
