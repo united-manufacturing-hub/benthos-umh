@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
 )
 
 // Rule gives a Kind to the errors or log records it matches. Create it with
@@ -240,7 +242,7 @@ func (e *enrichedError) Error() string { return e.prefix() + e.err.Error() }
 
 // prefix is the text in front of the text of the wrapped error.
 func (e *enrichedError) prefix() string {
-	return fmt.Sprintf("[error_kind=%s error_owner=%s] ", e.kind.name, e.kind.Owner())
+	return errfield.Prefix(e.kind.name, e.kind.Owner())
 }
 
 func (e *enrichedError) Unwrap() error { return e.err }

@@ -16,7 +16,6 @@ package errclass
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -25,11 +24,8 @@ import (
 	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
-)
 
-const (
-	errorKind  = "error_kind"
-	errorOwner = "error_owner"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
 )
 
 // Logger is the logger of one component instance. Warn and Error take an
@@ -94,13 +90,16 @@ func (l *Logger) Warn(err error) {
 }
 
 // message returns the text of err without the text that EnrichForLog put in
-// front of it, where err is or wraps an error that EnrichForLog returned.
+// front of each error it returned that err is or wraps, e.g. in errors.Join.
 func message(err error) string {
-	var ee *enrichedError
-	if !errors.As(err, &ee) {
-		return err.Error()
-	}
-	return strings.Replace(err.Error(), ee.prefix(), "", 1)
+	msg := err.Error()
+	walk(err, func(e error) bool {
+		if ee, ok := e.(*enrichedError); ok { //nolint:errorlint // walk unwraps err itself
+			msg = strings.Replace(msg, ee.prefix(), "", 1)
+		}
+		return false
+	})
+	return msg
 }
 
 // nilError logs that method was called with a nil error. It must be called
@@ -114,7 +113,7 @@ func (l *Logger) nilError(method string) {
 }
 
 func (l *Logger) tagged(kind *Kind) *service.Logger {
-	return l.out.With(errorKind, kind.name, errorOwner, kind.Owner())
+	return l.out.With(errfield.KindKey, kind.name, errfield.OwnerKey, kind.Owner())
 }
 
 // With returns a Logger that adds the given key-value pairs as fields to
@@ -215,7 +214,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	}
 	if r.Level >= slog.LevelWarn {
 		kind := h.c.ClassifyMessage(r.Message, firstError(attrs))
-		kvs = append(kvs, errorKind, kind.name, errorOwner, kind.Owner())
+		kvs = append(kvs, errfield.KindKey, kind.name, errfield.OwnerKey, kind.Owner())
 	}
 	l := h.out.With(kvs...)
 	switch {

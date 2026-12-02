@@ -14,20 +14,16 @@
 
 package errclass
 
+import "github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
+
 // owner says who has to act on the cause behind a Kind. It is logged as
 // error_owner.
 type owner string
 
 const (
-	// ownerUser: the cause is outside UMH's code, such as the configuration,
-	// the device or the network. The user can fix it, or it recovers by
-	// itself, such as a dropped connection.
-	ownerUser owner = "user"
-	// ownerUMH: only UMH can fix the cause, also when a ticket for it
-	// already exists.
-	ownerUMH owner = "umh"
-	// ownerUnknown: no rule matched. Every component has exactly one Kind
-	// with this owner, "<component>::unclassified". A line with this owner
-	// shows a cause that does not have a Kind of its own yet.
-	ownerUnknown owner = "unknown"
+	ownerUser owner = errfield.OwnerUser
+	ownerUMH  owner = errfield.OwnerUMH
+	// ownerUnknown is the owner of exactly one Kind per component,
+	// "<component>::unclassified".
+	ownerUnknown owner = errfield.OwnerUnknown
 )
