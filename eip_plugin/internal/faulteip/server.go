@@ -233,8 +233,8 @@ func (s *Server) serve(c *Conn) {
 }
 
 // ended records why a connection's loop stopped. The server closes a socket
-// only in Close and in a drop fault, so outside those an EOF or a reset is the
-// client's doing. Anything else is the server's own error.
+// only in Close, on UnRegisterSession and in a drop fault, so outside those an
+// EOF or a reset is the client's doing. Anything else is the server's own error.
 func (s *Server) ended(c *Conn, err error) {
 	// the server closed the socket itself
 	if s.closing.Load() || c.Dropped() || c.UnRegistered() {
@@ -353,7 +353,8 @@ func (c *Conn) CIPConnections() int {
 		return 0
 	}
 
-	return int(c.cipOpened.Load() - c.forwardCloses.Load())
+	// a client that sends more Forward Closes than it opened has none left
+	return max(0, int(c.cipOpened.Load()-c.forwardCloses.Load()))
 }
 
 // ForwardCloses counts the Forward Close requests the server answered.

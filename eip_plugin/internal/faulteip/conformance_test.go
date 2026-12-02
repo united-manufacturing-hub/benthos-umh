@@ -320,8 +320,8 @@ func TestSpec_2_4_4_3_RegisterSessionReplyOptionsAreZero(t *testing.T) {
 	}
 }
 
-// TestRegisterRequestHandleIsRecorded pins the witness EIP-SES-02 rests on:
-// RegisterRequestHandle reports the Session handle the RegisterSession
+// TestRegisterRequestHandleIsRecorded pins the witness a client's test of
+// Table 2-4.7 rests on: RegisterRequestHandle reports the Session handle the RegisterSession
 // request carried, not 0 and not the handle the server assigned.
 func TestRegisterRequestHandleIsRecorded(t *testing.T) {
 	srv := faulteip.New(t)

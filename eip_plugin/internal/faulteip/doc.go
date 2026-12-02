@@ -17,8 +17,8 @@
 // with its socket when the PLC does the wrong thing.
 //
 // It injects the faults gologix's own server cannot: that server answers
-// every request a working PLC would, and "cannot be made to refuse a Forward
-// Open or drop a connection".
+// every request a working PLC would, and cannot be made to refuse a Forward
+// Open or drop a connection.
 //
 // A test builds a server with [New], arms one fault, runs its client against
 // [Server.Host] and [Server.Port], and asserts what the client did and that
@@ -105,8 +105,8 @@
 // Adaptation of CIP, Edition 1.4 (2007). Each unit below is one clause,
 // quoted, with the test that checks it, in the manner of OPC UA's
 // conformance units. Units marked T bind the target and are checked on this
-// server by conformance_test.go. Units that bind the originator are listed
-// with the client's tests. Passing them does not certify anything; that is
+// server by conformance_test.go. This package checks only the target's side
+// of each clause. Passing them does not certify anything; that is
 // ODVA's conformance test. Volume 1 (CIP Common), which defines Forward Open,
 // Forward Close and the CIP status codes, was not read.
 //

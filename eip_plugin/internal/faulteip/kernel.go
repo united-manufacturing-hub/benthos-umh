@@ -32,10 +32,10 @@ var ErrNoKernelWitness = errors.New("faulteip: the kernel socket table is only r
 // TCP states in /proc/net/tcp, from include/net/tcp_states.h. A socket in one
 // of these has not been closed by its owner: ESTABLISHED and SYN_SENT are open,
 // and CLOSE_WAIT means the peer closed and the owner has not.
-var heldStates = map[string]string{
-	"01": "ESTABLISHED",
-	"02": "SYN_SENT",
-	"08": "CLOSE_WAIT",
+var heldStates = map[string]bool{
+	"01": true, // ESTABLISHED
+	"02": true, // SYN_SENT
+	"08": true, // CLOSE_WAIT
 }
 
 // ClientSockets returns the number of client sockets, of the connections
@@ -94,7 +94,7 @@ func countHeld(sc *bufio.Scanner, port uint, clientPorts map[uint]bool) (int, er
 		if err != nil {
 			return 0, err
 		}
-		if remote == port && clientPorts[local] && heldStates[fields[3]] != "" {
+		if remote == port && clientPorts[local] && heldStates[fields[3]] {
 			held++
 		}
 	}
