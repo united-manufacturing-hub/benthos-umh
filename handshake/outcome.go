@@ -64,7 +64,10 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 	case rs.end == endPersistent:
 		return failed(Persistent, detailErr("script reported a persistent fault", rs.detail))
 	case rs.end == endWaitTimeout:
-		what := detailErr("wait_until timed out", rs.detail)
+		what := rs.waitErr
+		if what == nil {
+			what = detailErr("wait_until timed out", rs.detail)
+		}
 		if rs.waitPersistent {
 			return failed(Persistent, what)
 		}

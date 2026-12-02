@@ -87,3 +87,16 @@ type CallResponse struct {
 // ErrPersistent marks a fault that repeating cannot fix; an error without it is
 // treated as transient.
 var ErrPersistent = errors.New("fault will not resolve by repeating")
+
+// ErrNoReading marks a read the machine answered without a reading in it: it
+// replied, and what it replied holds no value the script may use. An OPC UA
+// status outside Good is one; a protocol with no per-value status concept
+// never returns it.
+//
+// It says what the read was, not what to do about it. Inside wait_until it is
+// a poll that did not pass, so the wait pauses and reads again; everywhere
+// else it changes nothing and the read fails like any other. A binding that
+// also marks it ErrPersistent says the condition holds, and then the wait
+// ends at once rather than spending its timeout on a reading that will not
+// come.
+var ErrNoReading = errors.New("the machine answered with no reading")

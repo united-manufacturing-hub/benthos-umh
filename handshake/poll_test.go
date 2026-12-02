@@ -636,25 +636,46 @@ func TestWaitUntil_AReplyAfterTheWaitsEndIsATimeout(t *testing.T) {
 	}
 }
 
-// Only the wait's own bound ends a read as the wait running out. A binding
-// error of its own that comes back after the bound is still a binding fault:
-// unmarked, it is transient, even under onTimeout persistent, which is about
-// a machine that never confirms and not about a flaky connection.
-func TestWaitUntil_ALateBindingFaultIsNotATimeout(t *testing.T) {
+// A binding fault that ends a wait is reported as itself, and the onTimeout
+// the script asked for still decides the run.
+//
+// This reverses an earlier rule, which classed such a fault transient even
+// under onTimeout persistent, on the grounds that onTimeout is about a
+// machine that never confirms rather than about a flaky connection. The two
+// are the same situation for the thing onTimeout protects: after the
+// committing write, a wait that does not finish leaves the machine in a
+// state nobody has read, whether the confirmation never came or the
+// connection went away before it could be read. Retrying there is what the
+// script wrote onTimeout persistent to prevent.
+//
+// The message still names the fault rather than reading as a plain timeout,
+// which is the half of the old rule that was right: someone reading the log
+// must be able to tell a silent machine from a dropped connection.
+func TestWaitUntil_AFaultThatEndsAWaitIsNamedAndHonoursOnTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		opts    string
 		readErr func(ctx context.Context) error
 		want    Outcome
 		errSays string
 	}{
 		{
-			name:    "an unmarked fault of the binding's own",
+			name:    "an unmarked fault, under onTimeout persistent",
+			opts:    `, { onTimeout: "persistent" }`,
+			readErr: func(context.Context) error { return errors.New("connection reset by peer") },
+			want:    Persistent,
+			errSays: "connection reset by peer",
+		},
+		{
+			name:    "the same fault, with no onTimeout",
+			opts:    "",
 			readErr: func(context.Context) error { return errors.New("connection reset by peer") },
 			want:    Transient,
 			errSays: "connection reset by peer",
 		},
 		{
 			name:    "the bound's own error, wrapped",
+			opts:    `, { onTimeout: "persistent" }`,
 			readErr: func(ctx context.Context) error { return fmt.Errorf("read timed out: %w", ctx.Err()) },
 			want:    Persistent,
 			errSays: "wait_until timed out",
@@ -667,7 +688,7 @@ func TestWaitUntil_ALateBindingFaultIsNotATimeout(t *testing.T) {
 				return ReadResponse{}, tc.readErr(ctx)
 			}
 			engine := newTestEngine(t, b, func(c *Config) {
-				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 50, { onTimeout: "persistent" });
+				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 50` + tc.opts + `);
 					return opcua.success({waited: true});`
 			})
 			res := engine.Run(t.Context(), map[string]any{})
@@ -713,5 +734,146 @@ func TestWaitUntil_AWaitThatHasEndedSendsNoRead(t *testing.T) {
 	defer d.mu.Unlock()
 	if d.reads != 0 {
 		t.Fatalf("the engine dispatched %d reads for a wait that had ended", d.reads)
+	}
+}
+
+// A machine that replies without a reading in it has not refused: it has
+// said "not yet". That is the condition a wait exists for, so the wait
+// pauses and reads again instead of ending the run on the first one.
+func TestWaitUntil_PollsThroughANoReadingRead(t *testing.T) {
+	b := &fakeBinding{
+		values:       map[string]any{"Loaded": true},
+		noReadingFor: map[string]int{"Loaded": 2},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `const v = opcua.wait_until({nodeId: "Loaded"}, v => v === true, 5000, { pollMs: 1 });
+			return opcua.success({loaded: v});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v: want the wait to ride out the two reads with no reading in them", res.Outcome, res.Err)
+	}
+	if n := b.count("read Loaded"); n != 3 {
+		t.Errorf("%d reads, want 3: two that answered with no reading and the one that answered true (ops: %v)", n, b.snapshot())
+	}
+}
+
+// The same answer marked as one that holds ends the wait on the spot. A node
+// an operator left in manual reads the same way in five seconds as it does
+// now, so spending the timeout on it delays the message and changes nothing.
+func TestWaitUntil_EndsAtOnceOnAPersistentNoReading(t *testing.T) {
+	b := &fakeBinding{
+		values:         map[string]any{"Loaded": true},
+		noReadingFor:   map[string]int{"Loaded": -1},
+		noReadingHolds: map[string]bool{"Loaded": true},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 5000, { pollMs: 1 });
+			return opcua.success({});`
+	})
+	start := time.Now()
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Persistent || res.Err == nil ||
+		!strings.Contains(res.Err.Error(), "UncertainLastUsableValue") {
+		t.Fatalf("outcome %v, err %v: want persistent, naming the status", res.Outcome, res.Err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("the wait took %v: it spent its timeout on a condition that was never going to clear", took)
+	}
+	if n := b.count("read Loaded"); n != 1 {
+		t.Errorf("%d reads, want 1: a condition that holds is not polled (ops: %v)", n, b.snapshot())
+	}
+}
+
+// Outside a wait the same answer is an ordinary failed read. Polling belongs
+// to wait_until, and a read that quietly re-read would be a retry nobody
+// asked for and nothing bounds.
+func TestRead_NoReadingOutsideAWaitIsAnOrdinaryFailure(t *testing.T) {
+	b := &fakeBinding{
+		values:       map[string]any{"Level": int64(7)},
+		noReadingFor: map[string]int{"Level": 1},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `const v = opcua.read({nodeId: "Level"});
+			return opcua.success({level: v});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Transient || res.Err == nil ||
+		!strings.Contains(res.Err.Error(), "UncertainLastUsableValue") {
+		t.Fatalf("outcome %v, err %v: want transient, naming the status", res.Outcome, res.Err)
+	}
+	if n := b.count("read Level"); n != 1 {
+		t.Errorf("%d reads, want 1: read reads once (ops: %v)", n, b.snapshot())
+	}
+}
+
+// A wait that runs out against a machine that kept answering with no reading
+// says what the machine kept saying. "Timed out" on its own sends the reader
+// to the network for a node that was answering all along.
+func TestWaitUntil_NamesTheCauseInTheTimeoutError(t *testing.T) {
+	b := &fakeBinding{
+		values:       map[string]any{"Loaded": true},
+		noReadingFor: map[string]int{"Loaded": -1},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 60, { pollMs: 1 });
+			return opcua.success({});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "timed out") ||
+		!strings.Contains(res.Err.Error(), "UncertainLastUsableValue") {
+		t.Fatalf("err %v: want both the timeout and the status the machine kept answering", res.Err)
+	}
+}
+
+// onTimeout decides the run whenever the wait did not finish, including when
+// every read answered with no reading. The script wrote it because a wait
+// that does not finish leaves the machine in a state nobody has read.
+func TestWaitUntil_HonoursOnTimeoutWhenEveryReadFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts string
+		want Outcome
+	}{
+		{"with no onTimeout", `, { pollMs: 1 }`, Transient},
+		{"under onTimeout persistent", `, { pollMs: 1, onTimeout: "persistent" }`, Persistent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBinding{
+				values:       map[string]any{"Loaded": true},
+				noReadingFor: map[string]int{"Loaded": -1},
+			}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 60` + tc.opts + `);
+					return opcua.success({});`
+			})
+			res := engine.Run(t.Context(), map[string]any{})
+			if res.Outcome != tc.want {
+				t.Fatalf("outcome %v, err %v: want %v", res.Outcome, res.Err, tc.want)
+			}
+		})
+	}
+}
+
+// The predicate decides a handshake, so it is handed a value the machine
+// answered Good and nothing else. A predicate that saw a value from a failed
+// read could confirm a write from a reading the machine did not vouch for.
+func TestWaitUntil_NeverCallsThePredicateOnAFailedRead(t *testing.T) {
+	b := &fakeBinding{
+		values:       map[string]any{"Loaded": true},
+		noReadingFor: map[string]int{"Loaded": 2},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `let seen = [];
+			opcua.wait_until({nodeId: "Loaded"}, v => { seen.push(v); return v === true; }, 5000, { pollMs: 1 });
+			return opcua.success({seen: seen.length});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v: want delivered", res.Outcome, res.Err)
+	}
+	data, _ := res.Data.(map[string]any)
+	if n, _ := number(data["seen"]); n != 1 {
+		t.Errorf("the predicate ran %v times, want 1: the two reads with no reading in them must never reach it (data %v)", n, res.Data)
 	}
 }

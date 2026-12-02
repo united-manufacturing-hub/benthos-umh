@@ -53,6 +53,7 @@ type runState struct {
 	mutErr         error  // the first operation of a cleanup block that failed: the machine was not handed back (cleanupEvidence)
 	mutWhere       string // which one, for the cleanup's error message
 	waitPersistent bool   // a wait that ran out was told onTimeout persistent
+	waitErr        error  // what ended that wait, named: the run reports this rather than the bare timeout
 	cleanup        bool   // this run is a cleanup block, which has no ending to record
 }
 
