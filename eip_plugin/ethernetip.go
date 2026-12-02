@@ -16,7 +16,6 @@ package eip_plugin
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -265,17 +264,13 @@ func (g *EIPInput) Connect(_ context.Context) error {
 
 		// just an example which works for WAGO maybe reproducible for other devices
 		err = g.logDeviceProperties()
-
-		// gologix disconnects on a transport error; returning nil would
-		// report a connection that is gone
-		if !g.CIP.Connected() {
-			if err == nil {
-				return errors.New("lost connection while reading device properties")
+		if err != nil {
+			// gologix disconnects on a transport error; returning nil would
+			// report a connection that is gone
+			if !g.CIP.Connected() {
+				return fmt.Errorf("lost connection while reading device properties: %w", err)
 			}
 
-			return fmt.Errorf("lost connection while reading device properties: %w", err)
-		}
-		if err != nil {
 			g.Log.Warnf("Unable to get device properties: %v", err)
 		}
 	}

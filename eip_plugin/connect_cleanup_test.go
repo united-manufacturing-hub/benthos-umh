@@ -59,7 +59,7 @@ import (
 // quoted, with the spec in this file that checks it. Units marked O bind the
 // originator. Units marked T+O bind both ends; below is their originator's
 // side, or why nothing checks it. The units marked T, and the target's side
-// of the T+O units, are in faulteip's package doc.
+// of the T+O units (marked T there), are in faulteip's package doc.
 //
 //   - EIP-SES-02, O, Table 2-4.7: a RegisterSession request's Session handle
 //     is 0. "registers every session with session handle 0, on a reconnect
@@ -411,8 +411,9 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	//
 	// This row is a tripwire: it passes while the bug exists and fails once
 	// gologix fixes it. It is keyed on presences, the refused Disconnect and
-	// the socket the kernel still lists, not on an absence. When it fails after a gologix bump,
-	// delete gologixClient and this row in the same commit.
+	// the socket the kernel still lists, not on an absence. When it fails
+	// after a gologix bump, delete gologixClient and this row in the same
+	// commit.
 	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
 		Label("known-bug"), func() {
 			srv := faulteip.New(GinkgoT())
@@ -556,8 +557,8 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 
 var _ = Describe("ethernetip input in a running stream against a PLC that refuses every connection", func() {
 	// As in production, Benthos's own retry loop drives Connect, with a
-	// backoff that grows from 100 ms to about a second. Unlike the rows above, the earlier sockets are
-	// unreachable here once gologix overwrites its reference, and the GC
+	// backoff that grows from 100 ms to about a second. Unlike the rows
+	// above, the earlier sockets are unreachable here once gologix overwrites its reference, and the GC
 	// would close them through their finalizers and hide a leak, so the GC is
 	// off for this row. An explicit runtime.GC() would still run; nothing on
 	// this path calls one.
