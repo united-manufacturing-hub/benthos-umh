@@ -743,3 +743,26 @@ func TestOutcomeError_AsReachesTheWrappedFault(t *testing.T) {
 type statusFault struct{ code string }
 
 func (f *statusFault) Error() string { return f.code }
+
+// A binding that names the operation and the address in its own error, as
+// the OPC UA one does, must not have them said twice in one line: "read
+// ns=2;s=Ready failed: read ns=2;s=Ready: ..." reads as two failures.
+func TestClassify_NamesTheFailedOperationOnce(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{"Ready": true}}
+	b.errs = map[string]error{
+		"read:Ready": errors.New("read Ready: the server returned status UncertainSensorNotAccurate"),
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Err == nil {
+		t.Fatal("want a failure")
+	}
+	if got := strings.Count(res.Err.Error(), "read Ready"); got != 1 {
+		t.Errorf("the operation is named %d times, want 1: %v", got, res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "read Ready failed: the server returned status UncertainSensorNotAccurate") {
+		t.Errorf("unexpected message: %v", res.Err)
+	}
+}
