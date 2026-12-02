@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
 )
 
 // Kind is one cause of a warning or error that a component logs. Its name,
@@ -53,7 +55,7 @@ type kindError struct {
 func (e *kindError) Error() string { return e.err.Error() }
 func (e *kindError) Unwrap() error { return e.err }
 
-var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var namePattern = regexp.MustCompile(`^` + errfield.NamePattern + `$`)
 
 // componentNames holds the name of every Component created so far. Two
 // components with one name would log the same error_kind for different causes.
@@ -93,9 +95,12 @@ func NewComponent(name string) *Component {
 		panic(fmt.Sprintf("errclass: component name %q is declared twice", name))
 	}
 	componentNames.seen[name] = true
-	c := &Component{name: name, kinds: map[string]*Kind{}}
-	c.unclassified = c.declare("unclassified", ownerUnknown)
-	return c
+	unclassified := &Kind{name: errfield.Unclassified(name), owner: ownerUnknown}
+	return &Component{
+		name:         name,
+		kinds:        map[string]*Kind{unclassified.name: unclassified},
+		unclassified: unclassified,
+	}
 }
 
 // UserKind declares the Kind "<component>::<name>" with the owner user, for a
@@ -120,7 +125,7 @@ func (c *Component) declare(name string, o owner) *Kind {
 	if !namePattern.MatchString(name) {
 		panic(fmt.Sprintf("errclass: kind name %q in component %q is not lowercase snake_case", name, c.name))
 	}
-	full := c.name + "::" + name
+	full := errfield.KindName(c.name, name)
 	if _, ok := c.kinds[full]; ok {
 		panic(fmt.Sprintf("errclass: %s is declared twice", full))
 	}
