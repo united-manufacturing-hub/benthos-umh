@@ -263,24 +263,7 @@ lag), see the Redpanda Connect
 [redpanda input](https://docs.redpanda.com/redpanda-connect/components/inputs/redpanda) and
 [metrics](https://docs.redpanda.com/redpanda-connect/components/metrics/about) documentation.
 
-## 7 Moving a preview `uns_beta` flow
-
-`uns_beta` was the preview name for this engine and is no longer a plugin. Change the input name
-to `uns` and add the flag:
-
-```yaml
-input:
-  uns:
-    compatibility:
-      reliable_delivery: true
-    # the rest of your uns_beta configuration, unchanged
-```
-
-One difference to check: `uns_beta` required `umh_topics` and rejected an empty list. `uns`
-defaults it to `.*`, so a config that `uns_beta` refused is now accepted and reads the whole
-namespace. Set `umh_topics` explicitly if you meant something narrower.
-
-## 8 Typical end-to-end flow
+## 7 Typical end-to-end flow
 
 ```mermaid
 graph LR
@@ -291,7 +274,7 @@ graph LR
 
 Use this pattern when you need to tap into the Unified Namespace, enrich / transform the stream, and publish the result back (or to another cluster).
 
-## 9 FAQs / Troubleshooting
+## 8 FAQs / Troubleshooting
 
 - **"No messages appear"** – your regex under `umh_topic:` or `umh_topics:` filtered everything out.
   Start with `.*` (or `[".*"]` for umh_topics), verify flow, then tighten the pattern.
