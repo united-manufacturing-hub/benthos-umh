@@ -55,6 +55,7 @@ header:
     - "cover.profile"
     - "topic_browser_plugin/testing/sample_output.txt"
     - "topic_browser_plugin/testing/sample_output_small.txt"
+    - "probe_behavior/testdata/behavior.golden"
     - "stream_processor_plugin/docs/diagrams/processing_flow.*"
     - "sparkplug_plugin/sparkplugb/sparkplug_b_official.pb.go"
 
