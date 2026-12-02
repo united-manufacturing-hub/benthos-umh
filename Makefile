@@ -96,7 +96,7 @@ test-schema-export: $(GOTESTSUM)
 
 .PHONY: test-eip
 test-eip:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./eip_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race ./eip_plugin/...
 
 .PHONY: test-modbus
 test-modbus:
