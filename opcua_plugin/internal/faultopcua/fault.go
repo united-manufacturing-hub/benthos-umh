@@ -131,6 +131,22 @@ func (s *Server) RefuseRead(v *Variable, status ua.StatusCode) *Fault {
 	return s.arm(v, &Fault{kind: faultRefuseRead, status: status})
 }
 
+// RefuseReadFor answers a read with status for after, then lets the real
+// value through: a status the server clears by itself, such as
+// BadWaitingForInitialData before the first value arrives from the device.
+// RefuseRead is the same answer with no end to it. status must not be Good
+// and after must be positive.
+func (s *Server) RefuseReadFor(v *Variable, status ua.StatusCode, after time.Duration) *Fault {
+	s.t.Helper()
+	if isGood(status) {
+		return s.refuse("faultopcua: RefuseReadFor: status must not be Good, got %v", status)
+	}
+	if after <= 0 {
+		return s.refuse("faultopcua: RefuseReadFor: after must be positive, got %v", after)
+	}
+	return s.arm(v, &Fault{kind: faultRefuseReadFor, status: status, after: after})
+}
+
 // FlapValue alternates the node between other and its real value on every
 // read, starting with other, as a machine with two controllers does.
 func (s *Server) FlapValue(v *Variable, other any) *Fault {
@@ -228,6 +244,8 @@ func (k faultKind) String() string {
 		return "RefuseWrite"
 	case faultRefuseRead:
 		return "RefuseRead"
+	case faultRefuseReadFor:
+		return "RefuseReadFor"
 	case faultFlapValue:
 		return "FlapValue"
 	case faultAnswerLate:

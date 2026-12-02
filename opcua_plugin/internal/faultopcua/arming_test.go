@@ -38,9 +38,9 @@ const armCaseEnv = "FAULTOPCUA_ARM_CASE"
 //   - RefuseWrite (and RefuseRead, which shares the parameter) armed with a
 //     Good status would answer the machine's honest answer while recording a
 //     firing and reporting fired.
-//   - RaiseFlagLate with no wait would be over before it was armed: it would
-//     never take effect and would read exactly like a fault that never
-//     injected.
+//   - RaiseFlagLate and RefuseReadFor with no wait would be over before they
+//     were armed: they would never take effect and would read exactly like a
+//     fault that never injected.
 //   - AnswerLate with no delay would answer on time while reporting that it
 //     answered late.
 //
@@ -71,6 +71,16 @@ func TestArming_RefusesWhatItCannotArm(t *testing.T) {
 			srv := faultopcua.New(t)
 			v := srv.AddVariable("Flag", true)
 			srv.RefuseRead(v, ua.StatusOK)
+		}},
+		{"RefuseReadFor with a Good status", "status must not be Good", func(t *testing.T) {
+			srv := faultopcua.New(t)
+			v := srv.AddVariable("Level", int32(42))
+			srv.RefuseReadFor(v, ua.StatusOK, time.Second)
+		}},
+		{"RefuseReadFor with no wait at all", "after must be positive", func(t *testing.T) {
+			srv := faultopcua.New(t)
+			v := srv.AddVariable("Level", int32(42))
+			srv.RefuseReadFor(v, ua.StatusBadWaitingForInitialData, 0)
 		}},
 		{"RaiseFlagLate with no wait at all", "after must be positive", func(t *testing.T) {
 			srv := faultopcua.New(t)

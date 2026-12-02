@@ -33,6 +33,7 @@ const (
 	faultAcceptWriteNeverApply faultKind = iota
 	faultRefuseWrite
 	faultRefuseRead
+	faultRefuseReadFor
 	faultFlapValue
 	faultAnswerLate
 	faultNeverAnswer
@@ -146,6 +147,13 @@ func (ns *faultNamespace) read(c *caller, id *ua.NodeID, attr ua.AttributeID) *u
 		f.tookEffect()
 		if f.toggle() {
 			return server.DataValueFromValue(f.served)
+		}
+		return ns.attribute(id, attr)
+	case faultRefuseReadFor:
+		// Only until f.after has passed since arming.
+		if time.Since(f.armedAt) < f.after {
+			f.tookEffect()
+			return statusValue(f.status)
 		}
 		return ns.attribute(id, attr)
 	case faultRaiseFlagLate:
