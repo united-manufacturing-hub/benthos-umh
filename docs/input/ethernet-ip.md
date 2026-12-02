@@ -141,3 +141,11 @@ This is not yet implemented and currently not set to a specific timeline.
 **MultiRead (not yet implemented)**
 
 This is not yet implemented and currently not set to a specific timeline, but will improve reading time out of your plc if it supports this service.
+
+**Connection handling**
+
+If the PLC refuses a connection, the input closes the TCP connection of that attempt, so no session stays open on the PLC. Benthos then retries. The delay between attempts starts at 100 ms and grows to at most one second.
+
+If the input loses a connection before it has read a value on it, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. If the input has read at least one value on the connection, it reconnects at once.
+
+The input reads the device information (vendor, device type, product code, serial and name) once, on its first successful connection, and logs it. If the PLC drops the connection while the input reads the device information, that connection attempt fails. The next attempt does not read the device information.
