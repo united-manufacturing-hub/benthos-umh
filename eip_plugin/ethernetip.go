@@ -55,7 +55,7 @@ type EIPInput struct {
 
 	// zero means socketTimeoutDefault; only tests set it
 	socketTimeout time.Duration
-	//	Client *gologix.Client
+
 	Log *service.Logger
 }
 
@@ -351,9 +351,10 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				g.Log.Errorf("Lost connection to EIP controller: %v", err)
 				g.disconnect()
 
-				// the next Connect usually succeeds, so Benthos's connect
-				// backoff does not apply: without the pause, a PLC that
-				// drops every read would get a new session per round trip.
+				// the next Connect usually succeeds, so Benthos waits only
+				// its fixed 100 ms, not its connect backoff: without the
+				// pause, a PLC that drops every read would get many new
+				// sessions per second, whatever the pollRate.
 				// A session that delivered may have hit an idle timeout
 				// behind a long pollRate, and pausing then would skip every
 				// other poll.
