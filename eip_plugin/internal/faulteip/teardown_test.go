@@ -90,6 +90,8 @@ func TestCloseLeavesNoGoroutines(t *testing.T) {
 func TestAServerErrorFailsTheTest(t *testing.T) {
 	tb := &fakeTB{}
 	srv := faulteip.New(tb)
+	// tb's cleanups run only if the test gets that far; Close is idempotent
+	t.Cleanup(func() { _ = srv.Close() })
 	conn, handle := dialSession(t, srv)
 
 	// a SendRRData too short to carry a service
@@ -114,6 +116,8 @@ func TestAServerErrorFailsTheTest(t *testing.T) {
 func TestACleanServerPassesTheTest(t *testing.T) {
 	tb := &fakeTB{}
 	srv := faulteip.New(tb)
+	// tb's cleanups run only if the test gets that far; Close is idempotent
+	t.Cleanup(func() { _ = srv.Close() })
 	conn := dialRegistered(t, srv)
 	_ = conn.Close()
 

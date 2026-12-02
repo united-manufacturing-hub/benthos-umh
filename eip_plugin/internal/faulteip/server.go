@@ -200,6 +200,9 @@ func (s *Server) accept() {
 
 func (s *Server) serve(c *Conn) {
 	defer s.wg.Done()
+	// runs after ended has recorded who closed the connection, and releases
+	// a socket the client closed or the server could not parse
+	defer func() { _ = c.conn.Close() }()
 	defer func() {
 		s.mu.Lock()
 		exit := s.serveExit
@@ -353,7 +356,9 @@ func (c *Conn) CIPConnections() int {
 		return 0
 	}
 
-	// a client that sends more Forward Closes than it opened has none left
+	// a client that sends more Forward Closes than it opened has none left.
+	// The server does not match a Forward Close to the connection it names,
+	// so two closes of one connection count as two.
 	return max(0, int(c.cipOpened.Load()-c.forwardCloses.Load()))
 }
 

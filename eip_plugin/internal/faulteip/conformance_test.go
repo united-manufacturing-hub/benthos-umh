@@ -59,10 +59,10 @@ func TestSpec_2_3_2_UnsupportedCommandGetsStatus0x0001(t *testing.T) {
 		t.Errorf("UnsupportedCommands = %d, want 1", c.UnsupportedCommands())
 	}
 
-	// the session survives: a request in it is still answered
-	send(t, conn, request{cmd: cancel, handle: handle})
-	if _, _, ok := readReply(conn, within); !ok || !c.Open() {
-		t.Fatal("the unsupported command broke the session")
+	// the session survives: a request that needs its handle still succeeds
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	if reply, _, ok := readReply(conn, within); !ok || reply.status != 0 || !c.Open() {
+		t.Fatalf("the unsupported command broke the session: reply ok = %v, status 0x%04X", ok, reply.status)
 	}
 }
 
@@ -249,17 +249,15 @@ func TestSpec_2_4_5_UnRegisterSessionClosesTheConnection(t *testing.T) {
 	c := waitForConn(t, srv)
 
 	send(t, conn, request{cmd: cmdUnRegister, handle: handle})
-	if _, _, ok := readReply(conn, within); ok {
-		t.Fatal("UnRegisterSession was answered")
+	// no reply, not even part of one, and the server closed its end: the
+	// client reads EOF, not a byte or a deadline
+	buf := make([]byte, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(within))
+	if n, err := conn.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("read after UnRegisterSession = %d bytes, %v; want no reply and EOF", n, err)
 	}
 	if !c.UnRegistered() || c.Open() {
 		t.Fatalf("UnRegistered = %v, Open = %v, want true and false", c.UnRegistered(), c.Open())
-	}
-	// the server closed its end: the client reads EOF, not a deadline
-	buf := make([]byte, 1)
-	_ = conn.SetReadDeadline(time.Now().Add(within))
-	if _, err := conn.Read(buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("read after UnRegisterSession = %v, want EOF: the server did not close the connection", err)
 	}
 	if closedWithin(c.ClosedByClient(), openFor) {
 		t.Error("the server's close after UnRegisterSession was reported as a client close")
