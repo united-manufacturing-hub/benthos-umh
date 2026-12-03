@@ -180,6 +180,10 @@ test-classic-to-core:
 test-ads:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./beckhoff_ads_plugin/...
 
+.PHONY: test-bundle
+test-bundle:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./cmd/benthos/bundle/...
+
 .PHONY: test-pkg
 test-pkg:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/...
