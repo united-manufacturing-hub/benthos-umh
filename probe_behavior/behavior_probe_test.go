@@ -989,20 +989,17 @@ tag_processor:
     return [42, 43];
 `, []any{1})
 
-	// 19 — the counters a stream run bumps, so the gate covers what a
-	// dashboard sees and not only messages and logs. One message through a
-	// one-stage config, so the runtime pool is drawn on exactly once and the
-	// vm_pool counters are deterministic: the first (and only) draw is a miss,
-	// never a hit. ENG-8281 removed vm_pool_hits and vm_pool_misses from both
-	// plugins; a case without metrics cannot see that.
-	reportMetrics(t, "nodered/metrics-vm-pool", `
+	// 19 — the counters a stream run bumps for one message through a
+	// one-stage config, so the gate covers what a dashboard sees and not only
+	// messages and logs.
+	reportMetrics(t, "nodered/metrics-one-message", `
 nodered_js:
   code: |
     msg.payload = "ok";
     return msg;
 `, []any{1})
 
-	reportMetrics(t, "tagproc/metrics-vm-pool", `
+	reportMetrics(t, "tagproc/metrics-one-message", `
 tag_processor:
   defaults: |
     msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";

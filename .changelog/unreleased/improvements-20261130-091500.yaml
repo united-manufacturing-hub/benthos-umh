@@ -1,0 +1,3 @@
+kind: improvements
+body: Node-RED JavaScript Processor (nodered_js) and Tag Processor (tag_processor) no longer report the `vm_pool_hits` and `vm_pool_misses` metrics. They counted how often the processor reused an internal JavaScript runtime instead of creating one, which says nothing a user can act on, and no UMH dashboard shows them. A dashboard panel or alert of your own that reads either metric gets no more data after the update; remove it (ENG-8281)
+time: 2026-11-30T09:15:00.000000000Z
