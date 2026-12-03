@@ -45,15 +45,15 @@ type faultNamespace struct {
 	// t receives the failures the server reports from its own goroutines.
 	t TB
 
-	// stored guards the nodes' attributes. gopcua stores a value without a
-	// lock, and a node is read from the service loop, from gopcua's
-	// monitored-item goroutines and from Variable.Value. release takes it,
-	// so no value is stored once the server is closing.
+	// stored guards the nodes' attributes. gopcua v0.9.1 stores a value
+	// without a lock, and a node is read from the service loop, from
+	// gopcua's monitored-item goroutines and from Variable.Value. release
+	// takes it, so no value is stored once the server is closing.
 	stored sync.RWMutex
 
 	mu        sync.Mutex
-	behaviors map[string]Behavior // keyed by the node's StringID; one per node
-	vars      map[string]*Variable
+	behaviors map[string]Behavior  // keyed by the node's StringID; one per node
+	vars      map[string]*Variable // keyed by the node's StringID; one per node
 
 	// closed is closed by release when the server closes: it is what
 	// Server.Done hands a blocking hook, and the handlers serve nothing
@@ -135,7 +135,7 @@ func (ns *faultNamespace) recoverHook(side string) {
 }
 
 // attribute reads a node's attribute from gopcua's namespace. A NodeClass
-// read takes the lock exclusively, because gopcua rewrites the stored
+// read takes the lock exclusively, because gopcua v0.9.1 rewrites the stored
 // NodeClass from uint32 to int32 when it reads it.
 func (ns *faultNamespace) attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
 	if attr == ua.AttributeIDNodeClass {
@@ -249,6 +249,9 @@ func (s *Server) readNode(c *Conn, n *ua.ReadValueID) *ua.DataValue {
 	if code, stop := s.stopped(c); stop {
 		return Status(code)
 	}
+	if n.NodeID == nil {
+		return Status(ua.StatusBadNodeIDUnknown)
+	}
 	if s.isOurs(n.NodeID) {
 		return s.ns.read(c, n.NodeID, n.AttributeID)
 	}
@@ -263,6 +266,9 @@ func (s *Server) readNode(c *Conn, n *ua.ReadValueID) *ua.DataValue {
 func (s *Server) writeNode(c *Conn, n *ua.WriteValue) ua.StatusCode {
 	if code, stop := s.stopped(c); stop {
 		return code
+	}
+	if n.NodeID == nil {
+		return ua.StatusBadNodeIDUnknown
 	}
 	if s.isOurs(n.NodeID) {
 		return s.ns.write(c, n.NodeID, n.AttributeID, n.Value)
@@ -327,21 +333,18 @@ func (ns *faultNamespace) report(format string, args ...any) {
 	ns.t.Errorf(format, args...)
 }
 
-// behaviorFor is the Behavior of a node, or the honest one.
+// behaviorFor is the Behavior of a node, or the honest one. The id is one
+// the request handlers have already matched against this namespace, so it is
+// never nil.
 func (ns *faultNamespace) behaviorFor(id *ua.NodeID) Behavior {
-	if id == nil {
-		return Behavior{}
-	}
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	return ns.behaviors[id.StringID()]
 }
 
-// varFor finds the handle of one of our nodes.
+// varFor finds the handle of one of our nodes. As in behaviorFor, the id has
+// already been matched against this namespace.
 func (ns *faultNamespace) varFor(id *ua.NodeID) *Variable {
-	if id == nil {
-		return nil
-	}
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	return ns.vars[id.StringID()]

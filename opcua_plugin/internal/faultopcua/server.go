@@ -50,13 +50,14 @@ type Server struct {
 	host  string
 	port  int // where the OPC UA server listens, behind the proxy
 
-	// mu serializes Start and Close and guards the fields below. gopcua's
-	// Start publishes its listener without a lock and its Close reads it,
-	// so a Close during Start could leave the listener open.
+	// mu serializes Start and Close and guards the fields below. In gopcua
+	// v0.9.1, Start publishes its listener without a lock and Close reads
+	// it, so a Close during Start could leave the listener open.
 	mu sync.Mutex
 
 	// cancel ends the context gopcua's accept and service loops run under.
-	// gopcua's Close does not end the service loop, so Close calls cancel.
+	// gopcua v0.9.1's Close does not end the service loop, so Close calls
+	// cancel.
 	cancel context.CancelFunc
 
 	// stopOnDone unregisters the Close that Start arranges for when its
@@ -131,14 +132,27 @@ func New(t TB) *Server {
 // AddVariable gives the server a readable and writable node holding value, and
 // returns the handle a Behavior is given against.
 //
-// A name is used once. gopcua replaces the map entry for a repeated node ID
-// and leaves the first node in its list, so two handles would alias one node
-// and the first handle's counter would stay at zero while its Value still
-// answered. The second call fails the test and answers with the first handle.
+// A name is used once. gopcua v0.9.1 replaces the map entry for a repeated
+// node ID and leaves the first node in its list, so two handles would alias
+// one node and the first handle's counter would stay at zero while its Value
+// still answered. The second call fails the test and answers with the first
+// handle.
+//
+// value must be a type OPC UA has a variant for, and this is the one place
+// in the package where getting that wrong is fatal rather than reported.
+// gopcua v0.9.1 stores the value as a closure it calls on the first read
+// (server/node.go:125-127), so the panic arrives on the service loop or on a
+// monitored-item goroutine, where nothing recovers it and it takes the test
+// binary with it. The same mistake inside a hook, through [Value], is caught
+// and fails the spec by name.
 func (s *Server) AddVariable(name string, value any) *Variable {
 	s.t.Helper()
+	// The key is the node's StringID at both ends, the way behaviors is
+	// keyed. gopcua builds the node's ID from name, so the key has to be
+	// built the same way rather than from name directly.
+	key := ua.NewStringNodeID(s.ns.ID(), name).StringID()
 	s.ns.mu.Lock()
-	if first, dup := s.ns.vars[name]; dup {
+	if first, dup := s.ns.vars[key]; dup {
 		s.ns.mu.Unlock()
 		s.t.Fatalf("faultopcua: AddVariable: %q is already a node on this server; "+
 			"a second node of that name would alias the first, whose handle would then count nothing", name)
@@ -146,7 +160,7 @@ func (s *Server) AddVariable(name string, value any) *Variable {
 	}
 	n := s.ns.AddNewVariableStringNode(name, value)
 	v := &Variable{ns: s.ns, id: n.ID(), name: name}
-	s.ns.vars[name] = v
+	s.ns.vars[n.ID().StringID()] = v
 	s.ns.mu.Unlock()
 	return v
 }
@@ -201,8 +215,8 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.closed {
 		return errors.New("faultopcua: Start: the server is closed")
 	}
-	// gopcua's Start on a bound port replaces its listener with nil, and
-	// its Close would then leave the first listener open.
+	// gopcua v0.9.1's Start on a bound port replaces its listener with
+	// nil, and its Close would then leave the first listener open.
 	if s.started {
 		return errors.New("faultopcua: Start: the server is already running")
 	}
@@ -221,13 +235,8 @@ func (s *Server) Start(ctx context.Context) error {
 
 // Close stops the server and releases any request a hook is holding. New
 // registers it with t.Cleanup; calling it again, or before Start, is safe.
-//
-// The order matters. Closing Done lets the service loop out of any request a
-// hook holds, and the handlers serve and store nothing more once the server is
-// closing. gopcua's Close then closes the listener and the secure channels and
-// waits for the goroutines that read them. Those hand their requests to the
-// service loop over a channel with no way out, so the loop must run until they
-// are gone. Only then does cancel end the service loop.
+// The four steps below have to run in the order they are written, and each
+// says why.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -238,9 +247,19 @@ func (s *Server) Close() error {
 	if s.stopOnDone != nil {
 		s.stopOnDone()
 	}
+	// First: closing Done lets the service loop out of any request a hook
+	// is holding, and the handlers serve and store nothing more.
 	s.ns.release()
-	s.proxy.shutdown() // not counted as cuts: closing is not a session drop
+	// Then the proxy, whose own connections are not counted as cuts,
+	// because closing the server is not a session drop.
+	s.proxy.shutdown()
+	// Then gopcua's Close, which closes the listener and the secure
+	// channels and waits for the goroutines reading them. In v0.9.1 those
+	// hand their requests to the service loop over an unbuffered channel
+	// with no escape, so the loop must still be running until they are
+	// gone.
 	err := s.srv.Close()
+	// Only now: cancel ends the service loop gopcua's Close left running.
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -248,9 +267,9 @@ func (s *Server) Close() error {
 }
 
 // getEndpoints answers with every endpoint the server has, each naming the
-// proxy. gopcua's handler answers only endpoints whose URL equals the one the
-// client asked about, and its endpoints name the listener, so a client asking
-// about Endpoint() would get none.
+// proxy. gopcua v0.9.1's handler answers only endpoints whose URL equals the
+// one the client asked about, and its endpoints name the listener, so a
+// client asking about Endpoint() would get none.
 func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
 	req, ok := r.(*ua.GetEndpointsRequest)
 	if !ok {

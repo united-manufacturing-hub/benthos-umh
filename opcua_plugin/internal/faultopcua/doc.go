@@ -28,6 +28,15 @@
 // hook took effect. The second assertion is not optional. A hook that silently
 // failed to run reads exactly like a machine the client handled.
 //
+// The witness for the second assertion is the test's own counter, and where it
+// sits decides what it means. Increment it as the hook's first statement, on
+// every path through the hook, before any branch that decides how to answer. A
+// counter that only increments where the node misbehaves says the branch was
+// reached, not that the node misbehaved: a hook whose condition stopped being
+// true still runs, still answers honestly, and still leaves that counter at
+// zero -- which reads as "the hook never ran" when the truth is "the hook ran
+// and did nothing".
+//
 // A [Behavior] is two optional hooks, one per side. A nil hook, and a Read hook
 // that returns nil, answer the way an honest server would, so Behavior{} is an
 // honest node and a hook that misbehaves only sometimes returns nil the rest of
