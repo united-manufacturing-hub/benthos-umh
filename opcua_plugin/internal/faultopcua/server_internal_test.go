@@ -217,6 +217,34 @@ var _ = Describe("Start", func() {
 	})
 })
 
+var _ = Describe("a monitored item's read", func() {
+	// gopcua answers a monitored item from its own goroutine, with no
+	// client request behind it, so there is no connection for a hook to
+	// cut and no caller whose deadline a hook could run out. That read
+	// goes to the node directly: a scenario about a subscribing client
+	// changes the stored value, it does not set a Read hook.
+	It("is answered honestly however the node's Read hook answers", func() {
+		rec := &recordingTB{TB: GinkgoT()}
+		srv := New(rec)
+		v := srv.AddVariable("Flag", true)
+		var hit atomic.Int64
+		srv.Behave(v, Behavior{
+			Read: func(c *Conn) *ua.DataValue {
+				hit.Add(1)
+				c.Cut()
+				return Status(ua.StatusBadInternalError)
+			},
+		})
+
+		dv := srv.ns.Attribute(v.id, ua.AttributeIDValue)
+
+		Expect(dv.Status).To(Equal(ua.StatusOK))
+		Expect(dv.Value.Value()).To(BeTrue())
+		Expect(hit.Load()).To(BeZero(), "the hook answered a read no client made")
+		Expect(rec.reported()).To(BeEmpty())
+	})
+})
+
 var _ = Describe("the node store", func() {
 	// gopcua rewrites the stored NodeClass from uint32 to int32 on the
 	// first read, so that read writes the node. A client read and a
