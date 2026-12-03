@@ -558,6 +558,11 @@ var _ = Describe("ethernetip input's log when a connect fails", func() {
 
 			fault.Disarm()
 			Expect(input.Connect(ctx)).To(Succeed())
+			// the line this row pins is the connected transport's, the mode this
+			// input runs (messagingMode unset): the unconnected transport logs
+			// "EIP unconnected session established" instead, pinned in
+			// messaging_mode_test.go, because it opens a session and never a CIP
+			// connection
 			Expect(logs.messages(slog.LevelInfo)).To(ContainElement(ContainSubstring("EIP connection established")),
 				"the input's log was not captured, so this spec proved nothing")
 			Expect(input.Close(ctx)).To(Succeed())

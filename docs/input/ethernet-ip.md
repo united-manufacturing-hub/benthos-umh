@@ -57,6 +57,7 @@ input:
     path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; an odd number of bytes is refused unless allowOddLengthPath is true
     allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
+    messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection)
     listAllTags: false | true # (currently not supported)
     useMultiRead: false | true # (currently not supported)
     attributes:
@@ -110,6 +111,22 @@ input:
       - name: "tagName"
         type: "bool"
 ```
+
+**Messaging mode**
+
+`messagingMode` decides how the input talks to the controller:
+
+* `connected` opens a CIP connection with a Forward Open request, the way the input always read before. Leave the field unset for the same behaviour.
+* `unconnected` reads every tag as its own Unconnected Send request, without ever opening a CIP connection. This works at controllers that refuse every Forward Open — the error of a refused Forward Open names this setting and what it costs, so the way out is visible where the failure is.
+
+The values are case-insensitive and anything else is rejected when the configuration is parsed. The setting is deliberately given no default: an unset field is not the same as `connected`, and a later version will give an unset field its own meaning.
+
+An unconnected reply carries about 504 bytes of data per tag, where a Large Forward Open connection negotiates 4000. Because of that:
+
+* A tag that needs more than about 504 bytes, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the ceiling.
+* A user-defined type or an Add-On Instruction cannot be checked at startup, because its wire size lives in the controller's template. It starts anyway: if it is too big, its read fails every poll and the input logs it by name, with the bytes that did fit included in the log line. Pinning `messagingMode: unconnected` is an explicit decision, and it reads what fits.
+
+A tag whose read comes back bigger than the reply — general status `0x06` — is never published: the input logs it by name with the partial data, and publishes the other tags of the same poll. The connection (or, in `unconnected` mode, the session) survives it.
 
 **Attributes**
 
@@ -179,3 +196,22 @@ If the PLC refuses a connection, the input closes the TCP connection of that att
 If the input loses a connection before it has delivered the values of a poll, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. The input reports the lost connection to Benthos before that wait, not after it. If the input has delivered at least one poll on the connection, it reconnects after Benthos's fixed delay of 100 ms. If none of the configured tags and attributes can be read, the input closes the connection, waits one `pollRate` and reconnects.
 
 The input reads the device information (vendor, device type, product code, serial and name) once, on its first successful connection, and logs it. If the PLC drops the connection while the input reads the device information, that connection attempt fails. The next attempt does not read the device information.
+
+In `unconnected` mode the input opens a session and logs `EIP unconnected session established`; it never sends a Forward Open, and `Close` closes the session's TCP connection without a Forward Close. `pollRate` still paces the reads and the reconnects in this mode, although there is no connection whose request packet interval it could set.
+
+## Delivery guarantees
+
+### Delivery and acknowledgement
+
+The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. Each poll publishes one message per tag that could be read and hands the batch to the pipeline, which delivers it at least once. A tag that fails its read is not published for that poll, and a value that changes between polls is missed: polling samples, it does not subscribe. A poll's values exist only in memory until the pipeline has delivered them, so a crash in between loses that one poll's values, and the next poll reads fresh ones.
+
+### Errors
+
+A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: an over-budget read returns the same partial reply every time, so a retry would return the same failure (ENG-8530). A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate`. Which connection refusals are worth another attempt at all is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
+
+### Limits
+
+* An unconnected reply carries about 504 bytes of data per tag. A tag that needs more is refused at startup; one that just overflows answers with general status `0x06` and the bytes that fit, which are logged and never published. The bound is the Unconnected Send's own; the automatic fallback that walks the transports around it is [ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531).
+* A user-defined type or an Add-On Instruction cannot be size-checked, because its wire size lives in the controller's template ([ENG-8530](https://linear.app/united-manufacturing-hub/issue/ENG-8530)). It reads if it fits and fails per read by name if it does not.
+* A refused Forward Open names the controller's general status today, because that is all the driver surfaces. The controller's full reason — every additional status word — is [ENG-8525](https://linear.app/united-manufacturing-hub/issue/ENG-8525).
+* The input has no retry behaviour of its own beyond reconnecting: failed batches are retried by the pipeline only in memory ([ENG-6683](https://linear.app/united-manufacturing-hub/issue/ENG-6683)).
