@@ -1,7 +1,7 @@
 // See avro.go for why this module exists.
 module github.com/hamba/avro/v2
 
-go 1.26.0
+go 1.27.4
 
 require github.com/iskorotkov/avro/v2 v2.35.0
 
