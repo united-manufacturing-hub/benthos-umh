@@ -154,7 +154,7 @@ type refusal struct {
 
 var (
 	cipRefusal = refusal{
-		arm: (*faulteip.Server).RefuseForwardOpen,
+		arm: func(s *faulteip.Server) *faulteip.Fault { return s.RefuseForwardOpen(0x01, 0, 0x0100) },
 		err: "bad status on response status: Connection failure",
 	}
 	encapsulationError = refusal{
@@ -415,7 +415,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// that waited for the next attempt would fail here.
 	It("leaves nothing open when the input is closed after a failed connect", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
@@ -459,7 +459,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
 		Label("known-bug"), func() {
 			srv := faulteip.New(GinkgoT())
-			fault := srv.RefuseForwardOpen()
+			fault := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 			client := gologix.NewClient(srv.Host())
 			client.Controller = *controllerAt(srv.Host(), srv.Port())
 			client.Logger = slog.New(slog.DiscardHandler)
@@ -570,7 +570,7 @@ var _ = Describe("ethernetip input's log when a connect fails", func() {
 				"the input's log was not captured, so this spec proved nothing")
 			Expect(input.Close(ctx)).To(Succeed())
 		},
-		Entry("PLC refuses the connection", (*faulteip.Server).RefuseForwardOpen, cipRefusal.err),
+		Entry("PLC refuses the connection", cipRefusal.arm, cipRefusal.err),
 		Entry("PLC drops the session while the input reads device properties",
 			(*faulteip.Server).DropOnGetAttribute, "lost connection while reading device properties"),
 	)
@@ -590,7 +590,7 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 		Expect(input.Connect(ctx)).To(Succeed())
 		// the state gologix leaves after a transport error
 		Expect(input.CIP.Disconnect()).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 
 		_, _, err := input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected))
@@ -612,7 +612,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that refuse
 		DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
 
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 
 		builder := service.NewStreamBuilder()
 		Expect(builder.SetLoggerYAML("level: none")).To(Succeed())
@@ -828,7 +828,7 @@ var _ = Describe("ethernetip input against the originator clauses of Volume 2", 
 
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.Close(ctx)).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
 		refuse.Disarm()
 		Expect(input.Connect(ctx)).To(Succeed())
@@ -931,7 +931,7 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	// socket. The cleanup must not fire on the refused first try.
 	It("connects through the standard Forward Open when the PLC refuses only the Large one", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseLargeForwardOpen()
+		fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0100)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(Succeed())
