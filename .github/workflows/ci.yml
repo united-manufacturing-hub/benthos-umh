@@ -124,8 +124,7 @@ jobs:
             cmd:
               - 'cmd/**'
             gomod:
-              - 'go.{mod,sum}'
-              - 'third_party/**'
+              - '{go.{mod,sum},third_party/**}'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
