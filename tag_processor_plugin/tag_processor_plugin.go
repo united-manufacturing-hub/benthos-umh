@@ -768,11 +768,15 @@ func (p *TagProcessor) compilePrograms() error {
 	return nil
 }
 
-// executeCompiledProgram runs a pre-compiled JS program. Returns (messages, reason, err).
-// reason is the drop label when err != nil; empty for deliberate drops (null/undefined).
-func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Program, jsMsg map[string]any, stageName string) ([]map[string]any, string, error) {
+// executeCompiledProgram runs a pre-compiled JS program. Returns the returned
+// messages, how many drops it recorded itself, and a drop label.
+//
+// reason is the drop label when err != nil; empty for deliberate drops
+// (null/undefined). in is the message the script read, used only to label the
+// drops this function records.
+func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Program, jsMsg map[string]any, stageName string, in *service.Message) ([]map[string]any, int, string, error) {
 	if program == nil {
-		return nil, "", nil
+		return nil, 0, "", nil
 	}
 
 	result, err := nodered_js_plugin.RunProgram(vm, program)
@@ -788,31 +792,37 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 			originalCode = fmt.Sprintf("compiled program: %s", stageName)
 		}
 		p.logJSError(err, originalCode, jsMsg)
-		return nil, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
+		return nil, 0, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
 	}
 
 	if result == nil || goja.IsNull(result) || goja.IsUndefined(result) {
-		return nil, "", nil
+		return nil, 0, "", nil
 	}
 
 	switch v := result.Export().(type) {
 	case []any:
 		messages := make([]map[string]any, 0, len(v))
-		for i, msg := range v {
-			if msg == nil {
+		recorded := 0
+		for i, el := range v {
+			if el == nil {
 				continue
 			}
-			msgMap, ok := msg.(map[string]any)
+			elMap, ok := el.(map[string]any)
 			if !ok {
-				return nil, "bad_array_element", fmt.Errorf("array element %d must be a message object, got %T", i, msg)
+				// Only this element is dropped; the malformed-meta check further
+				// down behaves the same way, under reason bad_return.
+				nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "bad_array_element", "tag_processor", stageName, in,
+					fmt.Errorf("array element %d must be a message object, got %T", i, el))
+				recorded++
+				continue
 			}
-			messages = append(messages, msgMap)
+			messages = append(messages, elMap)
 		}
-		return messages, "", nil
+		return messages, recorded, "", nil
 	case map[string]any:
-		return []map[string]any{v}, "", nil
+		return []map[string]any{v}, 0, "", nil
 	default:
-		return nil, "bad_return", fmt.Errorf("code must return a message object or array of message objects")
+		return nil, 0, "bad_return", fmt.Errorf("code must return a message object or array of message objects")
 	}
 }
 
@@ -875,7 +885,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	}
 
 	// Execute compiled program for maximum performance
-	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
+	messages, recorded, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName, msg)
 	if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
 		pooled = false
 	}
@@ -884,9 +894,14 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 		return nil
 	}
 
-	// 0 outputs (null/undefined/empty/all-nil array) = deliberate drop.
+	// 0 outputs (null/undefined/empty/all-nil array) = deliberate drop, but only
+	// when nothing was rejected: if every element of an array was malformed,
+	// executeCompiledProgram already counted each one, and calling it deliberate
+	// would both double-count and claim the user meant it.
 	if len(messages) == 0 {
-		p.messagesDropped.Incr(1, "deliberate")
+		if recorded == 0 {
+			p.messagesDropped.Incr(1, "deliberate")
+		}
 		return nil
 	}
 

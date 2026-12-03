@@ -167,34 +167,36 @@ func TestAScriptThatReturnsNothingDropsTheMessage(t *testing.T) {
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
+// A malformed element in a returned array is dropped on its own and the others
+// flow. This is what Node-RED does and what tag_processor already did.
 //
-// One malformed element in a returned array destroys every other element in
-// it. A script fanning one message into five loses all five because the third
-// has a bad meta value. tag_processor skips the bad element and lets the rest
-// flow, which is also what Node-RED does, and is the answer ENG-8128 keeps.
-//
-// Fixing this can only add messages that are dropped today, so it needs no
-// compatibility flag. Ticket: ENG-8373.
-func TestOneBadArrayElementDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// Before this, one bad element destroyed every other element beside it: a
+// script fanning one message into five lost all five because the third had a
+// bad meta value. The fix only adds messages that were dropped, so it needed no
+// compatibility flag.
+func TestOneBadArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`, 1)
+	if len(out) != 1 {
+		t.Fatalf("want the good element only, got %d: %v", len(out), out)
+	}
+	if !strings.Contains(out[0].payload, `"ok":1`) {
+		t.Errorf("want the good element, got %q", out[0].payload)
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
 // The sibling of the case above, reached by a different check: an element that
-// is not a message object at all, rather than one whose meta is malformed.
-// Both kinds destroy the whole array here. tag_processor destroys the whole
-// array for this kind too, and skips only the malformed-meta kind — so the two
-// plugins have three answers between them for one question.
+// is not a message object at all, rather than one whose meta is malformed. Both
+// kinds are now dropped on their own.
 //
-// Fixing this can only add messages that are dropped today. Ticket: ENG-8373.
-func TestANonObjectArrayElementAlsoDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, 42];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// Before this the two plugins had three answers between them for one question:
+// nodered_js destroyed the array for either kind, and tag_processor destroyed it
+// for this kind while skipping the other.
+func TestANonObjectArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runScript(t, `return [{payload: {ok: 1}}, 42];`, 1)
+	if len(out) != 1 {
+		t.Fatalf("want the good element only, got %d: %v", len(out), out)
+	}
+	if !strings.Contains(out[0].payload, `"ok":1`) {
+		t.Errorf("want the good element, got %q", out[0].payload)
 	}
 }
