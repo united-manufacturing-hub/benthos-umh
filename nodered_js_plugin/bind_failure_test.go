@@ -98,8 +98,10 @@ func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
 	return msg;`
 
 	res := service.MockResources()
+	// Raw source: the constructor wraps (jsruntime.Compile); pre-wrapping
+	// here would double-wrap and turn every return into undefined.
 	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
-		nodered_js_plugin.WrapScript(script), res.Logger(), res.Metrics(), cache.NewMemoryStore(0),
+		script, res.Logger(), res.Metrics(), cache.NewMemoryStore(0),
 	)
 	if err != nil {
 		t.Fatalf("construct: %v", err)

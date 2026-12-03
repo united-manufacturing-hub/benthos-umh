@@ -1,0 +1,52 @@
+# The exported surface of pkg/jsruntime, frozen by the spec at thirty-three
+# identifiers: twenty-five declarations and eight methods. surface_test.go
+# parses the package's own (non-test) files with go/ast and compares against
+# this file.
+#
+# Counting rule, stated so the rule is the same for the test and the golden:
+# a declaration is an exported top-level func, type, var, or const — each
+# named constant inside a const block is one declaration, so the eight
+# DropReason values count as eight. A method on an exported type is NOT a
+# declaration; the methods are the eight below, listed as Type.Method.
+#
+# The test asserts the exact sets against this file AND both counts (25, 8)
+# separately, so a name silently swapped for another fails the set
+# comparison, and a golden file edited to match a drifted surface still
+# fails the counts.
+
+declarations:
+ApplyMeta
+Compile
+CompileExpression
+DropReason
+ErrNativePanic
+Logger
+MessageToJS
+New
+Option
+PayloadFrom
+Program
+ReasonBadArrayElement
+ReasonBadReturn
+ReasonDeliberate
+ReasonInfraFailed
+ReasonJSThrow
+ReasonTopicBuildFailed
+ReasonValidation
+ReasonValueConvertFailed
+RecordDrop
+Runner
+ScriptError
+WithCache
+WithNodeRED
+WithProtobuf
+
+methods:
+Runner.Granted
+Runner.Run
+Runner.RunBool
+ScriptError.Error
+ScriptError.Line
+ScriptError.Script
+ScriptError.Stack
+ScriptError.Unwrap
