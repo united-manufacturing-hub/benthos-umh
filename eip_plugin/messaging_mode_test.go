@@ -110,7 +110,7 @@ tags:
 		Expect(err.Error()).To(ContainSubstring("messagingMode"))
 	})
 
-	It("keeps today's behaviour for a connected configuration, big tags included", func() {
+	It("keeps today's behavior for a connected configuration, big tags included", func() {
 		for _, mode := range []string{"", "connected"} {
 			input, err := parseItemsWithMode(mode, `
 tags:
@@ -302,12 +302,12 @@ var _ = Describe("the error of a refused Forward Open", func() {
 		input := inputAt(srv)
 
 		err := input.Connect(ctx)
-		Expect(err).To(MatchError(ContainSubstring("bad status on response status: Connection failure"),
-			"the controller's own status must stay in the error"))
-		Expect(err).To(MatchError(ContainSubstring("messagingMode: unconnected"),
-			"the error must name the field that reads the same controller without a CIP connection"))
-		Expect(err).To(MatchError(ContainSubstring("504"),
-			"the error must name the ceiling the field costs"))
+		Expect(err).To(MatchError(ContainSubstring("bad status on response status: Connection failure")),
+			"the controller's own status must stay in the error")
+		Expect(err).To(MatchError(ContainSubstring("messagingMode: unconnected")),
+			"the error must name the field that reads the same controller without a CIP connection")
+		Expect(err).To(MatchError(ContainSubstring("504")),
+			"the error must name the ceiling the field costs")
 		Expect(refuse.Count()).To(Equal(2), "the refusal never fired, so this spec proved nothing")
 
 		Expect(input.Close(ctx)).To(Succeed())
@@ -377,7 +377,7 @@ func parseUnconnectedItems(itemsYAML string) (*EIPInput, error) {
 // parseItemsWithMode parses an ethernetip config with messagingMode set to
 // mode ("" leaves the field out entirely, so absence stays absence) and items
 // from itemsYAML.
-func parseItemsWithMode(mode, itemsYAML string) (*EIPInput, error) {
+func parseItemsWithMode(mode string, itemsYAML string) (*EIPInput, error) {
 	GinkgoHelper()
 
 	conf := "endpoint: 127.0.0.1\npollRate: 1000\n"

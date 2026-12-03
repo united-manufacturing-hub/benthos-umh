@@ -260,13 +260,14 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	}
 
 	// The size check runs only on the unconnected transport, whose replies
-	// are bounded: a connected configuration keeps today's behaviour
+	// are bounded: a connected configuration keeps today's behavior
 	// unchanged, including items between 504 and 4000 bytes that work over a
 	// Large Forward Open. It is a function over the items, not constructor
 	// validation, because the cascade (ENG-8531) re-runs it per transport at
 	// descent time.
 	if messagingMode == messagingModeUnconnected {
-		if err := refuseTagsOverUnconnectedCeiling(allItems, unconnectedReplyCeiling); err != nil {
+		err = refuseTagsOverUnconnectedCeiling(allItems, unconnectedReplyCeiling)
+		if err != nil {
 			return nil, err
 		}
 	}

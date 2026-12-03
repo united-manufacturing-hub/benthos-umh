@@ -134,7 +134,7 @@ func unconnectedSize(item *CIPReadItem, ceiling int) (sizeVerdict, int) {
 // when the true product would overflow: the only counts that saturate are
 // far past any reply ceiling, so the verdict they decide is the one the true
 // product would.
-func dataBytes(count, elem int) int {
+func dataBytes(count int, elem int) int {
 	if count > math.MaxInt32/elem {
 		return math.MaxInt32
 	}
