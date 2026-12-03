@@ -107,6 +107,10 @@ test-noderedjs:
 	@TEST_NODERED_JS=true \
 		$(GINKGO_CMD) $(GINKGO_FLAGS) ./nodered_js_plugin/...
 
+.PHONY: test-js-behavior
+test-js-behavior:
+	@go test ./probe_behavior/ -count=1
+
 .PHONY: test-unit-opc
 test-unit-opc:
 	@TEST_OPCUA_UNIT=true \
