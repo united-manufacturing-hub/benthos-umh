@@ -262,10 +262,17 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 		}
 	}
 
+	// pause may pick its timer when the context ended at the same time, and
+	// gologix's Connect does not watch the context
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
 	g.sessionDelivered = false
 
 	// Benthos logs the returned error once per attempt
-	err := g.CIP.Connect()
+	err = g.CIP.Connect()
 	if err != nil {
 		return err
 	}

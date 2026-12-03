@@ -274,6 +274,31 @@ func expectClientSockets(srv *faulteip.Server, want int, why string) {
 		Should(Equal(want), "the kernel: %s", why)
 }
 
+// connTimes is when sampleConns first saw a connection and its drop.
+type connTimes struct {
+	opened, dropped time.Time
+}
+
+// sampleConns watches srv's connections for d and returns, oldest first,
+// when it first saw each one and its drop. The times are late by up to the
+// sampling interval of 5 ms.
+func sampleConns(srv *faulteip.Server, d time.Duration) []connTimes {
+	var seen []connTimes
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		now := time.Now()
+		for i, c := range srv.Conns() {
+			if i == len(seen) {
+				seen = append(seen, connTimes{opened: now})
+			}
+			if c.Dropped() && seen[i].dropped.IsZero() {
+				seen[i].dropped = now
+			}
+		}
+	}
+
+	return seen
+}
+
 // runStream runs stream until the returned stop is called, which stops it
 // and waits for Run to return. A spec calls stop before its last assertions;
 // the cleanup calls it too, for a spec that failed earlier. Canceling Run's
@@ -418,8 +443,9 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// This row is a tripwire: it passes while the bug exists and fails once
 	// gologix fixes it. It is keyed on presences, the refused Disconnect and
 	// the socket the kernel still lists, not on an absence. When it fails
-	// after a gologix bump, delete gologixClient and this row in the same
-	// commit.
+	// after a gologix bump, delete the socket close in gologixClient.Connect
+	// and this row in the same commit. Keep the session handle reset until
+	// "registers every session with session handle 0" passes without it.
 	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
 		Label("known-bug"), func() {
 			srv := faulteip.New(GinkgoT())
@@ -433,11 +459,11 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 			c := newestConn(srv, 1)
 
 			Expect(client.Disconnect()).To(MatchError("client is already disconnected"),
-				"gologix now disconnects after a refused connect: delete gologixClient in cip_reader.go and this row")
+				"gologix now disconnects after a refused connect: delete the socket close in gologixClient.Connect and this row")
 			Expect(c.Open()).To(BeTrue(),
-				"gologix now closes the socket of a refused connect: delete gologixClient in cip_reader.go and this row")
+				"gologix now closes the socket of a refused connect: delete the socket close in gologixClient.Connect and this row")
 			expectClientSockets(srv, 1,
-				"gologix now closes the socket of a refused connect: delete gologixClient in cip_reader.go and this row")
+				"gologix now closes the socket of a refused connect: delete the socket close in gologixClient.Connect and this row")
 
 			client.DebugCloseConn()
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
@@ -459,6 +485,9 @@ var _ = Describe("ethernetip input whose PLC drops the session while it reads de
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring("lost connection while reading device properties")))
 		Expect(drop.Count()).To(Equal(1), "the server never dropped the session, so this spec proved nothing")
 		Expect(newestConn(srv, 1).Dropped()).To(BeTrue())
+		// before the next Connect replaces gologix's socket, so a leaked
+		// socket cannot be closed by its finalizer first
+		expectClientSockets(srv, 0, "the failed connect left its socket open")
 
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.CIP.Connected()).To(BeTrue())
@@ -660,12 +689,26 @@ ethernetip:
 		stop := runStream(ctx, stream)
 
 		const window = 5 * pollRate
-		time.Sleep(window)
+		seen := sampleConns(srv, window)
 		// at most one connection per poll interval, plus the first one and
 		// slack for a loaded runner
 		Expect(len(srv.Conns())).To(BeNumerically("<=", int(window/pollRate)+2),
 			"the input reconnected faster than its poll interval")
 		Expect(drop.Count()).To(BeNumerically(">=", 2), "the PLC dropped too few reads, so this spec proved nothing")
+
+		// The window allows a few fast reconnects among slow ones, so check
+		// each gap too. The first connection drops in Connect's device
+		// queries, and Benthos's connect backoff, not the pause, times the
+		// next one, so the gaps start at the second connection. The slack
+		// covers the sampling interval.
+		gaps := 0
+		for i := 1; i+1 < len(seen) && !seen[i].dropped.IsZero(); i++ {
+			gap := seen[i+1].opened.Sub(seen[i].dropped)
+			Expect(gap).To(BeNumerically(">=", pollRate-50*time.Millisecond),
+				"connection %d opened %v after connection %d dropped, less than the poll interval", i+2, gap, i+1)
+			gaps++
+		}
+		Expect(gaps).To(BeNumerically(">=", 1), "no reconnect after a dropped read was seen, so this spec proved nothing")
 		Expect(len(srv.OpenConns())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
 
 		stop()
