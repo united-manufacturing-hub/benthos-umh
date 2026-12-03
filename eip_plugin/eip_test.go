@@ -17,6 +17,7 @@ package eip_plugin_test
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"unsafe"
 
 	"github.com/danomagnum/gologix"
@@ -82,6 +83,75 @@ tags:
 			Expect(eipInput.Items).To(HaveLen(14))
 		})
 	})
+})
+
+// The spec above carries the old, permanently skipped ParseYAML harness.
+// Everything below is the live way to test config parsing: ParseYAML, then
+// NewEthernetIPInput, then the exported test hook to reach the input.
+var _ = Describe("EthernetIP config parsing", func() {
+	type pathRow struct {
+		path         string
+		expectedPath []byte
+		mustRefuse   bool
+	}
+
+	const oneTagYAML = `
+tags:
+  - name: bool
+    type: bool
+`
+
+	parse := func(path string) (*EIPInput, error) {
+		confYAML := "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) + "\npollRate: 1000" + oneTagYAML
+		env := service.NewEnvironment()
+		parsedConf, err := EthernetIPConfigSpec.ParseYAML(confYAML, env)
+		if err != nil {
+			return nil, err
+		}
+
+		mgr := service.MockResources()
+		input, err := NewEthernetIPInput(parsedConf, mgr)
+		if err != nil {
+			return nil, err
+		}
+		return GetUnderlyingEIPInputForTest(input), nil
+	}
+
+	DescribeTable("the path field",
+		func(row pathRow) {
+			eipInput, err := parse(row.path)
+			if row.mustRefuse {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(strconv.Quote(row.path)),
+					"the error must name the offending value")
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput).NotTo(BeNil())
+			Expect(eipInput.Controller.Path).NotTo(BeNil())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal(row.expectedPath))
+		},
+		Entry("backplane port 1, slot 0", pathRow{
+			path:         "1,0",
+			expectedPath: []byte{0x01, 0x00},
+		}),
+		Entry("backplane port 1, slot 3", pathRow{
+			path:         "1,3",
+			expectedPath: []byte{0x01, 0x03},
+		}),
+		Entry("empty path is a zero-length route path", pathRow{
+			path:         "",
+			expectedPath: []byte{},
+		}),
+		Entry("one element is rejected at startup", pathRow{
+			path:       "1",
+			mustRefuse: true,
+		}),
+		Entry("three elements are rejected at startup", pathRow{
+			path:       "1,0,1",
+			mustRefuse: true,
+		}),
+	)
 })
 
 var _ = Describe("EIP plugin with mock CIP", func() {
