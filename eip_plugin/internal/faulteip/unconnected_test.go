@@ -117,7 +117,7 @@ func rrCIP(cip []byte) []byte {
 // expectUnconnectedReply sends a SendRRData body and fails the test unless
 // the reply body is exactly want, byte for byte: a reply with a field in the
 // wrong place does not pass as one with the right bytes somewhere in it.
-func expectUnconnectedReply(t *testing.T, conn net.Conn, handle uint32, body, want []byte) {
+func expectUnconnectedReply(t *testing.T, conn net.Conn, handle uint32, body []byte, want []byte) {
 	t.Helper()
 
 	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
@@ -743,8 +743,11 @@ func TestATruncatedSendUnitDataIsReported(t *testing.T) {
 
 	// a connected request with a sequence count and no service byte after it
 	id := binary.LittleEndian.AppendUint32(nil, 0x10203040)
-	send(t, conn, request{cmd: cmdSendUnitData, handle: handle,
-		body: cpf(0x00A1, id, 0x00B1, []byte{0x01, 0x00})})
+	send(t, conn, request{
+		cmd:    cmdSendUnitData,
+		handle: handle,
+		body:   cpf(0x00A1, id, 0x00B1, []byte{0x01, 0x00}),
+	})
 
 	deadline := time.Now().Add(within)
 	for srv.Err() == nil {
