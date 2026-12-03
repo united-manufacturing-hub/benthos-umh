@@ -53,7 +53,7 @@ type Server struct {
 	// mu serializes Start and Close and guards the fields below. In gopcua
 	// v0.9.1, Start publishes its listener without a lock and Close reads
 	// it, so a Close during Start could leave the listener open. Still
-	// there in v0.9.4; ENG-8552.
+	// there in v0.9.4; ENG-8555.
 	mu sync.Mutex
 
 	// cancel ends the context gopcua's accept and service loops run under.
@@ -218,7 +218,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	// gopcua v0.9.1's Start on a bound port replaces its listener with
 	// nil, and its Close would then leave the first listener open. Still
-	// there in v0.9.4; ENG-8552.
+	// there in v0.9.4; ENG-8555.
 	if s.started {
 		return errors.New("faultopcua: Start: the server is already running")
 	}
