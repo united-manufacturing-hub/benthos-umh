@@ -24,8 +24,9 @@ import (
 // format item ids below are the ones in Volume 2 of the CIP Networks Library,
 // EtherNet/IP Adaptation of CIP, Edition 1.4: Tables 2-3.2 and 2-3.3 and
 // Table 2-6.3. The CIP service codes, the CIP status values and the Forward
-// Open and Forward Close layouts are defined in Volume 1, which was not read;
-// they are the ones gologix v0.35.1-beta sends and checks.
+// Open and Forward Close layouts are defined in Volume 1; its Tables 2-4.1
+// and 3-5.22 were read for the Unconnected Send wrapper and the unconnected
+// reads, and the rest is the shape gologix v0.35.1-beta sends and checks.
 const (
 	cmdNOP               uint16 = 0x00
 	cmdRegisterSession   uint16 = 0x65
@@ -38,13 +39,16 @@ const (
 	itemConnectedData    uint16 = 0x00B1
 	itemUnconnectedData  uint16 = 0x00B2
 
-	serviceReplyBit      byte = 0x80
-	serviceGetAttrSingle byte = 0x0E
-	serviceForwardClose  byte = 0x4E
-	serviceForwardOpen   byte = 0x54
-	serviceLargeFwdOpen  byte = 0x5B
+	serviceReplyBit        byte = 0x80
+	serviceGetAttrSingle   byte = 0x0E
+	serviceReadTag         byte = 0x4C
+	serviceForwardClose    byte = 0x4E
+	serviceForwardOpen     byte = 0x54
+	serviceLargeFwdOpen    byte = 0x5B
+	serviceUnconnectedSend byte = 0x52
 
-	statusNotSupported byte = 0x08
+	statusNotSupported           byte = 0x08
+	statusPathDestinationUnknown byte = 0x05
 
 	encapStatusUnsupportedCommand  uint32 = 0x0001
 	encapStatusIncorrectData       uint32 = 0x0003
@@ -210,9 +214,168 @@ func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
 		c.forwardCloses.Add(1)
 		return c.reply(hdr, 0, rrReply(acceptForwardClose()))
 
+	case serviceUnconnectedSend:
+		return s.answerUnconnectedSend(c, hdr, body[serviceOffset:])
+
 	default:
 		return c.reply(hdr, 0, rrReply([]byte{service | serviceReplyBit, 0, statusNotSupported, 0}))
 	}
+}
+
+// answerUnconnectedSend unwraps an Unconnected Send and serves the read it
+// carries. Only Read Tag and Get Attribute Single are served, from the tag
+// table; every other embedded service is answered with the not-supported
+// status, and neither Read Tag Fragmented nor Multiple Service Packet —
+// neither is in the shipping transport — is an exception to that.
+func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
+	u, err := parseUnconnectedSend(cip)
+	if err != nil {
+		return err
+	}
+
+	switch u.service {
+	case serviceReadTag, serviceGetAttrSingle:
+		// counted before the reply, honest, refused or unknown, so a client
+		// that has its answer finds it counted
+		c.unconnectedReads.Add(1)
+
+		tag := s.tagFor(u.path)
+		if tag == nil {
+			// the tag table holds no tag for the requested path; gologix's
+			// own server answers this by dropping the connection, which is
+			// why a transport's refusal path cannot be exercised against it
+			return c.reply(hdr, 0, rrReply(cipError(u.service, statusPathDestinationUnknown, nil)))
+		}
+
+		if f := s.armedTagRead(tag); f != nil {
+			// counted before the client can see the fault, see Fault.Count
+			f.tookEffect()
+			return c.reply(hdr, 0, rrReply(cipError(u.service, f.status, f.additional)))
+		}
+
+		if u.service == serviceReadTag {
+			return c.reply(hdr, 0, rrReply(readTagReply(tag)))
+		}
+		return c.reply(hdr, 0, rrReply(getAttrSingleReply(tag)))
+
+	default:
+		return c.reply(hdr, 0, rrReply(cipError(u.service, statusNotSupported, nil)))
+	}
+}
+
+// unconnectedSend is an Unconnected Send request the way Volume 1 Tables
+// 2-4.1 and 3-5.22 frame it: the embedded request the Connection Manager is
+// told to deliver, and the route path it is told to deliver it along.
+type unconnectedSend struct {
+	service   byte   // the embedded request's service
+	path      []byte // the embedded request's requested path, its EPATH bytes
+	data      []byte // the embedded request's service data
+	routePath []byte
+}
+
+// parseUnconnectedSend reads an Unconnected Send request out of its CIP part,
+// the bytes starting at the service. Table 2-4.1 frames the request — the
+// service, the request path size in words, the request path, which for an
+// Unconnected Send is the Connection Manager, the service data — and Table
+// 3-5.22 frames the service data: the tick fields, the embedded size, the
+// embedded request, the pad of an odd one, and the route path behind its
+// size. Every field is checked against the length it announces, so a request
+// that stops short is an error, not a read past its end.
+func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
+	if len(cip) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no request path size", len(cip))
+	}
+	reqPathSize := int(cip[1])
+	if len(cip) < 2+2*reqPathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no request path of %d words", len(cip), reqPathSize)
+	}
+	rest := cip[2+2*reqPathSize:]
+
+	const tickFields = 2 // Priority/Time_Ticks, Time-out_Ticks, Table 3-5.22
+	if len(rest) < tickFields+2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no tick fields and embedded size", len(cip))
+	}
+	embeddedSize := int(binary.LittleEndian.Uint16(rest[tickFields:]))
+	rest = rest[tickFields+2:]
+	if len(rest) < embeddedSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no embedded request of %d bytes", len(cip), embeddedSize)
+	}
+	embedded := rest[:embeddedSize]
+	rest = rest[embeddedSize:]
+	if embeddedSize%2 == 1 {
+		// Table 3-5.22: an odd embedded request is padded so the route
+		// path size is not read one byte late
+		if len(rest) < 1 {
+			return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no pad after an embedded request of %d bytes", len(cip), embeddedSize)
+		}
+		rest = rest[1:]
+	}
+	if len(rest) < 1 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no route path size", len(cip))
+	}
+	routePathSize := int(rest[0])
+	rest = rest[1:]
+	if len(rest) != 2*routePathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has %d route path bytes after a size of %d words", len(cip), len(rest), routePathSize)
+	}
+
+	// Table 2-4.1 frames the embedded request the same way: its service,
+	// its requested path size in words, its requested path, its service data
+	if len(embedded) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes: the embedded request of %d bytes has no requested path size", len(cip), len(embedded))
+	}
+	embeddedPathSize := int(embedded[1])
+	if len(embedded) < 2+2*embeddedPathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes: the embedded request of %d bytes has no requested path of %d words", len(cip), len(embedded), embeddedPathSize)
+	}
+
+	return unconnectedSend{
+		service:   embedded[0],
+		path:      embedded[2 : 2+2*embeddedPathSize],
+		data:      embedded[2+2*embeddedPathSize:],
+		routePath: rest,
+	}, nil
+}
+
+// cipError is a CIP reply that carries a status and no data: the request's
+// service with the reply bit, reserved, the general status, the size of the
+// additional status words, and the words themselves in wire order. A refused
+// read carries no partial data; a partial transfer, status 0x06 with the
+// bytes that fit, belongs to the code that handles it.
+func cipError(service byte, status byte, additional []uint16) []byte {
+	out := new(bytes.Buffer)
+	out.Write([]byte{service | serviceReplyBit, 0, status, byte(len(additional))})
+	for _, w := range additional {
+		_ = binary.Write(out, binary.LittleEndian, w)
+	}
+
+	return out.Bytes()
+}
+
+// readTagReply is a successful Read Tag reply: the request's service with
+// the reply bit, reserved, a success status, no additional words, the type
+// word — whose low byte is the CIP type code and whose high byte is the
+// reply's pad byte — and the value the tag was put in with. A DINT 12345
+// reads CC 00 00 00 C4 00 39 30 00 00.
+func readTagReply(tag *Tag) []byte {
+	out := new(bytes.Buffer)
+	out.Write([]byte{serviceReadTag | serviceReplyBit, 0, 0, 0})
+	_ = binary.Write(out, binary.LittleEndian, tag.typeWord)
+	out.Write(tag.value)
+
+	return out.Bytes()
+}
+
+// getAttrSingleReply is a successful Get Attribute Single reply: the reply
+// header of a read with a success status, then the attribute's value. The
+// type word of a Read Tag reply is not carried: the attribute's type is the
+// one its object defines.
+func getAttrSingleReply(tag *Tag) []byte {
+	out := new(bytes.Buffer)
+	out.Write([]byte{serviceGetAttrSingle | serviceReplyBit, 0, 0, 0})
+	out.Write(tag.value)
+
+	return out.Bytes()
 }
 
 func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte) error {
@@ -307,6 +470,10 @@ func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
 	ot := binary.LittleEndian.Uint32(body[idOffset:])
 	seq := binary.LittleEndian.Uint16(body[dataOffset:])
 	service := body[dataOffset+2]
+
+	// counted before the reply or the socket close, honest or by a fault,
+	// so a client that has its answer finds it counted
+	c.connected.Add(1)
 
 	if service == serviceGetAttrSingle {
 		f := s.armed(slotGetAttribute, service)

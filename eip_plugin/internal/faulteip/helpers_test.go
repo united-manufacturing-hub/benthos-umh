@@ -60,8 +60,11 @@ const (
 	cmdSendRRData   = 0x6F
 	cmdSendUnitData = 0x70
 
-	serviceForwardOpen  = 0x54
-	serviceLargeFwdOpen = 0x5B
+	serviceForwardOpen     = 0x54
+	serviceLargeFwdOpen    = 0x5B
+	serviceUnconnectedSend = 0x52
+	serviceReadTag         = 0x4C
+	serviceGetAttrSingle   = 0x0E
 
 	// probeContext marks the probe request, so its reply cannot be taken for
 	// a reply to anything sent before it.
