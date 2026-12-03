@@ -32,8 +32,10 @@ cd "$dir"
 # *_test.go ones and surface.go itself, whose ignore tag keeps it out. The
 # unconnected-read rung raised it from 42 to 47 for the Tag type, PutTag,
 # RefuseTagRead, and the Conn.UnconnectedReads and Conn.ConnectedRequests
-# counters.
-BUDGET=47
+# counters. The messagingMode rung raised it to 48 for Server.PartialTagRead,
+# the fault that answers a Read Tag with status 0x06 and the bytes that fit,
+# which no other arm can inject.
+BUDGET=48
 
 echo "check.sh: gofmt"
 unformatted=$(gofmt -l .)

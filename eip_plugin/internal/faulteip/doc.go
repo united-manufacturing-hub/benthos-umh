@@ -24,7 +24,9 @@
 // unconnected Read Tag and Get Attribute Single from a tag table — a read
 // of a path the table does not hold is answered with a CIP status, never by
 // dropping the connection — and [Server.RefuseTagRead] refuses a single tag
-// with the status the test armed.
+// with the status the test armed, while [Server.PartialTagRead] answers a
+// Read Tag with status 0x06 and the bytes of the tag's value that fit, as a
+// controller does when the value does not fit into the reply.
 //
 // A test builds a server with [New], arms one fault, runs its client against
 // [Server.Host] and [Server.Port], and asserts what the client did and that
