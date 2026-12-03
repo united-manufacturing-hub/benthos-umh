@@ -71,7 +71,7 @@ type forwardOpenFault struct {
 
 var forwardOpenFaults = []forwardOpenFault{
 	{
-		"RefuseForwardOpen", (*faulteip.Server).RefuseForwardOpen,
+		"RefuseForwardOpen", func(s *faulteip.Server) *faulteip.Fault { return s.RefuseForwardOpen(0x01, 0, 0x0100) },
 		"bad status on response status: Connection failure", 1, false,
 	},
 	{
@@ -155,7 +155,7 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 func TestAnArmedFaultAnswersEveryConnection(t *testing.T) {
 	srv := faulteip.New(t)
 	oldConn, oldHandle := dialSession(t, srv)
-	fault := srv.RefuseForwardOpen()
+	fault := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 	newConn, newHandle := dialSession(t, srv)
 
 	expectRefused(t, oldConn, oldHandle)
@@ -170,7 +170,7 @@ func TestAnArmedFaultAnswersEveryConnection(t *testing.T) {
 func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 	t.Helper()
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1, triad{})})
 	reply, body, ok := readReply(conn, within)
 	// the CIP reply starts after the two item headers: service, reserved,
 	// then the general status
@@ -186,7 +186,7 @@ func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 // so that fault alone does not make a connect fail.
 func TestRefuseLargeForwardOpenOpensTheStandardOne(t *testing.T) {
 	srv := faulteip.New(t)
-	fault := srv.RefuseLargeForwardOpen()
+	fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0100)
 	client := newClient(t, srv)
 
 	if err := client.Connect(); err != nil {
@@ -221,7 +221,7 @@ func TestFaultIsCountedBeforeTheClientSeesIt(t *testing.T) {
 	t.Run("refusal", func(t *testing.T) {
 		for i := range runs {
 			srv := faulteip.New(t)
-			refuse := srv.RefuseForwardOpen()
+			refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 			client := newClient(t, srv)
 			// standard Forward Open only, so the refusal is the last reply
 			client.ConnectionSize = 511
@@ -263,7 +263,7 @@ func TestFaultIsCountedBeforeTheClientSeesIt(t *testing.T) {
 // keeps the count, and frees the slot.
 func TestDisarmLeavesAnHonestServer(t *testing.T) {
 	srv := faulteip.New(t)
-	fault := srv.RefuseForwardOpen()
+	fault := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 	fault.Disarm()
 
 	client := newClient(t, srv)
@@ -313,7 +313,7 @@ func TestArmingAnArmedRequestFails(t *testing.T) {
 	srv := faulteip.New(tb)
 	t.Cleanup(tb.runCleanups)
 
-	first := srv.RefuseForwardOpen()
+	first := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 	_ = srv.FailForwardOpenEncapsulation()
 	if !strings.Contains(tb.fatal.String(), "already armed") {
 		t.Fatalf("arming a second Forward Open fault did not fail the test; Fatalf got %q", tb.fatal.String())
