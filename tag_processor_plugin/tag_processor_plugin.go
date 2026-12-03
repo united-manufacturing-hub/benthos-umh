@@ -775,7 +775,7 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 		return nil, "", nil
 	}
 
-	result, err := vm.RunProgram(program)
+	result, err := nodered_js_plugin.RunProgram(vm, program)
 	if err != nil {
 		// Use original code for error logging context
 		var originalCode string
@@ -841,7 +841,14 @@ func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch
 // until processMessageBatchWithProgram returns and starve the pool).
 func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
 	vm := p.getVM()
-	defer p.putVM(vm)
+	// A runtime that saw a native panic is not returned to the pool: see
+	// nodered_js_plugin.ErrNativePanic.
+	pooled := true
+	defer func() {
+		if pooled {
+			p.putVM(vm)
+		}
+	}()
 
 	// Convert message to JS object
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
@@ -869,6 +876,9 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 
 	// Execute compiled program for maximum performance
 	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
+	if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
+		pooled = false
+	}
 	if err != nil {
 		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
@@ -910,7 +920,14 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, string, string, error) {
 	// Get VM from pool and ensure it's returned
 	vm := p.getVM()
-	defer p.putVM(vm)
+	// A runtime that saw a native panic is not returned to the pool: see
+	// nodered_js_plugin.ErrNativePanic.
+	pooled := true
+	defer func() {
+		if pooled {
+			p.putVM(vm)
+		}
+	}()
 
 	// Convert message to JS object for condition check
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
@@ -930,8 +947,11 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 	}
 
 	// Evaluate condition using compiled program
-	ifResult, err := vm.RunProgram(p.conditionPrograms[conditionIndex])
+	ifResult, err := nodered_js_plugin.RunProgram(vm, p.conditionPrograms[conditionIndex])
 	if err != nil {
+		if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
+			pooled = false
+		}
 		p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
 		return nil, "js_throw", "condition-if", fmt.Errorf("condition evaluation failed: %w", err)
 	}

@@ -536,7 +536,14 @@ func (u *NodeREDJSProcessor) ProcessBatch(ctx context.Context, batch service.Mes
 // wasDropped=true for null/undefined/empty returns; err non-nil for JS throw/infra/bad-return.
 func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *service.Message) ([]*service.Message, bool, string, error) {
 	vm := u.getVM()
-	defer u.putVM(vm)
+	// A runtime that saw a native panic is not returned to the pool: see
+	// ErrNativePanic in run.go.
+	pooled := true
+	defer func() {
+		if pooled {
+			u.putVM(vm)
+		}
+	}()
 
 	// Convert message to JS object
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
@@ -573,8 +580,11 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	}
 
 	// Execute the compiled JavaScript program
-	result, err := vm.RunProgram(u.program)
+	result, err := RunProgram(vm, u.program)
 	if err != nil {
+		if errors.Is(err, ErrNativePanic) {
+			pooled = false
+		}
 		u.logJSError(err, jsMsg)
 		return nil, false, "js_throw", err
 	}
