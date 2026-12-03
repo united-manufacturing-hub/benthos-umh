@@ -60,7 +60,8 @@ const (
 	cmdSendRRData   = 0x6F
 	cmdSendUnitData = 0x70
 
-	serviceForwardOpen = 0x54
+	serviceForwardOpen  = 0x54
+	serviceLargeFwdOpen = 0x5B
 
 	// probeContext marks the probe request, so its reply cannot be taken for
 	// a reply to anything sent before it.
@@ -278,14 +279,28 @@ func expectProbeIsNextReply(t *testing.T, conn net.Conn, handle uint32) {
 	}
 }
 
+// triad is the connection triad a Forward Open request carries: its
+// connection serial number, vendor id and originator serial number. They
+// sit at the same offsets in both variants, relative to the service byte at
+// +16, +18 and +20, because the only wire difference between the variants,
+// the network connection parameters, sits after them.
+type triad struct {
+	serial     uint16
+	vendor     uint16
+	originator uint32
+}
+
 // forwardOpen is a SendRRData body that carries a Forward Open (service 0x54)
-// or Large Forward Open (0x5B) with T->O network connection id to, in the
-// layout gologix sends.
-func forwardOpen(service byte, to uint32) []byte {
+// or Large Forward Open (0x5B) with T->O network connection id to and
+// connection triad tr, in the layout gologix sends.
+func forwardOpen(service byte, to uint32, tr triad) []byte {
 	cip := make([]byte, 36)
 	cip[0] = service
 	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
 	binary.LittleEndian.PutUint32(cip[12:], to)
+	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
 
 	return cpf(0x0000, nil, 0x00B2, cip)
 }
@@ -319,7 +334,7 @@ func cpf(addrType uint16, addr []byte, dataType uint16, data []byte) []byte {
 func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32) (uint32, uint32) {
 	t.Helper()
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to)})
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to, triad{})})
 	reply, body, ok := readReply(conn, within)
 	// the CIP reply starts after the two item headers: service, reserved,
 	// general status, extended status size, then the O->T and T->O ids

@@ -56,7 +56,7 @@ type Server struct {
 
 	// mu guards the fields below.
 	mu     sync.Mutex
-	faults map[slot]*Fault
+	faults map[slot][]*Fault
 	conns  []*Conn
 	errs   []error
 	// cipCount counts the CIP connections opened on any TCP connection,
@@ -80,7 +80,7 @@ func New(t TB) *Server {
 		return nil
 	}
 
-	s := &Server{t: t, ln: ln, faults: map[slot]*Fault{}, toIDs: map[uint32]uint32{}}
+	s := &Server{t: t, ln: ln, faults: map[slot][]*Fault{}, toIDs: map[uint32]uint32{}}
 	s.wg.Add(1)
 	go s.accept()
 	t.Cleanup(func() {
@@ -278,6 +278,12 @@ type Conn struct {
 	cipOpened         atomic.Int32
 	forwardCloses     atomic.Int32
 
+	// the connection triad of the last Forward Open request, whichever
+	// variant, answered honestly or by a fault
+	lastTriadSerial     atomic.Uint32
+	lastTriadVendor     atomic.Uint32
+	lastTriadOriginator atomic.Uint32
+
 	dropped        atomic.Bool
 	closedByClient chan struct{}
 }
@@ -365,6 +371,28 @@ func (c *Conn) CIPConnections() int {
 // ForwardCloses counts the Forward Close requests the server answered.
 func (c *Conn) ForwardCloses() int {
 	return int(c.forwardCloses.Load())
+}
+
+// LastForwardOpenConnectionSerial returns the connection serial number of
+// the last Forward Open request this connection carried, whichever variant,
+// answered honestly or by a fault, or 0 when it carried none. A controller
+// echoes it in its reply, and gologix generates it, so this is the witness a
+// test of the echo reads when the client, not the test, chose the triad.
+func (c *Conn) LastForwardOpenConnectionSerial() uint16 {
+	return uint16(c.lastTriadSerial.Load())
+}
+
+// LastForwardOpenVendorID returns the originator vendor id of the last
+// Forward Open request this connection carried, or 0 when it carried none.
+func (c *Conn) LastForwardOpenVendorID() uint16 {
+	return uint16(c.lastTriadVendor.Load())
+}
+
+// LastForwardOpenOriginatorSerial returns the originator serial number of
+// the last Forward Open request this connection carried, or 0 when it carried
+// none.
+func (c *Conn) LastForwardOpenOriginatorSerial() uint32 {
+	return c.lastTriadOriginator.Load()
 }
 
 // Dropped reports whether a drop fault closed this connection's socket.

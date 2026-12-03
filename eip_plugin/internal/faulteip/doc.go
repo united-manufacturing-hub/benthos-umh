@@ -48,8 +48,14 @@
 //
 // The server accepts every connection and serves each on its own goroutine.
 // An armed fault is server-wide: it answers its request on every connection,
-// old and new, until it is disarmed. A fault that never answers holds up only
-// the connection it swallowed a request on.
+// old and new, until it is disarmed. A request the server cannot parse gets
+// no answer at all, armed fault or not; it is reported through [Server.Err].
+// Two faults may answer one request type
+// when they never answer the same request: a fault that names its variants,
+// such as RefuseLargeForwardOpen, answers them before a fault that answers
+// every request in the slot, so the two can be armed together and each
+// answers its own variants. A fault that never answers holds up only the
+// connection it swallowed a request on.
 //
 // # Adding a fault
 //
@@ -58,7 +64,13 @@
 //     A request type no fault answers yet needs a new slot, and its handler
 //     in wire.go must look the slot up.
 //  2. Add the arm method beside the others, documenting what the client sees
-//     and what becomes of the socket.
+//     and what becomes of the socket. The method takes its parameters
+//     positionally, never in a struct, and guards at arm time any parameter
+//     the reply could not carry: a refusal armed with general status 0x00
+//     accepts the request while the package's own evidence counts it as
+//     fired, and one armed with more than 255 additional status words
+//     overflows the reply's one-byte count of them, so a client reading that
+//     count misparses the reply.
 //  3. Add the fault's case to the handler. The firing is counted with
 //     tookEffect before anything is written or the socket closed: once
 //     before the switch in answerForwardOpen for a Forward Open fault, in
@@ -77,7 +89,7 @@
 //
 //	func TestRefusedConnectClosesTheSocket(t *testing.T) {
 //		srv := faulteip.New(t) // registers Close and the Err check with t.Cleanup
-//		refuse := srv.RefuseForwardOpen()
+//		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 //
 //		path, err := gologix.ParsePath("1,0")
 //		if err != nil {
