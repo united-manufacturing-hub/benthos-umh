@@ -172,10 +172,7 @@ func expectReported(t *testing.T, srv *faulteip.Server, conn net.Conn, handle ui
 // implementation and does not stand in for a capture.
 func TestSpec_1_2_4_1_AnUnconnectedReadIsServed(t *testing.T) {
 	srv := faulteip.New(t)
-	tag := srv.PutTag(tagPath("dint"), 0xC4, dint12345())
-	if tag == nil {
-		t.Fatal("PutTag handed back no handle")
-	}
+	srv.PutTag(tagPath("dint"), 0xC4, dint12345())
 	conn, handle := dialSession(t, srv)
 	c := waitForConn(t, srv)
 
@@ -532,7 +529,7 @@ func TestAFaultOnAReplacedTagStopsFiring(t *testing.T) {
 func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 	srv := faulteip.New(t)
 	dint := srv.PutTag(tagPath("dint"), 0xC4, dint12345())
-	real := srv.PutTag(tagPath("real"), 0xC4, dint12345())
+	srv.PutTag(tagPath("real"), 0xC4, dint12345())
 	refuse := srv.RefuseTagRead(dint, 0x04, 0x0311, 0x0312)
 	conn, handle := dialSession(t, srv)
 	c := waitForConn(t, srv)
@@ -556,7 +553,7 @@ func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 	expectUnconnectedReply(t, conn, handle,
 		unconnectedSend(readTagRequest(tagPath("real"), 1)),
 		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
-	if refuse.Count() != 2 || real == nil {
+	if refuse.Count() != 2 {
 		t.Errorf("Count = %d, want 2: the refusal must answer only its own tag", refuse.Count())
 	}
 

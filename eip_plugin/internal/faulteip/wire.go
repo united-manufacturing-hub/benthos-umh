@@ -346,7 +346,7 @@ func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
 // service with the reply bit, reserved, the general status, the size of the
 // additional status words, and the words themselves in wire order. A refused
 // read carries no partial data; a partial transfer, status 0x06 with the
-// bytes that fit, belongs to the code that handles it.
+// bytes that fit, is nothing this package sends.
 func cipError(service byte, status byte, additional []uint16) []byte {
 	out := new(bytes.Buffer)
 	out.Write([]byte{service | serviceReplyBit, 0, status, byte(len(additional))})

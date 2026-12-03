@@ -86,8 +86,11 @@
 //  4. Add a self-test row (fault_test.go) that proves the fault reaches a real
 //     gologix client as the error it is meant to be and leaves the socket the
 //     way its doc says, and check that the row goes red when the case answers
-//     honestly instead. TestEveryFaultHasARow fails until the fault is
-//     listed there.
+//     honestly instead. A fault no client can send — a read over an
+//     Unconnected Send, which the gologix client has no send path for — is
+//     proven on a raw socket instead, as unconnected_test.go proves
+//     RefuseTagRead.
+//     TestEveryFaultHasARow fails until the fault is listed there.
 //
 // # Example
 //
@@ -123,10 +126,11 @@
 //
 // The specification is The CIP Networks Library. The encapsulation units
 // below are Volume 2: EtherNet/IP Adaptation of CIP, Edition 1.4 (2007); the
-// unconnected ones are Volume 1 (CIP Common), Tables 2-4.1 and 3-5.22. Each
-// unit below is one clause, quoted, with the test that checks it, in the
-// manner of OPC UA's conformance units. Units marked T bind the target and
-// are checked on this server by conformance_test.go and unconnected_test.go.
+// unconnected ones are Volume 1 (CIP Common), Edition 3.3, Tables 2-4.1 and
+// 3-5.22. Each unit below is one clause, quoted, with the test that checks
+// it, in the manner of OPC UA's conformance units. Units marked T bind the
+// target and are checked on this server by conformance_test.go and
+// unconnected_test.go.
 // This package checks only the target's side of each clause. Passing them
 // does not certify anything; that is ODVA's conformance test. The rest of
 // Volume 1, which defines Forward Open, Forward Close and the CIP status
@@ -178,8 +182,9 @@
 //     TestSpec_2_4_1_NOPIsNotAnswered.
 //   - CIP-REQ-01, T, Vol. 1 Table 2-4.1: a CIP request carries its service,
 //     its request path size in words, its request path and its service data;
-//     the request path of an Unconnected Send is the Connection Manager, and
-//     the embedded read is framed the same way around its path to the tag.
+//     the test frames its request path to the Connection Manager, which the
+//     parse consumes without checking whom it addresses, and the embedded
+//     read is framed the same way around its path to the tag.
 //     TestSpec_1_2_4_1_AnUnconnectedReadIsServed.
 //   - CIP-UCS-01, T, Vol. 1 Table 3-5.22: an Unconnected Send carries the
 //     tick fields, the embedded size, the embedded request, the pad of an odd
