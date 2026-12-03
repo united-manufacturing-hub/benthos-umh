@@ -1,0 +1,3 @@
+kind: fixes
+body: When nodered_js or tag_processor cannot prepare a script's environment, for example after an earlier script made one of the globals it reads read-only, the dropped message is now labelled js_throw instead of infra_failed, and the log shows the user's code as it does for any other script fault. Dashboards counting messages_dropped by reason will see these under js_throw (ENG-8282)
+time: 2026-11-30T09:20:00.000000000Z

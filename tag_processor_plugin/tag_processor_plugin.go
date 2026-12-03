@@ -224,6 +224,25 @@ func (p *TagProcessor) clearVMState(vm *goja.Runtime) error {
 	return vm.GlobalObject().Set("msg", nil)
 }
 
+// errJSEnvironment marks a failure to bind a script's own globals — msg, cache,
+// console, protobuf. Preparing those is part of running the script, not of the
+// infrastructure around it, so it is reported as js_throw and logged with the
+// user's code. Walking the message's metadata, in the same helper, is
+// infrastructure and keeps infra_failed.
+var errJSEnvironment = errors.New("JS environment setup failed")
+
+// scriptFor returns the user's source for a stage, for error logging.
+func (p *TagProcessor) scriptFor(stageName string) string {
+	switch stageName {
+	case "defaults":
+		return p.originalDefaults
+	case "advanced":
+		return p.originalAdvanced
+	default:
+		return fmt.Sprintf("compiled program: %s", stageName)
+	}
+}
+
 // setupMessageForVM prepares a VM with message data for execution
 func (p *TagProcessor) setupMessageForVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, jsMsg map[string]any) error {
 	// Initialize meta if it doesn't exist
@@ -242,7 +261,7 @@ func (p *TagProcessor) setupMessageForVM(ctx context.Context, vm *goja.Runtime, 
 
 	// Setup JS environment using helper from NodeREDJSProcessor
 	if err := p.jsProcessor.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
-		return fmt.Errorf("JS environment setup failed: %w", err)
+		return fmt.Errorf("%w: %w", errJSEnvironment, err)
 	}
 
 	// Set the msg variable in the JavaScript VM
@@ -834,8 +853,17 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 
 	// Setup VM environment
 	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
+	//
+	// A failure to bind the script's own globals is reported as js_throw: see
+	// errJSEnvironment. Walking the message's metadata is infrastructure and
+	// keeps infra_failed.
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "infra_failed", "tag_processor", stageName, msg, err)
+		reason := "infra_failed"
+		if errors.Is(err, errJSEnvironment) {
+			reason = "js_throw"
+			p.logJSError(err, p.scriptFor(stageName), jsMsg)
+		}
+		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
 	}
 
@@ -894,7 +922,11 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 	// Setup VM environment using optimized helper method
 	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		return nil, "infra_failed", "condition-if", fmt.Errorf("JS environment setup failed: %w", err)
+		if errors.Is(err, errJSEnvironment) {
+			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
+			return nil, "js_throw", "condition-if", err
+		}
+		return nil, "infra_failed", "condition-if", err
 	}
 
 	// Evaluate condition using compiled program
