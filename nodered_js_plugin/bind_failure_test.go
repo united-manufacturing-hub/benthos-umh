@@ -1,0 +1,133 @@
+// Copyright 2025 UMH Systems GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package nodered_js_plugin_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/dop251/goja"
+	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
+	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin/cache"
+)
+
+// What a message alone can do to the bind path, and what it cannot.
+//
+// Every name SetupJSEnvironment binds is a fixed identifier and every value is
+// one goja accepts, so no payload or metadata shape makes the bind fail on a
+// runtime that has not yet run a user's program. That is what this test pins.
+//
+// It does NOT cover a pooled runtime. A script can make one of the bound
+// globals read-only, clearVMState resets only msg, and the next message then
+// fails here for the rest of the process's life. That path is reachable today
+// and is pinned by TestAPoisonedPooledRuntimeFailsTheBind below, under
+// ENG-8380.
+//
+// So the reclassification this change makes is user-visible on the pooled path
+// and inert on the fresh one.
+func TestNoMessageShapeFailsTheBindOnAFreshRuntime(t *testing.T) {
+	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
+		`msg.payload = 1;`,
+		service.MockResources().Logger(),
+		service.MockResources().Metrics(),
+		cache.NewMemoryStore(0),
+	)
+	if err != nil {
+		t.Fatalf("construct: %v", err)
+	}
+
+	payloads := [][]byte{
+		[]byte(`{"a":1}`),
+		[]byte(`[1,2,3]`),
+		[]byte(`"a string"`),
+		[]byte(`null`),
+		[]byte(``),
+		[]byte(`not json at all`),
+		{0x00, 0xff, 0xfe},
+		[]byte(`{"nested":{"deep":{"deeper":[{"x":null}]}}}`),
+		[]byte(`{"__proto__":{"polluted":true}}`),
+		[]byte(`{"constructor":1,"toString":2,"valueOf":3}`),
+	}
+
+	for _, p := range payloads {
+		msg := service.NewMessage(p)
+		msg.MetaSetMut("plain", "value")
+		msg.MetaSetMut("struct", map[string]any{"k": []any{1, nil, "s"}})
+		msg.MetaSetMut("func", func() {}) // a value goja has no conversion for
+
+		jsMsg, convErr := nodered_js_plugin.ConvertMessageToJSObject(msg)
+		if convErr != nil {
+			continue // conversion is a different path, with its own reason
+		}
+		meta := make(map[string]any)
+		_ = msg.MetaWalkMut(func(k string, v any) error { meta[k] = v; return nil })
+		jsMsg["meta"] = meta
+
+		if err := proc.SetupJSEnvironment(context.Background(), goja.New(), jsMsg); err != nil {
+			t.Errorf("a message shape alone reached the bind path, from payload %q: %v", p, err)
+		}
+	}
+}
+
+// KNOWN DEFECT, pinned: ENG-8380.
+//
+// A script that makes one of the globals the plugin binds read-only poisons the
+// runtime it ran on. clearVMState resets msg and nothing else, so the runtime
+// goes back into the pool in that state and every later message fails the bind
+// and is dropped. The bridge keeps running and delivers nothing.
+//
+// This pins the loss, not an endorsement of it. When ENG-8380 is fixed this
+// test changes, which is what makes the fix visible.
+func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
+	const script = `Object.defineProperty(globalThis, "console",
+		{value: 1, writable: false, configurable: false});
+	return msg;`
+
+	res := service.MockResources()
+	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
+		nodered_js_plugin.WrapScript(script), res.Logger(), res.Metrics(), cache.NewMemoryStore(0),
+	)
+	if err != nil {
+		t.Fatalf("construct: %v", err)
+	}
+
+	// sync.Pool may hand back a fresh runtime instead of the poisoned one, so
+	// the loss is not on a fixed message. What is guaranteed is that once the
+	// pool holds a poisoned runtime, some later message gets it and is lost.
+	const runs = 10
+	lost := 0
+	for i := 0; i < runs; i++ {
+		batches, procErr := proc.ProcessBatch(context.Background(), service.MessageBatch{
+			service.NewMessage([]byte(`{"n":1}`)),
+		})
+		if procErr != nil {
+			t.Fatalf("message %d: %v", i+1, procErr)
+		}
+		n := 0
+		for _, b := range batches {
+			n += len(b)
+		}
+		if n == 0 {
+			lost++
+		}
+	}
+
+	if lost == 0 {
+		t.Fatalf("pinned defect changed: all %d messages were delivered. "+
+			"If a poisoned runtime is no longer pooled, ENG-8380 is fixed and this test should be deleted.", runs)
+	}
+}

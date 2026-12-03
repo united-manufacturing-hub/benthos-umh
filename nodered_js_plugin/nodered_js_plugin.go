@@ -559,7 +559,9 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	jsMsg["meta"] = meta
 
 	// Setup JS environment.
-	// defensive: vm.Set unreachable from normal messages; kept for future-proofing.
+	// No message shape reaches this on a fresh runtime, but a pooled one whose
+	// globals a script made read-only does (ENG-8380). The cause is the script
+	// either way, so it is a script fault.
 	//
 	// Reported as js_throw rather than infra_failed: preparing a script's own
 	// globals is part of running that script, not of the infrastructure around
