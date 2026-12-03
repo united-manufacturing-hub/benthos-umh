@@ -63,7 +63,7 @@ const (
 	// Edition 3.3, Tables 3-5.10 and 3-5.11), so 0x03 and 0xFA are 8 ms per
 	// tick × 250 ticks = 2000 ms. The first value this transport's spike
 	// tried, 0x00 0x0E, is 14 ms, not the two seconds it reads like, and a
-	// controller honouring that budget answers 0x01 with additional status
+	// controller honoring that budget answers 0x01 with additional status
 	// 0x0204 ("not enough time left to continue this transaction") or
 	// drops the request (ENG-8529). 2000 ms covers a busy controller's
 	// read and stays under the socket timeout, so the controller's own
@@ -91,7 +91,7 @@ type header struct {
 // so the route path size is not read one byte late — then the route path
 // size, the Reserved byte behind it ("Reserved byte. Shall be set to zero
 // (0)." — the table's row, verbatim) and the route path behind them.
-func buildUnconnectedSend(embedded, route []byte) []byte {
+func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	out := make([]byte, 0, 16+len(embedded)+len(route))
 	out = append(out, serviceUnconnectedSend)
 	out = append(out, 0x02) // request path size, in words: the Connection Manager

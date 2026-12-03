@@ -95,7 +95,11 @@ func TestBuildSendRRDataFramesTheCommonPacketFormat(t *testing.T) {
 
 // TestUnconnectedReplyItemRejectsWhatItCannotParse pins the reply item
 // parse: the null address item and the unconnected data item, or an error
-// naming what was wrong, never a best-effort read past a short reply.
+// naming what was wrong, never a best-effort read past a short reply. The
+// three length cases — the item header, the unconnected data item, the
+// item's announced size — each carry exactly one byte less than their
+// guard requires, so a guard relaxed by one byte reads past the reply and
+// takes the test down instead of refusing with the same message.
 func TestUnconnectedReplyItemRejectsWhatItCannotParse(t *testing.T) {
 	rr := func(cip []byte) []byte { return buildSendRRData(cip) }
 
@@ -122,11 +126,17 @@ func TestUnconnectedReplyItemRejectsWhatItCannotParse(t *testing.T) {
 			[]byte{0xA1, 0x00, 0x00, 0x00}, nullItem, nil), "null address item"},
 		{"a null item that carries data", shaped(
 			[]byte{0x00, 0x00, 0x02, 0x00}, nullItem, nil), "null address item"},
+		{"a body one byte short of the item header", slices.Concat(
+			make([]byte, 4), []byte{0x00, 0x00}, []byte{0x02, 0x00}, []byte{0x00, 0x00, 0x00}), "no item header"},
 		{"no unconnected data item", shaped(nullItem, nil, nil), "no unconnected data item"},
+		{"a body one byte short of the unconnected data item", shaped(
+			nullItem, []byte{0xB2, 0x00, 0x04}, nil), "no unconnected data item"},
 		{"a second item that is not unconnected data", shaped(
 			nullItem, []byte{0xB1, 0x00, 0x00, 0x00}, nil), "unconnected data item"},
 		{"an unconnected item that announces more than it carries", shaped(
 			nullItem, []byte{0xB2, 0x00, 0x04, 0x00}, []byte{0xCC}), "announces"},
+		{"an unconnected item that announces one more than it carries", shaped(
+			nullItem, []byte{0xB2, 0x00, 0x02, 0x00}, []byte{0xCC}), "announces"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := unconnectedReplyItem(tt.body); err == nil || !contains(err.Error(), tt.want) {
@@ -140,7 +150,10 @@ func TestUnconnectedReplyItemRejectsWhatItCannotParse(t *testing.T) {
 // reply parse: both legal reply service codes, the additional status words
 // in wire order, and the data after them — and every other shape an error,
 // because accepting an illegal code would take a wrapper-level routing
-// failure for an embedded reply.
+// failure for an embedded reply. The two length cases each carry exactly
+// one byte less than their guard requires, so a guard relaxed by one byte
+// reads past the reply and takes the test down instead of refusing with
+// the same message.
 func TestParseCIPReplyAcceptsBothLegalServiceCodesAndRejectsTheRest(t *testing.T) {
 	// the embedded reply: the request's service with the reply bit
 	reply, err := parseCIPReply([]byte{0xCC, 0x00, 0x04, 0x02, 0x11, 0x03, 0x12, 0x03}, 0x4C)
@@ -183,8 +196,8 @@ func TestParseCIPReplyAcceptsBothLegalServiceCodesAndRejectsTheRest(t *testing.T
 		want string
 	}{
 		{"an illegal service", []byte{0x99, 0x00, 0x00, 0x00}, "neither"},
-		{"a truncated reply", []byte{0xCC, 0x00}, "no reply header"},
-		{"additional words that stop short", []byte{0xCC, 0x00, 0x00, 0x02, 0x11}, "additional status words"},
+		{"a reply one byte short of the header", []byte{0xCC, 0x00, 0x00}, "no reply header"},
+		{"additional words that stop one byte short", []byte{0xCC, 0x00, 0x00, 0x01, 0x11}, "additional status words"},
 		{"the request service without the reply bit", []byte{0x4C, 0x00, 0x00, 0x00}, "neither"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -307,6 +320,6 @@ func TestParseTagPathBuildsTheGologixGrammar(t *testing.T) {
 	}
 }
 
-func contains(s, sub string) bool {
+func contains(s string, sub string) bool {
 	return strings.Contains(s, sub)
 }

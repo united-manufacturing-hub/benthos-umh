@@ -37,7 +37,7 @@ type ReplyStatus struct {
 	general byte
 	// additional holds the reply's additional status words in wire order.
 	// A Connection Manager that would not route a request names its reason
-	// here, in the words the cascade's stop list reads.
+	// here; the error's text shows the words.
 	additional []uint16
 	// remainingPathSize is the remaining path size of a Forward Open
 	// refusal: the count of connection path words the target did not
@@ -136,12 +136,11 @@ func newStatusError(general byte, additional []uint16, data []byte, wrapper bool
 }
 
 // StatusOf returns the CIP status the error carries and whether it carries
-// one. It is the one helper for reading a transport's status: the demotion
-// test, the retry classification, the error text and the cascade's stop
-// list all read a refusal through it, and never type-assert for themselves.
-// It finds the status through any number of %w wraps, so a transport may
-// add its own context around the refusal; an error without a status, or a
-// nil error, reports false.
+// one. It is the one helper for reading a status out of an error, so a
+// caller never type-asserts for itself. Nothing outside this package reads
+// a status yet. It finds the status through any number of %w wraps, so a
+// transport may add its own context around the refusal; an error without a
+// status, or a nil error, reports false.
 func StatusOf(err error) (ReplyStatus, bool) {
 	var statusErr *StatusError
 	if errors.As(err, &statusErr) {
