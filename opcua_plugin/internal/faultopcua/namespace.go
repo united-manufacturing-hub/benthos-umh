@@ -48,7 +48,8 @@ type faultNamespace struct {
 	// stored guards the nodes' attributes. gopcua v0.9.1 stores a value
 	// without a lock, and a node is read from the service loop, from
 	// gopcua's monitored-item goroutines and from Variable.Value. release
-	// takes it, so no value is stored once the server is closing.
+	// takes it, so no value is stored once the server is closing. Still
+	// there in v0.9.4; ENG-8551.
 	stored sync.RWMutex
 
 	mu        sync.Mutex
@@ -136,7 +137,8 @@ func (ns *faultNamespace) recoverHook(side string) {
 
 // attribute reads a node's attribute from gopcua's namespace. A NodeClass
 // read takes the lock exclusively, because gopcua v0.9.1 rewrites the stored
-// NodeClass from uint32 to int32 when it reads it.
+// NodeClass from uint32 to int32 when it reads it, through a result that
+// aliases the node's own DataValue. Still there in v0.9.4; ENG-8550.
 func (ns *faultNamespace) attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
 	if attr == ua.AttributeIDNodeClass {
 		ns.stored.Lock()

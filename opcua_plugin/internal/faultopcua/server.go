@@ -52,12 +52,13 @@ type Server struct {
 
 	// mu serializes Start and Close and guards the fields below. In gopcua
 	// v0.9.1, Start publishes its listener without a lock and Close reads
-	// it, so a Close during Start could leave the listener open.
+	// it, so a Close during Start could leave the listener open. Still
+	// there in v0.9.4; ENG-8552.
 	mu sync.Mutex
 
 	// cancel ends the context gopcua's accept and service loops run under.
 	// gopcua v0.9.1's Close does not end the service loop, so Close calls
-	// cancel.
+	// cancel. Still there in v0.9.4; ENG-8552.
 	cancel context.CancelFunc
 
 	// stopOnDone unregisters the Close that Start arranges for when its
@@ -216,7 +217,8 @@ func (s *Server) Start(ctx context.Context) error {
 		return errors.New("faultopcua: Start: the server is closed")
 	}
 	// gopcua v0.9.1's Start on a bound port replaces its listener with
-	// nil, and its Close would then leave the first listener open.
+	// nil, and its Close would then leave the first listener open. Still
+	// there in v0.9.4; ENG-8552.
 	if s.started {
 		return errors.New("faultopcua: Start: the server is already running")
 	}
@@ -257,9 +259,10 @@ func (s *Server) Close() error {
 	// channels and waits for the goroutines reading them. In v0.9.1 those
 	// hand their requests to the service loop over an unbuffered channel
 	// with no escape, so the loop must still be running until they are
-	// gone.
+	// gone. Still there in v0.9.4; ENG-8552.
 	err := s.srv.Close()
-	// Only now: cancel ends the service loop gopcua's Close left running.
+	// Only now: cancel ends the service loop gopcua's Close left running,
+	// the other half of ENG-8552.
 	if s.cancel != nil {
 		s.cancel()
 	}
