@@ -1,3 +1,0 @@
-kind: fixes
-body: 'Updated dependencies with known vulnerabilities: github.com/hamba/avro/v2, which has no fixed release, now runs on its fixed fork github.com/iskorotkov/avro/v2 v2.35.0, and an Avro map now decodes with at most 10,000 entries. It is reachable only through Pulsar schemas, which the Pulsar input and output (pulsar) do not use: they pass message payloads through without decoding them ([CVE-2026-46385](https://github.com/advisories/GHSA-w8j3-pq8g-8m7w), [CVE-2026-46384](https://github.com/advisories/GHSA-mc57-h6j3-3hmv), [GHSA-mx64-mj3q-7prj](https://github.com/advisories/GHSA-mx64-mj3q-7prj)). Update to reduce your attack surface (ENG-8542)'
-time: 2026-12-03T12:52:41.198395053Z

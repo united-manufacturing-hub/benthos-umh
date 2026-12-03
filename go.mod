@@ -531,7 +531,5 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
 
-// github.com/hamba/avro/v2 is archived and has no fix for GHSA-w8j3-pq8g-8m7w,
-// GHSA-mc57-h6j3-3hmv and GHSA-mx64-mj3q-7prj. The local module forwards it to
-// the fixed fork github.com/iskorotkov/avro/v2 (see third_party/hamba-avro).
+// Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro

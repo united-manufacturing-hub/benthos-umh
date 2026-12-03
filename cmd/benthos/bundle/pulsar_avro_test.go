@@ -24,10 +24,10 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The Pulsar input and output encode and decode Avro through
+// pulsar-client-go's Avro schema encodes and decodes through
 // github.com/hamba/avro/v2, which go.mod replaces with ./third_party/hamba-avro.
-// These specs check that the replacement still behaves like the original
-// module for Pulsar, and that decoding enforces the map limit.
+// These specs check that the schema still works on the replacement and that
+// decoding enforces the map limit.
 var _ = Describe("Pulsar Avro schema", func() {
 	const schemaDef = `{
 		"type": "record",

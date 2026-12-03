@@ -411,7 +411,9 @@ jobs:
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.pkg == 'true' ||
        needs.detect-changes.outputs.gomod == 'true')
-    uses: ./.github/workflows/test-pkg.yml
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: pkg
 
   test-bundle:
     needs: [detect-changes, lint]
@@ -421,7 +423,9 @@ jobs:
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
        needs.detect-changes.outputs.gomod == 'true')
-    uses: ./.github/workflows/test-bundle.yml
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: bundle
 
   # Posts the JUnit reports of all test jobs as one comment on the pull request.
   # Not part of the required checks: a failure to post must not block a merge.
