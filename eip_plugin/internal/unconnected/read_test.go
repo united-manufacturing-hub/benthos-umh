@@ -41,7 +41,7 @@ func tagPathBytes(name string) []byte {
 
 // attrPathBytes is the requested path of a Get Attribute Single: class,
 // instance, attribute, each in its 8-bit logical segment.
-func attrPathBytes(cls, inst, attr byte) []byte {
+func attrPathBytes(cls byte, inst byte, attr byte) []byte {
 	return []byte{0x20, cls, 0x24, inst, 0x30, attr}
 }
 

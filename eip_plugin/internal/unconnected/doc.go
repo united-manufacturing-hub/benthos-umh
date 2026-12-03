@@ -31,12 +31,13 @@
 // # Status
 //
 // A reply that carries a CIP status comes back as a [*StatusError], whose
-// status is read through [StatusOf]: the one helper for it, which the
-// demotion test, the retry classification, the error text and the
-// cascade's stop list all consume. A reply with general status 0x06 is a
-// partial transfer: an over-budget Read Tag whose partial data is attached
-// to the error for diagnosis, never a value handed to the pipeline and
-// never an error whose payload is discarded. Rockwell, 1756-PM020I-EN-P
+// status a caller reads through [StatusOf], the one helper for it, and
+// whose text names the same status, the additional words included, for a
+// log line; nothing outside this package reads a status yet. A reply with
+// general status 0x06 is a partial transfer: an over-budget Read Tag whose
+// partial data is attached to the error for diagnosis, never a value
+// handed to the pipeline and never an error whose payload is discarded.
+// Rockwell, 1756-PM020I-EN-P
 // p. 18: "Any data that fits into the reply packet is returned, even if it
 // does not all fit. If all the data does not fit into the packet, the
 // error 0x06 is returned along with the data."
@@ -48,7 +49,9 @@
 // not that request's answer (Volume 2 §2-6.3.1). A mismatched reply drops
 // the session instead of being consumed, which is the defect ENG-8438
 // describes — values published under the wrong tag after a stale reply —
-// closed for this path.
+// closed for this path. A RegisterSession reply that mismatches fails the
+// connect and closes the socket the attempt opened, so the handle such a
+// reply carries is never used.
 //
 // # Reference implementations, not citations
 //
