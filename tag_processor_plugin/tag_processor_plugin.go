@@ -136,9 +136,7 @@ type TagProcessor struct {
 	logger *service.Logger
 
 	// VM pooling infrastructure - Phase 1 optimization
-	vmpool       sync.Pool
-	vmPoolHits   *service.MetricCounter
-	vmPoolMisses *service.MetricCounter
+	vmpool sync.Pool
 
 	// Compiled programs - Phase 2 optimization
 	defaultsProgram       *goja.Program   // Pre-compiled defaults code
@@ -174,10 +172,6 @@ func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics 
 		// Initialize VM pool without New function - Get() will return nil when pool is empty
 		vmpool: sync.Pool{},
 
-		// VM pool metrics
-		vmPoolHits:   metrics.NewCounter("vm_pool_hits"),
-		vmPoolMisses: metrics.NewCounter("vm_pool_misses"),
-
 		// Store original code for error logging - Phase 2 enhancement
 		originalDefaults:   config.Defaults,
 		originalConditions: config.Conditions,
@@ -200,16 +194,13 @@ func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics 
 
 // VM Pool Management Methods - Phase 1 Optimization
 
-// getVM acquires a VM from the pool and tracks metrics
+// getVM acquires a VM from the pool, creating one when the pool is empty.
 func (p *TagProcessor) getVM() *goja.Runtime {
 	poolResult := p.vmpool.Get()
 	if poolResult == nil {
-		// Pool is empty, create new VM and track as miss
-		p.vmPoolMisses.Incr(1)
+		// Pool is empty, create a new VM
 		return goja.New()
 	}
-	// Successfully reused VM from pool, track as hit
-	p.vmPoolHits.Incr(1)
 	return poolResult.(*goja.Runtime)
 }
 

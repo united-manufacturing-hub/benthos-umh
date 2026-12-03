@@ -43,8 +43,6 @@ type NodeREDJSProcessor struct {
 	cache             cache.Cache
 	messagesProcessed *service.MetricCounter
 	messagesDropped   *service.MetricCounter
-	vmPoolHits        *service.MetricCounter
-	vmPoolMisses      *service.MetricCounter
 }
 
 // NewNodeREDJSProcessor creates a new NodeREDJSProcessor instance.
@@ -63,21 +61,17 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 		cache:             c,
 		messagesProcessed: metrics.NewCounter("messages_processed"),
 		messagesDropped:   metrics.NewCounter("messages_dropped", "reason"),
-		vmPoolHits:        metrics.NewCounter("vm_pool_hits"),
-		vmPoolMisses:      metrics.NewCounter("vm_pool_misses"),
 	}
 
 	return processor, nil
 }
 
-// GetVM acquires a VM from the pool and tracks metrics
+// GetVM acquires a VM from the pool, creating one when the pool is empty.
 func (u *NodeREDJSProcessor) GetVM() *goja.Runtime {
 	poolResult := u.vmpool.Get()
 	if poolResult == nil {
-		u.vmPoolMisses.Incr(1)
 		return goja.New()
 	}
-	u.vmPoolHits.Incr(1)
 	return poolResult.(*goja.Runtime)
 }
 
@@ -102,7 +96,7 @@ func (u *NodeREDJSProcessor) clearVMState(vm *goja.Runtime) error {
 	return vm.GlobalObject().Set("msg", nil)
 }
 
-// getVM acquires a VM from the pool and tracks metrics (internal method)
+// getVM acquires a VM from the pool (internal method)
 func (u *NodeREDJSProcessor) getVM() *goja.Runtime {
 	return u.GetVM()
 }

@@ -1,0 +1,3 @@
+kind: improvements
+body: The nodered_js and tag_processor processors no longer emit the vm_pool_hits and vm_pool_misses metrics. They counted how often an internal JavaScript runtime was reused rather than created, which says nothing a user can act on, and no UMH dashboard shows them. If you scrape either name into a dashboard or an alert of your own, it stops receiving data on upgrade and the panel has to go (ENG-8281)
+time: 2026-11-30T09:15:00.000000000Z
