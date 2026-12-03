@@ -399,6 +399,47 @@ func TestTooManyAdditionalWordsCannotBeArmed(t *testing.T) {
 	}
 }
 
+// TestTheFullAdditionalStatusWordCountCanBeArmed pins the other side of the
+// size-byte guard: 255 words are the most the reply's one-byte count can
+// announce, so they arm and reach the wire in order. TestTooManyAdditional
+// WordsCannotBeArmed pins 256; without this one, a guard that refuses 255
+// too would pass its tests.
+func TestTheFullAdditionalStatusWordCountCanBeArmed(t *testing.T) {
+	for _, arm := range []struct {
+		name    string
+		arm     func(*faulteip.Server, byte, byte, ...uint16) *faulteip.Fault
+		service byte
+	}{
+		{"RefuseForwardOpen", (*faulteip.Server).RefuseForwardOpen, serviceForwardOpen},
+		{"RefuseLargeForwardOpen", (*faulteip.Server).RefuseLargeForwardOpen, serviceLargeFwdOpen},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			srv := faulteip.New(t)
+			words := make([]uint16, 255)
+			for i := range words {
+				words[i] = 0x0300 + uint16(i)
+			}
+			fault := arm.arm(srv, 0x01, 0, words...)
+
+			conn, handle := dialSession(t, srv)
+			want := testTriad(arm.service)
+			r := sendForwardOpen(t, conn, handle, arm.service, want)
+			if r.generalStatus != 0x01 {
+				t.Errorf("general status 0x%02X, want the armed 0x01", r.generalStatus)
+			}
+			if !slices.Equal(r.additional, words) {
+				t.Errorf("additional status %d words, want the armed 255 in wire order", len(r.additional))
+			}
+			if r.triad != want {
+				t.Errorf("echoed triad %+v, want the request's %+v", r.triad, want)
+			}
+			if fault.Count() != 1 {
+				t.Errorf("Count = %d, want 1", fault.Count())
+			}
+		})
+	}
+}
+
 // TestATruncatedForwardOpenIsReported pins the length guard of the triad
 // parse, which the fault lookup never hides: the triad is parsed before the
 // fault is looked for, so a Forward Open too short to carry one is reported
@@ -434,4 +475,67 @@ func TestATruncatedForwardOpenIsReported(t *testing.T) {
 	if !strings.Contains(tb.errors.String(), "no connection triad") {
 		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
 	}
+}
+
+// TestTheForwardOpenTriadLengthBoundaryIsExact pins both sides of the triad
+// parse's length guard, which is the only thing between a short request and
+// a read past its end: a Forward Open whose CIP part is one byte short of the
+// triad's end is reported through Err, and one that carries the triad's last
+// byte is answered. TestATruncatedForwardOpenIsReported pins a far shorter
+// request; this one pins the boundary itself.
+func TestTheForwardOpenTriadLengthBoundaryIsExact(t *testing.T) {
+	t.Run("a CIP part of 23 bytes has no triad", func(t *testing.T) {
+		tb := &fakeTB{}
+		srv := faulteip.New(tb)
+		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
+		conn, handle := dialSession(t, srv)
+
+		// the triad ends at +24: serial at +16, vendor at +18, originator at
+		// +20 through +23
+		body := forwardOpenOfLength(serviceForwardOpen, 0x0BEEF000, testTriad(serviceForwardOpen), 23)
+		send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
+
+		deadline := time.Now().Add(within)
+		for srv.Err() == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("a Forward Open one byte short of the triad was not reported by Err")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !strings.Contains(srv.Err().Error(), "no connection triad") {
+			t.Fatalf("Err = %v, want the triad error", srv.Err())
+		}
+		if refuse.Fired() {
+			t.Error("a request too short to parse was counted as answered by the refusal")
+		}
+
+		tb.runCleanups()
+		if !strings.Contains(tb.errors.String(), "no connection triad") {
+			t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+		}
+	})
+
+	t.Run("a CIP part of 24 bytes is answered", func(t *testing.T) {
+		srv := faulteip.New(t)
+		conn, handle := dialSession(t, srv)
+
+		want := testTriad(serviceForwardOpen)
+		send(t, conn, request{cmd: cmdSendRRData, handle: handle,
+			body: forwardOpenOfLength(serviceForwardOpen, 0x0C0FFEE0, want, 24)})
+
+		_, body, ok := readReply(conn, within)
+		const cip = 16
+		if !ok || len(body) != cip+30 || body[cip] != serviceForwardOpen|0x80 || body[cip+2] != 0 {
+			t.Fatalf("Forward Open of 24 CIP bytes: reply ok = %v, body % X; want an accepted Forward Open",
+				ok, body)
+		}
+		got := triad{
+			serial:     binary.LittleEndian.Uint16(body[cip+12:]),
+			vendor:     binary.LittleEndian.Uint16(body[cip+14:]),
+			originator: binary.LittleEndian.Uint32(body[cip+16:]),
+		}
+		if got != want {
+			t.Errorf("echoed triad %+v, want the request's %+v", got, want)
+		}
+	})
 }

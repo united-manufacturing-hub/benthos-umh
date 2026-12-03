@@ -305,6 +305,22 @@ func forwardOpen(service byte, to uint32, tr triad) []byte {
 	return cpf(0x0000, nil, 0x00B2, cip)
 }
 
+// forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
+// to a CIP part of exactly size bytes starting at the service byte. The
+// connection triad ends at +24, so a smaller size leaves the request
+// without one.
+func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {
+	cip := make([]byte, 36)
+	cip[0] = service
+	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
+	binary.LittleEndian.PutUint32(cip[12:], to)
+	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
+
+	return cpf(0x0000, nil, 0x00B2, cip[:size])
+}
+
 // unitData is a SendUnitData body that sends service on the CIP connection
 // with O->T network connection id ot.
 func unitData(ot uint32, service byte) []byte {
