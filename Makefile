@@ -112,11 +112,14 @@ test-unit-opc:
 	@TEST_OPCUA_UNIT=true \
 		$(GINKGO_CMD) $(GINKGO_FLAGS) --skip-package=faultopcua ./opcua_plugin/...
 
-# The fault server's tests rely on the race detector to catch a fault that is
-# published before its parameters are set, so CI runs them here, with --race.
+# The fault server's tests rely on the race detector to catch the gopcua
+# defects the package works around, so CI runs them here, with --race. They run
+# in one process: each server takes a free port from the operating system and
+# binds it a moment later, and two processes doing that at once can be handed
+# the same one.
 .PHONY: test-faultopcua
 test-faultopcua:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race ./opcua_plugin/internal/faultopcua/...
+	@$(GINKGO_CMD) $(GINKGO_SERIAL_FLAGS) --race ./opcua_plugin/internal/faultopcua/...
 
 .PHONY: test-integration-opc
 test-integration-opc:

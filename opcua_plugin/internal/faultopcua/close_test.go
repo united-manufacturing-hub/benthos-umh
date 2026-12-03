@@ -17,23 +17,21 @@ package faultopcua_test
 import (
 	"context"
 	"strings"
-	"testing"
 	"time"
 
-	"github.com/onsi/ginkgo/v2"
+	"github.com/gopcua/opcua"
+	"github.com/gopcua/opcua/ua"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 
 	"github.com/united-manufacturing-hub/benthos-umh/opcua_plugin/internal/faultopcua"
 )
 
-// A Ginkgo spec builds its server with GinkgoT(), so the interface New takes
-// must be one GinkgoT() satisfies, beside *testing.T.
-var (
-	_ faultopcua.TB = (*testing.T)(nil)
-	_ faultopcua.TB = ginkgo.FullGinkgoTInterface(nil)
-)
-
 // gopcuaLoops are the goroutines gopcua's server starts in Start and stops
-// only when the context it was started with ends.
+// only when the context it was started with ends. Naming gopcua's private
+// functions is the only way to see them: a goroutine that outlives its server
+// has no behaviour to observe from here. These assertions fail loud when
+// gopcua renames them, and they retire when the upstream fix lands.
 var gopcuaLoops = []string{
 	"opcua/server.(*Server).monitorConnections",
 	"opcua/server.(*Server).acceptAndRegister",
@@ -65,81 +63,103 @@ func goroutineIn(fn string, state string) bool {
 	return false
 }
 
-// TestClose_StopsTheServersGoroutines pins that a closed server leaves nothing
-// running. gopcua's server runs its accept and service loops until the context
-// handed to Start ends, and its own Close does not end it, so a server that
-// did not cancel that context would leave both loops behind for the rest of
-// the test binary, one pair per test.
-func TestClose_StopsTheServersGoroutines(t *testing.T) {
-	// The servers of earlier tests have been closed but may still be on
-	// their way out. The loops carry nothing that says whose they are, so
-	// this server's can only be told apart once none of theirs are left.
-	settle := time.Now().Add(5 * time.Second)
-	for countGopcuaLoops() > 0 && time.Now().Before(settle) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if n := countGopcuaLoops(); n > 0 {
-		t.Fatalf("%d of gopcua's server loops are still running 5s after the earlier tests closed their servers: "+
-			"a server has left its loops behind, and this test cannot tell its own from those", n)
-	}
+var _ = Describe("Close", func() {
+	// gopcua's server runs its accept and service loops until the context
+	// handed to Start ends, and its own Close does not end it, so a server
+	// that did not cancel that context would leave both loops behind for
+	// the rest of the test binary, one pair per spec.
+	It("stops the server's goroutines", func() {
+		// The servers of earlier specs have been closed but may still be
+		// on their way out. The loops carry nothing that says whose they
+		// are, so this server's can only be told apart once none of theirs
+		// are left.
+		Eventually(countGopcuaLoops, "10s", 10*time.Millisecond).Should(BeZero(),
+			"gopcua's server loops from earlier specs are still running, and this spec cannot tell its own from those")
 
-	// A client is connected, so the service loop has served requests and
-	// the shutdown has a live channel to tear down.
-	srv, client, v := startServer(t, "Flag", true)
-	if got := readValue(t, client, nodeID(t, v)); got != true {
-		t.Fatalf("read back %v, want true", got)
-	}
-	if running := countGopcuaLoops(); running < len(gopcuaLoops) {
-		t.Fatalf("%d of gopcua's server loops are running after Start, want %d: this test cannot see them, so it proves nothing",
-			running, len(gopcuaLoops))
-	}
+		// A client is connected, so the service loop has served requests
+		// and the shutdown has a live channel to tear down.
+		srv, client, v := startServer("Flag", true)
+		Expect(readValue(client, nodeID(v))).To(BeTrue())
+		Expect(countGopcuaLoops()).To(BeNumerically(">=", len(gopcuaLoops)),
+			"this spec cannot see gopcua's loops after Start, so it proves nothing")
 
-	_ = srv.Close()
+		Expect(srv.Close()).To(Succeed())
 
-	deadline := time.Now().Add(5 * time.Second)
-	for countGopcuaLoops() > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if left := countGopcuaLoops(); left > 0 {
-		t.Errorf("%d of gopcua's server loops are still running 5s after Close: the server's context was never cancelled", left)
-	}
-}
+		Eventually(countGopcuaLoops, "10s", 10*time.Millisecond).Should(BeZero(),
+			"gopcua's server loops are still running after Close: the server's context was never cancelled")
+	})
 
-// TestClose_ReturnsWhileARequestIsQueued pins that Close does not wait on a
-// request queued behind one a fault is holding. gopcua hands every request to
-// its service loop over a channel with no way out, so a Close that stopped the
-// loop first would leave the queued request's sender blocked, and gopcua's own
-// Close would wait for it until its 10s timeout.
-func TestClose_ReturnsWhileARequestIsQueued(t *testing.T) {
-	srv, held, v := startServer(t, "Flag", true)
-	queued := connectClient(t, srv)
-	srv.NeverAnswer(v)
-	id := nodeID(t, v)
+	// gopcua hands every request to its service loop over a channel with no
+	// way out, so a Close that stopped the loop first would leave the
+	// queued request's sender blocked, and gopcua's own Close would wait
+	// for it until its 10s timeout.
+	It("returns while a request is queued behind a held one", func() {
+		srv, held, v := startServer("Flag", true)
+		queued := connectClient(srv)
+		entered := make(chan struct{}, 1)
+		srv.Behave(v, faultopcua.Behavior{
+			Read: func(_ *faultopcua.Conn) *ua.DataValue {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-srv.Done()
+				return faultopcua.Status(ua.StatusBadServerHalted)
+			},
+		})
+		id := nodeID(v)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	go func() { _, _ = readWithContext(ctx, held, id) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for v.Reads() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if v.Reads() == 0 {
-		t.Fatal("the first read never reached the node, so nothing was held")
-	}
-	go func() { _, _ = readWithContext(ctx, queued, id) }()
-	// The second read is queued once gopcua's goroutine for its connection
-	// is waiting to hand it to the service loop, which the held read keeps
-	// busy.
-	for !goroutineIn("opcua/server.(*channelBroker).RegisterConn", "[chan send") {
-		if time.Now().After(deadline) {
-			t.Fatal("the second read never queued behind the held one, so Close had nothing to wait on")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		go func() {
+			defer GinkgoRecover()
+			_, _ = readWithContext(ctx, held, id)
+		}()
+		Eventually(entered, "10s").Should(Receive(), "the first read never reached the hook, so nothing was held")
+
+		go func() {
+			defer GinkgoRecover()
+			_, _ = readWithContext(ctx, queued, id)
+		}()
+		// The second read is queued once gopcua's goroutine for its
+		// connection is waiting to hand it to the service loop, which the
+		// held read keeps busy.
+		Eventually(func() bool {
+			return goroutineIn("opcua/server.(*channelBroker).RegisterConn", "[chan send")
+		}, "10s", time.Millisecond).Should(BeTrue(),
+			"the second read never queued behind the held one, so Close had nothing to wait on")
+
+		start := time.Now()
+		Expect(srv.Close()).To(Succeed())
+		Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second),
+			"Close waited on a sender the service loop no longer reads")
+	})
+})
+
+var _ = Describe("discovery", func() {
+	// A client that asks for the endpoints before it connects, as the
+	// OPC UA input does, connects to the URL it is given, and a URL naming
+	// the server's own listener would take it around the proxy, where no
+	// cut can reach it.
+	It("names the proxy, not the backend", func() {
+		srv := faultopcua.New(GinkgoT())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		Expect(srv.Start(ctx)).To(Succeed())
+
+		eps, err := opcua.GetEndpoints(ctx, srv.Endpoint())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(eps).NotTo(BeEmpty(),
+			"a client that discovers before it connects is told of no endpoint at all")
+		for _, ep := range eps {
+			Expect(ep.EndpointURL).To(Equal(srv.Endpoint()))
+			Expect(ep.Server).NotTo(BeNil())
+			Expect(ep.Server.DiscoveryURLs).To(Equal([]string{srv.Endpoint()}))
 		}
-		time.Sleep(time.Millisecond)
-	}
 
-	start := time.Now()
-	_ = srv.Close()
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("Close took %v with a request queued: it waited on a sender the service loop no longer reads", took)
-	}
-}
+		servers, err := opcua.FindServers(ctx, srv.Endpoint())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(servers).To(HaveLen(1))
+		Expect(servers[0].DiscoveryURLs).To(Equal([]string{srv.Endpoint()}))
+	})
+})
