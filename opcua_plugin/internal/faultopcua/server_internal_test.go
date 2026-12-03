@@ -50,6 +50,45 @@ func (r *recordingTB) reported() []string {
 	return append([]string(nil), r.errors...)
 }
 
+// holdRead and holdWrite are hooks that hold the service loop until the
+// server closes, which is the release contract every blocking hook has to
+// keep: a hook that does not select on Done cannot be let go, and the server
+// never closes. One copy per side, because a copy that drifts makes its spec
+// test the wrong thing silently.
+//
+// entered receives once a request has reached the hook. released is closed
+// only after Done has let the hook go.
+//
+// holdWrite answers (BadServerHalted, false): released, not handled, so the
+// value still has to be refused by the store rather than by the hook.
+func holdRead(srv *Server) (hook func(*Conn) *ua.DataValue, entered <-chan struct{}, released <-chan struct{}) {
+	in, out, once := make(chan struct{}, 1), make(chan struct{}), &sync.Once{}
+	return func(_ *Conn) *ua.DataValue {
+		enter(in)
+		<-srv.Done()
+		once.Do(func() { close(out) })
+		return Status(ua.StatusBadServerHalted)
+	}, in, out
+}
+
+func holdWrite(srv *Server) (hook func(*Conn, *ua.DataValue) (ua.StatusCode, bool), entered <-chan struct{}, released <-chan struct{}) {
+	in, out, once := make(chan struct{}, 1), make(chan struct{}), &sync.Once{}
+	return func(_ *Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+		enter(in)
+		<-srv.Done()
+		once.Do(func() { close(out) })
+		return ua.StatusBadServerHalted, false
+	}, in, out
+}
+
+// enter records that a request reached a hook, without blocking a second one.
+func enter(in chan<- struct{}) {
+	select {
+	case in <- struct{}{}:
+	default:
+	}
+}
+
 var _ = Describe("the server as it closes", func() {
 	// Done unblocks a hook; it does not license a write. The closing check
 	// and the store are one critical section, and release closes under the
@@ -58,18 +97,8 @@ var _ = Describe("the server as it closes", func() {
 	It("stores nothing a write was held for", func() {
 		srv := New(GinkgoT())
 		v := srv.AddVariable("Setpoint", int32(1))
-		entered := make(chan struct{}, 1)
-		srv.Behave(v, Behavior{
-			Write: func(_ *Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
-				<-srv.Done()
-				// Released, not handled: the value must still not land.
-				return ua.StatusBadServerHalted, false
-			},
-		})
+		hook, entered, _ := holdWrite(srv)
+		srv.Behave(v, Behavior{Write: hook})
 		Expect(srv.Start(context.Background())).To(Succeed())
 
 		answered := make(chan ua.StatusCode, 1)
@@ -96,18 +125,9 @@ var _ = Describe("the server as it closes", func() {
 		srv := New(rec)
 		slow := srv.AddVariable("Slow", int32(1))
 		doomed := srv.AddVariable("Doomed", int32(2))
-		entered := make(chan struct{}, 1)
+		hook, entered, _ := holdRead(srv)
 		var doomedReads atomic.Int64
-		srv.Behave(slow, Behavior{
-			Read: func(_ *Conn) *ua.DataValue {
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
-				<-srv.Done()
-				return Status(ua.StatusBadServerHalted)
-			},
-		})
+		srv.Behave(slow, Behavior{Read: hook})
 		srv.Behave(doomed, Behavior{
 			Read: func(c *Conn) *ua.DataValue {
 				doomedReads.Add(1)
@@ -137,6 +157,50 @@ var _ = Describe("the server as it closes", func() {
 		Expect(doomedReads.Load()).To(BeZero(), "the node after the held one was served after Close began")
 		Expect(resp.Results[1].Status).To(Equal(ua.StatusBadServerHalted))
 		Expect(rec.reported()).To(BeEmpty(), "closing the server is not a misbehaviour")
+	})
+
+	// The after-a-cut half of the same rule, where the status is
+	// observable. A real client cannot see it, because the cut takes down
+	// the socket the response would have travelled on; the external suite
+	// covers that half through a real client and watches the second
+	// node's hook instead. Here onDrop stands in for the proxy, so the cut
+	// succeeds and the handler answers the rest of the batch itself.
+	It("answers the rest of a batch a hook has cut with BadConnectionClosed", func() {
+		rec := &recordingTB{TB: GinkgoT()}
+		srv := New(rec)
+		srv.ns.onDrop = func(int) int { return 1 } // a cut that closed a socket
+		first := srv.AddVariable("First", int32(1))
+		second := srv.AddVariable("Second", int32(2))
+		var cutBy, secondHits atomic.Int64
+		srv.Behave(first, Behavior{
+			Read: func(c *Conn) *ua.DataValue {
+				cutBy.Add(int64(c.Cut()))
+				return Status(ua.StatusBadConnectionClosed)
+			},
+		})
+		srv.Behave(second, Behavior{
+			Read: func(_ *Conn) *ua.DataValue {
+				secondHits.Add(1)
+				return Status(ua.StatusBadInternalError)
+			},
+		})
+
+		resp, err := srv.serveRead(nil, &ua.ReadRequest{
+			RequestHeader: &ua.RequestHeader{},
+			NodesToRead: []*ua.ReadValueID{
+				{NodeID: first.id, AttributeID: ua.AttributeIDValue},
+				{NodeID: second.id, AttributeID: ua.AttributeIDValue},
+			},
+		}, 0)
+
+		Expect(err).NotTo(HaveOccurred())
+		results := resp.(*ua.ReadResponse).Results
+		Expect(cutBy.Load()).To(Equal(int64(1)), "the first node's hook cut nothing, so this spec proved nothing")
+		Expect(results[0].Status).To(Equal(ua.StatusBadConnectionClosed))
+		Expect(results[1].Status).To(Equal(ua.StatusBadConnectionClosed),
+			"the node after the cut one was answered as if its connection were still there")
+		Expect(secondHits.Load()).To(BeZero(), "the node after the cut one was served")
+		Expect(rec.reported()).To(BeEmpty())
 	})
 
 	// gopcua's Start publishes its listener without a lock, and its Close

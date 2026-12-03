@@ -16,6 +16,7 @@ package faultopcua_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,6 +77,31 @@ func connectClient(srv *faultopcua.Server) *opcua.Client {
 	DeferCleanup(func() { _ = client.Close(context.Background()) })
 	DeferCleanup(func() { _ = srv.Close() })
 	return client
+}
+
+// holdRead is a Read hook that holds the service loop until the server
+// closes, which is the release contract every blocking hook has to keep: a
+// hook that does not select on Done cannot be let go, and the server never
+// closes. One copy, because a copy that drifts makes its spec test the wrong
+// thing silently.
+//
+// entered receives once a read has reached the hook. released is closed only
+// after Done has let the hook go, so a spec can tell a read that was held
+// from one that was never held: correct code closes it at Close, and a hook
+// that did not hold would close it the moment the read arrived.
+func holdRead(srv *faultopcua.Server) (hook func(*faultopcua.Conn) *ua.DataValue, entered <-chan struct{}, released <-chan struct{}) {
+	in := make(chan struct{}, 1)
+	out := make(chan struct{})
+	var once sync.Once
+	return func(_ *faultopcua.Conn) *ua.DataValue {
+		select {
+		case in <- struct{}{}:
+		default:
+		}
+		<-srv.Done()
+		once.Do(func() { close(out) })
+		return faultopcua.Status(ua.StatusBadServerHalted)
+	}, in, out
 }
 
 // nodeID parses the handle's identifier into the form the client's requests

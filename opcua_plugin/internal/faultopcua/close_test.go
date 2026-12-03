@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/gopcua/opcua"
-	"github.com/gopcua/opcua/ua"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -96,17 +95,8 @@ var _ = Describe("Close", func() {
 	It("returns while a request is queued behind a held one", func() {
 		srv, held, v := startServer("Flag", true)
 		queued := connectClient(srv)
-		entered := make(chan struct{}, 1)
-		srv.Behave(v, faultopcua.Behavior{
-			Read: func(_ *faultopcua.Conn) *ua.DataValue {
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
-				<-srv.Done()
-				return faultopcua.Status(ua.StatusBadServerHalted)
-			},
-		})
+		hook, entered, _ := holdRead(srv)
+		srv.Behave(v, faultopcua.Behavior{Read: hook})
 		id := nodeID(v)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

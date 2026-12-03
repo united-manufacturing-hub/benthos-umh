@@ -71,26 +71,31 @@ var _ = Describe("a node that misbehaves", func() {
 	// A machine that confirms late rather than never: the flag stays down
 	// for a while and then tells the truth. A client that reads once and
 	// believes it has seen a second failure.
+	//
+	// The spec ends the window rather than a clock. What the client has to
+	// cope with is the value changing under it, not how many milliseconds
+	// it took, and a wall-clock window fails a correct client whenever the
+	// spec's own goroutine is the thing that stalls.
 	It("serves one value for a while and then the real one", func() {
 		srv, client, v := startServer("Loaded", true)
 		id := nodeID(v)
 		var hit atomic.Int64
-		// The window is five times the Consistently below, so a scheduler
-		// stall cannot end it early.
-		const window = 500 * time.Millisecond
-		started := time.Now()
+		flip := make(chan struct{})
 		srv.Behave(v, faultopcua.Behavior{
 			Read: func(_ *faultopcua.Conn) *ua.DataValue {
 				hit.Add(1)
-				if time.Since(started) < window {
+				select {
+				case <-flip:
+					return nil // the real value
+				default:
 					return faultopcua.Value(false)
 				}
-				return nil // the real value
 			},
 		})
 
 		Consistently(func() any { return readValue(client, id) }, 100*time.Millisecond, 20*time.Millisecond).
 			Should(BeFalse(), "the flag came up before the machine was ready to raise it")
+		close(flip)
 		Eventually(func() any { return readValue(client, id) }, "5s", 20*time.Millisecond).
 			Should(BeTrue(), "the flag never came up, so the machine is broken rather than slow")
 		Expect(hit.Load()).To(BeNumerically(">=", 1), "the hook never ran, so this spec proved nothing")
@@ -101,17 +106,8 @@ var _ = Describe("a node that misbehaves", func() {
 	// clock ends the wait. Close then lets the machine go.
 	It("holds a read until the caller gives up, and lets go on Close", func() {
 		srv, client, v := startServer("Flag", true)
-		entered := make(chan struct{}, 1)
-		srv.Behave(v, faultopcua.Behavior{
-			Read: func(_ *faultopcua.Conn) *ua.DataValue {
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
-				<-srv.Done()
-				return faultopcua.Status(ua.StatusBadServerHalted)
-			},
-		})
+		hook, entered, released := holdRead(srv)
+		srv.Behave(v, faultopcua.Behavior{Read: hook})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
@@ -125,6 +121,11 @@ var _ = Describe("a node that misbehaves", func() {
 		Eventually(entered, "5s").Should(Receive(), "the read never reached the hook, so nothing was held")
 		var err error
 		Eventually(failed, "5s").Should(Receive(&err))
+		// The hook is still holding at the moment the caller gives up.
+		// Without this the caller's deadline could have ended a read the
+		// machine answered, and the spec would have proved nothing.
+		Expect(released).NotTo(BeClosed(),
+			"the hook had already let go when the caller gave up, so the deadline ended something other than a held read")
 		Expect(err).To(MatchError(context.DeadlineExceeded),
 			"the read ended some other way than on the caller's own deadline")
 
@@ -181,5 +182,50 @@ var _ = Describe("a node that misbehaves", func() {
 		Expect(readValue(fresh, nodeID(untouched))).To(Equal(int32(1)),
 			"the cut broke the server for everyone, not just the cut session")
 		Expect(srv.Dials()).To(Equal(2))
+	})
+
+	// A machine that dropped the session does not go on serving the rest
+	// of the request it dropped. The connection is gone, so a hook further
+	// down the batch would misbehave at a client that is no longer there,
+	// and on the way out it would cut a socket already closed and report a
+	// session drop nobody performed.
+	//
+	// The request is a real client's, so the connection the first hook
+	// cuts is a real one. The client never sees the answer -- cutting
+	// takes down the socket the response would have travelled on, which is
+	// the point -- so the witness here is the second node's hook: it must
+	// not have run.
+	It("serves nothing more of a batch a hook has cut", func() {
+		srv, client, first := startServer("First", int32(1))
+		second := srv.AddVariable("Second", int32(2))
+		var cutBy, secondHits atomic.Int64
+		srv.Behave(first, faultopcua.Behavior{
+			Read: func(c *faultopcua.Conn) *ua.DataValue {
+				cutBy.Add(int64(c.Cut()))
+				return faultopcua.Status(ua.StatusBadConnectionClosed)
+			},
+		})
+		srv.Behave(second, faultopcua.Behavior{
+			Read: func(_ *faultopcua.Conn) *ua.DataValue {
+				secondHits.Add(1)
+				return faultopcua.Status(ua.StatusBadInternalError)
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := client.Read(ctx, &ua.ReadRequest{
+			NodesToRead: []*ua.ReadValueID{
+				{NodeID: nodeID(first), AttributeID: ua.AttributeIDValue},
+				{NodeID: nodeID(second), AttributeID: ua.AttributeIDValue},
+			},
+			TimestampsToReturn: ua.TimestampsToReturnBoth,
+		})
+
+		Expect(err).To(HaveOccurred(), "an answer came back over the connection the cut was supposed to close")
+		Expect(cutBy.Load()).To(Equal(int64(1)), "the first node's hook cut nothing, so this spec proved nothing")
+		Expect(secondHits.Load()).To(BeZero(),
+			"the node after the cut one was served, at a client whose socket was already gone")
+		Expect(srv.Cuts()).To(Equal(1), "the batch was cut more than once")
 	})
 })
