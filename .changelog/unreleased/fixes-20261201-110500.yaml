@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Node-RED JavaScript processor (`nodered_js`) no longer drops a whole returned array when one element is bad. A script that split one message into five lost all five when the third was not a message object or had a `meta` that was not an object. Now only that element is dropped, with a warning, and the other four are delivered. `messages_dropped` now counts each dropped element under reason `bad_array_element`, so one input can add more than 1 (ENG-8373)'
+time: 2026-12-01T11:05:00.000000000Z

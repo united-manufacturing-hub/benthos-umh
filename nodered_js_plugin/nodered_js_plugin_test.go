@@ -448,10 +448,12 @@ nodered_js:
 			Expect(string(jsonStr1)).To(Equal(`{"value":2}`))
 		})
 
-		It("should drop the message when an array element is a non-object primitive", func() {
-			// A non-object array element (42) causes a bad_array_element drop:
-			// zero fan-out outputs survive, the input is dropped (not
-			// forwarded), and messages_dropped{reason=bad_array_element}==1.
+		It("should drop only the bad array element and let its siblings flow", func() {
+			// A non-object array element (42) is dropped on its own: the two
+			// good elements beside it still reach the output, and
+			// messages_dropped{reason=bad_array_element}==1 counts the one that
+			// did not. Each element of a fan-out is an independent message, so
+			// one bad record must not cost its siblings.
 			env := service.NewEnvironment()
 
 			var mu sync.Mutex
@@ -483,8 +485,13 @@ nodered_js:
 			Expect(err).NotTo(HaveOccurred())
 
 			var consumerCount int64
-			Expect(builder.AddConsumerFunc(func(_ context.Context, _ *service.Message) error {
+			var consumed []string
+			Expect(builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
 				atomic.AddInt64(&consumerCount, 1)
+				b, _ := m.AsBytes()
+				mu.Lock()
+				consumed = append(consumed, string(b))
+				mu.Unlock()
 				return nil
 			})).To(Succeed())
 
@@ -503,10 +510,17 @@ nodered_js:
 			err = msgHandler(ctx, testMsg)
 			Expect(err).NotTo(HaveOccurred())
 
-			// No consumer outputs: the whole input was dropped (bad array element).
-			Consistently(func() int64 {
+			// The two good elements flow; only the bad one is missing. Asserting
+			// the payloads too, so a regression that forwarded 42 alongside one
+			// good element cannot pass on the count alone.
+			Eventually(func() int64 {
 				return atomic.LoadInt64(&consumerCount)
-			}, "500ms").Should(Equal(int64(0)))
+			}, "2s").Should(Equal(int64(2)))
+			Eventually(func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), consumed...)
+			}, "2s").Should(ConsistOf(`{"value":1}`, `{"value":2}`))
 
 			// messages_dropped{reason=bad_array_element} == 1.
 			Eventually(func() int64 {

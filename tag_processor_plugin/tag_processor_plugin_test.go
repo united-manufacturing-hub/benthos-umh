@@ -3971,8 +3971,9 @@ tag_processor:
 		})
 
 		It("should drop a bad-return message with reason=bad_return", func() {
-			// [good, bad, good]: msg2's defaults returns a non-object (42).
-			// Under drop-loudly, msg2 is dropped with reason=bad_return.
+			// [good, bad, badmeta, good]: "bad" returns a non-object (42) and
+			// "badmeta" returns one object whose meta is not an object. Both are
+			// dropped with reason=bad_return.
 			env := service.NewEnvironment()
 
 			var mu sync.Mutex
@@ -3999,6 +4000,7 @@ tag_processor:
     msg.meta.data_contract = "_raw";
     msg.meta.tag_name = "temp";
     if (msg.payload === "bad") { return 42; }
+    if (msg.payload === "badmeta") { return {payload: 1, meta: "not-an-object"}; }
     return msg;
 `))).To(Succeed())
 
@@ -4018,8 +4020,9 @@ tag_processor:
 
 			msg0 := service.NewMessage([]byte("good1"))
 			msg1 := service.NewMessage([]byte("bad"))
-			msg2 := service.NewMessage([]byte("good2"))
-			batch := service.MessageBatch{msg0, msg1, msg2}
+			msg2 := service.NewMessage([]byte("badmeta"))
+			msg3 := service.NewMessage([]byte("good2"))
+			batch := service.MessageBatch{msg0, msg1, msg2, msg3}
 			Expect(batchHandler(ctx, batch)).To(Succeed())
 
 			Eventually(func() int64 {
@@ -4028,11 +4031,15 @@ tag_processor:
 
 			Eventually(func() int64 {
 				return exporter.labeledValue("messages_dropped", "bad_return")
-			}, "2s").Should(Equal(int64(1)))
+			}, "2s").Should(Equal(int64(2)))
+			Expect(exporter.labeledValue("messages_dropped", "deliberate")).To(BeZero())
 		})
 
 		It("should drop a bad-array-element message with reason=bad_array_element", func() {
-			// [good, bad, good]: msg2's defaults returns [42] (non-object element).
+			// [good, bad, good]: "bad" returns an array of two bad elements, one
+			// not an object and one whose meta is not an object. Each is dropped
+			// with reason=bad_array_element, and the message is not also counted
+			// as a deliberate drop.
 			env := service.NewEnvironment()
 
 			var mu sync.Mutex
@@ -4058,7 +4065,7 @@ tag_processor:
     msg.meta.location_path = "enterprise";
     msg.meta.data_contract = "_raw";
     msg.meta.tag_name = "temp";
-    if (msg.payload === "bad") { return [42]; }
+    if (msg.payload === "bad") { return [42, {payload: 1, meta: "not-an-object"}]; }
     return msg;
 `))).To(Succeed())
 
@@ -4088,7 +4095,8 @@ tag_processor:
 
 			Eventually(func() int64 {
 				return exporter.labeledValue("messages_dropped", "bad_array_element")
-			}, "2s").Should(Equal(int64(1)))
+			}, "2s").Should(Equal(int64(2)))
+			Expect(exporter.labeledValue("messages_dropped", "deliberate")).To(BeZero())
 		})
 
 		It("should drop a message missing required fields with reason=validation_missing_fields", func() {

@@ -158,16 +158,41 @@ pipeline:
 1. **Defaults**
    - Sets initial metadata values
    - Runs first on every message
-   - Must return a message object
+   - Returns a message object (see Return values and drops below)
 2. **Conditions**
    - List of conditional transformations
    - Each condition has an `if` expression and a `then` code block
    - Runs after defaults
-   - Must return a message object
+   - The `then` block returns a message object
 3. **Advanced Processing**
    - Optional final processing stage
    - Can modify both metadata and payload
-   - Must return a message object
+   - Returns a message object
+
+**Return values and drops**
+
+Each stage (`defaults`, a condition's `then` block and `advancedProcessing`) can return:
+
+- A message object (`{payload, meta}`). If it has no `payload` key, the message keeps the payload it had before the stage.
+- An array of message objects. Each element becomes an independent message and runs through the later stages on its own. `null` and `undefined` elements are skipped. An element that is not a message object, or whose `meta` is not an object, is dropped on its own; the other elements still flow.
+- `null` or `undefined`, which drops the message. The later stages do not run for it.
+
+A message that is dropped is not passed on. Each drop adds 1 to `messages_dropped`, with one of these reasons:
+
+| Reason | When |
+|---|---|
+| `deliberate` | A stage returns `null`, `undefined`, an empty array `[]` or an array of only `null`/`undefined` elements. This is a normal drop, not an error, and is not logged. |
+| `js_throw` | A stage or an `if` expression throws an exception, or a built-in such as `cache` fails while it runs. |
+| `bad_return` | A stage returns a single value that is not a message object or an array, or a message object whose `meta` is not an object. |
+| `bad_array_element` | A stage returns an array and one element is not a message object, or its `meta` is not an object. Only that element is dropped. Each such element adds 1. |
+| `validation_missing_fields` | After the last stage, `location_path`, `data_contract` or `tag_name` is missing. |
+| `value_convert_failed` | The payload cannot be converted into the output value. |
+| `topic_build_failed` | The `umh_topic` cannot be built from the metadata. |
+| `infra_failed` | The processor cannot prepare the message for a stage. |
+
+Every drop except `deliberate` also logs a warning. The rest of the batch continues normally.
+
+An array whose elements are all rejected counts only its `bad_array_element` drops, not a `deliberate` one. One input can therefore add more than 1 to `messages_dropped`, and under array fan-out it can also yield several output messages. For drop-rate alerts, use `messages_dropped` by reason rather than a ratio to the number of input messages.
 
 **How Metadata Works**
 
@@ -675,3 +700,12 @@ pipeline:
           }
           return msg;
 ```
+
+**Delivery guarantees**
+
+- **Delivery and acknowledgement:** the processor never acknowledges or rejects a message itself and never returns an error to Benthos. A message it passes on keeps the at-least-once delivery of the pipeline. A dropped message (see Return values and drops above) is acknowledged with the rest of its batch. The processor does not retry it. If the rest of its batch is redelivered, it runs again and is usually dropped and counted again.
+- **Idempotence:** a redelivered message runs every stage again. It produces the same output only if the stages depend on nothing but the message. A message without a parseable `timestamp_ms` or `timestamp` metadata field gets the current time as its `timestamp_ms`, so a redelivered copy gets a different one.
+- **State:** the only state is the [`cache`](javascript-api.md#cache), shared by all stages. It is held in memory and is lost on restart. A redelivered message changes it again. Two messages can overwrite each other's update when the pipeline runs more than one thread. Use `cache` only for values where a lost or repeated update does no harm. Do not count events with it.
+- **Time:** the output `timestamp_ms` comes from the `timestamp_ms` metadata field, then the `timestamp` metadata field, then the current time (see the Setting Custom Timestamps example). A field that is present but cannot be parsed falls through to the next one, with a warning. The current time is processing time, not event time. The processor does not check for out-of-order, duplicate or late messages.
+- **Errors:** there is no retry and no dead-letter queue. A message that a stage or the final validation cannot handle is dropped and counted, so a bad message never blocks the pipeline.
+- **Limits:** the stages have no time limit. A stage that never returns blocks its pipeline thread.

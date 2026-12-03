@@ -303,7 +303,7 @@ pipeline:
 Output: Same as input, with log messages in Benthos logs
 
 9. **Returning an Array (Fan-out)**\
-   A function may return an array of message objects to publish one output message per element. Each element must be a message object (`{payload, meta}`); `null`/`undefined` elements are skipped, and a non-object element drops the input (the rest of the batch continues).
+   A function may return an array of message objects to publish one output message per element. Each element is an independent message and must be a message object (`{payload, meta}`). `null` and `undefined` elements are skipped. An element that is not a message object, or whose `meta` is not an object, is dropped on its own; the other elements still flow.
 
    Input message:
 
@@ -329,9 +329,32 @@ pipeline:
 
 Output: Two messages, `{id: 1, temp: 22}` and `{id: 2, temp: 23}`, each carrying the input's metadata.
 
-This is the typical pattern for read bridges that fetch a JSON array from an API (for example, an ERP system) and need one UNS message per record. Returning `null` or `undefined` drops the input (no outputs); returning an empty array `[]` or an all-`null` array `[null, null]` also drops the input and counts as a single drop in the `messages_dropped` metric. The `messages_processed` counter counts output messages, not inputs; under array fan-out one input can yield several processed messages, so use `messages_dropped` directly for drop-rate alerts rather than a `dropped/(dropped+processed)` ratio.
+This is the typical pattern for read bridges that fetch a JSON array from an API (for example, an ERP system) and need one UNS message per record.
 
-If the function throws an exception, or returns a value that is not a message object or `null`, that message is dropped: it is absent from the output, counted in `messages_dropped` (reason `js_throw`, `bad_return`, or `bad_array_element`), and a warning is logged. The rest of the batch continues normally. Returning `null` or `undefined` is a normal drop, not an error.
+**Drops and the `messages_dropped` metric**
+
+A message the processor does not pass on is dropped. Each drop adds 1 to `messages_dropped`, with one of these reasons:
+
+| Reason | When |
+|---|---|
+| `deliberate` | The function returns `null`, `undefined`, an empty array `[]` or an array of only `null`/`undefined` elements, such as `[null, null]`. This is a normal drop, not an error, and is not logged. |
+| `js_throw` | The function throws an exception, or a built-in such as `cache` fails while it runs. |
+| `bad_return` | The function returns a single value that is not a message object or `null`, or a message object whose `meta` is not an object. |
+| `bad_array_element` | The function returns an array and one element is not a message object, or its `meta` is not an object. Only that element is dropped. Each such element adds 1. |
+| `infra_failed` | The processor cannot prepare the input message for the script. |
+
+Every drop except `deliberate` also logs a warning. The rest of the batch continues normally.
+
+An array whose elements are all rejected counts only its `bad_array_element` drops, not a `deliberate` one. One input can therefore add more than 1 to `messages_dropped`. The `messages_processed` counter counts output messages, not inputs, so under array fan-out one input can also yield several processed messages. For drop-rate alerts, use `messages_dropped` by reason, for example `js_throw`, `bad_return` and `bad_array_element`, rather than a `dropped/(dropped+processed)` ratio.
+
+**Delivery guarantees**
+
+* **Delivery and acknowledgement:** the processor never acknowledges or rejects a message itself and never returns an error to Benthos. A message it passes on keeps the at-least-once delivery of the pipeline. A dropped message is acknowledged with the rest of its batch. The processor does not retry it. If the rest of its batch is redelivered, it runs again and is usually dropped and counted again.
+* **Idempotence:** a redelivered message runs the function again. It produces the same output only if the function depends on nothing but the message. `cache`, `Date.now()` and `Math.random()` can make the output differ.
+* **State:** the only state is the [`cache`](javascript-api.md#cache). It is held in memory, one store per processor, and is lost on restart. A redelivered message changes it again. Two messages can overwrite each other's update when the pipeline runs more than one thread. Use `cache` only for values where a lost or repeated update does no harm. Do not count events with it.
+* **Time:** the processor neither reads nor sets a timestamp. The function decides.
+* **Errors:** there is no retry and no dead-letter queue. A message the function cannot handle is dropped and counted (see Drops and the `messages_dropped` metric above), so a bad message never blocks the pipeline.
+* **Limits:** the function has no time limit. A function that never returns blocks its pipeline thread.
 
 **Performance Comparison**
 

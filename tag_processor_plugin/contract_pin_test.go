@@ -160,10 +160,8 @@ func TestAScriptThatReturnsNothingDropsTheMessage(t *testing.T) {
 	}
 }
 
-// One malformed element in a returned array is skipped and the others flow.
-//
-// This is what Node-RED does and the answer ENG-8128 keeps. nodered_js drops
-// the whole array instead, which is the side that has to change.
+// One malformed element in a returned array is dropped on its own and the
+// others flow, as in Node-RED and nodered_js (ENG-8128).
 func TestOneBadArrayElementIsSkippedAndTheOthersFlow(t *testing.T) {
 	out := runDefaults(t, required+`return [{payload: {ok: 1}, meta: msg.meta}, {payload: {ok: 2}, meta: "not-an-object"}];`, 1)
 	if len(out) != 1 {
@@ -201,17 +199,14 @@ func TestAScriptSeesThePluginsOwnMetadataAndSoDoesTheWire(t *testing.T) {
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// This plugin skips a malformed-meta element and lets the others flow, which
-// is right, but an element that is not a message object at all takes the whole
-// array down, which is not — so the plugin disagrees with itself depending on
-// how the element is malformed.
-//
-// Fixing this can only add messages that are dropped today. Ticket: ENG-8373.
-func TestANonObjectArrayElementDropsTheWholeBatch(t *testing.T) {
-	out := runDefaults(t, required+`return [{payload: {ok: 1}, meta: msg.meta}, 42];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// An element that is not a message object at all is dropped on its own, the
+// same as the malformed-meta element above.
+func TestANonObjectArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runDefaults(t, required+`return [{payload: {ok: 1}, meta: msg.meta}, 42];`, 1)
+	if len(out) != 1 {
+		t.Fatalf("want the good element only, got %d: %v", len(out), out)
+	}
+	if !strings.Contains(out[0].payload, `\"ok\":1`) {
+		t.Errorf("want the good element, got %q", out[0].payload)
 	}
 }

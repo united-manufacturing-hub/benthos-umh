@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Tag processor (`tag_processor`) no longer drops a whole returned array when one element is not a message object. A stage that split one message into five lost all five when the third was, for example, a number. Now only that element is dropped, with a warning, and the other four are delivered. `messages_dropped` counts each dropped element under reason `bad_array_element`, so one input can add more than 1. An array element whose `meta` is not an object was already dropped on its own, and now counts as `bad_array_element` instead of `bad_return` (ENG-8373)'
+time: 2026-12-01T11:05:01.000000000Z

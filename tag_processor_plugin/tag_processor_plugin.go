@@ -768,11 +768,16 @@ func (p *TagProcessor) compilePrograms() error {
 	return nil
 }
 
-// executeCompiledProgram runs a pre-compiled JS program. Returns (messages, reason, err).
-// reason is the drop label when err != nil; empty for deliberate drops (null/undefined).
-func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Program, jsMsg map[string]any, stageName string) ([]map[string]any, string, error) {
+// executeCompiledProgram runs a pre-compiled JS program and returns what the
+// script returned: the elements of a returned array, or a returned object as
+// the only element. fromArray tells the two apart. The elements are not
+// checked here; processMessageWithProgram checks and drops each one.
+//
+// reason is the drop label when err != nil. null and undefined return no
+// elements and no error.
+func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Program, jsMsg map[string]any, stageName string) ([]any, bool, string, error) {
 	if program == nil {
-		return nil, "", nil
+		return nil, false, "", nil
 	}
 
 	result, err := nodered_js_plugin.RunProgram(vm, program)
@@ -788,31 +793,20 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 			originalCode = fmt.Sprintf("compiled program: %s", stageName)
 		}
 		p.logJSError(err, originalCode, jsMsg)
-		return nil, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
+		return nil, false, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
 	}
 
 	if result == nil || goja.IsNull(result) || goja.IsUndefined(result) {
-		return nil, "", nil
+		return nil, false, "", nil
 	}
 
 	switch v := result.Export().(type) {
 	case []any:
-		messages := make([]map[string]any, 0, len(v))
-		for i, msg := range v {
-			if msg == nil {
-				continue
-			}
-			msgMap, ok := msg.(map[string]any)
-			if !ok {
-				return nil, "bad_array_element", fmt.Errorf("array element %d must be a message object, got %T", i, msg)
-			}
-			messages = append(messages, msgMap)
-		}
-		return messages, "", nil
+		return v, true, "", nil
 	case map[string]any:
-		return []map[string]any{v}, "", nil
+		return []any{v}, false, "", nil
 	default:
-		return nil, "bad_return", fmt.Errorf("code must return a message object or array of message objects")
+		return nil, false, "bad_return", fmt.Errorf("code must return a message object or array of message objects")
 	}
 }
 
@@ -875,7 +869,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	}
 
 	// Execute compiled program for maximum performance
-	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
+	elements, fromArray, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
 	if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
 		pooled = false
 	}
@@ -884,22 +878,38 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 		return nil
 	}
 
-	// 0 outputs (null/undefined/empty/all-nil array) = deliberate drop.
-	if len(messages) == 0 {
-		p.messagesDropped.Incr(1, "deliberate")
-		return nil
+	// A bad element is dropped on its own and the others flow.
+	badElement := "bad_return"
+	if fromArray {
+		badElement = "bad_array_element"
+	}
+	rejected := 0
+	drop := func(err error) {
+		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, badElement, "tag_processor", stageName, msg, err)
+		rejected++
 	}
 
-	// Convert results back to Benthos messages
-	out := make([]*service.Message, 0, len(messages))
-	for _, resultMsg := range messages {
+	out := make([]*service.Message, 0, len(elements))
+	for i, element := range elements {
+		if element == nil {
+			continue
+		}
+		resultMsg, ok := element.(map[string]any)
+		if !ok {
+			drop(fmt.Errorf("array element %d must be a message object, got %T", i, element))
+			continue
+		}
 		// NewMessage(nil) is safe: the engine wrapper (v2BatchedToV1Processor) restores input context onto outputs.
 		newMsg := service.NewMessage(nil)
 		// Share nodered_js's SetMetaFromJS so nested-nil meta serializes as JSON, not Go <nil>.
 		if meta, exists := resultMsg["meta"]; exists && meta != nil {
 			metaMap, ok := meta.(map[string]any)
 			if !ok {
-				nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "bad_return", "tag_processor", stageName, msg, fmt.Errorf("message meta must be an object, got %T", meta))
+				err := fmt.Errorf("message meta must be an object, got %T", meta)
+				if fromArray {
+					err = fmt.Errorf("array element %d: %w", i, err)
+				}
+				drop(err)
 				continue
 			}
 			nodered_js_plugin.SetMetaFromJS(newMsg, metaMap)
@@ -911,6 +921,13 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 			newMsg.SetStructured(jsMsg["payload"])
 		}
 		out = append(out, newMsg)
+	}
+
+	// Returning null, undefined, an empty array or an array of nulls is a
+	// deliberate drop. Rejected elements are already counted under their own
+	// reason.
+	if len(out) == 0 && rejected == 0 {
+		p.messagesDropped.Incr(1, "deliberate")
 	}
 	return out
 }

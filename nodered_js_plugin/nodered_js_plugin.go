@@ -22,10 +22,12 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -384,36 +386,136 @@ func (u *NodeREDJSProcessor) setupProtobuf(vm *goja.Runtime) error {
 	return vm.Set("protobuf", protobufObj)
 }
 
-// HandleExecutionResult converts a JS return value into output messages.
-// null/undefined drops; an array fans out (nil elements skipped, all-nil = drop).
-func (u *NodeREDJSProcessor) HandleExecutionResult(result goja.Value) ([]*service.Message, string, error) {
-	// Handle null/undefined returns: drop (caller bumps messagesDropped).
+// handleExecutionResult converts a JS return value into output messages.
+//
+// null/undefined yields no messages and no error. An array fans out: a nil
+// element is skipped, and an element that is not a usable message object is
+// left out and reported in rejected, one error per element, so its siblings
+// still flow. err is set only when a single (non-array) return value is not a
+// usable message object.
+func handleExecutionResult(result goja.Value) ([]*service.Message, []error, error) {
 	if result.Equals(goja.Undefined()) || result.Equals(goja.Null()) {
-		return nil, "", nil
+		return nil, nil, nil
 	}
 
 	exported := result.Export()
 
 	if arr, ok := exported.([]any); ok {
-		out := make([]*service.Message, 0, len(arr))
+		var rejected []error
+		msgs := make([]*service.Message, 0, len(arr))
 		for i, el := range arr {
 			if el == nil {
 				continue
 			}
-			msg, err := messageFromReturnValue(el)
-			if err != nil {
-				return nil, "bad_array_element", fmt.Errorf("array element %d: %w", i, err)
+			msg, elemErr := messageFromReturnValue(el)
+			if elemErr != nil {
+				rejected = append(rejected, fmt.Errorf("array element %d: %w; element (%T): %s", i, elemErr, el, describeValue(el)))
+				continue
 			}
-			out = append(out, msg)
+			msgs = append(msgs, msg)
 		}
-		return out, "", nil
+		return msgs, rejected, nil
 	}
 
 	msg, err := messageFromReturnValue(exported)
 	if err != nil {
-		return nil, "bad_return", err
+		return nil, nil, err
 	}
-	return []*service.Message{msg}, "", nil
+	return []*service.Message{msg}, nil, nil
+}
+
+// maxDescribedValueLen is the most bytes describeValue writes, so one huge
+// value does not flood the log.
+const maxDescribedValueLen = 512
+
+// describeValue renders a value a script returned or read for a log line, as
+// JSON-like text with sorted keys, cut off after maxDescribedValueLen bytes.
+//
+// It stops walking the value once the limit is reached, so a cyclic value
+// (`o.self = o`) or a huge one costs no more than the limit. Never format such
+// a value with %v or json.Marshal: %v overflows the stack on a cycle, which
+// kills the process.
+func describeValue(v any) string {
+	w := boundedWriter{room: maxDescribedValueLen}
+	w.value(v)
+	if w.truncated {
+		return w.b.String() + "..."
+	}
+	return w.b.String()
+}
+
+// boundedWriter is a strings.Builder that drops everything past room bytes.
+type boundedWriter struct {
+	b         strings.Builder
+	room      int
+	truncated bool
+}
+
+func (w *boundedWriter) write(s string) {
+	if w.truncated {
+		return
+	}
+	if len(s) > w.room {
+		cut := w.room
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+		w.truncated = true
+	}
+	w.b.WriteString(s)
+	w.room -= len(s)
+}
+
+// value writes v. Every call writes at least one byte before it recurses, so
+// the recursion ends once room is used up.
+func (w *boundedWriter) value(v any) {
+	if w.truncated {
+		return
+	}
+	switch t := v.(type) {
+	case nil:
+		w.write("null")
+	case string:
+		w.write(strconv.Quote(t))
+	case map[string]any:
+		keys := slices.Sorted(maps.Keys(t))
+		w.write("{")
+		for i, k := range keys {
+			if i > 0 {
+				w.write(",")
+			}
+			w.write(strconv.Quote(k))
+			w.write(":")
+			w.value(t[k])
+			if w.truncated {
+				return
+			}
+		}
+		w.write("}")
+	case []any:
+		w.write("[")
+		for i, el := range t {
+			if i > 0 {
+				w.write(",")
+			}
+			w.value(el)
+			if w.truncated {
+				return
+			}
+		}
+		w.write("]")
+	default:
+		switch reflect.ValueOf(v).Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+			reflect.Float32, reflect.Float64, reflect.String:
+			w.write(fmt.Sprint(v))
+		default:
+			// Any other type may hold a cycle %v cannot survive.
+			w.write(fmt.Sprintf("<%T>", v))
+		}
+	}
 }
 
 // messageFromReturnValue builds a service.Message from a JS return value (map with payload/meta).
@@ -508,14 +610,19 @@ func (u *NodeREDJSProcessor) ProcessBatch(ctx context.Context, batch service.Mes
 		if msg == nil {
 			continue
 		}
-		processedMsgs, dropped, reason, err := u.processSingleMessage(ctx, msg)
+		processedMsgs, rejected, reason, err := u.processSingleMessage(ctx, msg)
 		if err != nil {
 			// Drop-loudly: the poisoned message is absent from the output
 			// batch. The good messages flow.
 			RecordDrop(u.messagesDropped, u.logger, reason, "nodered_js", "processSingleMessage", msg, err)
 			continue
 		}
-		if dropped {
+		for _, elemErr := range rejected {
+			RecordDrop(u.messagesDropped, u.logger, "bad_array_element", "nodered_js", "processSingleMessage", msg, elemErr)
+		}
+		// An array whose every element was rejected is already counted above;
+		// deliberate is only for a script that returned nothing to emit.
+		if len(processedMsgs) == 0 && len(rejected) == 0 {
 			u.messagesDropped.Incr(1, "deliberate")
 			continue
 		}
@@ -532,9 +639,13 @@ func (u *NodeREDJSProcessor) ProcessBatch(ctx context.Context, batch service.Mes
 	return []service.MessageBatch{resultBatch}, nil
 }
 
-// processSingleMessage runs JS on one message. Returns (messages, wasDropped, err, reason).
-// wasDropped=true for null/undefined/empty returns; err non-nil for JS throw/infra/bad-return.
-func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *service.Message) ([]*service.Message, bool, string, error) {
+// processSingleMessage runs JS on one message and returns the messages it emits.
+// rejected holds one error per array element that was not a usable message
+// object (see handleExecutionResult). err is set, with the drop reason
+// (infra_failed, js_throw or bad_return), when the whole message is dropped.
+// No messages, no rejected elements and no error means the script returned
+// nothing to emit.
+func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *service.Message) ([]*service.Message, []error, string, error) {
 	vm := u.getVM()
 	// A runtime that saw a native panic is not returned to the pool: see
 	// ErrNativePanic in run.go.
@@ -550,7 +661,7 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	jsMsg, err := ConvertMessageToJSObject(msg)
 	if err != nil {
 		u.logger.Warnf("%v\nOriginal message: %v", err, msg)
-		return nil, false, "infra_failed", err
+		return nil, nil, "infra_failed", err
 	}
 
 	// Add metadata to the message wrapper
@@ -561,7 +672,7 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 		return nil
 	}); err != nil {
 		u.logger.Warnf("Failed to walk message metadata: %v\nOriginal message: %v", err, msg)
-		return nil, false, "infra_failed", err
+		return nil, nil, "infra_failed", err
 	}
 	jsMsg["meta"] = meta
 
@@ -576,7 +687,7 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	// prints the user's code, which the old path did not.
 	if err = u.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
 		u.logJSError(err, jsMsg)
-		return nil, false, "js_throw", err
+		return nil, nil, "js_throw", err
 	}
 
 	// Execute the compiled JavaScript program
@@ -586,21 +697,15 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 			pooled = false
 		}
 		u.logJSError(err, jsMsg)
-		return nil, false, "js_throw", err
+		return nil, nil, "js_throw", err
 	}
 
-	// Handle the execution result
-	newMsgs, reason, err := u.HandleExecutionResult(result)
+	msgs, rejected, err := handleExecutionResult(result)
 	if err != nil {
-		u.logger.Warnf("%v\nMessage content: %v\nReturned value: %v", err, jsMsg, result.Export())
-		return nil, false, reason, err
+		u.logger.Warnf("%v\nMessage content: %s\nReturned value: %s", err, describeValue(jsMsg), describeValue(result.Export()))
+		return nil, nil, "bad_return", err
 	}
-
-	if len(newMsgs) == 0 {
-		return nil, true, "", nil
-	}
-
-	return newMsgs, false, "", nil
+	return msgs, rejected, "", nil
 }
 
 // logJSError logs JavaScript execution errors with code context at Warn level.

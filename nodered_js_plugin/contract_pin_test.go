@@ -167,34 +167,48 @@ func TestAScriptThatReturnsNothingDropsTheMessage(t *testing.T) {
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// One malformed element in a returned array destroys every other element in
-// it. A script fanning one message into five loses all five because the third
-// has a bad meta value. tag_processor skips the bad element and lets the rest
-// flow, which is also what Node-RED does, and is the answer ENG-8128 keeps.
-//
-// Fixing this can only add messages that are dropped today, so it needs no
-// compatibility flag. Ticket: ENG-8373.
-func TestOneBadArrayElementDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// A malformed element in a returned array is dropped on its own and the others
+// flow, as in Node-RED. A script fanning one message into five whose third has
+// a bad meta value still emits the other four.
+func TestOneBadArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`, 1)
+	if len(out) != 1 {
+		t.Fatalf("want the good element only, got %d: %v", len(out), out)
+	}
+	if !strings.Contains(out[0].payload, `"ok":1`) {
+		t.Errorf("want the good element, got %q", out[0].payload)
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
 // The sibling of the case above, reached by a different check: an element that
-// is not a message object at all, rather than one whose meta is malformed.
-// Both kinds destroy the whole array here. tag_processor destroys the whole
-// array for this kind too, and skips only the malformed-meta kind — so the two
-// plugins have three answers between them for one question.
-//
-// Fixing this can only add messages that are dropped today. Ticket: ENG-8373.
-func TestANonObjectArrayElementAlsoDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, 42];`, 0)
+// is not a message object at all, rather than one whose meta is malformed. It
+// too is dropped on its own, so both kinds of bad element get one answer.
+func TestANonObjectArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runScript(t, `return [{payload: {ok: 1}}, 42];`, 1)
+	if len(out) != 1 {
+		t.Fatalf("want the good element only, got %d: %v", len(out), out)
+	}
+	if !strings.Contains(out[0].payload, `"ok":1`) {
+		t.Errorf("want the good element, got %q", out[0].payload)
+	}
+}
+
+// A cyclic value is logged without taking the process down. The drop log
+// describes the rejected value, and formatting a cyclic Go map with %v
+// overflows the stack, which no recover catches. The cyclic element is dropped
+// like any other bad element, and its sibling flows.
+func TestACyclicArrayElementIsDroppedAndTheOthersFlow(t *testing.T) {
+	out := runScript(t, `var o = {payload: 1, meta: "x"}; o.self = o; return [{payload: 2}, o];`, 1)
+	if len(out) != 1 || out[0].payload != "2" {
+		t.Fatalf("want the good element only, got %v", out)
+	}
+}
+
+// The single-return counterpart: a cyclic bad return, read by a script that
+// also made msg cyclic, is dropped. Both values appear in the drop log.
+func TestACyclicReturnIsDropped(t *testing.T) {
+	out := runScript(t, `msg.self = msg; var o = {payload: 1, meta: "x"}; o.self = o; return o;`, 0)
 	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+		t.Fatalf("want the message dropped, got %d: %v", len(out), out)
 	}
 }
