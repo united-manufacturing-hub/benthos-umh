@@ -57,10 +57,15 @@ func parseController(endpoint string, pathStr string) (*gologix.Controller, erro
 }
 
 // buildCIPPath is used to parse the CIP Path, which consists of an addressing
-// like <rack,slot> and is set by default to `1,0`
+// like <port,slot> and is set by default to `1,0`. The empty path is a valid
+// zero-length route path for devices that need no routing, such as gologix's
+// own Micro820 example, so it returns an empty buffer instead of failing.
 func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
 	if pathStr == "" {
-		return nil, fmt.Errorf("path is empty")
+		// gologix substitutes a default backplane path when Path is nil, so a
+		// device that needs no route path must reach Controller.Path as a
+		// zero-length buffer, never as nil.
+		return new(bytes.Buffer), nil
 	}
 
 	parts := strings.Split(pathStr, ",")
@@ -75,6 +80,22 @@ func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
 			return nil, err
 		}
 		path.WriteByte(byte(val))
+	}
+
+	// gologix declares the path size of a Forward Open as bytes ÷ 2, so a
+	// path with an odd number of bytes would ship a request whose declared
+	// size disagrees with its bytes. The guard counts bytes, not element
+	// pairs: an extended port segment with a multi-byte link address is legal
+	// CIP with an odd element count, and its bytes still come out even —
+	// CIP Volume 1, Edition 3.3, Appendix C-1.4.2 (Port Segment): "If the
+	// Link Address is greater than one byte it shall be padded so that the
+	// length of the entire port segment is an even number of bytes."
+	if size := path.Len(); size%2 != 0 {
+		sizeWord := "bytes"
+		if size == 1 {
+			sizeWord = "byte"
+		}
+		return nil, fmt.Errorf("invalid CIP path %q: %d %s, but a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0')", pathStr, size, sizeWord)
 	}
 
 	return path, nil

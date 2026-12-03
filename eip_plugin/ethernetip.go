@@ -103,7 +103,10 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("").Default("1,0")).
+	Field(service.NewStringField("path").Description("CIP route path to the device as comma-separated bytes: the first number is the port (1 is the backplane), the second is the chassis slot. " +
+		"Examples: '1,0' for backplane port 1, slot 0; '1,3' for backplane port 1, slot 3; '2,1,1,0' to route through a bridge module. " +
+		"The path must be an even number of bytes (the ordinary case is a port followed by a slot). Set `path: \"\"` for a device that needs no route path, such as a Micro820.").
+		Default("1,0")).
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
