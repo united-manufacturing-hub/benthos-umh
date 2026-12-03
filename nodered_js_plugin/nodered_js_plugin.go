@@ -136,18 +136,6 @@ func messageFromReturnValue(v any) (*service.Message, error) {
 	return newMsg, nil
 }
 
-// RecordDrop drops a poisoned message loudly (bumps messages_dropped + Warn log); never errors or panics.
-// Dropping (not forwarding) is intentional: errored messages lack umh_topic, so forwarding would nack the batch.
-//
-// Superseded by jsruntime.RecordDrop, which this forwards to. It stays until
-// tag_processor migrates one commit later, and is deleted there. It carries no
-// Deprecated: marker, because the only caller is in this repository and would
-// fail its own lint for the one commit this wrapper exists. The reason stays a
-// string because tag_processor's stages pass it through as one.
-func RecordDrop(counter *service.MetricCounter, logger *service.Logger, reason string, plugin string, stage string, msg *service.Message, err error) {
-	jsruntime.RecordDrop(counter, logger, jsruntime.DropReason(reason), plugin, stage, msg, err)
-}
-
 // ProcessBatch applies JS to each message. Per-message errors drop via RecordDrop;
 // deliberate drops (null/undefined/empty/all-nil array) bump messages_dropped{reason=deliberate}.
 //

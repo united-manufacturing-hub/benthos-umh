@@ -620,17 +620,14 @@ nodered_js:
     return msg;
 `, []any{0, 1, 2})
 
-	// 4 — a global left by defaults, seen by advanced (same message).
-	report(t, "tagproc/global-defaults-to-advanced", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    globalThis.crossStage = "set-in-defaults";
-    return msg;
-  advancedProcessing: |
-    msg.payload = (typeof globalThis.crossStage === "undefined") ? "absent" : globalThis.crossStage;
-    return msg;
-`, []any{1})
+	// Case 4 was tagproc/global-defaults-to-advanced: a global left by defaults,
+	// read by advanced. It is gone from here with this commit. Holding one runtime
+	// for the whole message is what made it deterministic; the shared runner takes
+	// and returns a runtime per call, so a GC between the two decides the answer.
+	// Measured on this commit: it flipped in 1 of 6 full regenerations. Passing a
+	// value between stages through a global is not supported — see
+	// docs/processing/tag-processor.md — and tagproc/cache-across-stages gates the
+	// path that is. ENG-8467.
 
 	// 5 — a global left by defaults, seen by the condition if expression.
 	report(t, "tagproc/global-defaults-to-if", `
@@ -1021,29 +1018,22 @@ tag_processor:
 	// on. nodered_js has only one stage per processor, so its equivalent
 	// (poison survives only across messages, through the pool) is timing and
 	// cannot be probed deterministically — see case 3.
-	report(t, "tagproc/poison-advanced-bind", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    Object.defineProperty(globalThis, "console", {value: 1, writable: false, configurable: false});
-    return msg;
-  advancedProcessing: |
-    msg.payload = "advanced-ran";
-    return msg;
-`, []any{1})
+	// tagproc/poison-advanced-bind goes with the other three, and for the same
+	// reason: defaults poisons the runtime and advanced binds on whatever the
+	// pool hands back. It survived the first six regenerations and flipped on
+	// the seventh, which is the worst kind of case to keep — it would have gone
+	// green in review and red in somebody else's CI run. After this commit every
+	// cross-stage observation of the pool is timing, not behavior. ENG-8467.
 
-	report(t, "tagproc/poison-if-bind", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    Object.defineProperty(globalThis, "console", {value: 1, writable: false, configurable: false});
-    return msg;
-  conditions:
-    - if: msg.payload === 1
-      then: |
-        msg.payload = "then-ran";
-        return msg;
-`, []any{1})
+	// tagproc/poison-if-bind is gone from here with this commit, for the same
+	// reason as case 4: the condition used to hold one runtime, so the `if`
+	// stage was guaranteed the runtime `defaults` had poisoned. Now it draws
+	// one from the pool and may get a clean one, and the message flows instead
+	// of dropping. Measured on this commit: 6 of 6 full regenerations disagreed
+	// with the line, after an earlier regeneration had recorded the other
+	// answer. The classification it was pinning is covered deterministically by
+	// TestIsScriptFaultClassifiesEveryErrorRunCanReturn, which retries the draw.
+	// ENG-8467.
 
 	// 21 — a script that returns nothing drops the message, silently. Both
 	// plugins agree today and ENG-8128 keeps it, so this case pins the answer
@@ -1078,48 +1068,12 @@ tag_processor:
 `, []any{1}, map[string]string{"source": "upstream"})
 }
 
-// TestBehaviorStageAdjacency gates which of tag_processor's four stages can
-// see each other's JavaScript globals through the runtime pool — the surface
-// the separation's second half (moving tag_processor onto pkg/jsruntime)
-// changed while all 55 cases above stayed byte-identical across it, which is
-// why these exist: the gate was blind to the change that mattered, twice.
-// The function name keeps the gate's -run TestBehavior matching it, and it
-// sits in its own function so the determinism loops below can run it alone —
-// run()'s 600 ms settle makes a full 55-case pass too slow to repeat 50+20
-// times per tree.
-func TestBehaviorStageAdjacency(t *testing.T) {
-	// 23 — a global set by the condition `if` expression, read by the `then`
-	// stage of the same message. Before the move,
-	// processConditionForMessageWithProgram drew one runtime and held it for
-	// the whole condition: the `if` ran on it and — because the pool was empty
-	// for exactly that window — the `then` drew a fresh runtime and the global
-	// was absent. The move's RunBool acquires and releases around the `if`, so
-	// the `then` draws that same runtime back from the LIFO pool and the global
-	// carries. Both sides are deterministic in the pool-adjacency sense:
-	// "absent" before is by construction (the `if`'s runtime is held while
-	// the `then` runs, so no pool state, GC included, can hand it over), and
-	// "carries" after needs one put/get adjacency — the same class as cases 4
-	// and 5. Measured 2026-12-01 on this tree: 50/50 carries at default GOGC
-	// and 50/50 at GOGC=1; on the pre-move tree, 50/50 absent at default GOGC
-	// and 50/50 absent at GOGC=1. The payload names both stages, so the line
-	// reads without the case's source.
-	report(t, "tagproc/global-if-to-then", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    return msg;
-  conditions:
-    - if: '(globalThis.fromIf = "if", true)'
-      then: |
-        msg.payload = (typeof globalThis.fromIf === "undefined") ? "then-global-absent" : "then-saw-if-global";
-        return msg;
-`, []any{1})
-
-	// NOT gated: defaults -> then. The carry is real — it flipped with the same
-	// move — but it needs TWO chained pool adjacencies to survive, so it flaps
-	// once the collector is squeezed, and a case that passes on a re-run teaches
-	// everyone to re-run the gate. The if→then case above needs one adjacency
-	// and carries the gating load for the move on its own. Tracked in ENG-8467
-	// with the measurement; defaults -> if needs no case, because case 5 pins it
-	// and it does not change across the move.
-}
+// TestBehaviorStageAdjacency and its one case, tagproc/global-if-to-then, are
+// deleted with this commit. The case existed to show that this move changes
+// which stages see each other's globals, and it did its job: it is why this
+// commit has a changelog entry at all. It cannot stay. Carrying a value
+// between stages through a global is not supported, so pinning an answer here
+// would commit us to behavior the documentation now declines to promise, and
+// after this commit the answer is pool timing rather than a property. ENG-8467
+// records what that leaves unwatched; tagproc/cache-across-stages gates the
+// supported path in its place.

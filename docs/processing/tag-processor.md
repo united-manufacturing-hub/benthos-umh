@@ -6,6 +6,31 @@ Use the `tag_processor` compared to the `nodered_js` when you are processing tag
 
 The JavaScript stages use the same environment as the `nodered_js` processor. For the full list of available globals (`msg`, `console`, `cache`), see the [JavaScript API Reference](javascript-api.md).
 
+Each stage is its own script run. Carry a value from one stage to the next with `msg`, and carry one across messages with `cache`:
+
+```javascript
+// defaults
+cache.set("last_serial", msg.payload.serial);
+return msg;
+
+// advancedProcessing
+if (cache.exists("last_serial")) { msg.payload.previous_serial = cache.get("last_serial"); }
+return msg;
+```
+
+One `cache` is shared by every message the pipeline has in flight. `cache.get`
+and `cache.set` are separate operations with no way to combine them, so at the
+default concurrency a stage that reads an entry, changes it and writes it back
+can interleave with another message doing the same, and one of the two updates
+is lost. Nothing reports this — there is no error and no log line. Write
+values you already hold, as above, rather than values derived from a
+`cache.get` you just made. `pipeline.threads: 1` runs one message at a time
+and makes read-then-write safe, at the cost of the pipeline's parallelism.
+
+Passing a value between stages through a JavaScript global is **not supported**. The stages share a pool of JavaScript environments, so what a global holds when the next stage reads it is undefined: it may be what the previous stage set, it may be missing, and it may be a value left behind by an earlier message. That is not going to change. If a config moves values between stages through `globalThis`, move them to `msg` or to `cache`.
+
+See the [JavaScript API Reference](javascript-api.md) for `cache.set`, `cache.get`, `cache.exists` and `cache.delete`.
+
 **Message Formatting Behavior**
 
 The processor automatically formats different input types into a consistent structure with a "value" field:
@@ -534,12 +559,12 @@ tag_processor:
     // 2. Doubled value for custom
     let doubledValue = msg.payload * 2;
 
-    msg1 = {
+    let msg1 = {
       payload: msg.payload,
       meta: { ...msg.meta, data_contract: "_historian" }
     };
 
-    msg2 = {
+    let msg2 = {
       payload: doubledValue,
       meta: { ...msg.meta, data_contract: "_custom", tag_name: msg.meta.tag_name + "_doubled" }
     };

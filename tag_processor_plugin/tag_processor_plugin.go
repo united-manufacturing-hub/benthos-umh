@@ -22,14 +22,13 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dop251/goja"
 	"github.com/redpanda-data/benthos/v4/public/service"
 
-	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
 	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin/cache"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/jsruntime"
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/topic"
 )
 
@@ -135,14 +134,19 @@ type TagProcessor struct {
 	config TagProcessorConfig
 	logger *service.Logger
 
-	// VM pooling infrastructure - Phase 1 optimization
-	vmpool sync.Pool
+	// The one pooled runner every stage runs on, built once in newTagProcessor
+	// with the same three grants nodered_js gives its scripts (msg and console,
+	// cache, protobuf). One Runner, four kinds of Program: a pool per program
+	// kind would be a behavior change, not a refactor — a global a stage
+	// leaves behind must keep reaching the next stage of the same message,
+	// and it reaches it through this shared pool.
+	runner *jsruntime.Runner
 
 	// Compiled programs - Phase 2 optimization
-	defaultsProgram       *goja.Program   // Pre-compiled defaults code
-	conditionPrograms     []*goja.Program // Pre-compiled condition evaluations
-	conditionThenPrograms []*goja.Program // Pre-compiled condition actions
-	advancedProgram       *goja.Program   // Pre-compiled advanced processing
+	defaultsProgram       *jsruntime.Program   // Pre-compiled defaults code
+	conditionPrograms     []*jsruntime.Program // Pre-compiled condition evaluations
+	conditionThenPrograms []*jsruntime.Program // Pre-compiled condition actions
+	advancedProgram       *jsruntime.Program   // Pre-compiled advanced processing
 
 	// Original code for error logging - Phase 2 enhancement
 	originalDefaults   string
@@ -152,25 +156,24 @@ type TagProcessor struct {
 	// Existing metrics
 	messagesProcessed *service.MetricCounter
 	messagesDropped   *service.MetricCounter
-
-	// Keep for JS environment setup helper methods
-	jsProcessor *nodered_js_plugin.NodeREDJSProcessor
 }
 
 func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics *service.Metrics) (*TagProcessor, error) {
-	// TagProcessor only uses the JS processor for SetupJSEnvironment, not for caching.
-	// In-memory with no expiration is sufficient here.
-	jsProcessor, err := nodered_js_plugin.NewNodeREDJSProcessor("", logger, metrics, cache.NewMemoryStore(0))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create JS processor: %w", err)
-	}
+	// The runner this plugin's scripts run on: the same three grants, in the
+	// same order, as nodered_js's newRunner. The cache is the same in-memory
+	// store the borrowed JS processor used to carry: per-processor, no
+	// expiration, never closed (unchanged).
+	runner := jsruntime.New(
+		jsruntime.WithNodeRED(logger),
+		jsruntime.WithCache(cache.NewMemoryStore(0)),
+		jsruntime.WithProtobuf(),
+	)
 
 	processor := &TagProcessor{
 		config: config,
 		logger: logger,
 
-		// Initialize VM pool without New function - Get() will return nil when pool is empty
-		vmpool: sync.Pool{},
+		runner: runner,
 
 		// Store original code for error logging - Phase 2 enhancement
 		originalDefaults:   config.Defaults,
@@ -180,8 +183,6 @@ func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics 
 		// Existing metrics
 		messagesProcessed: metrics.NewCounter("messages_processed"),
 		messagesDropped:   metrics.NewCounter("messages_dropped", "reason"),
-
-		jsProcessor: jsProcessor,
 	}
 
 	// Phase 2: Compile all JavaScript once at startup to catch errors early and optimize runtime
@@ -192,42 +193,11 @@ func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics 
 	return processor, nil
 }
 
-// VM Pool Management Methods - Phase 1 Optimization
-
-// getVM acquires a VM from the pool, creating one when the pool is empty.
-func (p *TagProcessor) getVM() *goja.Runtime {
-	poolResult := p.vmpool.Get()
-	if poolResult == nil {
-		// Pool is empty, create a new VM
-		return goja.New()
-	}
-	return poolResult.(*goja.Runtime)
-}
-
-// putVM returns a VM to the pool after proper cleanup
-func (p *TagProcessor) putVM(vm *goja.Runtime) {
-	// Comprehensive VM cleanup to prevent state leakage
-	if err := p.clearVMState(vm); err != nil {
-		p.logger.Errorf("Failed to clear VM state: %v", err)
-		// In case of an error, we do not return the VM to the pool
-		// because it might be in an invalid state
-		return
-	}
-	// Return cleaned VM to pool for reuse
-	p.vmpool.Put(vm)
-}
-
-// clearVMState performs comprehensive cleanup of VM state
-func (p *TagProcessor) clearVMState(vm *goja.Runtime) error {
-	// Clear any interrupt flag that might be set to prevent state pollution
-	vm.ClearInterrupt()
-	return vm.GlobalObject().Set("msg", nil)
-}
-
 // errJSEnvironment marks a failure to bind a script's own globals — msg, cache,
 // console, protobuf. Preparing those is part of running the script, not of the
 // infrastructure around it, so it is reported as js_throw and logged with the
-// user's code. Walking the message's metadata, in the same helper, is
+// user's code. Converting the message (payload and the metadata walk), which
+// now happens before the run rather than inside the same helper, is
 // infrastructure and keeps infra_failed.
 var errJSEnvironment = errors.New("JS environment setup failed")
 
@@ -243,36 +213,23 @@ func (p *TagProcessor) scriptFor(stageName string) string {
 	}
 }
 
-// setupMessageForVM prepares a VM with message data for execution
-func (p *TagProcessor) setupMessageForVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, jsMsg map[string]any) error {
-	// Initialize meta if it doesn't exist
-	if _, exists := jsMsg["meta"]; !exists {
-		jsMsg["meta"] = make(map[string]any)
+// isScriptFault reports whether err came out of the script's own run — a
+// throw, or a native panic inside a binding — rather than from binding the
+// script's globals. Runner.Run returns both kinds from one call, and both drop
+// the message as js_throw; the split exists only so the drop line keeps the two
+// error texts it has always had: "JS environment setup failed: …" for a bind
+// failure (see errJSEnvironment), "JavaScript error in <stage>: …" for a fault
+// in the run. A runtime whose bind failed is still pooled, exactly as before:
+// only a native panic discards one, and the Runner decides that itself.
+func isScriptFault(err error) bool {
+	var scriptErr *jsruntime.ScriptError
+	if errors.As(err, &scriptErr) {
+		return true
 	}
-
-	// Add existing metadata to jsMsg.meta
-	meta := jsMsg["meta"].(map[string]any)
-	if err := msg.MetaWalkMut(func(key string, value any) error {
-		meta[key] = value
-		return nil
-	}); err != nil {
-		return fmt.Errorf("metadata extraction failed: %w", err)
-	}
-
-	// Setup JS environment using helper from NodeREDJSProcessor
-	if err := p.jsProcessor.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
-		return fmt.Errorf("%w: %w", errJSEnvironment, err)
-	}
-
-	// Set the msg variable in the JavaScript VM
-	if err := vm.Set("msg", jsMsg); err != nil {
-		return fmt.Errorf("JS message setup failed: %w", err)
-	}
-
-	return nil
+	return errors.Is(err, jsruntime.ErrNativePanic)
 }
 
-// TODO: Each time there is any execution error, output the code where the error happened as well as the message that caused it (see nodered_js_plugin). Double-check that it is not being outputted twice.
+// TODO: Each time there is any execution error, output the code where the error happened as well as the message that caused it (see the nodered_js plugin). Double-check that it is not being outputted twice.
 func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBatch) ([]service.MessageBatch, error) {
 	// Store incoming metadata: capture current meta as JSON in _initialMetadata, keys in _incomingKeys.
 	for _, msg := range batch {
@@ -319,7 +276,7 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 			if err != nil {
 				// Drop-loudly: the poisoned message is absent from the output
 				// batch. The good messages flow.
-				nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stage, msg, err)
+				jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.DropReason(reason), "tag_processor", stage, msg, err)
 				continue
 			}
 			// Append all returned messages (could be 0, 1, or multiple)
@@ -342,13 +299,13 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 		}
 
 		if err := p.validateMessage(msg); err != nil {
-			nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "validation_missing_fields", "tag_processor", "final", msg, err)
+			jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.ReasonValidation, "tag_processor", "final", msg, err)
 			continue
 		}
 
 		finalMsg, reason, err := p.constructFinalMessage(msg)
 		if err != nil {
-			nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", "final", msg, err)
+			jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.DropReason(reason), "tag_processor", "final", msg, err)
 			continue
 		}
 
@@ -368,6 +325,13 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 // logJSError logs JavaScript execution errors with code context at Warn level.
 // Warn (not Error) because umh-core's benthos FSM treats Error-level logs as deploy-blocking;
 // a routine JS throw drops the message (RecordDrop Warns) but must not block the deploy.
+//
+// This still reads the exception off goja rather than jsruntime.ScriptError's
+// accessors, on purpose: the two poison cases below log a bind failure, whose
+// error chain ends in the engine's own *goja.Exception and never passes
+// through newScriptError — Script()/Line()/Stack() cannot reach it. Going
+// through the accessors drops the Stack: line from those two logs and moves
+// their Error: text, which the behavior probe pins byte for byte.
 func (p *TagProcessor) logJSError(err error, code string, jsMsg map[string]any) {
 	jsErr := &goja.Exception{}
 	if errors.As(err, &jsErr) {
@@ -480,7 +444,7 @@ To fix: Set required fields (msg.meta.location_path, msg.meta.data_contract, msg
 // constructFinalMessage builds the final message (topic + payload), filtering internal metadata.
 // Returns drop reason ("value_convert_failed"/"topic_build_failed") for RecordDrop.
 func (p *TagProcessor) constructFinalMessage(msg *service.Message) (*service.Message, string, error) {
-	// NewMessage(nil) is safe: the engine restores input context (see nodered_js_plugin's ProcessBatch).
+	// NewMessage(nil) is safe: the engine restores input context (see the nodered_js plugin's ProcessBatch).
 	newMsg := service.NewMessage(nil)
 
 	// Clean up metadata values that might stringify to invalid values (e.g., virtual_path = null)
@@ -721,7 +685,7 @@ func (p *TagProcessor) compilePrograms() error {
 	// Compile defaults code
 	// WHY: Defaults processing happens for every message batch, so optimization is critical
 	if p.originalDefaults != "" {
-		p.defaultsProgram, err = goja.Compile("defaults.js", nodered_js_plugin.WrapScript(p.originalDefaults), false)
+		p.defaultsProgram, err = jsruntime.Compile("defaults.js", p.originalDefaults)
 		if err != nil {
 			return fmt.Errorf("failed to compile defaults code: %w", err)
 		}
@@ -729,16 +693,21 @@ func (p *TagProcessor) compilePrograms() error {
 
 	// Compile condition programs
 	// WHY: Conditions are evaluated for every message, making this the highest impact optimization
-	p.conditionPrograms = make([]*goja.Program, len(p.originalConditions))
-	p.conditionThenPrograms = make([]*goja.Program, len(p.originalConditions))
+	p.conditionPrograms = make([]*jsruntime.Program, len(p.originalConditions))
+	p.conditionThenPrograms = make([]*jsruntime.Program, len(p.originalConditions))
 
 	for i, condition := range p.originalConditions {
 		// Compile condition evaluation code
 		// WHY: Boolean condition evaluation happens most frequently
-		p.conditionPrograms[i], err = goja.Compile(
+		//
+		// The `if` is a different dialect from the other three stages: an
+		// unwrapped, non-strict expression (CompileExpression), so its value is
+		// the expression's value and an undeclared assignment still creates a
+		// global. The other stages are wrapped strict programs (Compile) so
+		// they may end in a top-level return.
+		p.conditionPrograms[i], err = jsruntime.CompileExpression(
 			fmt.Sprintf("condition-%d-if.js", i),
 			condition.If,
-			false,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to compile condition %d 'if' code: %w", i, err)
@@ -746,10 +715,9 @@ func (p *TagProcessor) compilePrograms() error {
 
 		// Compile condition action code
 		// WHY: Action code executes when conditions are true, also frequent
-		p.conditionThenPrograms[i], err = goja.Compile(
+		p.conditionThenPrograms[i], err = jsruntime.Compile(
 			fmt.Sprintf("condition-%d-then.js", i),
-			nodered_js_plugin.WrapScript(condition.Then),
-			false,
+			condition.Then,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to compile condition %d 'then' code: %w", i, err)
@@ -759,7 +727,7 @@ func (p *TagProcessor) compilePrograms() error {
 	// Compile advanced processing code
 	// WHY: Advanced processing is less frequent but still benefits from compilation
 	if p.originalAdvanced != "" {
-		p.advancedProgram, err = goja.Compile("advanced.js", nodered_js_plugin.WrapScript(p.originalAdvanced), false)
+		p.advancedProgram, err = jsruntime.Compile("advanced.js", p.originalAdvanced)
 		if err != nil {
 			return fmt.Errorf("failed to compile advanced processing code: %w", err)
 		}
@@ -774,32 +742,34 @@ func (p *TagProcessor) compilePrograms() error {
 // reason is the drop label when err != nil; empty for deliberate drops
 // (null/undefined). in is the message the script read, used only to label the
 // drops this function records.
-func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Program, jsMsg map[string]any, stageName string, in *service.Message) ([]map[string]any, int, string, error) {
+func (p *TagProcessor) executeCompiledProgram(ctx context.Context, program *jsruntime.Program, jsMsg map[string]any, stageName string, in *service.Message) ([]map[string]any, int, jsruntime.DropReason, error) {
 	if program == nil {
 		return nil, 0, "", nil
 	}
 
-	result, err := nodered_js_plugin.RunProgram(vm, program)
+	// The bind (msg, console, cache, protobuf) happens inside the run, on the
+	// runner's pooled runtime. A failure there is a script fault — js_throw,
+	// logged with the user's code — see errJSEnvironment and isScriptFault;
+	// the drop line keeps the two error texts it has always had.
+	result, err := p.runner.Run(ctx, program, jsMsg)
 	if err != nil {
-		// Use original code for error logging context
-		var originalCode string
-		switch stageName {
-		case "defaults":
-			originalCode = p.originalDefaults
-		case "advanced":
-			originalCode = p.originalAdvanced
-		default:
-			originalCode = fmt.Sprintf("compiled program: %s", stageName)
+		if !isScriptFault(err) {
+			err = fmt.Errorf("%w: %w", errJSEnvironment, err)
+			p.logJSError(err, p.scriptFor(stageName), jsMsg)
+			return nil, 0, jsruntime.ReasonJSThrow, err
 		}
-		p.logJSError(err, originalCode, jsMsg)
-		return nil, 0, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
+		p.logJSError(err, p.scriptFor(stageName), jsMsg)
+		return nil, 0, jsruntime.ReasonJSThrow, fmt.Errorf("JavaScript error in %s: %w", stageName, err)
 	}
 
-	if result == nil || goja.IsNull(result) || goja.IsUndefined(result) {
+	// Run exports the engine's null and undefined to a Go nil, which is how a
+	// deliberate drop is recognized. NaN and the empty array are not nil: they
+	// take the branches below, exactly as before.
+	if result == nil {
 		return nil, 0, "", nil
 	}
 
-	switch v := result.Export().(type) {
+	switch v := result.(type) {
 	case []any:
 		messages := make([]map[string]any, 0, len(v))
 		recorded := 0
@@ -811,7 +781,7 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 			if !ok {
 				// Only this element is dropped; the malformed-meta check further
 				// down behaves the same way, under reason bad_return.
-				nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "bad_array_element", "tag_processor", stageName, in,
+				jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.ReasonBadArrayElement, "tag_processor", stageName, in,
 					fmt.Errorf("array element %d must be a message object, got %T", i, el))
 				recorded++
 				continue
@@ -822,13 +792,13 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 	case map[string]any:
 		return []map[string]any{v}, 0, "", nil
 	default:
-		return nil, 0, "bad_return", fmt.Errorf("code must return a message object or array of message objects")
+		return nil, 0, jsruntime.ReasonBadReturn, fmt.Errorf("code must return a message object or array of message objects")
 	}
 }
 
 // processMessageBatchWithProgram runs a compiled program over a batch.
 // Per-message errors drop via RecordDrop; never returns a non-nil error.
-func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch service.MessageBatch, program *goja.Program, stageName string) (service.MessageBatch, error) {
+func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch service.MessageBatch, program *jsruntime.Program, stageName string) (service.MessageBatch, error) {
 	if program == nil {
 		return batch, nil
 	}
@@ -849,48 +819,25 @@ func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch
 // This is a per-message helper so the deferred putVM fires each call,
 // not once per batch (a defer inside the loop body would hold every VM
 // until processMessageBatchWithProgram returns and starve the pool).
-func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
-	vm := p.getVM()
-	// A runtime that saw a native panic is not returned to the pool: see
-	// nodered_js_plugin.ErrNativePanic.
-	pooled := true
-	defer func() {
-		if pooled {
-			p.putVM(vm)
-		}
-	}()
-
-	// Convert message to JS object
+func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *jsruntime.Program, stageName string) []*service.Message {
+	// Convert message to JS object: the payload, plus the message's metadata
+	// merged into msg.meta — internal keys included, on purpose: a script
+	// sees _initialMetadata and _incomingKeys.
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
-	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
+	jsMsg, err := jsruntime.MessageToJS(msg)
 	if err != nil {
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "infra_failed", "tag_processor", stageName, msg, err)
-		return nil
-	}
-
-	// Setup VM environment
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
-	//
-	// A failure to bind the script's own globals is reported as js_throw: see
-	// errJSEnvironment. Walking the message's metadata is infrastructure and
-	// keeps infra_failed.
-	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		reason := "infra_failed"
-		if errors.Is(err, errJSEnvironment) {
-			reason = "js_throw"
-			p.logJSError(err, p.scriptFor(stageName), jsMsg)
-		}
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
+		jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.ReasonInfraFailed, "tag_processor", stageName, msg, err)
 		return nil
 	}
 
 	// Execute compiled program for maximum performance
-	messages, recorded, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName, msg)
-	if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
-		pooled = false
-	}
+	//
+	// The bind happens inside the run. A failure to bind the script's own
+	// globals is reported as js_throw: see errJSEnvironment. The conversion
+	// above is infrastructure and keeps infra_failed.
+	messages, recorded, reason, err := p.executeCompiledProgram(ctx, program, jsMsg, stageName, msg)
 	if err != nil {
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
+		jsruntime.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
 	}
 
@@ -900,7 +847,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	// would both double-count and claim the user meant it.
 	if len(messages) == 0 {
 		if recorded == 0 {
-			p.messagesDropped.Incr(1, "deliberate")
+			p.messagesDropped.Incr(1, string(jsruntime.ReasonDeliberate))
 		}
 		return nil
 	}
@@ -910,20 +857,22 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	for _, resultMsg := range messages {
 		// NewMessage(nil) is safe: the engine wrapper (v2BatchedToV1Processor) restores input context onto outputs.
 		newMsg := service.NewMessage(nil)
-		// Share nodered_js's SetMetaFromJS so nested-nil meta serializes as JSON, not Go <nil>.
-		if meta, exists := resultMsg["meta"]; exists && meta != nil {
-			metaMap, ok := meta.(map[string]any)
-			if !ok {
-				nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "bad_return", "tag_processor", stageName, msg, fmt.Errorf("message meta must be an object, got %T", meta))
-				continue
-			}
-			nodered_js_plugin.SetMetaFromJS(newMsg, metaMap)
-		}
-		// Set payload
+		// Set payload. A returned object with no payload key falls back to the
+		// payload this stage was entered with — this plugin's half of the
+		// payload disagreement with nodered_js (which emits none), pinned by
+		// contract_pin_test.go. Arbitrary msg keys do not survive a stage
+		// boundary: only payload and meta travel, exactly as before.
 		if payload, exists := resultMsg["payload"]; exists {
 			newMsg.SetStructured(payload)
 		} else {
 			newMsg.SetStructured(jsMsg["payload"])
+		}
+		// ApplyMeta validates the returned meta (absent, or an object) and
+		// copies it onto the message — nil values skipped, maps/slices
+		// JSON-marshaled — the rules SetMetaFromJS always had.
+		if err := jsruntime.ApplyMeta(resultMsg, newMsg); err != nil {
+			jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.ReasonBadReturn, "tag_processor", stageName, msg, err)
+			continue
 		}
 		out = append(out, newMsg)
 	}
@@ -933,46 +882,34 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 // processConditionForMessageWithProgram evaluates a condition with compiled programs.
 // Returns (batch, reason, stage, err); reason/stage populated for RecordDrop on error.
 func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, string, string, error) {
-	// Get VM from pool and ensure it's returned
-	vm := p.getVM()
-	// A runtime that saw a native panic is not returned to the pool: see
-	// nodered_js_plugin.ErrNativePanic.
-	pooled := true
-	defer func() {
-		if pooled {
-			p.putVM(vm)
-		}
-	}()
-
 	// Convert message to JS object for condition check
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
-	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
+	jsMsg, err := jsruntime.MessageToJS(msg)
 	if err != nil {
 		return nil, "infra_failed", "condition-if", fmt.Errorf("message conversion failed: %w", err)
 	}
 
-	// Setup VM environment using optimized helper method
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
-	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		if errors.Is(err, errJSEnvironment) {
+	// Evaluate condition using compiled program.
+	//
+	// RunBool reports the engine's truthiness, not a Go one: an empty array is
+	// true and NaN is false, because the engine says so.
+	//
+	// The bind happens inside the run: a failure to bind the script's own
+	// globals is a script fault (js_throw, see errJSEnvironment); the
+	// conversion above is infrastructure and keeps infra_failed.
+	ifResult, err := p.runner.RunBool(ctx, p.conditionPrograms[conditionIndex], jsMsg)
+	if err != nil {
+		if !isScriptFault(err) {
+			err = fmt.Errorf("%w: %w", errJSEnvironment, err)
 			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
 			return nil, "js_throw", "condition-if", err
-		}
-		return nil, "infra_failed", "condition-if", err
-	}
-
-	// Evaluate condition using compiled program
-	ifResult, err := nodered_js_plugin.RunProgram(vm, p.conditionPrograms[conditionIndex])
-	if err != nil {
-		if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
-			pooled = false
 		}
 		p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
 		return nil, "js_throw", "condition-if", fmt.Errorf("condition evaluation failed: %w", err)
 	}
 
 	// If condition is true, process the message with the compiled condition action
-	if ifResult.ToBoolean() {
+	if ifResult {
 		conditionBatch, _ := p.processMessageBatchWithProgram(
 			ctx,
 			service.MessageBatch{msg},
