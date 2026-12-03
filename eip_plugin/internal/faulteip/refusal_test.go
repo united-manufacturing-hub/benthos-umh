@@ -519,8 +519,11 @@ func TestTheForwardOpenTriadLengthBoundaryIsExact(t *testing.T) {
 		conn, handle := dialSession(t, srv)
 
 		want := testTriad(serviceForwardOpen)
-		send(t, conn, request{cmd: cmdSendRRData, handle: handle,
-			body: forwardOpenOfLength(serviceForwardOpen, 0x0C0FFEE0, want, 24)})
+		send(t, conn, request{
+			cmd:    cmdSendRRData,
+			handle: handle,
+			body:   forwardOpenOfLength(serviceForwardOpen, 0x0C0FFEE0, want, 24),
+		})
 
 		_, body, ok := readReply(conn, within)
 		const cip = 16
