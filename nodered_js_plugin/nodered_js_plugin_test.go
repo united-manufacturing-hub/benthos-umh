@@ -448,10 +448,11 @@ nodered_js:
 			Expect(string(jsonStr1)).To(Equal(`{"value":2}`))
 		})
 
-		It("should drop the message when an array element is a non-object primitive", func() {
-			// A non-object array element (42) causes a bad_array_element drop:
-			// zero fan-out outputs survive, the input is dropped (not
-			// forwarded), and messages_dropped{reason=bad_array_element}==1.
+		It("should drop only the bad array element and let its siblings flow", func() {
+			// A non-object array element (42) is dropped on its own: the two
+			// good elements beside it still reach the output, and
+			// messages_dropped{reason=bad_array_element}==1 counts the one that
+			// did not. Before ENG-8128 this element took both siblings with it.
 			env := service.NewEnvironment()
 
 			var mu sync.Mutex
@@ -483,6 +484,84 @@ nodered_js:
 			Expect(err).NotTo(HaveOccurred())
 
 			var consumerCount int64
+			var consumed []string
+			Expect(builder.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
+				atomic.AddInt64(&consumerCount, 1)
+				b, _ := m.AsBytes()
+				mu.Lock()
+				consumed = append(consumed, string(b))
+				mu.Unlock()
+				return nil
+			})).To(Succeed())
+
+			stream, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			go func() {
+				_ = stream.Run(ctx)
+			}()
+
+			testMsg := service.NewMessage(nil)
+			testMsg.SetStructured("ignored")
+			err = msgHandler(ctx, testMsg)
+			Expect(err).NotTo(HaveOccurred())
+
+			// The two good elements flow; only the bad one is missing. Asserting
+			// the payloads too, so a regression that forwarded 42 alongside one
+			// good element cannot pass on the count alone.
+			Eventually(func() int64 {
+				return atomic.LoadInt64(&consumerCount)
+			}, "2s").Should(Equal(int64(2)))
+			Eventually(func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), consumed...)
+			}, "2s").Should(ConsistOf(`{"value":1}`, `{"value":2}`))
+
+			// messages_dropped{reason=bad_array_element} == 1.
+			Eventually(func() int64 {
+				return exporter.labeledValue("messages_dropped", "bad_array_element")
+			}, "2s").Should(Equal(int64(1)))
+		})
+
+		It("should not also count an all-bad array as a deliberate drop", func() {
+			// Every element is malformed, so the script produces no output. The
+			// empty result must NOT be counted a second time under
+			// reason=deliberate: each bad element was already counted, and
+			// "deliberate" asserts the user meant to drop the message.
+			//
+			// Without the recorded==0 guard this is red: bad_array_element==2
+			// and deliberate==1.
+			env := service.NewEnvironment()
+
+			var mu sync.Mutex
+			counts := map[string]int64{}
+			exporter := &counterCaptureMetrics{mu: &mu, counts: counts}
+
+			Expect(env.RegisterMetricsExporter("testmetrics", service.NewConfigSpec(),
+				func(_ *service.ParsedConfig, _ *service.Logger) (service.MetricsExporter, error) {
+					return exporter, nil
+				})).To(Succeed())
+
+			builder := env.NewStreamBuilder()
+
+			var msgHandler service.MessageHandlerFunc
+			msgHandler, err := builder.AddProducerFunc()
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(builder.SetMetricsYAML("testmetrics: {}")).To(Succeed())
+
+			err = builder.AddProcessorYAML(`
+nodered_js:
+  code: |
+    return [42, 43];
+`)
+			Expect(err).NotTo(HaveOccurred())
+
+			var consumerCount int64
 			Expect(builder.AddConsumerFunc(func(_ context.Context, _ *service.Message) error {
 				atomic.AddInt64(&consumerCount, 1)
 				return nil
@@ -503,15 +582,15 @@ nodered_js:
 			err = msgHandler(ctx, testMsg)
 			Expect(err).NotTo(HaveOccurred())
 
-			// No consumer outputs: the whole input was dropped (bad array element).
-			Consistently(func() int64 {
-				return atomic.LoadInt64(&consumerCount)
-			}, "500ms").Should(Equal(int64(0)))
-
-			// messages_dropped{reason=bad_array_element} == 1.
 			Eventually(func() int64 {
 				return exporter.labeledValue("messages_dropped", "bad_array_element")
-			}, "2s").Should(Equal(int64(1)))
+			}, "2s").Should(Equal(int64(2)))
+
+			Consistently(func() int64 {
+				return exporter.labeledValue("messages_dropped", "deliberate")
+			}, "1s").Should(Equal(int64(0)))
+
+			Expect(atomic.LoadInt64(&consumerCount)).To(Equal(int64(0)))
 		})
 
 		It("should drop the message when meta is a non-object value", func() {

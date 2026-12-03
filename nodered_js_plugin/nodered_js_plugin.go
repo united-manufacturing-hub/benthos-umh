@@ -384,36 +384,47 @@ func (u *NodeREDJSProcessor) setupProtobuf(vm *goja.Runtime) error {
 	return vm.Set("protobuf", protobufObj)
 }
 
-// HandleExecutionResult converts a JS return value into output messages.
-// null/undefined drops; an array fans out (nil elements skipped, all-nil = drop).
-func (u *NodeREDJSProcessor) HandleExecutionResult(result goja.Value) ([]*service.Message, string, error) {
+// HandleExecutionResult converts a JS return value into output messages, and
+// reports how many drops it recorded itself.
+//
+// null/undefined drops the message. An array fans out: a nil element is skipped
+// silently, and an element that is not a usable message object is dropped
+// loudly while its siblings still flow. in is the message the script read, used
+// only to label those drops.
+func (u *NodeREDJSProcessor) HandleExecutionResult(result goja.Value, in *service.Message) ([]*service.Message, int, string, error) {
 	// Handle null/undefined returns: drop (caller bumps messagesDropped).
 	if result.Equals(goja.Undefined()) || result.Equals(goja.Null()) {
-		return nil, "", nil
+		return nil, 0, "", nil
 	}
 
 	exported := result.Export()
 
 	if arr, ok := exported.([]any); ok {
 		out := make([]*service.Message, 0, len(arr))
+		recorded := 0
 		for i, el := range arr {
 			if el == nil {
 				continue
 			}
 			msg, err := messageFromReturnValue(el)
 			if err != nil {
-				return nil, "bad_array_element", fmt.Errorf("array element %d: %w", i, err)
+				// Each element is an independent message: drop only this one, so
+				// one bad record does not cost its siblings.
+				RecordDrop(u.messagesDropped, u.logger, "bad_array_element", "nodered_js", "processSingleMessage", in,
+					fmt.Errorf("array element %d: %w", i, err))
+				recorded++
+				continue
 			}
 			out = append(out, msg)
 		}
-		return out, "", nil
+		return out, recorded, "", nil
 	}
 
 	msg, err := messageFromReturnValue(exported)
 	if err != nil {
-		return nil, "bad_return", err
+		return nil, 0, "bad_return", err
 	}
-	return []*service.Message{msg}, "", nil
+	return []*service.Message{msg}, 0, "", nil
 }
 
 // messageFromReturnValue builds a service.Message from a JS return value (map with payload/meta).
@@ -590,14 +601,18 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	}
 
 	// Handle the execution result
-	newMsgs, reason, err := u.HandleExecutionResult(result)
+	newMsgs, recorded, reason, err := u.HandleExecutionResult(result, msg)
 	if err != nil {
 		u.logger.Warnf("%v\nMessage content: %v\nReturned value: %v", err, jsMsg, result.Export())
 		return nil, false, reason, err
 	}
 
 	if len(newMsgs) == 0 {
-		return nil, true, "", nil
+		// Deliberate only when nothing was rejected: if every element of an
+		// array was malformed, HandleExecutionResult already counted each one,
+		// and calling it deliberate would both double-count and claim the user
+		// meant it.
+		return nil, recorded == 0, "", nil
 	}
 
 	return newMsgs, false, "", nil

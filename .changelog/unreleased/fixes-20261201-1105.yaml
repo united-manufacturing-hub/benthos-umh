@@ -1,0 +1,3 @@
+kind: fixes
+body: A JavaScript function in the nodered_js processor that returns an array of messages no longer loses the whole array when one element is not a message object or has a meta value that is not an object. A script fanning one message into five lost all five because the third was wrong; now only that element is dropped and the others flow. tag_processor already let the others flow when an element's meta was wrong, and now does the same when an element is not a message object. Each dropped element is counted in messages_dropped and logged with a warning, under reason bad_array_element, except in tag_processor when only the meta value was wrong, which stays bad_return (ENG-8373)
+time: 2026-12-01T11:05:00.000000000Z
