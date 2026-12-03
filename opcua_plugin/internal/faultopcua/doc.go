@@ -37,6 +37,14 @@
 // zero -- which reads as "the hook never ran" when the truth is "the hook ran
 // and did nothing".
 //
+// A [Conn.Cut] hook sharpens that: the cut closes the client's socket from
+// inside the hook, so the caller's read or write returns while the hook is
+// still running, and a counter the hook writes after the cut can be read
+// before it is written. Record what you need before the cut, or have the hook
+// signal a channel as its last statement and wait on that before asserting.
+// [Server.Cuts] needs neither: the proxy holds its cut lock across the whole
+// cut and Cuts waits on that lock.
+//
 // A [Behavior] is two optional hooks, one per side. A nil hook, and a Read hook
 // that returns nil, answer the way an honest server would, so Behavior{} is an
 // honest node and a hook that misbehaves only sometimes returns nil the rest of
