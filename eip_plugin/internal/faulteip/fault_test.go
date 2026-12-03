@@ -17,6 +17,7 @@ package faulteip_test
 import (
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -279,6 +280,90 @@ func TestDisarmLeavesAnHonestServer(t *testing.T) {
 	// the slot is free again
 	again := srv.FailForwardOpenEncapsulation()
 	again.Disarm()
+}
+
+// TestDisarmRemovesOnlyTheDisarmedFault pins Disarm's multi-fault path: a
+// slot can hold two faults that answer different variants, and Disarm
+// removes the fault it is called on, not whichever sits first in the slot.
+// Every other Disarm test disarms a slot's only fault, which cannot tell
+// the two apart.
+func TestDisarmRemovesOnlyTheDisarmedFault(t *testing.T) {
+	srv := faulteip.New(t)
+	standard := srv.RefuseForwardOpen(0x01, 1, 0x031C)
+	large := srv.RefuseLargeForwardOpen(0x01, 2, 0x0109)
+
+	large.Disarm()
+
+	// the Large Forward Open falls through to the fault that answers every
+	// variant, and carries that fault's words, not the disarmed one's
+	conn, handle := dialSession(t, srv)
+	want := triad{serial: 0x5B5B, vendor: 0x1111, originator: 0x5B5B5B5B}
+	r := sendForwardOpen(t, conn, handle, serviceLargeFwdOpen, want)
+	if r.generalStatus != 0x01 || !slices.Equal(r.additional, []uint16{0x031C}) || r.remainingPath != 1 || r.triad != want {
+		t.Fatalf("after Disarm the Large Forward Open was answered with %+v; want the standard fault's refusal", r)
+	}
+	if large.Count() != 0 {
+		t.Errorf("the disarmed fault answered: Count = %d, want 0", large.Count())
+	}
+	if standard.Count() != 1 {
+		t.Errorf("the surviving fault's Count = %d, want 1", standard.Count())
+	}
+
+	// the surviving fault is disarmed by its own call, and the slot is then
+	// free for an honest server
+	standard.Disarm()
+	client := newClient(t, srv)
+	if err := client.Connect(); err != nil {
+		t.Fatalf("Connect after both faults were disarmed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect() })
+}
+
+// TestFaultsInDifferentSlotsArmTogether pins that the arming conflict scan
+// looks only at the slot the fault answers: a RegisterSession fault and a
+// Forward Open one answer different requests, so both arm on one server and
+// each answers its own request. A scan that cannot tell the slots apart
+// refuses the second arm, because both kinds answer every request in their
+// slot, so the conflict rule calls them a clash.
+func TestFaultsInDifferentSlotsArmTogether(t *testing.T) {
+	tb := &fakeTB{}
+	srv := faulteip.New(tb)
+	t.Cleanup(tb.runCleanups)
+
+	register := srv.RefuseRegisterSession()
+	forward := srv.RefuseForwardOpen(0x01, 3, 0x031C)
+	if tb.fatal.Len() > 0 {
+		t.Fatalf("arming faults in different slots failed the test; Fatalf got %q", tb.fatal.String())
+	}
+
+	// the RegisterSession fault answers in its own slot
+	conn, err := dialRaw(srv)
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	send(t, conn, request{cmd: cmdRegister, body: []byte{1, 0, 0, 0}})
+	reply, _, ok := readReply(conn, within)
+	if !ok || reply.status != 0x69 {
+		t.Fatalf("RegisterSession: ok = %v, status 0x%02X, want the armed 0x69", ok, reply.status)
+	}
+	if register.Count() != 1 {
+		t.Errorf("the RegisterSession fault's Count = %d, want 1", register.Count())
+	}
+
+	// the Forward Open fault answers in its own slot. The RegisterSession
+	// fault must be disarmed first, or no session can be registered at all;
+	// disarming it must not touch the fault in the other slot.
+	register.Disarm()
+	foConn, handle := dialSession(t, srv)
+	want := testTriad(serviceForwardOpen)
+	r := sendForwardOpen(t, foConn, handle, serviceForwardOpen, want)
+	if r.generalStatus != 0x01 || !slices.Equal(r.additional, []uint16{0x031C}) || r.remainingPath != 3 || r.triad != want {
+		t.Fatalf("the Forward Open was not refused by the fault armed beside the RegisterSession one; reply %+v", r)
+	}
+	if forward.Count() != 1 {
+		t.Errorf("the Forward Open fault's Count = %d, want 1", forward.Count())
+	}
 }
 
 // TestDropIsNotAClientClose pins that a socket a drop fault closed is reported
