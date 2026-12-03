@@ -29,9 +29,10 @@ cd "$dir"
 # BUDGET is the exported surface of this package: exported functions and
 # methods on exported types, types, and top-level variables and constants,
 # in every file Go builds into the package, which is every file but the
-# *_test.go ones. The unconnected-read rung raised it from 42 to 47 for the
-# Tag type, PutTag, RefuseTagRead, and the Conn.UnconnectedReads and
-# Conn.ConnectedRequests counters.
+# *_test.go ones and surface.go itself, whose ignore tag keeps it out. The
+# unconnected-read rung raised it from 42 to 47 for the Tag type, PutTag,
+# RefuseTagRead, and the Conn.UnconnectedReads and Conn.ConnectedRequests
+# counters.
 BUDGET=47
 
 echo "check.sh: gofmt"

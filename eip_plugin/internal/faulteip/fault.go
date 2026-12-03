@@ -58,9 +58,10 @@ const (
 	faultRefuseTagRead
 )
 
-// slot is the request a fault answers in place of the honest server. The
-// session and Forward Open slots hold at most one fault each; the tag-read
-// slot holds one fault per tag, as a tag fault answers only its own tag.
+// slot is the request a fault answers in place of the honest server. A slot
+// holds more than one fault when they never answer the same request; the
+// tag-read slot holds one fault per tag, as a tag fault answers only its own
+// tag.
 type slot int
 
 const (
