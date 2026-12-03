@@ -20,10 +20,11 @@
 // a struct field with no whitespace after its name, match nothing. check.sh
 // runs it with go run; the ignore tag keeps it out of the package's build
 // and go vet. It prints the number of exported declarations, the number of
-// exported struct types it scanned for fields, and every exported struct
-// field it found, one per line, and exits nonzero when the package does
-// not load or type-check, so a broken scanner fails the gate instead of
-// printing a zero an honest one could print too.
+// exported struct types it scanned for fields, the number of exported struct
+// fields it found, and every exported struct field it found, one per line,
+// and exits nonzero when the package does not load or type-check, so a
+// broken scanner fails the gate instead of printing a zero an honest one
+// could print too.
 
 package main
 

@@ -220,8 +220,8 @@ func TestLargeAndStandardForwardOpenRefuseIndependently(t *testing.T) {
 
 // TestForwardOpenAcceptEchoesTheRequestTriad pins the success reply: a
 // controller echoes the request's connection serial, vendor id and
-// originator serial, where gologix reads past them on its way to the
-// connection ids. Both variants carry the triad at the same offsets, and the
+// originator serial, which gologix reads after the connection ids that come
+// first on the wire. Both variants carry the triad at the same offsets, and the
 // only wire difference between them, the network connection parameters,
 // sits after it.
 func TestForwardOpenAcceptEchoesTheRequestTriad(t *testing.T) {
@@ -258,9 +258,8 @@ func TestForwardOpenAcceptEchoesTheRequestTriad(t *testing.T) {
 // TestTheWitnessReportsTheClientsTriad pins the witness for the one triad a
 // test cannot know in advance: the one gologix generates itself. The triad
 // sits at the same offsets in both Forward Open variants, so the witness
-// reports the client's triad for a Large connect and for a standard one; a
-// parser that reads one variant's layout for both reports garbage for the
-// other.
+// reports the client's triad for a Large connect and for a standard one,
+// pinning those offsets against a genuine gologix client for both variants.
 func TestTheWitnessReportsTheClientsTriad(t *testing.T) {
 	for _, tc := range []struct {
 		name            string

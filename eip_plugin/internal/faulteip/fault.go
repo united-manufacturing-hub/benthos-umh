@@ -53,8 +53,9 @@ const (
 	faultDropOnGetAttribute
 )
 
-// slot is the request a fault answers in place of the honest server. One slot
-// holds at most one fault.
+// slot is the request a fault answers in place of the honest server. A slot
+// can hold more than one fault, as long as no two of them answer the same
+// request.
 type slot int
 
 const (

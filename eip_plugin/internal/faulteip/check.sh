@@ -29,7 +29,7 @@ cd "$dir"
 # BUDGET is the exported surface of this package: exported functions and
 # methods on exported types, types, and top-level variables and constants,
 # in every file Go builds into the package, which is every file but the
-# *_test.go ones.
+# *_test.go ones and surface.go itself, whose ignore tag keeps it out.
 BUDGET=42
 
 echo "check.sh: gofmt"
