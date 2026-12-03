@@ -686,14 +686,7 @@ func newNodeREDJSProcessor(conf *service.ParsedConfig, mgr *service.Resources) (
 		return nil, err
 	}
 
-	wrappedCode := fmt.Sprintf(`
-		(function(){
-			'use strict';
-			%s
-		})()
-	`, code)
-
-	return NewNodeREDJSProcessor(wrappedCode, mgr.Logger(), mgr.Metrics(), cache.NewMemoryStore(0))
+	return NewNodeREDJSProcessor(WrapScript(code), mgr.Logger(), mgr.Metrics(), cache.NewMemoryStore(0))
 }
 
 func init() {

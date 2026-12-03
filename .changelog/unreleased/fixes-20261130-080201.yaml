@@ -1,0 +1,3 @@
+kind: fixes
+body: nodered_js now reports the line number a user actually wrote when their script throws or fails to compile. It previously added three to every line, so a mistake on line 1 was reported on line 4. tag_processor already reported the right line and still does. In a tag_processor stack trace the wrapper's own frame moves down one line; the line the user wrote is unchanged (ENG-8277)
+time: 2026-11-30T08:02:01.000000000Z

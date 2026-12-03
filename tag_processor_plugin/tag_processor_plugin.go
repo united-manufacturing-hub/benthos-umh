@@ -711,8 +711,7 @@ func (p *TagProcessor) compilePrograms() error {
 	// Compile defaults code
 	// WHY: Defaults processing happens for every message batch, so optimization is critical
 	if p.originalDefaults != "" {
-		wrappedCode := fmt.Sprintf(`(function(){'use strict';%s})()`, p.originalDefaults)
-		p.defaultsProgram, err = goja.Compile("defaults.js", wrappedCode, false)
+		p.defaultsProgram, err = goja.Compile("defaults.js", nodered_js_plugin.WrapScript(p.originalDefaults), false)
 		if err != nil {
 			return fmt.Errorf("failed to compile defaults code: %w", err)
 		}
@@ -737,10 +736,9 @@ func (p *TagProcessor) compilePrograms() error {
 
 		// Compile condition action code
 		// WHY: Action code executes when conditions are true, also frequent
-		wrappedThenCode := fmt.Sprintf(`(function(){'use strict';%s})()`, condition.Then)
 		p.conditionThenPrograms[i], err = goja.Compile(
 			fmt.Sprintf("condition-%d-then.js", i),
-			wrappedThenCode,
+			nodered_js_plugin.WrapScript(condition.Then),
 			false,
 		)
 		if err != nil {
@@ -751,8 +749,7 @@ func (p *TagProcessor) compilePrograms() error {
 	// Compile advanced processing code
 	// WHY: Advanced processing is less frequent but still benefits from compilation
 	if p.originalAdvanced != "" {
-		wrappedCode := fmt.Sprintf(`(function(){'use strict';%s})()`, p.originalAdvanced)
-		p.advancedProgram, err = goja.Compile("advanced.js", wrappedCode, false)
+		p.advancedProgram, err = goja.Compile("advanced.js", nodered_js_plugin.WrapScript(p.originalAdvanced), false)
 		if err != nil {
 			return fmt.Errorf("failed to compile advanced processing code: %w", err)
 		}
