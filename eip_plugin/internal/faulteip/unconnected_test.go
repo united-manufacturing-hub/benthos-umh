@@ -229,12 +229,18 @@ func TestSpec_1_3_5_22_AnOddEmbeddedRequestIsPadded(t *testing.T) {
 // Table 3-5.22 between the route path size and the route path: a Reserved
 // byte, whose row reads, verbatim, "Reserved byte. Shall be set to zero (0)."
 // A parser that read the route path straight behind the size would refuse
-// every conformant send over it — libplctag, node-ethernet-ip and OpENer all
-// write the byte, and gologix's own server only tolerates a conformant send
-// because it reads the size as a uint16 and swallows the byte. The bytes
-// here are laid out from the table, not built by the wrapper above, so the
-// dialect cannot drift from it again: a send that carries the Reserved byte
-// is conformant and must be served.
+// every conformant send — libplctag and node-ethernet-ip both write the
+// byte (read in their sources: src/libplctag/protocols/ab/eip_cip.c, the
+// "*data = 0; /* reserved/pad */" after the route path size, and
+// src/cip/unconnected-send.ts, the route path header's second byte, the
+// reserved 0x00), and gologix's own server only tolerates a conformant send
+// because it reads the size as a uint16 and swallows the byte
+// (server_unconnected.go in the vendored v0.35.1-beta). The bytes here are
+// laid out from the table, not built by the wrapper above, so the dialect
+// cannot drift from it again: a send that carries the Reserved byte is
+// conformant and must be served, whatever value the byte carries — the
+// table reserves it without giving it a meaning — so the second send
+// below carries 0xFF and is served all the same.
 func TestSpec_1_3_5_22_TheReservedByteIsCarriedAndConsumed(t *testing.T) {
 	srv := faulteip.New(t)
 	srv.PutTag(tagPath("dint"), 0xC4, dint12345())
@@ -254,8 +260,16 @@ func TestSpec_1_3_5_22_TheReservedByteIsCarriedAndConsumed(t *testing.T) {
 	expectUnconnectedReply(t, conn, handle, cpf(0x0000, nil, 0x00B2, cip),
 		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
 
-	if c.UnconnectedReads() != 1 {
-		t.Errorf("UnconnectedReads = %d, want 1: the conformant send was served", c.UnconnectedReads())
+	// the same send with 0xFF in the Reserved byte: the parse consumes the
+	// byte and does not check its value, so the read is served all the same
+	// — on the wire, not only in the parse's comment
+	nonzero := slices.Clone(cip)
+	nonzero[len(nonzero)-3] = 0xFF // the Reserved byte, one byte before the two-byte route path
+	expectUnconnectedReply(t, conn, handle, cpf(0x0000, nil, 0x00B2, nonzero),
+		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
+
+	if c.UnconnectedReads() != 2 {
+		t.Errorf("UnconnectedReads = %d, want 2: both sends, the zero and the non-zero Reserved byte, were served", c.UnconnectedReads())
 	}
 }
 
@@ -307,12 +321,13 @@ func TestATruncatedUnconnectedSendIsReported(t *testing.T) {
 // other side of every length guard the wrapper parse holds: the doc promises
 // "every field is checked against the length it announces", and the guards'
 // short side — the tests above — only pins that a request that stops short
-// is refused. The cases below attack each guard from the other side, with a
-// request that announces more than it carries (or, for the last one, more
-// route path than its size announces), because a guard relaxed by one byte
-// does not refuse such a request — it panics on it, and a malformed request,
-// the exact input this server exists to survive, is not allowed to take the
-// test binary down. Each is reported through Err and answered not at all.
+// is refused. The cases below attack each guard from the other side with a
+// request that carries exactly one byte less than the guard requires (or,
+// for the last one, more route path than its size announces), because a
+// guard relaxed by one byte does not refuse such a request — it panics on
+// it, and a malformed request, the exact input this server exists to
+// survive, is not allowed to take the test binary down. Each is reported
+// through Err and answered not at all.
 func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testing.T) {
 	// the conformant frame every case below breaks one field of: the service,
 	// the two-word path to the Connection Manager, the tick fields, the
@@ -328,8 +343,13 @@ func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testin
 		want string
 	}{
 		{
-			"a request path of two words announced in four bytes",
-			[]byte{serviceUnconnectedSend, 0x02, 0x20, 0x06},
+			"a bare service byte",
+			[]byte{serviceUnconnectedSend},
+			"has no request path size",
+		},
+		{
+			"a request path of two words announced in five bytes",
+			[]byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24},
 			"no request path of 2 words",
 		},
 		{
@@ -343,19 +363,37 @@ func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testin
 			"no tick fields and embedded size",
 		},
 		{
-			"an embedded requested path of three words announced in five bytes",
+			"an embedded size of five bytes announced over four",
 			slices.Concat(
 				frame,
 				binary.LittleEndian.AppendUint16(nil, 5),
-				[]byte{0x4C, 0x03, 0x91, 0x04, 0x64}, // the five-byte embedded request
-				[]byte{0x00},                         // the pad of the odd one
-				[]byte{0x01, 0x00, 0x01, 0x00},       // route path size, Reserved, route path
+				[]byte{0x4C, 0x01, 0x20, 0x64}, // the four bytes the size of five announces over
+			),
+			"has no embedded request of 5 bytes",
+		},
+		{
+			"an odd embedded request with no pad after it",
+			slices.Concat(
+				frame,
+				binary.LittleEndian.AppendUint16(nil, 5),
+				[]byte{0x4C, 0x01, 0x20, 0x64, 0x01}, // the five-byte embedded request, nothing after it
+			),
+			"has no pad after an embedded request of 5 bytes",
+		},
+		{
+			"an embedded requested path of three words announced in seven bytes",
+			slices.Concat(
+				frame,
+				binary.LittleEndian.AppendUint16(nil, 7),
+				[]byte{0x4C, 0x03, 0x91, 0x04, 0x64, 0x00, 0x00}, // the seven-byte embedded request
+				[]byte{0x00},                   // the pad of the odd one
+				[]byte{0x01, 0x00, 0x01, 0x00}, // route path size, Reserved, route path
 			),
 			"no requested path of 3 words",
 		},
 		{
-			"a wrapper that stops right after its embedded request",
-			head,
+			"a route path size with no Reserved byte behind it",
+			slices.Concat(head, []byte{0x01}),
 			"no route path size and Reserved byte",
 		},
 		{
@@ -533,9 +571,9 @@ func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 // TestTagRefusalGuards pins the arm-time guards the per-tag refusal needs: a
 // nil handle can never fire, a success status accepts the read it is armed to
 // refuse, more than 255 additional words overflow the reply's one-byte count
-// of them — while the full 255 words arm and reach the wire — and two
-// refusals on one tag would answer the same request. Each refused arming
-// fails the test, and the server is left honest.
+// of them, and two refusals on one tag would answer the same request; the
+// full 255 words arm and reach the wire, as the case below pins. Each
+// refused arming fails the test, and the server is left honest.
 func TestTagRefusalGuards(t *testing.T) {
 	tb := &fakeTB{}
 	srv := faulteip.New(tb)
