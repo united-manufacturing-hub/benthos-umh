@@ -78,10 +78,13 @@ func getAttrSingleRequest(path []byte) []byte {
 // unconnectedSend wraps an embedded CIP request in an Unconnected Send the
 // way Volume 1 Tables 2-4.1 and 3-5.22 frame it: the service, the request
 // path to the Connection Manager, the tick fields, the embedded size, the
-// embedded request, the pad of an odd one, and the route path behind its
-// size. The route path is port 1, link 0: one word, no hops.
+// embedded request, the pad of an odd one, the route path size, the Reserved
+// byte behind it and the route path behind them. The tick fields are
+// arbitrary test data — the server ignores them, and the tables define the
+// fields, not values to fill them with. The route path is port 1, link 0:
+// one word, no hops.
 func unconnectedSend(embedded []byte) []byte {
-	cip := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x0A, 0x0E}
+	cip := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x11, 0x22}
 	cip = binary.LittleEndian.AppendUint16(cip, uint16(len(embedded)))
 	cip = append(cip, embedded...)
 	if len(embedded)%2 == 1 {
@@ -89,8 +92,9 @@ func unconnectedSend(embedded []byte) []byte {
 		// path size is not read one byte late
 		cip = append(cip, 0x00)
 	}
-	// route path size 1 word, then the port segment: port 1, link 0
-	cip = append(cip, 0x01, 0x01, 0x00)
+	// the route path size 1 word, the Reserved byte Table 3-5.22 sets to
+	// zero, then the port segment: port 1, link 0
+	cip = append(cip, 0x01, 0x00, 0x01, 0x00)
 
 	return cpf(0x0000, nil, 0x00B2, cip)
 }
@@ -123,6 +127,34 @@ func expectUnconnectedReply(t *testing.T, conn net.Conn, handle uint32, body, wa
 	}
 	if !slices.Equal(rbody, want) {
 		t.Fatalf("reply body % X, want % X", rbody, want)
+	}
+}
+
+// expectReported sends a SendRRData body the server must refuse to parse
+// and fails the test unless the server reports it through Err and answers it
+// not at all: a request that stops short is an error, not a read past its
+// end. serve has no recover, so a length guard relaxed by one byte does not
+// fail this test — it panics in the server's goroutine and takes the whole
+// test binary down, which is worse and not a pass either.
+func expectReported(t *testing.T, srv *faulteip.Server, conn net.Conn, handle uint32, body []byte, want string) {
+	t.Helper()
+
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
+
+	deadline := time.Now().Add(within)
+	for srv.Err() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a request the server cannot parse was not reported by Err")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !strings.Contains(srv.Err().Error(), want) {
+		t.Fatalf("Err = %v, want %q", srv.Err(), want)
+	}
+	// answered not at all: a reply to a request that stopped short would be
+	// the next thing on the socket
+	if _, _, ok := readReply(conn, openFor); ok {
+		t.Error("the server answered a request it could not parse")
 	}
 }
 
@@ -193,6 +225,40 @@ func TestSpec_1_3_5_22_AnOddEmbeddedRequestIsPadded(t *testing.T) {
 	}
 }
 
+// TestSpec_1_3_5_22_TheReservedByteIsCarriedAndConsumed pins the field of
+// Table 3-5.22 between the route path size and the route path: a Reserved
+// byte, whose row reads, verbatim, "Reserved byte. Shall be set to zero (0)."
+// A parser that read the route path straight behind the size would refuse
+// every conformant send over it — libplctag, node-ethernet-ip and OpENer all
+// write the byte, and gologix's own server only tolerates a conformant send
+// because it reads the size as a uint16 and swallows the byte. The bytes
+// here are laid out from the table, not built by the wrapper above, so the
+// dialect cannot drift from it again: a send that carries the Reserved byte
+// is conformant and must be served.
+func TestSpec_1_3_5_22_TheReservedByteIsCarriedAndConsumed(t *testing.T) {
+	srv := faulteip.New(t)
+	srv.PutTag(tagPath("dint"), 0xC4, dint12345())
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	// the Unconnected Send of Volume 1, field for field: the service, the
+	// request path to the Connection Manager, the tick fields, the embedded
+	// size, the embedded Read Tag, then the route path size of 1 word, the
+	// Reserved byte 0x00, and the route path: port 1, link 0
+	embedded := readTagRequest(tagPath("dint"), 1)
+	cip := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x11, 0x22}
+	cip = binary.LittleEndian.AppendUint16(cip, uint16(len(embedded)))
+	cip = append(cip, embedded...)
+	cip = append(cip, 0x01, 0x00, 0x01, 0x00)
+
+	expectUnconnectedReply(t, conn, handle, cpf(0x0000, nil, 0x00B2, cip),
+		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
+
+	if c.UnconnectedReads() != 1 {
+		t.Errorf("UnconnectedReads = %d, want 1: the conformant send was served", c.UnconnectedReads())
+	}
+}
+
 // TestATruncatedUnconnectedSendIsReported pins the length guard of the
 // wrapper parse, which the fault lookup never hides: an Unconnected Send
 // whose route path size announces two words but carries one is reported
@@ -205,12 +271,13 @@ func TestATruncatedUnconnectedSendIsReported(t *testing.T) {
 	refuse := srv.RefuseTagRead(tag, 0x04, 0x0311)
 	conn, handle := dialSession(t, srv)
 
-	// a route path size of two words with one word of route path after it
-	cip := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x0A, 0x0E}
+	// a route path size of two words, the Reserved byte, then one word of
+	// route path after it
+	cip := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x11, 0x22}
 	embedded := readTagRequest(tagPath("dint"), 1)
 	cip = binary.LittleEndian.AppendUint16(cip, uint16(len(embedded)))
 	cip = append(cip, embedded...)
-	cip = append(cip, 0x02, 0x01, 0x00)
+	cip = append(cip, 0x02, 0x00, 0x01, 0x00)
 	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: cpf(0x0000, nil, 0x00B2, cip)})
 
 	deadline := time.Now().Add(within)
@@ -233,6 +300,98 @@ func TestATruncatedUnconnectedSendIsReported(t *testing.T) {
 	tb.runCleanups()
 	if !strings.Contains(tb.errors.String(), "route path") {
 		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+	}
+}
+
+// TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces pins the
+// other side of every length guard the wrapper parse holds: the doc promises
+// "every field is checked against the length it announces", and the guards'
+// short side — the tests above — only pins that a request that stops short
+// is refused. The cases below attack each guard from the other side, with a
+// request that announces more than it carries (or, for the last one, more
+// route path than its size announces), because a guard relaxed by one byte
+// does not refuse such a request — it panics on it, and a malformed request,
+// the exact input this server exists to survive, is not allowed to take the
+// test binary down. Each is reported through Err and answered not at all.
+func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testing.T) {
+	// the conformant frame every case below breaks one field of: the service,
+	// the two-word path to the Connection Manager, the tick fields, the
+	// embedded size and a 10-byte embedded Read Tag of the tag "dint"
+	frame := []byte{serviceUnconnectedSend, 0x02, 0x20, 0x06, 0x24, 0x01, 0x11, 0x22}
+	embedded := readTagRequest(tagPath("dint"), 1)
+	head := binary.LittleEndian.AppendUint16(slices.Clone(frame), uint16(len(embedded)))
+	head = append(head, embedded...)
+
+	for _, tt := range []struct {
+		name string
+		cip  []byte
+		want string
+	}{
+		{
+			"a request path of two words announced in four bytes",
+			[]byte{serviceUnconnectedSend, 0x02, 0x20, 0x06},
+			"no request path of 2 words",
+		},
+		{
+			"an unconnected data item with no service byte",
+			nil,
+			"has no service",
+		},
+		{
+			"tick fields and an embedded size announced in three bytes",
+			[]byte{serviceUnconnectedSend, 0x01, 0x20, 0x06, 0x11, 0x22, 0x05},
+			"no tick fields and embedded size",
+		},
+		{
+			"an embedded requested path of three words announced in five bytes",
+			slices.Concat(
+				frame,
+				binary.LittleEndian.AppendUint16(nil, 5),
+				[]byte{0x4C, 0x03, 0x91, 0x04, 0x64}, // the five-byte embedded request
+				[]byte{0x00},                         // the pad of the odd one
+				[]byte{0x01, 0x00, 0x01, 0x00},       // route path size, Reserved, route path
+			),
+			"no requested path of 3 words",
+		},
+		{
+			"a wrapper that stops right after its embedded request",
+			head,
+			"no route path size and Reserved byte",
+		},
+		{
+			"an embedded request of one byte",
+			slices.Concat(
+				frame,
+				binary.LittleEndian.AppendUint16(nil, 1),
+				[]byte{0x4C, 0x00},             // the one-byte embedded request and its pad
+				[]byte{0x01, 0x00, 0x01, 0x00}, // route path size, Reserved, route path
+			),
+			"has no requested path size",
+		},
+		{
+			"a route path of two words behind a size of one",
+			slices.Concat(head, []byte{0x01, 0x00, 0x01, 0x00, 0x01, 0x00}),
+			"route path bytes after a size of 1 words",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// a server that reports the malformed request has an Err at
+			// cleanup, so it is built on a TB that records the failure
+			// instead of stopping the test before it can check it
+			tb := &fakeTB{}
+			srv := faulteip.New(tb)
+			srv.PutTag(tagPath("dint"), 0xC4, dint12345())
+			conn, handle := dialSession(t, srv)
+
+			expectReported(t, srv, conn, handle, cpf(0x0000, nil, 0x00B2, tt.cip), tt.want)
+
+			// the cleanup the server registered fails the test with the same
+			// error, so a test that forgets to check Err still fails
+			tb.runCleanups()
+			if !strings.Contains(tb.errors.String(), tt.want) {
+				t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+			}
+		})
 	}
 }
 
@@ -286,6 +445,46 @@ func TestAnUnknownTagIsAnsweredNotDropped(t *testing.T) {
 		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
 }
 
+// TestPutTagOnAPathTheTableHoldsReplacesTheEntry pins PutTag's replacement
+// semantics: putting a path the table already holds replaces that entry, so
+// reads of the path are answered from the new tag. A table that silently
+// ignored the re-put would keep answering from the old value.
+func TestPutTagOnAPathTheTableHoldsReplacesTheEntry(t *testing.T) {
+	srv := faulteip.New(t)
+	path := tagPath("dint")
+	srv.PutTag(path, 0xC4, dint12345())
+	srv.PutTag(path, 0xC4, binary.LittleEndian.AppendUint32(nil, 54321))
+	conn, handle := dialSession(t, srv)
+
+	// a DINT 54321 is 31 D4 00 00, little-endian
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSend(readTagRequest(path, 1)),
+		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x31, 0xD4, 0x00, 0x00}))
+}
+
+// TestAFaultOnAReplacedTagStopsFiring pins the other half of the replacement
+// semantics, the reason the handle exists: a fault cannot name a tag the
+// table does not hold, and the replace takes the replaced handle out of the
+// table, so a refusal armed on it stops firing. A refusal that kept firing
+// would answer reads of a tag the table no longer holds.
+func TestAFaultOnAReplacedTagStopsFiring(t *testing.T) {
+	srv := faulteip.New(t)
+	path := tagPath("dint")
+	replaced := srv.PutTag(path, 0xC4, dint12345())
+	refuse := srv.RefuseTagRead(replaced, 0x04, 0x0311)
+	srv.PutTag(path, 0xC4, binary.LittleEndian.AppendUint32(nil, 54321))
+	conn, handle := dialSession(t, srv)
+
+	// the table holds the new tag, not the replaced one, so the read is
+	// served from it and the refusal does not answer
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSend(readTagRequest(path, 1)),
+		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x31, 0xD4, 0x00, 0x00}))
+	if refuse.Count() != 0 {
+		t.Errorf("Count = %d, want 0: the table no longer holds the tag the refusal was armed on", refuse.Count())
+	}
+}
+
 // TestRefuseTagReadSendsTheStatusItWasArmedWith pins that the per-tag
 // refusal carries exactly what it was armed with, asserted on the socket
 // for the reason refusal_test.go gives: the additional status words cannot
@@ -334,8 +533,9 @@ func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 // TestTagRefusalGuards pins the arm-time guards the per-tag refusal needs: a
 // nil handle can never fire, a success status accepts the read it is armed to
 // refuse, more than 255 additional words overflow the reply's one-byte count
-// of them, and two refusals on one tag would answer the same request. Each
-// arming fails the test, and the server is left honest.
+// of them — while the full 255 words arm and reach the wire — and two
+// refusals on one tag would answer the same request. Each refused arming
+// fails the test, and the server is left honest.
 func TestTagRefusalGuards(t *testing.T) {
 	tb := &fakeTB{}
 	srv := faulteip.New(tb)
@@ -373,10 +573,28 @@ func TestTagRefusalGuards(t *testing.T) {
 		t.Errorf("arming a second refusal on one tag did not fail the test; Fatalf got %q", tb.fatal.String())
 	}
 	first.Disarm()
+	tb.fatal.Reset()
+
+	// 255 additional words are the most the reply's one-byte count of them
+	// can announce, so they arm and reach the wire, like the Forward Open
+	// refusals of TestTheFullAdditionalStatusWordCountCanBeArmed; a guard
+	// that refused 255 too would fail the arming here, for a legal one
+	words255 := make([]uint16, 255)
+	full := srv.RefuseTagRead(tag, 0x04, words255...)
+	if tb.fatal.Len() != 0 {
+		t.Fatalf("arming the full 255 additional words failed the test; Fatalf got %q", tb.fatal.String())
+	}
+
+	// the refusal carries the full count: 0xFF in the size byte and the
+	// words themselves after the status
+	conn, handle := dialSession(t, srv)
+	want := append([]byte{0xCC, 0x00, 0x04, 0xFF}, make([]byte, 2*len(words255))...)
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSend(readTagRequest(tagPath("dint"), 1)), rrCIP(want))
+	full.Disarm()
 
 	// the slot is free again and the server honest: the tag reads from the
 	// table
-	conn, handle := dialSession(t, srv)
 	expectUnconnectedReply(t, conn, handle,
 		unconnectedSend(readTagRequest(tagPath("dint"), 1)),
 		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
@@ -410,7 +628,10 @@ func TestTagRefusalsOnDifferentTagsAnswerIndependently(t *testing.T) {
 
 // TestUnconnectedReadsAreCounted pins the unconnected-read counter's
 // positive control: a read over the unconnected transport is counted, and
-// connected traffic on the same connection is not.
+// connected traffic on the same connection is not — and the two counters
+// are disjoint in both directions, so the unconnected read is not counted by
+// the connected counter either, and the connected Read Tag the connected
+// traffic sends is counted by it.
 func TestUnconnectedReadsAreCounted(t *testing.T) {
 	srv := faulteip.New(t)
 	srv.PutTag(tagPath("dint"), 0xC4, dint12345())
@@ -420,22 +641,93 @@ func TestUnconnectedReadsAreCounted(t *testing.T) {
 	if c.UnconnectedReads() != 0 {
 		t.Fatalf("UnconnectedReads = %d on a connection that carried nothing, want 0", c.UnconnectedReads())
 	}
+	if c.ConnectedRequests() != 0 {
+		t.Fatalf("ConnectedRequests = %d on a connection that carried nothing, want 0", c.ConnectedRequests())
+	}
 	expectUnconnectedReply(t, conn, handle,
 		unconnectedSend(readTagRequest(tagPath("dint"), 1)),
 		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
 	if c.UnconnectedReads() != 1 {
 		t.Fatalf("UnconnectedReads = %d after an unconnected read, want 1", c.UnconnectedReads())
 	}
+	if c.ConnectedRequests() != 0 {
+		t.Errorf("ConnectedRequests = %d after an unconnected read, want 0: the two counters are disjoint", c.ConnectedRequests())
+	}
 
 	// connected traffic on the same connection is not unconnected reads:
-	// an open, then a request on the connection it opened
+	// an open, then a connected Read Tag on the connection it opened
 	ot, _ := openCIP(t, conn, handle, serviceForwardOpen, 1)
-	send(t, conn, request{cmd: cmdSendUnitData, handle: handle, body: unitData(ot, 0x4C)})
+	send(t, conn, request{cmd: cmdSendUnitData, handle: handle, body: unitData(ot, serviceReadTag)})
 	if _, _, ok := readReply(conn, within); !ok {
 		t.Fatal("no reply to the connected request")
 	}
 	if c.UnconnectedReads() != 1 {
 		t.Errorf("UnconnectedReads = %d after connected traffic, want 1: the connected request was counted as an unconnected read", c.UnconnectedReads())
+	}
+	if c.ConnectedRequests() != 1 {
+		t.Errorf("ConnectedRequests = %d after a connected Read Tag, want 1: a connected request is counted whatever service it carries", c.ConnectedRequests())
+	}
+}
+
+// TestADroppedConnectedRequestIsCounted pins the connected counter's place on
+// the fault path: a request is counted before the reply or the socket close,
+// honest or by a fault, so a Get Attribute Single that DropOnGetAttribute
+// closes the socket on is still counted. The counter is what says a dropped
+// request arrived at all, so it must not lie on the fault path, which is the
+// path this package exists to test.
+func TestADroppedConnectedRequestIsCounted(t *testing.T) {
+	srv := faulteip.New(t)
+	srv.DropOnGetAttribute()
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	ot, _ := openCIP(t, conn, handle, serviceForwardOpen, 1)
+	send(t, conn, request{cmd: cmdSendUnitData, handle: handle, body: unitData(ot, serviceGetAttrSingle)})
+
+	deadline := time.Now().Add(within)
+	for !c.Dropped() {
+		if time.Now().After(deadline) {
+			t.Fatal("the connected Get Attribute Single was not dropped")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if c.ConnectedRequests() != 1 {
+		t.Errorf("ConnectedRequests = %d, want 1: a dropped request is a request", c.ConnectedRequests())
+	}
+}
+
+// TestATruncatedSendUnitDataIsReported is the SendUnitData twin of
+// TestATruncatedUnconnectedSendIsReported: a connected request that stops
+// short of its service byte is reported through Err and counted not at all,
+// instead of being counted as a request the server cannot answer.
+func TestATruncatedSendUnitDataIsReported(t *testing.T) {
+	tb := &fakeTB{}
+	srv := faulteip.New(tb)
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	// a connected request with a sequence count and no service byte after it
+	id := binary.LittleEndian.AppendUint32(nil, 0x10203040)
+	send(t, conn, request{cmd: cmdSendUnitData, handle: handle,
+		body: cpf(0x00A1, id, 0x00B1, []byte{0x01, 0x00})})
+
+	deadline := time.Now().Add(within)
+	for srv.Err() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a truncated SendUnitData was not reported by Err")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !strings.Contains(srv.Err().Error(), "SendUnitData") {
+		t.Fatalf("Err = %v, want the truncated SendUnitData", srv.Err())
+	}
+	if c.ConnectedRequests() != 0 {
+		t.Errorf("ConnectedRequests = %d, want 0: a request too short to parse was counted as a request", c.ConnectedRequests())
+	}
+
+	tb.runCleanups()
+	if !strings.Contains(tb.errors.String(), "SendUnitData") {
+		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
 	}
 }
 

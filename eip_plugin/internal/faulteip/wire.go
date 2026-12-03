@@ -278,9 +278,10 @@ type unconnectedSend struct {
 // service, the request path size in words, the request path, which for an
 // Unconnected Send is the Connection Manager, the service data — and Table
 // 3-5.22 frames the service data: the tick fields, the embedded size, the
-// embedded request, the pad of an odd one, and the route path behind its
-// size. Every field is checked against the length it announces, so a request
-// that stops short is an error, not a read past its end.
+// embedded request, the pad of an odd one, the route path size, the Reserved
+// byte behind it and the route path behind them. Every field is checked
+// against the length it announces, so a request that stops short is an
+// error, not a read past its end.
 func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
 	if len(cip) < 2 {
 		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no request path size", len(cip))
@@ -310,11 +311,15 @@ func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
 		}
 		rest = rest[1:]
 	}
-	if len(rest) < 1 {
-		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no route path size", len(cip))
+	if len(rest) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no route path size and Reserved byte", len(cip))
 	}
 	routePathSize := int(rest[0])
-	rest = rest[1:]
+	// Reserved, Table 3-5.22: "Reserved byte. Shall be set to zero (0)." It
+	// is consumed — the route path sits behind it — and its value not
+	// checked, so a send that carries anything else is answered, not
+	// refused over a byte the table reserves.
+	rest = rest[2:]
 	if len(rest) != 2*routePathSize {
 		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has %d route path bytes after a size of %d words", len(cip), len(rest), routePathSize)
 	}

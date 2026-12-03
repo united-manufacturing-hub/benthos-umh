@@ -183,10 +183,14 @@
 //     TestSpec_1_2_4_1_AnUnconnectedReadIsServed.
 //   - CIP-UCS-01, T, Vol. 1 Table 3-5.22: an Unconnected Send carries the
 //     tick fields, the embedded size, the embedded request, the pad of an odd
-//     one — so the route path size is not read one byte late — and the route
-//     path behind its size; every field is checked against the length it
-//     announces. TestSpec_1_3_5_22_AnOddEmbeddedRequestIsPadded,
-//     TestATruncatedUnconnectedSendIsReported.
+//     one — so the route path size is not read one byte late — then the route
+//     path size, the Reserved byte that follows it — the table's row, verbatim:
+//     "Reserved byte. Shall be set to zero (0)." — and the route path behind
+//     them; every field is checked against the length it announces.
+//     TestSpec_1_3_5_22_AnOddEmbeddedRequestIsPadded,
+//     TestSpec_1_3_5_22_TheReservedByteIsCarriedAndConsumed,
+//     TestATruncatedUnconnectedSendIsReported,
+//     TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces.
 //
 // A leaked session costs the PLC a TCP connection. Volume 2 defines no
 // inactivity timeout (§3-2.3 NOTE: "This standard defines no requirements
@@ -209,14 +213,16 @@
 // 2-4.1 and 3-5.22, and the Read Tag reply is pinned byte for byte to the
 // shape those tables give, CC 00 00 00 C4 00 39 30 00 00 for a DINT 12345,
 // and not to what any client of ours parses. Those ten bytes are not a
-// measurement of a controller. They were read off an exchange with gologix's
+// measurement of a controller: they were read off an exchange with gologix's
 // own test server, so they are a cross-check against a second implementation
-// of the same table and nothing stronger; the reply's authority is Volume 1.
+// of the same table and nothing stronger; that reply's authority is Volume 1.
 // Until the input has read a DINT from the controller at the site, no byte
-// string in this package has been seen on a real wire. Its other CIP replies, the Forward Open and
-// Forward Close payloads and the CIP status values, are shaped from gologix's
-// source, because the rest of Volume 1 was not read, so a test that passes
-// here says nothing about CIP conformance. The originator's T->O connection
+// string in this package has been seen on a real wire.
+//
+// Its other CIP replies — the Forward Open and Forward Close payloads and
+// the CIP status values — are shaped from gologix's source, because the
+// rest of Volume 1 was not read, so a test that passes here says nothing
+// about CIP conformance. The originator's T->O connection
 // id is read from the Forward Open request in the layout gologix sends.
 // Without a fault, the server opens every CIP connection and answers every
 // connected request with CIP status 0x08 ("service not supported"), so the
