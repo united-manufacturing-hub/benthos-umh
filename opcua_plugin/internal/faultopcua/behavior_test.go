@@ -146,10 +146,22 @@ var _ = Describe("a node that misbehaves", func() {
 	It("cuts the session a write arrived on", func() {
 		srv, client, v := startServer("Setpoint", int32(7))
 		untouched := srv.AddVariable("Untouched", int32(1))
-		var closedByCut atomic.Int64
+		var hookRan, closedByCut atomic.Int64
+		// cut takes the client's socket down from inside Cut, so the
+		// caller's write returns the moment the hook cuts -- before the
+		// hook has recorded what the cut closed. hookRan increments
+		// first, so it is written before the client is released;
+		// cutDone is signalled last, so a spec that waits for it reads
+		// a counter the hook has finished writing.
+		cutDone := make(chan struct{}, 1)
 		srv.Behave(v, faultopcua.Behavior{
 			Write: func(c *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+				hookRan.Add(1)
 				closedByCut.Add(int64(c.Cut()))
+				select {
+				case cutDone <- struct{}{}:
+				default:
+				}
 				return ua.StatusBadConnectionClosed, true
 			},
 		})
@@ -164,6 +176,8 @@ var _ = Describe("a node that misbehaves", func() {
 				"the write reported success from a machine whose session was cut")
 		}
 
+		Expect(hookRan.Load()).To(Equal(int64(1)), "the write never reached the hook, so this spec proved nothing")
+		Eventually(cutDone, "5s").Should(Receive(), "the hook never finished, so its record of the cut is not yet written")
 		Expect(closedByCut.Load()).To(Equal(int64(1)), "the hook never cut anything, so this spec proved nothing")
 		Expect(srv.Cuts()).To(Equal(1), "Cuts is the independent witness beside the hook's own record")
 		Expect(v.Value()).To(Equal(int32(7)), "the value landed on a write the machine never answered")
@@ -198,10 +212,22 @@ var _ = Describe("a node that misbehaves", func() {
 	It("serves nothing more of a batch a hook has cut", func() {
 		srv, client, first := startServer("First", int32(1))
 		second := srv.AddVariable("Second", int32(2))
-		var cutBy, secondHits atomic.Int64
+		var firstHits, cutBy, secondHits atomic.Int64
+		// Every witness here is written by the server's goroutine, and
+		// the client is released from inside Cut, so the read returns
+		// while the hook is still running. firstHits increments before
+		// the cut and is therefore written before the client can see
+		// it; cutBy is written after, so the spec waits for cutDone,
+		// which the hook signals last.
+		cutDone := make(chan struct{}, 1)
 		srv.Behave(first, faultopcua.Behavior{
 			Read: func(c *faultopcua.Conn) *ua.DataValue {
+				firstHits.Add(1)
 				cutBy.Add(int64(c.Cut()))
+				select {
+				case cutDone <- struct{}{}:
+				default:
+				}
 				return faultopcua.Status(ua.StatusBadConnectionClosed)
 			},
 		})
@@ -223,9 +249,18 @@ var _ = Describe("a node that misbehaves", func() {
 		})
 
 		Expect(err).To(HaveOccurred(), "an answer came back over the connection the cut was supposed to close")
+		Expect(firstHits.Load()).To(Equal(int64(1)),
+			"the batch never reached the first node's hook, so this spec proved nothing")
+		Eventually(cutDone, "5s").Should(Receive(),
+			"the first node's hook never finished, so its record of the cut is not yet written")
 		Expect(cutBy.Load()).To(Equal(int64(1)), "the first node's hook cut nothing, so this spec proved nothing")
-		Expect(secondHits.Load()).To(BeZero(),
-			"the node after the cut one was served, at a client whose socket was already gone")
 		Expect(srv.Cuts()).To(Equal(1), "the batch was cut more than once")
+		// The node after the cut one is decided on the same goroutine
+		// the hook just left, so an immediate read of secondHits can
+		// find a zero the server is about to overwrite. A window is
+		// safe for an absence: a spec goroutine that stalls samples
+		// later, which can only catch a violation, never invent one.
+		Consistently(secondHits.Load, 100*time.Millisecond, 20*time.Millisecond).Should(BeZero(),
+			"the node after the cut one was served, at a client whose socket was already gone")
 	})
 })
