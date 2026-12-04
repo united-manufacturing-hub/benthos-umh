@@ -173,6 +173,17 @@ var _ = Describe("Logger", func() {
 		}
 	})
 
+	It("logs errors.Join of two errors from EnrichForLog without either Prefix", func() {
+		log, recs := capture()
+		log.Error(errors.Join(
+			classifier.EnrichForLog(fmt.Errorf("a: %w", errClosed)),
+			classifier.EnrichForLog(fmt.Errorf("b: %w", errTimeout)),
+		))
+
+		Expect(*recs).To(HaveLen(1))
+		Expect((*recs)[0].msg).To(Equal("a: closed\nb: timeout"))
+	})
+
 	It("logs at error level with Error", func() {
 		log, recs := capture()
 		log.Error(kindDataLoss.Errorf("lost %d values", 3))
