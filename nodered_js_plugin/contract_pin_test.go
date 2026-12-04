@@ -12,19 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// What this plugin does with what a user's script returns, pinned before
-// ENG-8128 merges the three JavaScript runtimes into one.
-//
-// The three runtimes disagree about these cases, and the disagreements are
-// accidents rather than decisions. Unifying them means picking one answer per
-// case, so each answer has to be written down first: otherwise the refactor
-// either changes behavior silently or carries both behaviors forward as a
-// conditional inside the shared code, which is the three copies surviving in
-// one file.
-//
-// A test here pins what the plugin does TODAY. Where today's answer is wrong,
-// the test says so and names the ticket that changes it. Read a pinned defect
-// as a record, never as the contract.
+// What nodered_js does with a script's return value, and what metadata a
+// script sees, as a customer observes it through a benthos config. A test
+// marked KNOWN DEFECT pins today's wrong answer and names the ticket that
+// changes it.
 package nodered_js_plugin_test
 
 import (
@@ -45,17 +36,27 @@ import (
 
 // emitted is one output message as a customer's downstream sees it.
 type emitted struct {
-	payload  string // payloadAbsent when the message carries no bytes at all
-	metaKeys []string
+	payload    string
+	hasPayload bool
+	metaKeys   []string
 }
 
-const payloadAbsent = "<absent>"
+// pinRun is what one message through nodered_js produced: the output messages
+// and the metrics the plugin recorded.
+type pinRun struct {
+	out     []emitted
+	metrics *counterCaptureMetrics
+}
+
+// dropped returns how many messages the plugin dropped with reason.
+func (r pinRun) dropped(t *testing.T, reason string) int64 {
+	t.Helper()
+	return r.metrics.labeledValue("messages_dropped", reason)
+}
 
 // runScript pushes one message with one metadata key through a nodered_js
-// configured with code, and reports every message that reached the output.
-func runScript(t *testing.T, code string, wantAtLeast int) []emitted {
-	var mu sync.Mutex
-	start := time.Now()
+// configured with code.
+func runScript(t *testing.T, code string) pinRun {
 	t.Helper()
 
 	var indented strings.Builder
@@ -64,7 +65,19 @@ func runScript(t *testing.T, code string, wantAtLeast int) []emitted {
 	}
 	yaml := "nodered_js:\n  code: |\n" + indented.String()
 
-	b := service.NewStreamBuilder()
+	env := service.NewEnvironment()
+	metrics := &counterCaptureMetrics{mu: &sync.Mutex{}, counts: map[string]int64{}}
+	if err := env.RegisterMetricsExporter("pinmetrics", service.NewConfigSpec(),
+		func(_ *service.ParsedConfig, _ *service.Logger) (service.MetricsExporter, error) {
+			return metrics, nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := env.NewStreamBuilder()
+	if err := b.SetMetricsYAML("pinmetrics: {}"); err != nil {
+		t.Fatal(err)
+	}
 	producer, err := b.AddProducerFunc()
 	if err != nil {
 		t.Fatal(err)
@@ -72,11 +85,12 @@ func runScript(t *testing.T, code string, wantAtLeast int) []emitted {
 	if err := b.AddProcessorYAML(yaml); err != nil {
 		t.Fatal(err)
 	}
+	var mu sync.Mutex
 	var got []emitted
 	if err := b.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
-		e := emitted{payload: payloadAbsent}
+		var e emitted
 		if bs, err := m.AsBytes(); err == nil && len(bs) > 0 {
-			e.payload = string(bs)
+			e.payload, e.hasPayload = string(bs), true
 		}
 		_ = m.MetaWalkMut(func(k string, _ any) error { e.metaKeys = append(e.metaKeys, k); return nil })
 		sort.Strings(e.metaKeys)
@@ -100,101 +114,102 @@ func runScript(t *testing.T, code string, wantAtLeast int) []emitted {
 	m := service.NewMessage(nil)
 	m.SetStructured(map[string]any{"v": 1})
 	m.MetaSetMut("incoming_key", "from-upstream")
-	if err := producer(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	// Poll rather than sleep a fixed time: under load a fixed wait makes the
-	// tests that expect messages flaky, and the tests that expect none pass
-	// without the stream ever having run.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		if n >= wantAtLeast && (wantAtLeast > 0 || time.Since(start) > 900*time.Millisecond) {
-			break
+
+	// The producer returns once the message was delivered or dropped. A stream
+	// that fails to start never takes the message, so wait on both.
+	produced := make(chan error, 1)
+	go func() { produced <- producer(ctx, m) }()
+	select {
+	case err := <-produced:
+		if err != nil {
+			select {
+			case <-done:
+				t.Fatalf("the stream failed, so this test proves nothing: %v", runErr)
+			case <-time.After(time.Second):
+			}
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	cancel()
-	<-done
-	if runErr != nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
+	case <-done:
 		t.Fatalf("the stream failed, so this test proves nothing: %v", runErr)
 	}
+
 	mu.Lock()
-	defer mu.Unlock()
-	return got
+	out := append([]emitted(nil), got...)
+	mu.Unlock()
+
+	cancel()
+	<-done
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("the stream failed, so this test proves nothing: %v", runErr)
+	}
+	return pinRun{out: out, metrics: metrics}
 }
 
 // A script that returns a message object with no payload key emits a message
-// with no payload.
-//
-// This is what Node-RED's function node does, and it is the answer ENG-8128
-// keeps: a script that builds an object without a payload meant to have none.
-// tag_processor substitutes the incoming payload here instead, which is the
-// side that has to change, and that change removes a payload customers receive
-// today. The mechanism it needs now exists — pkg/compat, ENG-8183, merged as
-// PR #524 on 2026-11-30 — so what it waits for is the convergence PR that uses
-// it, not the mechanism.
+// with no payload. Node-RED's function node does the same: a script that
+// builds an object without a payload meant to have none.
 func TestAReturnWithNoPayloadKeyEmitsNoPayload(t *testing.T) {
-	out := runScript(t, `return {meta: {a: "1"}};`, 1)
-	if len(out) != 1 {
-		t.Fatalf("want 1 message, got %d: %v", len(out), out)
+	r := runScript(t, `return {meta: {a: "1"}};`)
+	if len(r.out) != 1 {
+		t.Fatalf("want 1 message, got %d: %v", len(r.out), r.out)
 	}
-	if out[0].payload != payloadAbsent {
-		t.Errorf("want no payload, got %q", out[0].payload)
+	if r.out[0].hasPayload {
+		t.Errorf("want no payload, got %q", r.out[0].payload)
 	}
-	if strings.Join(out[0].metaKeys, ",") != "a" {
-		t.Errorf("want only the meta the script set, got %v", out[0].metaKeys)
+	if strings.Join(r.out[0].metaKeys, ",") != "a" {
+		t.Errorf("want only the meta the script set, got %v", r.out[0].metaKeys)
 	}
 }
 
-// A script that returns nothing drops the message.
-//
-// Returning nothing and `return;` are the same value in JavaScript, so this
-// cannot be told apart from a deliberate drop and is not treated as a mistake.
-// Both plugins already agree here, so ENG-8128 keeps it.
-//
-// Worth knowing while reading this: the drop is silent. It bumps
-// messages_dropped{reason="deliberate"} and writes no log line, so a user who
-// forgot to return loses the message with nothing to find. That is the defect
-// ENG-8375 covers. This test pins only the drop; nothing here asserts the
-// metric reason or the silence.
+// A script that ends without a return statement drops the message as a
+// deliberate drop. The drop is silent: ENG-8375.
 func TestAScriptThatReturnsNothingDropsTheMessage(t *testing.T) {
-	out := runScript(t, `msg.payload.touched = true;`, 0)
-	if len(out) != 0 {
-		t.Fatalf("want the message dropped, got %d: %v", len(out), out)
+	r := runScript(t, `msg.payload.touched = true;`)
+	if len(r.out) != 0 {
+		t.Fatalf("want the message dropped, got %d: %v", len(r.out), r.out)
+	}
+	if n := r.dropped(t, "deliberate"); n != 1 {
+		t.Errorf("want 1 drop with reason deliberate, got %d", n)
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// One malformed element in a returned array destroys every other element in
-// it. A script fanning one message into five loses all five because the third
-// has a bad meta value. tag_processor skips the bad element and lets the rest
-// flow, which is also what Node-RED does, and is the answer ENG-8128 keeps.
-//
-// Fixing this can only add messages that are dropped today, so it needs no
-// compatibility flag. Ticket: ENG-8373.
-func TestOneBadArrayElementDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// A script sees the incoming metadata in msg.meta and nothing else. The plugin
+// adds no keys of its own, so a script that copies msg.meta onto its output
+// sends on only what arrived.
+func TestWhatAScriptSeesInMsgMetaIsTheIncomingMetadata(t *testing.T) {
+	r := runScript(t, `return {payload: Object.keys(msg.meta).sort().join(",")};`)
+	if len(r.out) != 1 {
+		t.Fatalf("want 1 message, got %d: %v", len(r.out), r.out)
+	}
+	if r.out[0].payload != `"incoming_key"` {
+		t.Errorf("want the script to see only incoming_key, got %s", r.out[0].payload)
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// The sibling of the case above, reached by a different check: an element that
-// is not a message object at all, rather than one whose meta is malformed.
-// Both kinds destroy the whole array here. tag_processor destroys the whole
-// array for this kind too, and skips only the malformed-meta kind — so the two
-// plugins have three answers between them for one question.
-//
-// Fixing this can only add messages that are dropped today. Ticket: ENG-8373.
-func TestANonObjectArrayElementAlsoDropsTheWholeBatch(t *testing.T) {
-	out := runScript(t, `return [{payload: {ok: 1}}, 42];`, 0)
-	if len(out) != 0 {
-		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+// KNOWN DEFECT (ENG-8373): one element whose meta is not an object drops every
+// element of the returned array. A script fanning one message into five loses
+// all five because one has a bad meta value. tag_processor and Node-RED skip
+// the bad element and let the rest flow.
+func TestKnownDefectOneBadArrayElementDropsTheWholeArray(t *testing.T) {
+	r := runScript(t, `return [{payload: {ok: 1}}, {payload: {ok: 2}, meta: "not-an-object"}];`)
+	if len(r.out) != 0 {
+		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(r.out), r.out)
+	}
+	if n := r.dropped(t, "bad_array_element"); n != 1 {
+		t.Errorf("want 1 drop with reason bad_array_element, got %d", n)
+	}
+}
+
+// KNOWN DEFECT (ENG-8373): an element that is not a message object at all
+// drops every element of the returned array too. tag_processor also drops the
+// whole array for this kind, but skips the malformed-meta kind above, so the
+// two plugins give two answers to one question.
+func TestKnownDefectANonObjectArrayElementDropsTheWholeArray(t *testing.T) {
+	r := runScript(t, `return [{payload: {ok: 1}}, 42];`)
+	if len(r.out) != 0 {
+		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(r.out), r.out)
+	}
+	if n := r.dropped(t, "bad_array_element"); n != 1 {
+		t.Errorf("want 1 drop with reason bad_array_element, got %d", n)
 	}
 }

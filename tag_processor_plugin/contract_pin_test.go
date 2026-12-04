@@ -12,19 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// What this plugin does with what a user's script returns, pinned before
-// ENG-8128 merges the three JavaScript runtimes into one. The companion file is
-// nodered_js_plugin/contract_pin_test.go, which pins the same cases on the
-// other side; its header explains why the pins exist.
-//
-// A test here pins what the plugin does TODAY. Where today's answer is wrong,
-// the test says so and names the ticket that changes it. Read a pinned defect
-// as a record, never as the contract.
+// What tag_processor does with what a user's script returns: which messages
+// reach the output, with which payload and metadata, and why the others are
+// dropped. A test named TestKnownDefect... pins behavior that is wrong and
+// names the ticket that changes it. Read it as a record, not as the contract.
 package tag_processor_plugin_test
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,24 +37,18 @@ import (
 
 // emitted is one output message as a customer's downstream sees it.
 type emitted struct {
-	payload  string // payloadAbsent when the message carries no bytes at all
+	payload  string
 	metaKeys []string
 }
 
-const payloadAbsent = "<absent>"
-
-// The three keys this plugin requires before it will emit a message.
-const required = `msg.meta.location_path = "ent.site";
-msg.meta.data_contract = "_raw";
-msg.meta.tag_name = "t";
-`
-
-// runDefaults pushes one message with one metadata key through a tag_processor
-// whose defaults stage is code, and reports every message that reached the
-// output.
-func runDefaults(t *testing.T, code string, wantAtLeast int) []emitted {
-	var mu sync.Mutex
-	start := time.Now()
+// runDefaults pushes one message through a tag_processor whose defaults stage
+// is code. It returns every message that reached the output and the
+// messages_dropped counters.
+//
+// The incoming message already carries the keys the plugin requires. A
+// message the plugin wrongly passes through therefore reaches the output, so
+// a test that expects no output cannot pass because of a missing key.
+func runDefaults(t *testing.T, code string) ([]emitted, *counterCaptureMetrics) {
 	t.Helper()
 
 	var indented strings.Builder
@@ -66,7 +57,18 @@ func runDefaults(t *testing.T, code string, wantAtLeast int) []emitted {
 	}
 	yaml := "tag_processor:\n  defaults: |\n" + indented.String()
 
-	b := service.NewStreamBuilder()
+	env := service.NewEnvironment()
+	var metricsMu sync.Mutex
+	drops := &counterCaptureMetrics{mu: &metricsMu, counts: map[string]int64{}}
+	if err := env.RegisterMetricsExporter("testmetrics", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) { return drops, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	b := env.NewStreamBuilder()
+	if err := b.SetMetricsYAML("testmetrics: {}"); err != nil {
+		t.Fatal(err)
+	}
 	producer, err := b.AddProducerFunc()
 	if err != nil {
 		t.Fatal(err)
@@ -74,12 +76,14 @@ func runDefaults(t *testing.T, code string, wantAtLeast int) []emitted {
 	if err := b.AddProcessorYAML(yaml); err != nil {
 		t.Fatal(err)
 	}
+	var mu sync.Mutex
 	var got []emitted
 	if err := b.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
-		e := emitted{payload: payloadAbsent}
-		if bs, err := m.AsBytes(); err == nil && len(bs) > 0 {
-			e.payload = string(bs)
+		bs, err := m.AsBytes()
+		if err != nil {
+			return err
 		}
+		e := emitted{payload: string(bs)}
 		_ = m.MetaWalkMut(func(k string, _ any) error { e.metaKeys = append(e.metaKeys, k); return nil })
 		sort.Strings(e.metaKeys)
 		mu.Lock()
@@ -93,101 +97,100 @@ func runDefaults(t *testing.T, code string, wantAtLeast int) []emitted {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	done := make(chan struct{})
 	var runErr error
-	go func() { runErr = stream.Run(ctx); close(done) }()
+	go func() {
+		runErr = stream.Run(ctx)
+		close(done)
+		// A stream that failed never reads the message. Canceling releases
+		// the producer instead of leaving it to the deadline.
+		cancel()
+	}()
 
 	m := service.NewMessage(nil)
 	m.SetStructured(map[string]any{"v": 1})
 	m.MetaSetMut("incoming_key", "from-upstream")
+	m.MetaSetMut("location_path", "ent.site")
+	m.MetaSetMut("data_contract", "_raw")
+	m.MetaSetMut("tag_name", "t")
+	// The producer returns once the message reached the consumer or was
+	// dropped, so nothing below has to wait for it.
 	if err := producer(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	// Poll rather than sleep a fixed time: under load a fixed wait makes the
-	// tests that expect messages flaky, and the tests that expect none pass
-	// without the stream ever having run.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		if n >= wantAtLeast && (wantAtLeast > 0 || time.Since(start) > 900*time.Millisecond) {
-			break
+		select {
+		case <-done:
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("the stream failed, so this test proves nothing: %v", runErr)
+			}
+		case <-time.After(5 * time.Second):
 		}
-		time.Sleep(20 * time.Millisecond)
+		t.Fatalf("the message never went through the stream: %v", err)
 	}
+
+	mu.Lock()
+	out := got
+	mu.Unlock()
 	cancel()
 	<-done
-	if runErr != nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		t.Fatalf("the stream failed, so this test proves nothing: %v", runErr)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	return got
+	return out, drops
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// A script that returns a message object with no payload key gets the incoming
-// payload substituted (tag_processor_plugin.go, the else branch beside
-// SetStructured). nodered_js and Node-RED both emit no payload here, and that
-// is the answer ENG-8128 keeps: a script that builds an object without a
-// payload meant to have none.
-//
-// Changing this side stops emitting a payload customers receive today. The
-// mechanism it needs now exists — pkg/compat, ENG-8183, merged as PR #524 on
-// 2026-11-30 — so what it waits for is the convergence PR that uses it.
-func TestAReturnWithNoPayloadKeyGetsTheIncomingPayloadBack(t *testing.T) {
-	out := runDefaults(t, required+`return {meta: msg.meta};`, 1)
+// KNOWN DEFECT (ENG-8620): a script that returns a message object with no
+// payload key gets the incoming payload substituted. nodered_js and Node-RED
+// emit no payload here. Fixing it stops a payload that customers receive today.
+func TestKnownDefectAReturnWithNoPayloadKeyGetsTheIncomingPayload(t *testing.T) {
+	out, _ := runDefaults(t, `return {meta: msg.meta};`)
 	if len(out) != 1 {
-		t.Fatalf("want 1 message, got %d: %v", len(out), out)
+		t.Fatalf("pinned defect changed: want 1 message carrying the incoming payload, got %d: %v", len(out), out)
 	}
+	// The plugin stringifies the payload into "value", so {"v":1} arrives
+	// with its quotes escaped.
 	if !strings.Contains(out[0].payload, `\"v\":1`) {
 		t.Errorf("pinned defect changed: want the incoming payload back, got %q", out[0].payload)
 	}
 }
 
-// A script that returns nothing drops the message. Both plugins agree, so
-// ENG-8128 keeps it. The drop is silent: messages_dropped{reason="deliberate"}
-// and no log line, which is the defect ENG-8375 covers. This test pins only
-// the drop; nothing here asserts the metric reason or the silence.
+// A script that returns nothing drops the message on purpose. This pins the
+// drop and the reason it is counted under.
+//
+// The drop is silent: ENG-8375.
 func TestAScriptThatReturnsNothingDropsTheMessage(t *testing.T) {
-	out := runDefaults(t, required, 0)
+	out, drops := runDefaults(t, `msg.meta.seen = "yes";`)
 	if len(out) != 0 {
 		t.Fatalf("want the message dropped, got %d: %v", len(out), out)
 	}
+	if n := drops.labeledValue("messages_dropped", "deliberate"); n != 1 {
+		t.Errorf("want messages_dropped{reason=\"deliberate\"} == 1, got %d", n)
+	}
 }
 
-// One malformed element in a returned array is skipped and the others flow.
-//
-// This is what Node-RED does and the answer ENG-8128 keeps. nodered_js drops
-// the whole array instead, which is the side that has to change.
-func TestOneBadArrayElementIsSkippedAndTheOthersFlow(t *testing.T) {
-	out := runDefaults(t, required+`return [{payload: {ok: 1}, meta: msg.meta}, {payload: {ok: 2}, meta: "not-an-object"}];`, 1)
+// An array element whose meta is not an object is dropped as bad_return. The
+// other elements still flow, as they do in Node-RED.
+func TestAnArrayElementWithBadMetaIsSkippedAndTheOthersFlow(t *testing.T) {
+	out, drops := runDefaults(t, `return [{payload: {ok: 1}, meta: msg.meta}, {payload: {ok: 2}, meta: "not-an-object"}];`)
 	if len(out) != 1 {
 		t.Fatalf("want the good element only, got %d: %v", len(out), out)
 	}
 	if !strings.Contains(out[0].payload, `\"ok\":1`) {
 		t.Errorf("want the good element, got %q", out[0].payload)
 	}
+	if n := drops.labeledValue("messages_dropped", "bad_return"); n != 1 {
+		t.Errorf("want messages_dropped{reason=\"bad_return\"} == 1, got %d", n)
+	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// This plugin stores two pieces of its own state on the message before running
-// a user's script, so a later stage can read them back: _initialMetadata, a
-// JSON copy of the incoming metadata, and _incomingKeys. Because they are
-// message metadata, a script sees them in msg.meta beside its own keys, and
-// they also travel out onto the wire. nodered_js has nothing like them.
-//
-// ENG-8350 covers both halves. Hiding them from the script changes what a
-// script walking msg.meta copies onto its output, and taking them off the wire
-// removes metadata customers receive today, so both wait for ENG-8183.
-func TestAScriptSeesThePluginsOwnMetadataAndSoDoesTheWire(t *testing.T) {
-	out := runDefaults(t, `msg.payload = Object.keys(msg.meta).sort().join(",");
-`+required+`return msg;`, 1)
+// KNOWN DEFECT (ENG-8350): the plugin keeps its own state in the message
+// metadata as _initialMetadata and _incomingKeys. A script sees both in
+// msg.meta, and they reach the wire whenever the script returns msg.meta as
+// the output's meta, as `return msg` does.
+func TestKnownDefectAScriptSeesThePluginsInternalMetadataAndItLeaks(t *testing.T) {
+	out, _ := runDefaults(t, `msg.payload = Object.keys(msg.meta).sort().join(",");
+return msg;`)
 	if len(out) != 1 {
 		t.Fatalf("want 1 message, got %d: %v", len(out), out)
 	}
@@ -195,23 +198,21 @@ func TestAScriptSeesThePluginsOwnMetadataAndSoDoesTheWire(t *testing.T) {
 		if !strings.Contains(out[0].payload, internal) {
 			t.Errorf("pinned defect changed: a script no longer sees %s: %q", internal, out[0].payload)
 		}
-		if !strings.Contains(strings.Join(out[0].metaKeys, ","), internal) {
+		if !slices.Contains(out[0].metaKeys, internal) {
 			t.Errorf("pinned defect changed: %s no longer leaves on the wire: %v", internal, out[0].metaKeys)
 		}
 	}
 }
 
-// KNOWN DEFECT, pinned so the fix shows up as a change to this test.
-//
-// This plugin skips a malformed-meta element and lets the others flow, which
-// is right, but an element that is not a message object at all takes the whole
-// array down, which is not — so the plugin disagrees with itself depending on
-// how the element is malformed.
-//
-// Fixing this can only add messages that are dropped today. Ticket: ENG-8373.
-func TestANonObjectArrayElementDropsTheWholeBatch(t *testing.T) {
-	out := runDefaults(t, required+`return [{payload: {ok: 1}, meta: msg.meta}, 42];`, 0)
+// KNOWN DEFECT (ENG-8373): an element that is not an object drops the whole
+// array as bad_array_element, while an element with bad meta drops only
+// itself. The good element here should flow.
+func TestKnownDefectANonObjectArrayElementDropsTheWholeArray(t *testing.T) {
+	out, drops := runDefaults(t, `return [{payload: {ok: 1}, meta: msg.meta}, 42];`)
 	if len(out) != 0 {
 		t.Fatalf("pinned defect changed: want 0 messages, got %d: %v", len(out), out)
+	}
+	if n := drops.labeledValue("messages_dropped", "bad_array_element"); n != 1 {
+		t.Errorf("want messages_dropped{reason=\"bad_array_element\"} == 1, got %d", n)
 	}
 }
