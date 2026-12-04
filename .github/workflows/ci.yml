@@ -21,8 +21,20 @@ on:
   pull_request:
   merge_group:
   # A manual dispatch is a full verification of the dispatched branch: it runs
-  # every job, ignoring the path filter.
+  # every job, ignoring the path filter. Do not dispatch while the merge queue
+  # runs PLC tests: the PLC jobs share global concurrency groups that keep one
+  # pending job each, so the dispatch can cancel the queue's waiting PLC job
+  # and eject its pull request.
   workflow_dispatch:
+
+# A new push to a pull request cancels its older run. Every other event gets a
+# group of its own: a cancelled merge_group run ejects its pull request from
+# the queue, and a dispatch is a verification someone asked for.
+# Re-running an older run of a pull request joins the same group and cancels
+# the newest one, so re-run the newest run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
