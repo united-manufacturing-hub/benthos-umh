@@ -21,6 +21,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	. "github.com/united-manufacturing-hub/benthos-umh/eip_plugin"
@@ -326,19 +327,23 @@ var _ = Describe("the error of a refused Forward Open", func() {
 	})
 
 	DescribeTable("carries no advice for the failures a mode cannot fix",
-		func(ctx SpecContext, arm func(*faulteip.Server) *faulteip.Fault, wantErr string) {
+		func(ctx SpecContext, arm func(*faulteip.Server) *faulteip.Fault, wantErr types.GomegaMatcher) {
 			srv := faulteip.New(GinkgoT())
 			arm(srv)
 			input := inputAt(srv)
 
 			err := input.Connect(ctx)
-			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+			Expect(err).To(MatchError(wantErr))
 			Expect(err.Error()).NotTo(ContainSubstring("messagingMode"),
 				"a failure before the CIP connection is not a refusal, and advice about a mode that fails the same way is noise")
 		},
-		Entry("no answer to RegisterSession", (*faulteip.Server).NeverAnswerRegisterSession, "cannot get connect response"),
-		Entry("the PLC closes the socket on Forward Open", (*faulteip.Server).DropOnForwardOpen, "EOF"),
-		Entry("no answer to Forward Open", (*faulteip.Server).NeverAnswerForwardOpen, "i/o timeout"),
+		Entry("no answer to RegisterSession", (*faulteip.Server).NeverAnswerRegisterSession, ContainSubstring("cannot get connect response")),
+		// A socket the PLC closed ends the read with EOF or with a connection
+		// reset, depending on whether its FIN or its RST wins the race; both
+		// are a closed socket, and neither is a timeout or a hang.
+		Entry("the PLC closes the socket on Forward Open", (*faulteip.Server).DropOnForwardOpen,
+			Or(ContainSubstring("EOF"), ContainSubstring("connection reset by peer"))),
+		Entry("no answer to Forward Open", (*faulteip.Server).NeverAnswerForwardOpen, ContainSubstring("i/o timeout")),
 	)
 
 	It("carries no advice for a failed dial", func(ctx SpecContext) {
