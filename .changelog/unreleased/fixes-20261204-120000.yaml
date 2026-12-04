@@ -1,3 +1,3 @@
 kind: fixes
-body: Node-RED JavaScript processor (nodered_js) and Tag Processor (tag_processor) no longer stop benthos-umh, losing every message in flight, when a script returns an object whose getter throws. That message is now dropped and counted in messages_dropped under reason js_throw, like any other script error (ENG-8381)
+body: Node-RED JavaScript processor (nodered_js) and Tag Processor (tag_processor) no longer crash the bridge or data flow when a script returns an object whose getter throws. Before, the bridge or flow restarted, and kept restarting if its input delivered the same message again. That message is now dropped and counted in messages_dropped under reason js_throw, like any other script error (ENG-8381)
 time: 2026-12-04T12:00:00.000000000Z

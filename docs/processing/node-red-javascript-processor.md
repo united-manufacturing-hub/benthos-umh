@@ -333,7 +333,7 @@ This is the typical pattern for read bridges that fetch a JSON array from an API
 
 If the function throws an exception (including from a getter on the object it returns), or returns a value that is not a message object or `null`, that message is dropped: it is absent from the output, counted in `messages_dropped` (reason `js_throw`, `bad_return`, or `bad_array_element`), and a warning is logged. The rest of the batch continues normally. Returning `null` or `undefined` is a normal drop, not an error.
 
-If a function that benthos-umh provides to the script, such as `cache.set` or `console.log`, fails internally, the message is dropped the same way but counted under reason `infra_failed`. The warning says that this is a bug in benthos-umh, not in your script, and includes a stack trace.
+If a function that benthos-umh provides to the script, such as `cache.set` or `console.log`, fails internally, the message is dropped the same way but counted under reason `infra_failed`. This is a bug in benthos-umh, not in your script: please report the warning, which includes a stack trace, to UMH.
 
 **Performance Comparison**
 

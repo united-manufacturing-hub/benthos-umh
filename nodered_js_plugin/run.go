@@ -15,6 +15,7 @@
 package nodered_js_plugin
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"runtime/debug"
@@ -25,7 +26,7 @@ import (
 
 // errNativePanic marks a Go panic in the processor's own code, which is a bug
 // in benthos-umh, not in the user's script.
-var errNativePanic = errors.New("internal benthos-umh bug, not a script error: Go code in the processor panicked")
+var errNativePanic = errors.New("internal benthos-umh bug, not a script error; please report this warning to UMH")
 
 // WithRuntime runs fn on a runtime from get and hands the runtime to put. A Go
 // panic in fn is returned as an error; one in put is logged, and fn's result
@@ -65,4 +66,39 @@ func ExportResult(vm *goja.Runtime, result goja.Value) (any, error) {
 		return nil, ex
 	}
 	return exported, nil
+}
+
+// JSError is a JavaScript exception formatted while its runtime was still
+// held. Formatting a *goja.Exception runs the thrown value's toString on its
+// runtime, which after the runtime is back in the pool may be running another
+// message on another goroutine.
+type JSError struct {
+	Msg   string
+	Stack string
+}
+
+func (e *JSError) Error() string { return e.Msg }
+
+// DetachJSError returns err as a *JSError if it holds a *goja.Exception, and
+// err unchanged otherwise. vm must be the runtime that threw, still held.
+func DetachJSError(vm *goja.Runtime, err error) error {
+	var ex *goja.Exception
+	detached := err
+	if tryEx := vm.Try(func() {
+		if errors.As(err, &ex) {
+			detached = &JSError{Msg: err.Error(), Stack: ex.String()}
+		}
+	}); tryEx != nil {
+		// The thrown value's toString threw too.
+		var stack bytes.Buffer
+		if ex != nil {
+			for _, frame := range ex.Stack() {
+				stack.WriteString("\tat ")
+				frame.Write(&stack)
+				stack.WriteByte('\n')
+			}
+		}
+		detached = &JSError{Msg: "a thrown value that cannot be converted to a string", Stack: stack.String()}
+	}
+	return detached
 }

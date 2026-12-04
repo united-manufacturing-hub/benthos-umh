@@ -148,6 +148,45 @@ var _ = DescribeTable("a getter on the returned value that throws drops that mes
 	Entry("in an array element", `return [{ get payload() { throw new Error("getter boom"); } }];`),
 )
 
+var _ = Describe("a thrown value", func() {
+	It("whose toString throws drops that message as js_throw", func() {
+		proc, exporter := newProcWithMetrics(`
+			if (msg.payload.bad) { throw { toString() { throw new Error("toString boom"); } }; }
+			return msg;`)
+
+		out := processPayloads(proc, `{"bad":true}`, `{"n":2}`)
+
+		Expect(out).To(HaveLen(1))
+		Expect(exporter.labeledValue("messages_dropped", "js_throw")).To(Equal(int64(1)))
+		Expect(exporter.labeledValue("messages_dropped", "infra_failed")).To(BeZero())
+	})
+
+	// benthos shares one processor across pipeline threads. Formatting a live
+	// *goja.Exception runs the thrown value's toString on its runtime, so it
+	// must happen before that runtime goes back to the pool. go test -race
+	// reports the race if it does not.
+	It("is formatted before its runtime is reused by another goroutine", func() {
+		proc, exporter := newProcWithMetrics(`
+			throw { toString() { globalThis.n = (globalThis.n || 0) + 1; return "thrown " + globalThis.n; } };`)
+
+		const goroutines, perGoroutine = 8, 25
+		var wg sync.WaitGroup
+		for range goroutines {
+			wg.Add(1)
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				for range perGoroutine {
+					processPayloads(proc, `{"n":1}`)
+				}
+			}()
+		}
+		wg.Wait()
+
+		Expect(exporter.labeledValue("messages_dropped", "js_throw")).To(Equal(int64(goroutines * perGoroutine)))
+	})
+})
+
 var _ = Describe("WithRuntime", func() {
 	var (
 		logs   *bytes.Buffer

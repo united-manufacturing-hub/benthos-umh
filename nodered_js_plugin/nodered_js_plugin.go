@@ -542,6 +542,8 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	)
 	if panicErr := WithRuntime(u.logger, u.getVM, u.putVM, func(vm *goja.Runtime) {
 		out, dropped, reason, err = u.runOnVM(ctx, vm, msg)
+		// err is formatted after vm is back in the pool.
+		err = DetachJSError(vm, err)
 	}); panicErr != nil {
 		return nil, false, "infra_failed", panicErr
 	}
@@ -579,22 +581,19 @@ func (u *NodeREDJSProcessor) runOnVM(ctx context.Context, vm *goja.Runtime, msg 
 	// it, and it drops exactly the one message either way. logJSError also
 	// prints the user's code, which the old path did not.
 	if err = u.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
-		u.logJSError(err, jsMsg)
-		return nil, false, "js_throw", err
+		return nil, false, "js_throw", u.logJSError(vm, err, jsMsg)
 	}
 
 	// Execute the compiled JavaScript program
 	result, err := vm.RunProgram(u.program)
 	if err != nil {
-		u.logJSError(err, jsMsg)
-		return nil, false, "js_throw", err
+		return nil, false, "js_throw", u.logJSError(vm, err, jsMsg)
 	}
 
 	// Export runs the returned object's getters, which can throw (ENG-8381).
 	exported, err := ExportResult(vm, result)
 	if err != nil {
-		u.logJSError(err, jsMsg)
-		return nil, false, "js_throw", err
+		return nil, false, "js_throw", u.logJSError(vm, err, jsMsg)
 	}
 
 	// Handle the execution result
@@ -611,21 +610,22 @@ func (u *NodeREDJSProcessor) runOnVM(ctx context.Context, vm *goja.Runtime, msg 
 	return newMsgs, false, "", nil
 }
 
-// logJSError logs JavaScript execution errors with code context at Warn level.
+// logJSError logs JavaScript execution errors with code context at Warn level
+// and returns err detached from vm (see JSError).
 // Warn (not Error) because umh-core's benthos FSM treats Error-level logs as deploy-blocking;
 // a routine JS throw drops the message (RecordDrop Warns) but must not block the deploy.
-func (u *NodeREDJSProcessor) logJSError(err error, jsMsg any) {
-	jsErr := &goja.Exception{}
+func (u *NodeREDJSProcessor) logJSError(vm *goja.Runtime, err error, jsMsg any) error {
+	err = DetachJSError(vm, err)
+	var jsErr *JSError
 	if errors.As(err, &jsErr) {
-		stack := jsErr.String()
 		u.logger.Warnf(`JavaScript execution failed:
 Error: %v
 Stack: %v
 Code:
 %v
 Message content: %v`,
-			jsErr.Error(),
-			stack,
+			jsErr.Msg,
+			jsErr.Stack,
 			u.originalCode,
 			jsMsg)
 	} else {
@@ -638,6 +638,7 @@ Message content: %v`,
 			u.originalCode,
 			jsMsg)
 	}
+	return err
 }
 
 // Close gracefully shuts down the processor.
