@@ -361,8 +361,9 @@ func (u *NodeREDJSProcessor) setupCache(ctx context.Context, vm *goja.Runtime) e
 // tag_processor shares this environment, so it gets `protobuf` too (ENG-5243).
 func (u *NodeREDJSProcessor) setupProtobuf(vm *goja.Runtime) error {
 	// Recover any panic into an error: the descriptor set and data are untrusted, and
-	// goja does not recover Go panics from native functions, so a panic here would crash
-	// the whole process rather than throw a catchable JS error.
+	// goja does not recover Go panics from native functions. Keep these recovers even
+	// though WithRuntime is a backstop: here the panic becomes a JS exception the
+	// script can catch, and the runtime stays pooled.
 	protobufObj := map[string]any{
 		"decode": func(dataB64 string, descriptorSetB64 string, msgName string) (_ map[string]any, err error) {
 			defer func() {
@@ -532,19 +533,24 @@ func (u *NodeREDJSProcessor) ProcessBatch(ctx context.Context, batch service.Mes
 	return []service.MessageBatch{resultBatch}, nil
 }
 
-// processSingleMessage runs JS on one message. Returns (messages, wasDropped, err, reason).
+// processSingleMessage runs JS on one message. Returns (messages, wasDropped, reason, err).
 // wasDropped=true for null/undefined/empty returns; err non-nil for JS throw/infra/bad-return.
 func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *service.Message) ([]*service.Message, bool, string, error) {
-	vm := u.getVM()
-	// A runtime that saw a native panic is not returned to the pool: see
-	// ErrNativePanic in run.go.
-	pooled := true
-	defer func() {
-		if pooled {
-			u.putVM(vm)
-		}
-	}()
+	var (
+		out     []*service.Message
+		dropped bool
+		reason  string
+		err     error
+	)
+	if panicErr := WithRuntime(u.getVM, u.putVM, func(vm *goja.Runtime) {
+		out, dropped, reason, err = u.runOnVM(ctx, vm, msg)
+	}); panicErr != nil {
+		return nil, false, "infra_failed", panicErr
+	}
+	return out, dropped, reason, err
+}
 
+func (u *NodeREDJSProcessor) runOnVM(ctx context.Context, vm *goja.Runtime, msg *service.Message) ([]*service.Message, bool, string, error) {
 	// Convert message to JS object
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
 	jsMsg, err := ConvertMessageToJSObject(msg)
@@ -580,11 +586,8 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	}
 
 	// Execute the compiled JavaScript program
-	result, err := RunProgram(vm, u.program)
+	result, err := vm.RunProgram(u.program)
 	if err != nil {
-		if errors.Is(err, ErrNativePanic) {
-			pooled = false
-		}
 		u.logJSError(err, jsMsg)
 		return nil, false, "js_throw", err
 	}

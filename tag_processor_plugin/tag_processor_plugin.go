@@ -775,7 +775,7 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 		return nil, "", nil
 	}
 
-	result, err := nodered_js_plugin.RunProgram(vm, program)
+	result, err := vm.RunProgram(program)
 	if err != nil {
 		// Use original code for error logging context
 		var originalCode string
@@ -836,20 +836,21 @@ func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch
 
 // processMessageWithProgram runs a compiled program over a single message.
 // Per-message errors drop via RecordDrop; returns only the good outputs.
-// This is a per-message helper so the deferred putVM fires each call,
-// not once per batch (a defer inside the loop body would hold every VM
-// until processMessageBatchWithProgram returns and starve the pool).
+// This is a per-message helper so the VM goes back to the pool each call,
+// not once per batch (holding every VM until processMessageBatchWithProgram
+// returns would starve the pool).
 func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
-	vm := p.getVM()
-	// A runtime that saw a native panic is not returned to the pool: see
-	// nodered_js_plugin.ErrNativePanic.
-	pooled := true
-	defer func() {
-		if pooled {
-			p.putVM(vm)
-		}
-	}()
+	var out []*service.Message
+	if err := nodered_js_plugin.WithRuntime(p.getVM, p.putVM, func(vm *goja.Runtime) {
+		out = p.runProgramOnVM(ctx, vm, msg, program, stageName)
+	}); err != nil {
+		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "infra_failed", "tag_processor", stageName, msg, err)
+		return nil
+	}
+	return out
+}
 
+func (p *TagProcessor) runProgramOnVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
 	// Convert message to JS object
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
 	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
@@ -876,9 +877,6 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 
 	// Execute compiled program for maximum performance
 	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
-	if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
-		pooled = false
-	}
 	if err != nil {
 		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
@@ -918,46 +916,22 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 // processConditionForMessageWithProgram evaluates a condition with compiled programs.
 // Returns (batch, reason, stage, err); reason/stage populated for RecordDrop on error.
 func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, string, string, error) {
-	// Get VM from pool and ensure it's returned
-	vm := p.getVM()
-	// A runtime that saw a native panic is not returned to the pool: see
-	// nodered_js_plugin.ErrNativePanic.
-	pooled := true
-	defer func() {
-		if pooled {
-			p.putVM(vm)
-		}
-	}()
-
-	// Convert message to JS object for condition check
-	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
-	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
-	if err != nil {
-		return nil, "infra_failed", "condition-if", fmt.Errorf("message conversion failed: %w", err)
+	var (
+		matched bool
+		reason  string
+		err     error
+	)
+	if panicErr := nodered_js_plugin.WithRuntime(p.getVM, p.putVM, func(vm *goja.Runtime) {
+		matched, reason, err = p.evaluateConditionOnVM(ctx, vm, conditionIndex, msg)
+	}); panicErr != nil {
+		return nil, "infra_failed", "condition-if", panicErr
 	}
-
-	// Setup VM environment using optimized helper method
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
-	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		if errors.Is(err, errJSEnvironment) {
-			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
-			return nil, "js_throw", "condition-if", err
-		}
-		return nil, "infra_failed", "condition-if", err
-	}
-
-	// Evaluate condition using compiled program
-	ifResult, err := nodered_js_plugin.RunProgram(vm, p.conditionPrograms[conditionIndex])
 	if err != nil {
-		if errors.Is(err, nodered_js_plugin.ErrNativePanic) {
-			pooled = false
-		}
-		p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
-		return nil, "js_throw", "condition-if", fmt.Errorf("condition evaluation failed: %w", err)
+		return nil, reason, "condition-if", err
 	}
 
 	// If condition is true, process the message with the compiled condition action
-	if ifResult.ToBoolean() {
+	if matched {
 		conditionBatch, _ := p.processMessageBatchWithProgram(
 			ctx,
 			service.MessageBatch{msg},
@@ -970,4 +944,32 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 
 	// Condition was false, return original message
 	return service.MessageBatch{msg}, "", "", nil
+}
+
+// evaluateConditionOnVM runs a condition's if-program. Returns (matched, reason, err).
+func (p *TagProcessor) evaluateConditionOnVM(ctx context.Context, vm *goja.Runtime, conditionIndex int, msg *service.Message) (bool, string, error) {
+	// Convert message to JS object for condition check
+	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
+	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
+	if err != nil {
+		return false, "infra_failed", fmt.Errorf("message conversion failed: %w", err)
+	}
+
+	// Setup VM environment using optimized helper method
+	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
+	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
+		if errors.Is(err, errJSEnvironment) {
+			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
+			return false, "js_throw", err
+		}
+		return false, "infra_failed", err
+	}
+
+	// Evaluate condition using compiled program
+	ifResult, err := vm.RunProgram(p.conditionPrograms[conditionIndex])
+	if err != nil {
+		p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
+		return false, "js_throw", fmt.Errorf("condition evaluation failed: %w", err)
+	}
+	return ifResult.ToBoolean(), "", nil
 }

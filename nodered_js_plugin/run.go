@@ -17,33 +17,34 @@ package nodered_js_plugin
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 
 	"github.com/dop251/goja"
 )
 
-// ErrNativePanic reports that Go code bound into the runtime panicked. The
-// message is dropped, and the runtime that saw the panic is discarded rather
-// than pooled: the panic unwound goja's interpreter without goja's own
-// cleanup, so what that runtime's internal state is afterwards is unknown.
-var ErrNativePanic = errors.New("a function bound into the JavaScript runtime panicked")
+// ErrNativePanic reports that Go code bound into the runtime panicked. That is
+// a bug in benthos-umh, not in the user's script, so callers drop the message
+// as infra_failed.
+var ErrNativePanic = errors.New("internal benthos-umh bug, not a script error " +
+	"(please report it with this log): a Go function bound into the JavaScript runtime panicked")
 
-// RunProgram runs prog on vm, turning a Go panic raised inside a bound
-// function into an error.
+// WithRuntime takes a runtime from get, runs fn on it and hands it back to
+// put. All per-message work that touches the runtime belongs in fn, because
+// goja re-panics a Go panic from a bound function out of RunProgram and
+// Runtime.Set alike, and a user's setter can make any Set call a binding.
 //
-// goja does not recover such panics: they unwind out of vm.RunProgram, and
-// with no recovery above it one message takes the whole pipeline down instead
-// of being dropped. setupProtobuf already guards its own two bindings this
-// way; every other binding — the four cache methods, the console, anything
-// added later — is unguarded, which is why the guard belongs at the run
-// rather than at each binding.
-// The value return is unnamed because on the panic path it is nil by
-// construction: the panic unwinds out of vm.RunProgram before its result is
-// ever assigned, so there is nothing for the deferred function to clear.
-func RunProgram(vm *goja.Runtime, prog *goja.Program) (_ goja.Value, err error) {
+// On such a panic WithRuntime returns ErrNativePanic with the stack, and the
+// runtime is not pooled: its state after an unexpected Go panic is not known
+// to be sound. Bindings that can expect a panic, such as protobuf, recover it
+// themselves into a catchable JS exception; this is the backstop for the rest.
+func WithRuntime(get func() *goja.Runtime, put func(*goja.Runtime), fn func(*goja.Runtime)) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("%w: %v", ErrNativePanic, r)
+			err = fmt.Errorf("%w: %v\n%s", ErrNativePanic, r, debug.Stack())
 		}
 	}()
-	return vm.RunProgram(prog)
+	vm := get()
+	fn(vm)
+	put(vm)
+	return nil
 }
