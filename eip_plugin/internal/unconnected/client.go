@@ -266,6 +266,10 @@ func (c *Client) exchange(embedded []byte) ([]byte, error) {
 
 // routePath returns the route path the Unconnected Send carries: the
 // controller's path bytes, which may be empty. No default is substituted.
+// The bytes come from gologix's ParsePath and are trusted as-is: its
+// extended (IP) segments are not padded, so the path may be odd-length,
+// and buildUnconnectedSend announces its word count truncated, not
+// refused.
 func (c *Client) routePath() []byte {
 	if c.controller.Path == nil {
 		return nil

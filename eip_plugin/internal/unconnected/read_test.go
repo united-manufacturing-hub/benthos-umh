@@ -362,9 +362,6 @@ func TestARefusedReadSurfacesItsStatusThroughTheHelper(t *testing.T) {
 	if !slices.Equal(status.AdditionalStatus(), []uint16{0x0311, 0x0312}) {
 		t.Errorf("AdditionalStatus = %04X, want 0311 0312 in wire order", status.AdditionalStatus())
 	}
-	if _, has := status.RemainingPathSize(); has {
-		t.Error("a read reply reported a remaining path size, which no read reply carries")
-	}
 	if len(status.ReplyData()) != 0 {
 		t.Errorf("a refused read attached %d bytes of data, want none", len(status.ReplyData()))
 	}

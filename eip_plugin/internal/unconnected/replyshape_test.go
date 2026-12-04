@@ -579,6 +579,33 @@ func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
 	}
 }
 
+// TestAStructReplyShortOfItsHeaderDropsTheSession pins the trust rule the
+// short-reply guards share: a success-status reply that stops short of the
+// two-byte structure header it announced is unreadable — the frame was
+// fully read and its sender context matched — not a refusal, so the
+// session is dropped, exactly as a reply too short for its type word is.
+func TestAStructReplyShortOfItsHeaderDropsTheSession(t *testing.T) {
+	target := newFakeTarget(t)
+	// the reply to a Read Tag of a struct: the type word, then one byte
+	// of the two-byte structure header
+	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42}}
+	})
+	client := fakeClient(t, target)
+
+	var v any
+	err := client.Read("udt", &v)
+	if err == nil {
+		t.Fatal("a reply short of its structure header was handed over as a value")
+	}
+	if !strings.Contains(err.Error(), "no structure header") {
+		t.Errorf("the error %q does not name the missing structure header", err)
+	}
+	if client.Connected() {
+		t.Error("an unreadable struct reply left the session up")
+	}
+}
+
 // TestAWrapperReplyWithASuccessStatusCarriesNoValue pins the shape that
 // cannot be an answer: the Unconnected Send's own reply service with a
 // success status. A wrapper-level reply carries a refusal, never the
