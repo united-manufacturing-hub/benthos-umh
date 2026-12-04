@@ -54,7 +54,7 @@ The following options can be specified in the `benthos.yaml` configuration file:
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
-    path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; must have an even number of bytes
+    path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; an odd number of bytes is refused unless allowOddLengthPath is true
     allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     listAllTags: false | true # (currently not supported)
@@ -90,7 +90,7 @@ The `path` is the CIP route path from the device at `endpoint` to the controller
 * `1,0`: the backplane, slot 0. This is the default.
 * `1,3`: the backplane, slot 3.
 * `1,2,2,5,1,0`: the backplane to the bridge module in slot 2, out of its port 2 to node 5, then that chassis's backplane to slot 0.
-* `''`: no route, for a device that needs no routing, such as a Micro820.
+* `path: ''`: no route, for a device that needs no routing, such as a Micro820.
 
 An Ethernet hop, whose link address is an IP address, cannot be written in this syntax.
 
