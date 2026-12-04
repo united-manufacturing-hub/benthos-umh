@@ -70,7 +70,7 @@ func (c *Conn) Cut() int {
 	closed := c.ns.onDrop(c.port)
 	if closed == 0 && !c.ns.isClosed() {
 		c.ns.report("faultopcua: Cut closed nothing on port %d, so the hook recorded a session drop it did not perform; "+
-			"cut from a hook on a node the client reads or writes, not one it only monitors", c.port)
+			"the connection was already gone: an earlier Cut in the same request, or a hook driven with no client behind it", c.port)
 	}
 	return closed
 }
