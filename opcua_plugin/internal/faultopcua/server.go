@@ -133,16 +133,19 @@ func New(t TB) *Server {
 // AddVariable gives the server a readable and writable node holding value, and
 // returns the handle a Behavior is given against.
 //
-// A name is used once. gopcua v0.9.1 replaces the map entry for a repeated
-// node ID and leaves the first node in its list, so two handles would alias
+// A name is used once. gopcua replaces the map entry for a repeated node ID
+// and leaves the first node in its list, carrying its own
+// todo(fs): this is wrong (server/namespace_node.go, v0.9.1 and v0.9.4), so
+// two handles would alias
 // one node and the first handle's counter would stay at zero while its Value
 // still answered. The second call fails the test and answers with the first
 // handle.
 //
 // value must be a type OPC UA has a variant for, and this is the one place
 // in the package where getting that wrong is fatal rather than reported.
-// gopcua v0.9.1 stores the value as a closure it calls on the first read
-// (server/node.go:125-127), so the panic arrives on the service loop or on a
+// gopcua stores the value as a closure it calls on the first read
+// (server/node.go:125-127, the same in v0.9.1 and v0.9.4), so the panic
+// arrives on the service loop or on a
 // monitored-item goroutine, where nothing recovers it and it takes the test
 // binary with it. The same mistake inside a hook, through [Reading], is caught
 // and fails the spec by name.
@@ -270,8 +273,9 @@ func (s *Server) Close() error {
 }
 
 // getEndpoints answers with every endpoint the server has, each naming the
-// proxy. gopcua v0.9.1's handler answers only endpoints whose URL equals the
-// one the client asked about, and its endpoints name the listener, so a
+// proxy. gopcua's handler answers only endpoints whose URL equals the one the
+// client asked about (server/discovery_service.go, v0.9.1 and v0.9.4), and its
+// endpoints name the listener, so a
 // client asking about Endpoint() would get none. Answering all of them is a
 // deviation from what a real server does; ENG-8568.
 func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
