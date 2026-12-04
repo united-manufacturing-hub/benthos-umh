@@ -50,8 +50,8 @@
 // An armed fault is server-wide: it answers its request on every connection,
 // old and new, until it is disarmed. A request the server cannot parse gets
 // no answer at all, armed fault or not; it is reported through [Server.Err].
-// Two faults may answer one request type
-// when they never answer the same request: a fault that names its variants,
+// Two faults may answer one request type when they
+// never answer the same request: a fault that names its variants,
 // such as RefuseLargeForwardOpen, answers them before a fault that answers
 // every request in the slot, so the two can be armed together and each
 // answers its own variants. A fault that never answers holds up only the
