@@ -331,9 +331,9 @@ Output: Two messages, `{id: 1, temp: 22}` and `{id: 2, temp: 23}`, each carrying
 
 This is the typical pattern for read bridges that fetch a JSON array from an API (for example, an ERP system) and need one UNS message per record. Returning `null` or `undefined` drops the input (no outputs); returning an empty array `[]` or an all-`null` array `[null, null]` also drops the input and counts as a single drop in the `messages_dropped` metric. The `messages_processed` counter counts output messages, not inputs; under array fan-out one input can yield several processed messages, so use `messages_dropped` directly for drop-rate alerts rather than a `dropped/(dropped+processed)` ratio.
 
-If the function throws an exception, or returns a value that is not a message object or `null`, that message is dropped: it is absent from the output, counted in `messages_dropped` (reason `js_throw`, `bad_return`, or `bad_array_element`), and a warning is logged. The rest of the batch continues normally. Returning `null` or `undefined` is a normal drop, not an error.
+If the function throws an exception (including from a getter on the object it returns), or returns a value that is not a message object or `null`, that message is dropped: it is absent from the output, counted in `messages_dropped` (reason `js_throw`, `bad_return`, or `bad_array_element`), and a warning is logged. The rest of the batch continues normally. Returning `null` or `undefined` is a normal drop, not an error.
 
-If a function that benthos-umh provides to the script (such as `cache` or `console`) fails internally, the message is dropped the same way but counted under reason `infra_failed`, and the warning says it is an internal bug. That is not a fault in your script: please report it with the logged stack trace.
+If a function that benthos-umh provides to the script, such as `cache.set` or `console.log`, fails internally, the message is dropped the same way but counted under reason `infra_failed`. The warning says that this is a bug in benthos-umh, not in your script, and includes a stack trace.
 
 **Performance Comparison**
 

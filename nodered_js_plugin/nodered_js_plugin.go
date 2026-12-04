@@ -385,15 +385,13 @@ func (u *NodeREDJSProcessor) setupProtobuf(vm *goja.Runtime) error {
 	return vm.Set("protobuf", protobufObj)
 }
 
-// HandleExecutionResult converts a JS return value into output messages.
-// null/undefined drops; an array fans out (nil elements skipped, all-nil = drop).
-func (u *NodeREDJSProcessor) HandleExecutionResult(result goja.Value) ([]*service.Message, string, error) {
+// HandleExecutionResult converts an exported JS return value into output messages.
+// nil (null/undefined) drops; an array fans out (nil elements skipped, all-nil = drop).
+func (u *NodeREDJSProcessor) HandleExecutionResult(exported any) ([]*service.Message, string, error) {
 	// Handle null/undefined returns: drop (caller bumps messagesDropped).
-	if result.Equals(goja.Undefined()) || result.Equals(goja.Null()) {
+	if exported == nil {
 		return nil, "", nil
 	}
-
-	exported := result.Export()
 
 	if arr, ok := exported.([]any); ok {
 		out := make([]*service.Message, 0, len(arr))
@@ -542,7 +540,7 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 		reason  string
 		err     error
 	)
-	if panicErr := WithRuntime(u.getVM, u.putVM, func(vm *goja.Runtime) {
+	if panicErr := WithRuntime(u.logger, u.getVM, u.putVM, func(vm *goja.Runtime) {
 		out, dropped, reason, err = u.runOnVM(ctx, vm, msg)
 	}); panicErr != nil {
 		return nil, false, "infra_failed", panicErr
@@ -592,10 +590,17 @@ func (u *NodeREDJSProcessor) runOnVM(ctx context.Context, vm *goja.Runtime, msg 
 		return nil, false, "js_throw", err
 	}
 
-	// Handle the execution result
-	newMsgs, reason, err := u.HandleExecutionResult(result)
+	// Export runs the returned object's getters, which can throw (ENG-8381).
+	exported, err := ExportResult(vm, result)
 	if err != nil {
-		u.logger.Warnf("%v\nMessage content: %v\nReturned value: %v", err, jsMsg, result.Export())
+		u.logJSError(err, jsMsg)
+		return nil, false, "js_throw", err
+	}
+
+	// Handle the execution result
+	newMsgs, reason, err := u.HandleExecutionResult(exported)
+	if err != nil {
+		u.logger.Warnf("%v\nMessage content: %v\nReturned value: %v", err, jsMsg, exported)
 		return nil, false, reason, err
 	}
 

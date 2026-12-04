@@ -795,7 +795,14 @@ func (p *TagProcessor) executeCompiledProgram(vm *goja.Runtime, program *goja.Pr
 		return nil, "", nil
 	}
 
-	switch v := result.Export().(type) {
+	// Export runs the returned object's getters, which can throw (ENG-8381).
+	exported, err := nodered_js_plugin.ExportResult(vm, result)
+	if err != nil {
+		p.logJSError(err, p.scriptFor(stageName), jsMsg)
+		return nil, "js_throw", fmt.Errorf("JavaScript error in %s: %w", stageName, err)
+	}
+
+	switch v := exported.(type) {
 	case []any:
 		messages := make([]map[string]any, 0, len(v))
 		for i, msg := range v {
@@ -840,43 +847,17 @@ func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch
 // not once per batch (holding every VM until processMessageBatchWithProgram
 // returns would starve the pool).
 func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
-	var out []*service.Message
-	if err := nodered_js_plugin.WithRuntime(p.getVM, p.putVM, func(vm *goja.Runtime) {
-		out = p.runProgramOnVM(ctx, vm, msg, program, stageName)
-	}); err != nil {
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "infra_failed", "tag_processor", stageName, msg, err)
-		return nil
+	var (
+		messages []map[string]any
+		jsMsg    map[string]any
+		reason   string
+		err      error
+	)
+	if panicErr := nodered_js_plugin.WithRuntime(p.logger, p.getVM, p.putVM, func(vm *goja.Runtime) {
+		messages, jsMsg, reason, err = p.runProgramOnVM(ctx, vm, msg, program, stageName)
+	}); panicErr != nil {
+		reason, err = "infra_failed", panicErr
 	}
-	return out
-}
-
-func (p *TagProcessor) runProgramOnVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, program *goja.Program, stageName string) []*service.Message {
-	// Convert message to JS object
-	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
-	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
-	if err != nil {
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, "infra_failed", "tag_processor", stageName, msg, err)
-		return nil
-	}
-
-	// Setup VM environment
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
-	//
-	// A failure to bind the script's own globals is reported as js_throw: see
-	// errJSEnvironment. Walking the message's metadata is infrastructure and
-	// keeps infra_failed.
-	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
-		reason := "infra_failed"
-		if errors.Is(err, errJSEnvironment) {
-			reason = "js_throw"
-			p.logJSError(err, p.scriptFor(stageName), jsMsg)
-		}
-		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
-		return nil
-	}
-
-	// Execute compiled program for maximum performance
-	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
 	if err != nil {
 		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
@@ -913,6 +894,35 @@ func (p *TagProcessor) runProgramOnVM(ctx context.Context, vm *goja.Runtime, msg
 	return out
 }
 
+// runProgramOnVM does the part of processMessageWithProgram that touches vm.
+// Returns (messages, jsMsg, reason, err); reason is the drop label when err != nil.
+func (p *TagProcessor) runProgramOnVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, program *goja.Program, stageName string) ([]map[string]any, map[string]any, string, error) {
+	// Convert message to JS object
+	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
+	jsMsg, err := nodered_js_plugin.ConvertMessageToJSObject(msg)
+	if err != nil {
+		return nil, nil, "infra_failed", err
+	}
+
+	// Setup VM environment
+	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
+	//
+	// A failure to bind the script's own globals is reported as js_throw: see
+	// errJSEnvironment. Walking the message's metadata is infrastructure and
+	// keeps infra_failed.
+	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
+		if errors.Is(err, errJSEnvironment) {
+			p.logJSError(err, p.scriptFor(stageName), jsMsg)
+			return nil, nil, "js_throw", err
+		}
+		return nil, nil, "infra_failed", err
+	}
+
+	// Execute compiled program for maximum performance
+	messages, reason, err := p.executeCompiledProgram(vm, program, jsMsg, stageName)
+	return messages, jsMsg, reason, err
+}
+
 // processConditionForMessageWithProgram evaluates a condition with compiled programs.
 // Returns (batch, reason, stage, err); reason/stage populated for RecordDrop on error.
 func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, string, string, error) {
@@ -921,7 +931,7 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 		reason  string
 		err     error
 	)
-	if panicErr := nodered_js_plugin.WithRuntime(p.getVM, p.putVM, func(vm *goja.Runtime) {
+	if panicErr := nodered_js_plugin.WithRuntime(p.logger, p.getVM, p.putVM, func(vm *goja.Runtime) {
 		matched, reason, err = p.evaluateConditionOnVM(ctx, vm, conditionIndex, msg)
 	}); panicErr != nil {
 		return nil, "infra_failed", "condition-if", panicErr

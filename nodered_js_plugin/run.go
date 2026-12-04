@@ -1,4 +1,4 @@
-// Copyright 2025 UMH Systems GmbH
+// Copyright 2026 UMH Systems GmbH
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,31 +20,49 @@ import (
 	"runtime/debug"
 
 	"github.com/dop251/goja"
+	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-// ErrNativePanic reports that Go code bound into the runtime panicked. That is
-// a bug in benthos-umh, not in the user's script, so callers drop the message
-// as infra_failed.
-var ErrNativePanic = errors.New("internal benthos-umh bug, not a script error " +
-	"(please report it with this log): a Go function bound into the JavaScript runtime panicked")
+// errNativePanic marks a Go panic in the processor's own code, which is a bug
+// in benthos-umh, not in the user's script.
+var errNativePanic = errors.New("internal benthos-umh bug, not a script error: Go code in the processor panicked")
 
-// WithRuntime takes a runtime from get, runs fn on it and hands it back to
-// put. All per-message work that touches the runtime belongs in fn, because
-// goja re-panics a Go panic from a bound function out of RunProgram and
-// Runtime.Set alike, and a user's setter can make any Set call a binding.
-//
-// On such a panic WithRuntime returns ErrNativePanic with the stack, and the
-// runtime is not pooled: its state after an unexpected Go panic is not known
-// to be sound. Bindings that can expect a panic, such as protobuf, recover it
-// themselves into a catchable JS exception; this is the backstop for the rest.
-func WithRuntime(get func() *goja.Runtime, put func(*goja.Runtime), fn func(*goja.Runtime)) (err error) {
+// WithRuntime runs fn on a runtime from get and hands the runtime to put. A Go
+// panic in fn is returned as an error; one in put is logged, and fn's result
+// stands. Either way the runtime is not pooled.
+func WithRuntime(logger *service.Logger, get func() *goja.Runtime, put func(*goja.Runtime), fn func(*goja.Runtime)) error {
+	vm := get()
+	// goja re-panics a Go panic from a bound function out of RunProgram and
+	// Runtime.Set alike, and a script's setter can make any Set call one, so
+	// fn must hold all the per-message work that touches vm. The runtime's
+	// state after such a panic is not known to be sound, so it is dropped.
+	if err := recoverPanic(func() { fn(vm) }); err != nil {
+		return err
+	}
+	// put clears msg, which can run a script's setter too.
+	if err := recoverPanic(func() { put(vm) }); err != nil {
+		logger.Warnf("discarded a JavaScript runtime after processing the message: %v", err)
+	}
+	return nil
+}
+
+func recoverPanic(f func()) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("%w: %v\n%s", ErrNativePanic, r, debug.Stack())
+			err = fmt.Errorf("%w: %v\n%s", errNativePanic, r, debug.Stack())
 		}
 	}()
-	vm := get()
-	fn(vm)
-	put(vm)
+	f()
 	return nil
+}
+
+// ExportResult exports a script's return value. Export runs the value's
+// getters outside the script, so a throwing getter is returned as the
+// *goja.Exception instead of panicking.
+func ExportResult(vm *goja.Runtime, result goja.Value) (any, error) {
+	var exported any
+	if ex := vm.Try(func() { exported = result.Export() }); ex != nil {
+		return nil, ex
+	}
+	return exported, nil
 }

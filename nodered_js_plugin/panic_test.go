@@ -1,4 +1,4 @@
-// Copyright 2025 UMH Systems GmbH
+// Copyright 2026 UMH Systems GmbH
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,9 @@
 package nodered_js_plugin_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"sync"
 
 	"github.com/dop251/goja"
@@ -36,57 +38,56 @@ func (panickingCache) Get(context.Context, string) (any, bool) { return nil, fal
 func (panickingCache) Delete(context.Context, string) error    { return nil }
 func (panickingCache) Close() error                            { return nil }
 
-var _ = Describe("a Go panic in a bound function", func() {
-	var exporter *counterCaptureMetrics
+// newProcWithMetrics builds a processor whose messages_dropped counter is readable.
+func newProcWithMetrics(script string) (*nodered_js_plugin.NodeREDJSProcessor, *counterCaptureMetrics) {
+	GinkgoHelper()
+	env := service.NewEnvironment()
+	exporter := &counterCaptureMetrics{mu: &sync.Mutex{}, counts: map[string]int64{}}
+	Expect(env.RegisterMetricsExporter("testmetrics", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
+			return exporter, nil
+		})).To(Succeed())
+	rb := env.NewResourceBuilder()
+	Expect(rb.SetMetricsYAML("testmetrics: {}")).To(Succeed())
+	res, closeRes, err := rb.Build()
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(closeRes, context.Background())
 
-	// newProc builds a processor whose messages_dropped counter is readable.
-	newProc := func(script string) *nodered_js_plugin.NodeREDJSProcessor {
-		env := service.NewEnvironment()
-		exporter = &counterCaptureMetrics{mu: &sync.Mutex{}, counts: map[string]int64{}}
-		Expect(env.RegisterMetricsExporter("testmetrics", service.NewConfigSpec(),
-			func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
-				return exporter, nil
-			})).To(Succeed())
-		rb := env.NewResourceBuilder()
-		Expect(rb.SetMetricsYAML("testmetrics: {}")).To(Succeed())
-		res, closeRes, err := rb.Build()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(closeRes, context.Background())
+	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
+		nodered_js_plugin.WrapScript(script), res.Logger(), res.Metrics(), panickingCache{},
+	)
+	Expect(err).NotTo(HaveOccurred())
+	return proc, exporter
+}
 
-		proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
-			nodered_js_plugin.WrapScript(script), res.Logger(), res.Metrics(), panickingCache{},
-		)
-		Expect(err).NotTo(HaveOccurred())
-		return proc
+// processPayloads fails the spec instead of crashing the suite when a panic escapes.
+func processPayloads(proc *nodered_js_plugin.NodeREDJSProcessor, payloads ...string) []*service.Message {
+	GinkgoHelper()
+	var batch service.MessageBatch
+	for _, p := range payloads {
+		batch = append(batch, service.NewMessage([]byte(p)))
 	}
-
-	// process fails the spec instead of crashing the suite when a panic escapes.
-	process := func(proc *nodered_js_plugin.NodeREDJSProcessor, payloads ...string) []*service.Message {
-		GinkgoHelper()
-		var batch service.MessageBatch
-		for _, p := range payloads {
-			batch = append(batch, service.NewMessage([]byte(p)))
+	var out []*service.Message
+	Expect(func() {
+		batches, err := proc.ProcessBatch(context.Background(), batch)
+		Expect(err).NotTo(HaveOccurred())
+		for _, b := range batches {
+			out = append(out, b...)
 		}
-		var out []*service.Message
-		Expect(func() {
-			batches, err := proc.ProcessBatch(context.Background(), batch)
-			Expect(err).NotTo(HaveOccurred())
-			for _, b := range batches {
-				out = append(out, b...)
-			}
-		}).NotTo(Panic())
-		return out
-	}
+	}).NotTo(Panic())
+	return out
+}
 
+var _ = Describe("a Go panic in a bound function", func() {
 	It("while the script runs drops that message as infra_failed and discards the runtime", func() {
-		proc := newProc(`
+		proc, exporter := newProcWithMetrics(`
 			if (msg.payload.boom) {
 				globalThis.sawPanic = true;
 				cache.set("k", 1);
 			}
 			return msg;`)
 
-		out := process(proc, `{"boom":true}`, `{"n":2}`)
+		out := processPayloads(proc, `{"boom":true}`, `{"n":2}`)
 
 		Expect(out).To(HaveLen(1))
 		Expect(out[0].AsBytes()).To(MatchJSON(`{"n":2}`))
@@ -102,7 +103,7 @@ var _ = Describe("a Go panic in a bound function", func() {
 	// A script can turn a global the plugin sets per message into an accessor
 	// whose setter calls a binding, so the next message's setup panics.
 	It("while the next message's environment is set up drops that message as infra_failed", func() {
-		proc := newProc(`
+		proc, exporter := newProcWithMetrics(`
 			Object.defineProperty(globalThis, "console", {
 				configurable: true,
 				get() { return undefined; },
@@ -118,7 +119,7 @@ var _ = Describe("a Go panic in a bound function", func() {
 		for i := range payloads {
 			payloads[i] = `{"n":1}`
 		}
-		out := process(proc, payloads...)
+		out := processPayloads(proc, payloads...)
 
 		dropped := exporter.labeledValue("messages_dropped", "infra_failed")
 		Expect(dropped).To(BeNumerically(">=", 1))
@@ -127,11 +128,40 @@ var _ = Describe("a Go panic in a bound function", func() {
 	})
 })
 
+// Exporting the return value runs its getters outside the script (ENG-8381).
+// A throwing getter is the script's fault, so it is a js_throw like any throw.
+var _ = DescribeTable("a getter on the returned value that throws drops that message as js_throw",
+	func(badReturn string) {
+		proc, exporter := newProcWithMetrics(`
+			if (msg.payload.bad) { ` + badReturn + ` }
+			return msg;`)
+
+		out := processPayloads(proc, `{"bad":true}`, `{"n":2}`)
+
+		Expect(out).To(HaveLen(1))
+		Expect(out[0].AsBytes()).To(MatchJSON(`{"n":2}`))
+		Expect(exporter.labeledValue("messages_dropped", "js_throw")).To(Equal(int64(1)))
+		Expect(exporter.labeledValue("messages_dropped", "infra_failed")).To(BeZero())
+	},
+	Entry("on meta", `return { payload: 1, get meta() { throw new Error("getter boom"); } };`),
+	Entry("on payload", `return { get payload() { throw new Error("getter boom"); } };`),
+	Entry("in an array element", `return [{ get payload() { throw new Error("getter boom"); } }];`),
+)
+
 var _ = Describe("WithRuntime", func() {
+	var (
+		logs   *bytes.Buffer
+		logger *service.Logger
+	)
+	BeforeEach(func() {
+		logs = &bytes.Buffer{}
+		logger = service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(logs, nil)))
+	})
+
 	It("returns the runtime to the pool when nothing panics", func() {
 		vm := goja.New()
 		var put *goja.Runtime
-		err := nodered_js_plugin.WithRuntime(
+		err := nodered_js_plugin.WithRuntime(logger,
 			func() *goja.Runtime { return vm },
 			func(r *goja.Runtime) { put = r },
 			func(*goja.Runtime) {},
@@ -140,21 +170,38 @@ var _ = Describe("WithRuntime", func() {
 		Expect(put).To(BeIdenticalTo(vm))
 	})
 
-	It("turns a native panic into ErrNativePanic with the stack and discards the runtime", func() {
+	It("turns a panic in fn into an internal-bug error with the stack and discards the runtime", func() {
 		vm := goja.New()
 		Expect(vm.Set("boom", panickingBinding)).To(Succeed())
 		putCalled := false
 
-		err := nodered_js_plugin.WithRuntime(
+		err := nodered_js_plugin.WithRuntime(logger,
 			func() *goja.Runtime { return vm },
 			func(*goja.Runtime) { putCalled = true },
 			func(r *goja.Runtime) { _, _ = r.RunString(`boom();`) },
 		)
 
-		Expect(err).To(MatchError(nodered_js_plugin.ErrNativePanic))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("internal benthos-umh bug"))
 		Expect(err.Error()).To(ContainSubstring("native binding panicked"))
 		Expect(err.Error()).To(ContainSubstring("panickingBinding"))
 		Expect(putCalled).To(BeFalse())
+	})
+
+	It("keeps fn's result when put panics, and logs the panic with the stack", func() {
+		ran := false
+
+		err := nodered_js_plugin.WithRuntime(logger,
+			goja.New,
+			func(*goja.Runtime) { panickingBinding() },
+			func(*goja.Runtime) { ran = true },
+		)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ran).To(BeTrue())
+		Expect(logs.String()).To(ContainSubstring("level=WARN"))
+		Expect(logs.String()).To(ContainSubstring("native binding panicked"))
+		Expect(logs.String()).To(ContainSubstring("panickingBinding"))
 	})
 })
 
