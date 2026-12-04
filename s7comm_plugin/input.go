@@ -26,26 +26,23 @@ const defaultTimeBetweenReads = time.Second
 
 //------------------------------------------------------------------------------
 
-// S7CommInput struct defines the structure for our custom Benthos input plugin.
-type S7CommInput struct {
-	TcpDevice        string
-	Rack             int
-	Slot             int
-	TimeBetweenReads time.Duration
-	Timeout          time.Duration
-	Client           Client
-	Log              *service.Logger
-	ParsedAddresses  []readItem   // All parsed addresses (before batching)
-	Batches          [][]readItem // Batches calculated after connect with actual PDU
-	DisableCPUInfo   bool
+// input is the s7comm input: it reads the configured addresses from a PLC.
+type input struct {
+	conn             connectionConfig
+	timeBetweenReads time.Duration
+	disableCPUInfo   bool
+	client           Client
+	log              *service.Logger
+	addresses        []readItem   // All parsed addresses (before batching)
+	batches          [][]readItem // Batches calculated after connect with actual PDU
 
 	// newClient opens the connection. It is the gos7 adapter unless a test sets another.
 	newClient clientFactory
 }
 
-// S7CommConfigSpec defines the configuration options available for the S7CommInput plugin.
+// configSpec defines the configuration options available for the input plugin.
 // It outlines the required information to establish a connection with the PLC and the data to be read.
-var S7CommConfigSpec = service.NewConfigSpec().
+var configSpec = service.NewConfigSpec().
 	Summary("Creates an input that reads data from Siemens S7 PLCs. Created & maintained by the United Manufacturing Hub. About us: www.umh.app").
 	Description("This input plugin enables Benthos to read data directly from Siemens S7 PLCs using the S7comm protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, rack and slot numbers, and the data blocks to read.").
@@ -90,9 +87,9 @@ var S7CommConfigSpec = service.NewConfigSpec().
 			"For bits (X), add bit number 0-7. For strings (S), add max length.").
 		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"}))
 
-// newS7CommInput is the constructor function for S7CommInput. It parses the plugin configuration,
+// newInput is the constructor function for input. It parses the plugin configuration,
 // establishes a connection with the S7 PLC, and initializes the input plugin instance.
-func newS7CommInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
 	connection, err := parseConnectionConfig(conf)
 	if err != nil {
 		return nil, err
@@ -129,20 +126,17 @@ func newS7CommInput(conf *service.ParsedConfig, mgr *service.Resources) (service
 		}
 	}
 
-	parsedAddresses, err := ParseAddresses(addresses)
+	parsedAddresses, err := parseAddresses(addresses)
 	if err != nil {
 		return nil, err
 	}
 
-	m := &S7CommInput{
-		TcpDevice:        connection.tcpDevice,
-		Rack:             connection.rack,
-		Slot:             connection.slot,
-		TimeBetweenReads: timeBetweenReads,
-		Log:              mgr.Logger(),
-		ParsedAddresses:  parsedAddresses,
-		Timeout:          connection.timeout,
-		DisableCPUInfo:   disableCPUInfo,
+	m := &input{
+		conn:             connection,
+		timeBetweenReads: timeBetweenReads,
+		log:              mgr.Logger(),
+		addresses:        parsedAddresses,
+		disableCPUInfo:   disableCPUInfo,
 	}
 
 	return service.AutoRetryNacksBatched(m), nil
@@ -152,16 +146,18 @@ func newS7CommInput(conf *service.ParsedConfig, mgr *service.Resources) (service
 
 func init() {
 	err := service.RegisterBatchInput(
-		"s7comm", S7CommConfigSpec,
+		"s7comm", configSpec,
 		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
-			return newS7CommInput(conf, mgr)
+			return newInput(conf, mgr)
 		})
 	if err != nil {
 		panic(err)
 	}
 }
 
-func (s *S7CommInput) Connect(ctx context.Context) error {
+// Connect opens the connection, builds the batches for the PDU size the PLC
+// negotiated and logs the CPU information unless the user turned that off.
+func (s *input) Connect(ctx context.Context) error {
 	// Benthos calls Connect again after a lost connection without calling
 	// Close, and a PLC may allow only one connection.
 	s.closeConnection()
@@ -171,39 +167,42 @@ func (s *S7CommInput) Connect(ctx context.Context) error {
 		newClient = newGos7Client
 	}
 
-	client, err := newClient(ctx, connectionConfig{tcpDevice: s.TcpDevice, rack: s.Rack, slot: s.Slot, timeout: s.Timeout})
+	client, err := newClient(ctx, s.conn)
 	if err != nil {
-		s.Log.Errorf("Failed to connect to S7 PLC at %s: %v", s.TcpDevice, err)
+		s.log.Errorf("Failed to connect to S7 PLC at %s: %v", s.conn.tcpDevice, err)
 		return err
 	}
 
 	// Build batches using the PDU size negotiated with the PLC
-	batches, err := BuildBatches(s.ParsedAddresses, client.PDULength())
+	batches, err := buildReadBatches(s.addresses, client.PDULength())
 	if err != nil {
 		_ = client.Close()
 		return fmt.Errorf("failed to build batches: %w", err)
 	}
 
-	s.Client = client
-	s.Log.Infof("Successfully connected to S7 PLC at %s", s.TcpDevice)
-	s.Batches = batches
-	s.Log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.Batches), len(s.ParsedAddresses), client.PDULength())
+	s.client = client
+	s.log.Infof("Successfully connected to S7 PLC at %s", s.conn.tcpDevice)
+	s.batches = batches
+	s.log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.batches), len(s.addresses), client.PDULength())
 
 	// Fetch and show CPU information, but only if the user has not disabled it
-	if !s.DisableCPUInfo {
+	if !s.disableCPUInfo {
 		cpuInfo, err := client.CPUInfo()
 		if err != nil {
-			s.Log.Warnf("Failed to get CPU information: %v", err)
+			s.log.Warnf("Failed to get CPU information: %v", err)
 		} else {
-			s.Log.Infof("CPU Information: %s", cpuInfo)
+			s.log.Infof("CPU Information: %s", cpuInfo)
 		}
 	}
 
 	return nil
 }
 
-func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
-	if s.Client == nil {
+// ReadBatch waits timeBetweenReads, reads every batch and returns one message
+// per address. A failed request drops the connection and asks for a reconnect;
+// an address the PLC refused fails the read and keeps the connection.
+func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
+	if s.client == nil {
 		return nil, nil, fmt.Errorf("S7Comm client is not initialized")
 	}
 
@@ -215,19 +214,19 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 	}
 
 	msgs := make(service.MessageBatch, 0)
-	for i, b := range s.Batches {
+	for i, b := range s.batches {
 		// Create a new batch to read
 		batchToRead := make([]Item, len(b))
 		for i, item := range b {
-			batchToRead[i] = item.Item
+			batchToRead[i] = item.item
 		}
 
 		// Read the batch
-		s.Log.Debugf("Reading batch %d...", i+1)
-		if err := s.Client.ReadItems(ctx, batchToRead); err != nil {
+		s.log.Debugf("Reading batch %d...", i+1)
+		if err := s.client.ReadItems(ctx, batchToRead); err != nil {
 			// Try to reconnect and skip this gather cycle to avoid hammering
 			// the network if the server is down or under load.
-			s.Log.Errorf("Failed to read batch %d: %v", i+1, err)
+			s.log.Errorf("Failed to read batch %d: %v", i+1, err)
 			return nil, nil, service.ErrNotConnected
 		}
 
@@ -237,14 +236,14 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 		// is not a lost connection, so this does not return ErrNotConnected.
 		for index, item := range batchToRead {
 			if item.Err != nil {
-				return nil, nil, fmt.Errorf("the PLC refused %s: %w", b[index].Address, item.Err)
+				return nil, nil, fmt.Errorf("the PLC refused %s: %w", b[index].address, item.Err)
 			}
 		}
 
 		// Read the data from the batch and decode it with the decoder of its type
 		for _, item := range b {
 			// Run the decoder to get the value
-			convertedData := item.Decode(item.Item.Data)
+			convertedData := item.decode(item.item.Data)
 
 			// Convert any type of convertedData to a string.
 			// The fmt.Sprintf function is used here for its ability to handle various types gracefully.
@@ -257,7 +256,7 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 			// Note: Depending on your requirements, you may want to reset the buffer
 			// after creating each message or keep accumulating data in it.
 			msg := service.NewMessage(dataAsBytes)
-			msg.MetaSet("s7_address", item.Address)
+			msg.MetaSet("s7_address", item.address)
 
 			// Append the new message to the msgs slice
 			msgs = append(msgs, msg)
@@ -269,24 +268,25 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 	}, nil
 }
 
-func (s *S7CommInput) pause(ctx context.Context) error {
+func (s *input) pause(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(s.TimeBetweenReads):
+	case <-time.After(s.timeBetweenReads):
 	}
 	return nil
 }
 
-func (s *S7CommInput) Close(_ context.Context) error {
+// Close ends the connection. Closing without a connection is not an error.
+func (s *input) Close(_ context.Context) error {
 	s.closeConnection()
 
 	return nil
 }
 
-func (s *S7CommInput) closeConnection() {
-	if s.Client != nil {
-		_ = s.Client.Close()
-		s.Client = nil
+func (s *input) closeConnection() {
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
 	}
 }

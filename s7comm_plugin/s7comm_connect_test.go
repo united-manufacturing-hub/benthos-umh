@@ -113,21 +113,21 @@ func (p *fakePLC) handle(conn net.Conn) {
 	}
 }
 
-func inputFor(plc *fakePLC, addresses ...string) *s7comm_plugin.S7CommInput {
-	parsed, err := s7comm_plugin.ParseAddresses(addresses)
-	Expect(err).NotTo(HaveOccurred())
-
-	return &s7comm_plugin.S7CommInput{
-		TcpDevice: plc.address(),
+func inputFor(plc *fakePLC, addresses ...string) *s7comm_plugin.InputForTest {
+	input, err := s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
+		Addresses: addresses,
+		TCPDevice: plc.address(),
 		Rack:      0,
 		Slot:      1,
 		// gos7 closes an idle connection after this timeout as well, so it is
 		// long and the waits below are short: only an explicit close passes.
-		Timeout:         30 * time.Second,
-		Log:             service.MockResources().Logger(),
-		ParsedAddresses: parsed,
-		DisableCPUInfo:  true,
-	}
+		Timeout: 30 * time.Second,
+		Log:     service.MockResources().Logger(),
+	})
+	Expect(err).NotTo(HaveOccurred())
+	input.SetDisableCPUInfoForTest(true)
+
+	return input
 }
 
 var _ = Describe("S7Comm connection", func() {

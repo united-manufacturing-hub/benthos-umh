@@ -68,18 +68,16 @@ func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	return nil
 }
 
-func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.S7CommInput {
-	parsed, err := s7comm_plugin.ParseAddresses(addresses)
-	Expect(err).NotTo(HaveOccurred())
-	batches, err := s7comm_plugin.BuildBatches(parsed, 240)
+func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.InputForTest {
+	input, err := s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
+		Addresses: addresses,
+		PDULength: 240,
+		Client:    s7comm_plugin.NewGos7ClientForTest(reader, 240),
+		Log:       service.MockResources().Logger(),
+	})
 	Expect(err).NotTo(HaveOccurred())
 
-	return &s7comm_plugin.S7CommInput{
-		Client:          s7comm_plugin.NewGos7ClientForTest(reader, 240),
-		Log:             service.MockResources().Logger(),
-		ParsedAddresses: parsed,
-		Batches:         batches,
-	}
+	return input
 }
 
 func valuesOf(batch service.MessageBatch) map[string]string {
@@ -152,9 +150,9 @@ var _ = Describe("S7Comm read", func() {
 		}
 		reader := &fakeReader{}
 		input := readingInput(reader, addresses...)
-		Expect(input.Batches).To(HaveLen(3), "the test needs three requests")
+		Expect(input.BatchesForTest()).To(HaveLen(3), "the test needs three requests")
 
-		for index, request := range input.Batches {
+		for index, request := range input.BatchesForTest() {
 			replies := make([]plcReply, len(request))
 			for item := range replies {
 				replies[item] = plcReply{data: []byte{0x00, 0x2A}}
@@ -164,7 +162,7 @@ var _ = Describe("S7Comm read", func() {
 			}
 			reader.reads = append(reader.reads, replies)
 		}
-		refused := input.Batches[1][0].Address
+		refused := input.BatchesForTest()[1][0].Address
 
 		batch, _, err := input.ReadBatch(context.Background())
 
