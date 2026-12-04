@@ -52,6 +52,11 @@ type result struct {
 // the file — a gate that only prints is green on a regression.
 func check(t *testing.T, name string, line string) {
 	t.Helper()
+	if name == "" {
+		// An empty name would leave the line's second field to whatever
+		// follows it, so loadGolden would key the line by "OUT".
+		t.Fatalf("case name is empty; the name is this line's key in %s", goldenPath)
+	}
 	if strings.IndexFunc(name, unicode.IsSpace) >= 0 {
 		t.Fatalf("case name %q contains whitespace; the name is this line's key in %s", name, goldenPath)
 	}
@@ -93,13 +98,14 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 
 	// Both the completeness check and -update need every case to have run. A
-	// -run or -skip filter means they would see a partial set, and under
-	// -update that would delete the cases the filter left out. -shuffle needs
-	// no guard: it reorders only the top-level tests, and the pool adjacency
-	// the cases observe lies between the stages inside one case.
-	whole := flagEmpty("test.run") && flagEmpty("test.skip")
+	// -run or -skip filter means they would see a partial set, and -list runs
+	// no case at all; under -update either would delete the cases that did not
+	// run. -shuffle needs no guard: it reorders only the top-level tests, and
+	// the pool adjacency the cases observe lies between the stages inside one
+	// case.
+	whole := flagEmpty("test.run") && flagEmpty("test.skip") && flagEmpty("test.list")
 	if *update && !whole {
-		fmt.Fprintln(os.Stderr, "-update records every case, so it cannot be combined with -run or -skip")
+		fmt.Fprintln(os.Stderr, "-update records every case, so it cannot be combined with -run, -skip or -list")
 		os.Exit(2)
 	}
 	if err := loadGolden(); err != nil && !*update {
@@ -114,6 +120,11 @@ func TestMain(m *testing.M) {
 	switch {
 	case *update && code != 0:
 		fmt.Fprintf(os.Stderr, "a case failed, so %s was not written\n", goldenPath)
+	case *update && len(goldenGot) == 0:
+		// The guards above should make this unreachable, but a way to run no
+		// case that they miss would otherwise empty the file and pass.
+		fmt.Fprintf(os.Stderr, "no case ran, so %s was not written\n", goldenPath)
+		code = 1
 	case *update:
 		if err := writeGolden(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
