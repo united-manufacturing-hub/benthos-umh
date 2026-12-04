@@ -173,7 +173,7 @@ var _ = Describe("Logger", func() {
 		}
 	})
 
-	It("logs errors.Join of two errors from EnrichForLog without the text in front of either", func() {
+	It("logs errors.Join of two errors from EnrichForLog without either Prefix", func() {
 		log, recs := capture()
 		log.Error(errors.Join(
 			classifier.EnrichForLog(fmt.Errorf("a: %w", errClosed)),

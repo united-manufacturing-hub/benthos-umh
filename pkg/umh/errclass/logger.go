@@ -89,8 +89,8 @@ func (l *Logger) Warn(err error) {
 	l.tagged(l.c.Classify(err)).Warn(message(err))
 }
 
-// message returns the text of err without the text that EnrichForLog put in
-// front of each error it returned that err is or wraps, e.g. in errors.Join.
+// message returns the text of err without the Prefix that EnrichForLog put in
+// front of each error in err's tree, such as each error of an errors.Join.
 func message(err error) string {
 	msg := err.Error()
 	walk(err, func(e error) bool {

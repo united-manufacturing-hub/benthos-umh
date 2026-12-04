@@ -16,8 +16,8 @@
 // component logs: error_kind names the cause, e.g. "ads::route_fault", and
 // error_owner says who has to act on it: "user" (configuration, device,
 // network), "umh" (a bug or gap in UMH's code) or "unknown" (no rule matched).
-// umh-core groups log lines by these fields without parsing their text. It
-// reads them with package errfield, which holds their format.
+// umh-core reads these fields with package errfield and groups log lines by
+// them without parsing the message text.
 //
 // A component declares its Kinds and its Classifier once, as package
 // variables, and logs every warning and error through a Logger:
