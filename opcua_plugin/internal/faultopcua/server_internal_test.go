@@ -50,45 +50,6 @@ func (r *recordingTB) reported() []string {
 	return append([]string(nil), r.errors...)
 }
 
-// holdRead and holdWrite are hooks that hold the service loop until the
-// server closes, which is the release contract every blocking hook has to
-// keep: a hook that does not select on Done cannot be let go, and the server
-// never closes. One copy per side, because a copy that drifts makes its spec
-// test the wrong thing silently.
-//
-// entered receives once a request has reached the hook. released is closed
-// only after Done has let the hook go.
-//
-// holdWrite answers (BadServerHalted, false): released, not handled, so the
-// value still has to be refused by the store rather than by the hook.
-func holdRead(srv *Server) (hook func(*Conn) *ua.DataValue, entered <-chan struct{}, released <-chan struct{}) {
-	in, out, once := make(chan struct{}, 1), make(chan struct{}), &sync.Once{}
-	return func(_ *Conn) *ua.DataValue {
-		enter(in)
-		<-srv.Done()
-		once.Do(func() { close(out) })
-		return Status(ua.StatusBadServerHalted)
-	}, in, out
-}
-
-func holdWrite(srv *Server) (hook func(*Conn, *ua.DataValue) (ua.StatusCode, bool), entered <-chan struct{}, released <-chan struct{}) {
-	in, out, once := make(chan struct{}, 1), make(chan struct{}), &sync.Once{}
-	return func(_ *Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
-		enter(in)
-		<-srv.Done()
-		once.Do(func() { close(out) })
-		return ua.StatusBadServerHalted, false
-	}, in, out
-}
-
-// enter records that a request reached a hook, without blocking a second one.
-func enter(in chan<- struct{}) {
-	select {
-	case in <- struct{}{}:
-	default:
-	}
-}
-
 var _ = Describe("the server as it closes", func() {
 	// Done unblocks a hook; it does not license a write. The closing check
 	// and the store are one critical section, and release closes under the
@@ -97,7 +58,7 @@ var _ = Describe("the server as it closes", func() {
 	It("stores nothing a write was held for", func() {
 		srv := New(GinkgoT())
 		v := srv.AddVariable("Setpoint", int32(1))
-		hook, entered, _ := holdWrite(srv)
+		hook, entered, _ := HoldWrite(srv)
 		srv.Behave(v, Behavior{Write: hook})
 		Expect(srv.Start(context.Background())).To(Succeed())
 
@@ -125,7 +86,7 @@ var _ = Describe("the server as it closes", func() {
 		srv := New(rec)
 		slow := srv.AddVariable("Slow", int32(1))
 		doomed := srv.AddVariable("Doomed", int32(2))
-		hook, entered, _ := holdRead(srv)
+		hook, entered, _ := HoldRead(srv)
 		var doomedReads atomic.Int64
 		srv.Behave(slow, Behavior{Read: hook})
 		srv.Behave(doomed, Behavior{

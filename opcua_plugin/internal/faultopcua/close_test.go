@@ -95,7 +95,7 @@ var _ = Describe("Close", func() {
 	It("returns while a request is queued behind a held one", func() {
 		srv, held, v := startServer("Flag", true)
 		queued := connectClient(srv)
-		hook, entered, _ := holdRead(srv)
+		hook, entered, _ := faultopcua.HoldRead(srv)
 		srv.Behave(v, faultopcua.Behavior{Read: hook})
 		id := nodeID(v)
 

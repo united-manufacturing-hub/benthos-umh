@@ -106,7 +106,7 @@ var _ = Describe("a node that misbehaves", func() {
 	// clock ends the wait. Close then lets the machine go.
 	It("holds a read until the caller gives up, and lets go on Close", func() {
 		srv, client, v := startServer("Flag", true)
-		hook, entered, released := holdRead(srv)
+		hook, entered, released := faultopcua.HoldRead(srv)
 		srv.Behave(v, faultopcua.Behavior{Read: hook})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
