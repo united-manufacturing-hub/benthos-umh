@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Node-RED JavaScript processor (nodered_js): when your script throws or does not compile, the error and stack trace now name the line you wrote. They previously named a line three further down, so a mistake on line 1 was reported on line 4 (ENG-8277)'
+time: 2026-11-30T08:02:01.000000000Z

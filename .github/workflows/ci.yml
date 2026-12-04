@@ -294,6 +294,7 @@ jobs:
       needs.lint.result == 'success' &&
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.tag_processor == 'true' ||
+       needs.detect-changes.outputs.nodered_js == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
        needs.detect-changes.outputs.pkg == 'true')

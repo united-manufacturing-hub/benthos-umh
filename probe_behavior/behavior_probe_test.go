@@ -507,8 +507,8 @@ tag_processor:
         return msg;
 `, []any{1})
 
-	// The same, with |- so YAML strips the trailing newline and the closer
-	// lands on the user's last line.
+	// The same, with |- so YAML strips the trailing newline and the user's
+	// last line is the comment, with nothing after it.
 	report(t, "tagproc/defaults-comment-nonewline", `
 tag_processor:
   defaults: |-
@@ -719,7 +719,7 @@ tag_processor:
 
 	// When the offending token is the wrapper's closing brace, goja reports a
 	// position in the wrapped program, not in the user's script: this one-line
-	// script is faulted at line 6.
+	// script is faulted at line 3.
 	report(t, "nodered/compile-error-at-end", `
 nodered_js:
   code: |
