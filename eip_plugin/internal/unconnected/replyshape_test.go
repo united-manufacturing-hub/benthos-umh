@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/danomagnum/gologix"
 	. "github.com/onsi/ginkgo/v2"
@@ -853,7 +854,8 @@ var _ = Describe("Client against scripted replies", func() {
 				Expect(client.Connect()).To(MatchError(ContainSubstring("check the path setting")),
 					"Connect did not return the route path error")
 				Expect(client.Connected()).To(BeFalse(), "a bad route path left the client connected")
-				Expect(target.acceptedConns()).To(BeZero(), "Connect dialed the target before it checked the route path")
+				Consistently(target.acceptedConns, 100*time.Millisecond).Should(BeZero(),
+					"Connect dialed the target before it checked the route path")
 			},
 			Entry("a logical segment", []byte{0x20, 0x06}),
 			Entry("port 0", []byte{0x00, 0x00}),

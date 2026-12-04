@@ -101,9 +101,8 @@ func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 }
 
 // paddedRoute returns route, a sequence of port segments, as the Padded
-// EPATH Route_Path must be (Volume 1 Table 3-5.22): every port segment
-// whose link address is longer than one byte padded to an even length
-// (§C-1.4.1). A route comes in either shape: gologix's ParsePath writes an
+// EPATH Route_Path must be (Volume 1 Table 3-5.22): every extended port
+// segment of odd length padded to an even length (§C-1.4.1). A route comes in either shape: gologix's ParsePath writes an
 // IP address segment without the pad, and a path typed as decimal bytes,
 // like "18,13,49,…,48,0,1,0", may carry the pad already. A 0x00 right
 // behind an odd-length segment is taken as its pad, not as the start of
