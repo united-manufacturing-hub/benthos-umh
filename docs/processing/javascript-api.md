@@ -71,6 +71,8 @@ msg.payload = count;
 return msg;
 ```
 
+This counter is not atomic. With `pipeline.threads` above 1, two messages can read the same count at the same time, and one increment is lost. There is no error. Set `pipeline.threads: 1` if every count must be kept.
+
 ### Previous value comparison
 
 ```javascript

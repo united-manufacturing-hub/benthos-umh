@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package nodered_js_plugin_test
+package nodered_js_plugin
 
 import (
 	"errors"
@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	"github.com/dop251/goja"
-
-	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
 )
 
 // A user's line N must be reported as line N.
@@ -37,7 +35,7 @@ func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 		{"after a blank line", "\n\nthrow new Error(\"boom\");", "fn.js:3:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(tc.source), false)
+			prog, err := goja.Compile("fn.js", wrapScript(tc.source), false)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -62,7 +60,7 @@ func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 // formatting.
 func TestAScriptReadsItsOwnLineNumbers(t *testing.T) {
 	src := `try { throw new Error("boom"); } catch (e) { globalThis.out = String(e.stack); }`
-	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(src), false)
+	prog, err := goja.Compile("fn.js", wrapScript(src), false)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -88,7 +86,7 @@ func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 		"msg.payload = \"ok\";\nreturn msg; // trailing comment",
 		`return msg; //`,
 	} {
-		if _, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(src), false); err != nil {
+		if _, err := goja.Compile("fn.js", wrapScript(src), false); err != nil {
 			t.Errorf("source ending in a line comment did not compile: %v\nsource: %q", err, src)
 		}
 	}
@@ -97,7 +95,7 @@ func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 // The wrapper exists so a Node-RED function may end in a top-level return,
 // which goja rejects in an unwrapped program.
 func TestWrapScriptAllowsATopLevelReturn(t *testing.T) {
-	if _, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`return 42;`), false); err != nil {
+	if _, err := goja.Compile("fn.js", wrapScript(`return 42;`), false); err != nil {
 		t.Errorf("a top-level return did not compile: %v", err)
 	}
 }
@@ -105,7 +103,7 @@ func TestWrapScriptAllowsATopLevelReturn(t *testing.T) {
 // The wrapper makes the script strict, which both plugins have always relied
 // on and which users' scripts are already written against.
 func TestWrapScriptIsStrict(t *testing.T) {
-	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`undeclared = 1;`), false)
+	prog, err := goja.Compile("fn.js", wrapScript(`undeclared = 1;`), false)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

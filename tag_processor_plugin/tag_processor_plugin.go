@@ -134,12 +134,11 @@ type TagProcessor struct {
 	config TagProcessorConfig
 	logger *service.Logger
 
-	// The one pooled runner every stage runs on, built once in newTagProcessor
-	// with the same three grants nodered_js gives its scripts (msg and console,
-	// cache, protobuf). One Runner, four kinds of Program: a pool per program
-	// kind would be a behavior change, not a refactor — a global a stage
-	// leaves behind must keep reaching the next stage of the same message,
-	// and it reaches it through this shared pool.
+	// The pooled runner every stage runs on, with the same three grants
+	// nodered_js gives its scripts (msg and console, cache, protobuf). Each
+	// stage draws its own runtime from the pool, so a global one stage sets
+	// is not guaranteed to reach the next stage; scripts must not rely on it
+	// (see docs/processing/tag-processor.md).
 	runner *jsruntime.Runner
 
 	// Compiled programs - Phase 2 optimization
@@ -159,10 +158,9 @@ type TagProcessor struct {
 }
 
 func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics *service.Metrics) (*TagProcessor, error) {
-	// The runner this plugin's scripts run on: the same three grants, in the
-	// same order, as nodered_js's newRunner. The cache is the same in-memory
-	// store the borrowed JS processor used to carry: per-processor, no
-	// expiration, never closed (unchanged).
+	// The same three grants, in the same order, as nodered_js's newRunner.
+	// The cache is a per-processor in-memory store with no expiration; it is
+	// never closed.
 	runner := jsruntime.New(
 		jsruntime.WithNodeRED(logger),
 		jsruntime.WithCache(cache.NewMemoryStore(0)),
@@ -196,9 +194,8 @@ func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics 
 // errJSEnvironment marks a failure to bind a script's own globals — msg, cache,
 // console, protobuf. Preparing those is part of running the script, not of the
 // infrastructure around it, so it is reported as js_throw and logged with the
-// user's code. Converting the message (payload and the metadata walk), which
-// now happens before the run rather than inside the same helper, is
-// infrastructure and keeps infra_failed.
+// user's code. Converting the message (payload and metadata) happens before
+// the run, is infrastructure, and is reported as infra_failed.
 var errJSEnvironment = errors.New("JS environment setup failed")
 
 // scriptFor returns the user's source for a stage, for error logging.
@@ -216,17 +213,35 @@ func (p *TagProcessor) scriptFor(stageName string) string {
 // isScriptFault reports whether err came out of the script's own run — a
 // throw, or a native panic inside a binding — rather than from binding the
 // script's globals. Runner.Run returns both kinds from one call, and both drop
-// the message as js_throw; the split exists only so the drop line keeps the two
-// error texts it has always had: "JS environment setup failed: …" for a bind
-// failure (see errJSEnvironment), "JavaScript error in <stage>: …" for a fault
-// in the run. A runtime whose bind failed is still pooled, exactly as before:
-// only a native panic discards one, and the Runner decides that itself.
+// the message as js_throw; the split only picks the error text: "JS
+// environment setup failed: …" for a bind failure (see errJSEnvironment), the
+// stage's own prefix for a fault in the run. A runtime whose bind failed stays
+// in the pool; only a native panic discards one, and the Runner decides that.
+//
+// TestIsScriptFaultClassifiesEveryErrorRunCanReturn covers the classification.
 func isScriptFault(err error) bool {
 	var scriptErr *jsruntime.ScriptError
 	if errors.As(err, &scriptErr) {
 		return true
 	}
 	return errors.Is(err, jsruntime.ErrNativePanic)
+}
+
+// runError logs a failed Run or RunBool with the user's code and returns the
+// error to drop the message with, always as js_throw. A bind failure is
+// wrapped in errJSEnvironment; a fault in the run gets faultPrefix.
+//
+// A bind failure is recognised by elimination: it is any error that is
+// neither a ScriptError nor ErrNativePanic. ENG-8617 tracks replacing that
+// with a typed error from pkg/jsruntime.
+func (p *TagProcessor) runError(err error, code string, jsMsg map[string]any, faultPrefix string) error {
+	if !isScriptFault(err) {
+		err = fmt.Errorf("%w: %w", errJSEnvironment, err)
+		p.logJSError(err, code, jsMsg)
+		return err
+	}
+	p.logJSError(err, code, jsMsg)
+	return fmt.Errorf("%s: %w", faultPrefix, err)
 }
 
 // TODO: Each time there is any execution error, output the code where the error happened as well as the message that caused it (see the nodered_js plugin). Double-check that it is not being outputted twice.
@@ -276,7 +291,7 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 			if err != nil {
 				// Drop-loudly: the poisoned message is absent from the output
 				// batch. The good messages flow.
-				jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.DropReason(reason), "tag_processor", stage, msg, err)
+				jsruntime.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stage, msg, err)
 				continue
 			}
 			// Append all returned messages (could be 0, 1, or multiple)
@@ -305,7 +320,7 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 
 		finalMsg, reason, err := p.constructFinalMessage(msg)
 		if err != nil {
-			jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.DropReason(reason), "tag_processor", "final", msg, err)
+			jsruntime.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", "final", msg, err)
 			continue
 		}
 
@@ -326,12 +341,10 @@ func (p *TagProcessor) ProcessBatch(ctx context.Context, batch service.MessageBa
 // Warn (not Error) because umh-core's benthos FSM treats Error-level logs as deploy-blocking;
 // a routine JS throw drops the message (RecordDrop Warns) but must not block the deploy.
 //
-// This still reads the exception off goja rather than jsruntime.ScriptError's
-// accessors, on purpose: the two poison cases below log a bind failure, whose
-// error chain ends in the engine's own *goja.Exception and never passes
-// through newScriptError — Script()/Line()/Stack() cannot reach it. Going
-// through the accessors drops the Stack: line from those two logs and moves
-// their Error: text, which the behavior probe pins byte for byte.
+// It reads the exception off goja rather than through jsruntime.ScriptError's
+// accessors because a bind failure is logged here too: its error chain ends in
+// the engine's own *goja.Exception and is never a ScriptError, so the
+// accessors cannot reach its stack.
 func (p *TagProcessor) logJSError(err error, code string, jsMsg map[string]any) {
 	jsErr := &goja.Exception{}
 	if errors.As(err, &jsErr) {
@@ -442,8 +455,8 @@ To fix: Set required fields (msg.meta.location_path, msg.meta.data_contract, msg
 }
 
 // constructFinalMessage builds the final message (topic + payload), filtering internal metadata.
-// Returns drop reason ("value_convert_failed"/"topic_build_failed") for RecordDrop.
-func (p *TagProcessor) constructFinalMessage(msg *service.Message) (*service.Message, string, error) {
+// Returns the drop reason (ReasonValueConvertFailed/ReasonTopicBuildFailed) for RecordDrop.
+func (p *TagProcessor) constructFinalMessage(msg *service.Message) (*service.Message, jsruntime.DropReason, error) {
 	// NewMessage(nil) is safe: the engine restores input context (see the nodered_js plugin's ProcessBatch).
 	newMsg := service.NewMessage(nil)
 
@@ -474,18 +487,18 @@ func (p *TagProcessor) constructFinalMessage(msg *service.Message) (*service.Mes
 		return nil
 	})
 	if err != nil {
-		return nil, "value_convert_failed", fmt.Errorf("failed to copy metadata: %w", err)
+		return nil, jsruntime.ReasonValueConvertFailed, fmt.Errorf("failed to copy metadata: %w", err)
 	}
 
 	// Get the structured payload from the original message
 	structured, err := msg.AsStructured()
 	if err != nil {
-		return nil, "value_convert_failed", fmt.Errorf("failed to get structured payload: %w", err)
+		return nil, jsruntime.ReasonValueConvertFailed, fmt.Errorf("failed to get structured payload: %w", err)
 	}
 	datatype, _ := msg.MetaGet("datatype")
 	value, err := p.convertValue(structured, datatype)
 	if err != nil {
-		return nil, "value_convert_failed", fmt.Errorf("failed to convert value: %w", err)
+		return nil, jsruntime.ReasonValueConvertFailed, fmt.Errorf("failed to convert value: %w", err)
 	}
 
 	// Determine timestamp - use metadata timestamp_ms if available, otherwise current time
@@ -507,7 +520,7 @@ func (p *TagProcessor) constructFinalMessage(msg *service.Message) (*service.Mes
 	// Set the topic in the new message metadata
 	topic, err := p.constructUMHTopic(msg)
 	if err != nil {
-		return nil, "topic_build_failed", fmt.Errorf("failed to construct UMH topic: %w", err)
+		return nil, jsruntime.ReasonTopicBuildFailed, fmt.Errorf("failed to construct UMH topic: %w", err)
 	}
 	newMsg.MetaSet("topic", topic) // topic is deprecated, use umh_topic instead for easy to understand difference between MQTT Topic, Kafka Topic and UMH Topic
 	newMsg.MetaSet("umh_topic", topic)
@@ -748,23 +761,15 @@ func (p *TagProcessor) executeCompiledProgram(ctx context.Context, program *jsru
 	}
 
 	// The bind (msg, console, cache, protobuf) happens inside the run, on the
-	// runner's pooled runtime. A failure there is a script fault — js_throw,
-	// logged with the user's code — see errJSEnvironment and isScriptFault;
-	// the drop line keeps the two error texts it has always had.
+	// runner's pooled runtime; see runError for how a failure is reported.
 	result, err := p.runner.Run(ctx, program, jsMsg)
 	if err != nil {
-		if !isScriptFault(err) {
-			err = fmt.Errorf("%w: %w", errJSEnvironment, err)
-			p.logJSError(err, p.scriptFor(stageName), jsMsg)
-			return nil, 0, jsruntime.ReasonJSThrow, err
-		}
-		p.logJSError(err, p.scriptFor(stageName), jsMsg)
-		return nil, 0, jsruntime.ReasonJSThrow, fmt.Errorf("JavaScript error in %s: %w", stageName, err)
+		return nil, 0, jsruntime.ReasonJSThrow, p.runError(err, p.scriptFor(stageName), jsMsg, "JavaScript error in "+stageName)
 	}
 
 	// Run exports the engine's null and undefined to a Go nil, which is how a
 	// deliberate drop is recognized. NaN and the empty array are not nil: they
-	// take the branches below, exactly as before.
+	// take the branches below.
 	if result == nil {
 		return nil, 0, "", nil
 	}
@@ -816,9 +821,6 @@ func (p *TagProcessor) processMessageBatchWithProgram(ctx context.Context, batch
 
 // processMessageWithProgram runs a compiled program over a single message.
 // Per-message errors drop via RecordDrop; returns only the good outputs.
-// This is a per-message helper so the deferred putVM fires each call,
-// not once per batch (a defer inside the loop body would hold every VM
-// until processMessageBatchWithProgram returns and starve the pool).
 func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *service.Message, program *jsruntime.Program, stageName string) []*service.Message {
 	// Convert message to JS object: the payload, plus the message's metadata
 	// merged into msg.meta — internal keys included, on purpose: a script
@@ -834,7 +836,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	//
 	// The bind happens inside the run. A failure to bind the script's own
 	// globals is reported as js_throw: see errJSEnvironment. The conversion
-	// above is infrastructure and keeps infra_failed.
+	// above is infrastructure and is reported as infra_failed.
 	messages, recorded, reason, err := p.executeCompiledProgram(ctx, program, jsMsg, stageName, msg)
 	if err != nil {
 		jsruntime.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
@@ -861,7 +863,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 		// payload this stage was entered with — this plugin's half of the
 		// payload disagreement with nodered_js (which emits none), pinned by
 		// contract_pin_test.go. Arbitrary msg keys do not survive a stage
-		// boundary: only payload and meta travel, exactly as before.
+		// boundary: only payload and meta travel.
 		if payload, exists := resultMsg["payload"]; exists {
 			newMsg.SetStructured(payload)
 		} else {
@@ -869,7 +871,7 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 		}
 		// ApplyMeta validates the returned meta (absent, or an object) and
 		// copies it onto the message — nil values skipped, maps/slices
-		// JSON-marshaled — the rules SetMetaFromJS always had.
+		// JSON-marshaled.
 		if err := jsruntime.ApplyMeta(resultMsg, newMsg); err != nil {
 			jsruntime.RecordDrop(p.messagesDropped, p.logger, jsruntime.ReasonBadReturn, "tag_processor", stageName, msg, err)
 			continue
@@ -881,12 +883,12 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 
 // processConditionForMessageWithProgram evaluates a condition with compiled programs.
 // Returns (batch, reason, stage, err); reason/stage populated for RecordDrop on error.
-func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, string, string, error) {
+func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context, conditionIndex int, msg *service.Message) (service.MessageBatch, jsruntime.DropReason, string, error) {
 	// Convert message to JS object for condition check
 	// defensive: AsBytes never errors as of benthos v4.74.0 (TODO upstream); kept for future-proofing
 	jsMsg, err := jsruntime.MessageToJS(msg)
 	if err != nil {
-		return nil, "infra_failed", "condition-if", fmt.Errorf("message conversion failed: %w", err)
+		return nil, jsruntime.ReasonInfraFailed, "condition-if", fmt.Errorf("message conversion failed: %w", err)
 	}
 
 	// Evaluate condition using compiled program.
@@ -896,16 +898,10 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 	//
 	// The bind happens inside the run: a failure to bind the script's own
 	// globals is a script fault (js_throw, see errJSEnvironment); the
-	// conversion above is infrastructure and keeps infra_failed.
+	// conversion above is infrastructure and is reported as infra_failed.
 	ifResult, err := p.runner.RunBool(ctx, p.conditionPrograms[conditionIndex], jsMsg)
 	if err != nil {
-		if !isScriptFault(err) {
-			err = fmt.Errorf("%w: %w", errJSEnvironment, err)
-			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
-			return nil, "js_throw", "condition-if", err
-		}
-		p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
-		return nil, "js_throw", "condition-if", fmt.Errorf("condition evaluation failed: %w", err)
+		return nil, jsruntime.ReasonJSThrow, "condition-if", p.runError(err, p.originalConditions[conditionIndex].If, jsMsg, "condition evaluation failed")
 	}
 
 	// If condition is true, process the message with the compiled condition action

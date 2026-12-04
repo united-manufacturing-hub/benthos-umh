@@ -605,8 +605,9 @@ tag_processor:
 	// one build disagree, and "did ANY run see it" is no better, because
 	// all-fresh is also possible. So a change to the reset that stops globals
 	// reaching the next message would move no line here. That is the first
-	// item of ENG-8467. Cross-stage sharing, which IS deterministic, is gated
-	// by cases 4 and 5 below.
+	// item of ENG-8467. Sharing a global between stages of one message is
+	// timing too, since each stage draws its own runtime from the pool; see
+	// where cases 4 and 5 were below.
 	report(t, "nodered/global-fresh-first-run", `
 nodered_js:
   code: |
@@ -629,22 +630,11 @@ nodered_js:
 	// docs/processing/tag-processor.md — and tagproc/cache-across-stages gates the
 	// path that is. ENG-8467.
 
-	// 5 — a global left by defaults, seen by the condition if expression.
-	report(t, "tagproc/global-defaults-to-if", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    globalThis.seenByIf = "set-in-defaults";
-    return msg;
-  conditions:
-    - if: typeof globalThis.seenByIf !== "undefined"
-      then: |
-        msg.payload = "if-saw-it";
-        return msg;
-  advancedProcessing: |
-    if (msg.payload !== "if-saw-it") { msg.payload = "if-did-not-see-it"; }
-    return msg;
-`, []any{1})
+	// Case 5 was tagproc/global-defaults-to-if: a global left by defaults, seen
+	// by the condition `if` expression. It goes for the same reason as case 4:
+	// the `if` draws its runtime from the pool, so whether it gets the one
+	// defaults used is sync.Pool timing. It failed 1 in 3 runs under
+	// GOGC=1 go test -race. ENG-8467.
 
 	// 6 — msg left behind by one run must not reach the next.
 	report(t, "nodered/msg-does-not-leak", `
@@ -773,8 +763,8 @@ tag_processor:
 `, []any{1})
 
 	// 12b — two cases a UAT against the built binary found unwatched
-	// (2026-12-03). Both are inherent to WrapScript's shape rather than
-	// defects it introduced, and both are what a customer reads when their
+	// (2026-12-03). Both are inherent to the shape of pkg/jsruntime's
+	// wrapScript rather than defects it introduced, and both are what a customer reads when their
 	// script will not start or throws, so they are pinned here: a change to
 	// either is a diff hunk, not a surprise.
 	//
@@ -1013,13 +1003,11 @@ tag_processor:
 	// and the very next stage of the SAME message fails the bind. Before
 	// ENG-8282 the drop was labeled infra_failed and the log showed no code;
 	// after, js_throw with the user's source, like any other script fault.
-	// Both stages of one message, so which pooled runtime the message lands
-	// on is not in play here — the same put/get adjacency cases 4 and 5 rely
-	// on. nodered_js has only one stage per processor, so its equivalent
+	// nodered_js has only one stage per processor, so its equivalent
 	// (poison survives only across messages, through the pool) is timing and
 	// cannot be probed deterministically — see case 3.
-	// tagproc/poison-advanced-bind goes with the other three, and for the same
-	// reason: defaults poisons the runtime and advanced binds on whatever the
+	// tagproc/poison-advanced-bind goes with the other cross-stage cases, and
+	// for the same reason: defaults poisons the runtime and advanced binds on whatever the
 	// pool hands back. It survived the first six regenerations and flipped on
 	// the seventh, which is the worst kind of case to keep — it would have gone
 	// green in review and red in somebody else's CI run. After this commit every

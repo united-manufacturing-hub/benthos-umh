@@ -6,24 +6,28 @@ Use the `tag_processor` compared to the `nodered_js` when you are processing tag
 
 The JavaScript stages use the same environment as the `nodered_js` processor. For the full list of available globals (`msg`, `console`, `cache`), see the [JavaScript API Reference](javascript-api.md).
 
-Each stage is its own script run. Carry a value from one stage to the next with `msg`, and carry one across messages with `cache`:
+Each stage is its own script run. To carry a value from one stage to the next stage of the same message, put it in `msg.meta`:
 
 ```javascript
 // defaults
-cache.set("last_serial", msg.payload.serial);
+msg.meta.unit = "celsius";
 return msg;
 
 // advancedProcessing
-if (cache.exists("last_serial")) { msg.payload.previous_serial = cache.get("last_serial"); }
+if (msg.meta.unit === "celsius") { msg.payload = msg.payload * 1.8 + 32; }
 return msg;
 ```
+
+Metadata values are stored as text, so a number set in `msg.meta` comes back as a string. The value also stays on the message as metadata after the processor.
+
+Use `cache` only for values that must outlive one message, such as the last value seen. The processor runs each stage over the whole batch before the next stage starts. So do not use `cache` to hand a value from one stage to a later stage of the same message: with more than one message in a batch, the later stage sees what the last message wrote.
 
 One `cache` is shared by every message the pipeline has in flight. `cache.get`
 and `cache.set` are separate operations with no way to combine them, so at the
 default concurrency a stage that reads an entry, changes it and writes it back
 can interleave with another message doing the same, and one of the two updates
 is lost. Nothing reports this — there is no error and no log line. Write
-values you already hold, as above, rather than values derived from a
+values you already hold rather than values derived from a
 `cache.get` you just made. `pipeline.threads: 1` runs one message at a time
 and makes read-then-write safe, at the cost of the pipeline's parallelism.
 

@@ -53,7 +53,7 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 	processor := &NodeREDJSProcessor{
 		program:           program,
 		runner:            newRunner(logger, c),
-		originalCode:      WrapScript(code),
+		originalCode:      wrapScript(code),
 		logger:            logger,
 		cache:             c,
 		messagesProcessed: metrics.NewCounter("messages_processed"),

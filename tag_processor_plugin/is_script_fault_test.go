@@ -92,7 +92,8 @@ func TestIsScriptFaultClassifiesEveryErrorRunCanReturn(t *testing.T) {
 	// Retrying is what makes it deterministic: poison again, draw again. It
 	// never gives up quietly — if a hundred draws in a row all miss, the
 	// bind-failure path is unreachable, and that is a finding rather than a
-	// reason to skip.
+	// reason to skip. ENG-8467 records this retry as a known limit of testing
+	// through sync.Pool.
 	bindFailure := func(draw func(*jsruntime.Runner) (error, bool)) error {
 		t.Helper()
 		for attempt := 0; attempt < 100; attempt++ {
