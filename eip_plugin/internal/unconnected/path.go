@@ -16,6 +16,7 @@ package unconnected
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -33,15 +34,9 @@ type tagPath struct {
 	bitPosition int
 }
 
-// parseTagPath builds the requested path for tag the way gologix's ioi.go
-// does, the reference implementation for the Logix tag-name grammar: the
-// name is lowercased and split on "."; each part is one ANSI symbolic
-// segment (0x91, the length, the bytes, and the pad of an odd one), except
-// that an array part "[…]" also carries one element segment per index,
-// and a numeric part of at most 31 is a bit access, which sends nothing. A
-// part longer than 255 bytes cannot ride in a 0x91 segment's one-byte
-// length and is refused here, where gologix would corrupt the request with
-// a truncated length.
+// parseTagPath builds the requested path for tag as gologix's ioi.go does:
+// one ANSI Extended Symbol Segment per lowercased "."-separated part, an
+// element segment per array index, and nothing for a bit number up to 31.
 func parseTagPath(tag string) (tagPath, error) {
 	parsed := tagPath{path: make([]byte, 0, 64)}
 
@@ -88,11 +83,16 @@ func parseTagPath(tag string) (tagPath, error) {
 	return parsed, nil
 }
 
-// symbolicSegment builds one ANSI symbolic segment: 0x91, the name's
-// length, the name's bytes, and the pad byte of an odd one, whole words.
+// symbolicSegment builds one ANSI Extended Symbol Segment (Volume 1
+// §C-1.4.5.2): 0x91, the name's length, the name's bytes, and the pad byte
+// of an odd one. The length is one byte, so a name longer than 255 bytes is
+// refused rather than sent with a truncated length.
 func symbolicSegment(name string) ([]byte, error) {
+	if name == "" {
+		return nil, errors.New("the tag name has an empty part; check it for a doubled, leading or trailing dot, or a bracket with no name before it")
+	}
 	if len(name) > 255 {
-		return nil, fmt.Errorf("tag name part %q is %d bytes, and a symbolic segment announces at most 255", name, len(name))
+		return nil, fmt.Errorf("tag name part %q is %d bytes, and a symbol segment carries at most 255; shorten the tag name", name, len(name))
 	}
 
 	segment := make([]byte, 0, 2+len(name)+1)

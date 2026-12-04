@@ -38,7 +38,7 @@ import (
 var _ CIPReader = (*unconnected.Client)(nil)
 
 // unconnectedTagPath is the requested path of a tag name: one ANSI
-// symbolic segment.
+// Extended Symbol Segment.
 func unconnectedTagPath(name string) []byte {
 	p := []byte{0x91, byte(len(name))}
 	p = append(p, name...)
@@ -95,9 +95,9 @@ var _ = Describe("ethernetip input over the unconnected transport", func() {
 		func(ctx SpecContext) {
 			srv := faulteip.New(GinkgoT())
 			putIdentityAttributes(srv)
-			good := srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+			srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
 			bad := srv.PutTag(unconnectedTagPath("bad"), 0xC4, binary.LittleEndian.AppendUint32(nil, 0))
-			refuse := srv.RefuseTagRead(bad, 0x04, 0x0311)
+			refuse := srv.RefuseTagRead(bad, 0x01, 0x0311)
 			logs := &logRecords{}
 
 			input := unconnectedInput(srv, []*CIPReadItem{
@@ -134,8 +134,13 @@ var _ = Describe("ethernetip input over the unconnected transport", func() {
 			Expect(input.CIP.Connected()).To(BeTrue())
 			batch, _, err = input.ReadBatch(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(batch).To(HaveLen(1))
-			Expect(good).NotTo(BeNil())
+			Expect(batch).To(HaveLen(1), "the second poll did not publish the good tag")
+			value, err = batch[0].AsBytes()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(value)).To(Equal("42"))
+			name, _ = batch[0].MetaGet("eip_tag_name")
+			Expect(name).To(Equal("good"))
+			Expect(refuse.Count()).To(Equal(2), "the second poll did not read the refused tag again")
 
 			// this transport never opens or closes a CIP connection
 			Expect(c.LargeForwardOpens() + c.ForwardOpens()).To(BeZero())
@@ -145,6 +150,44 @@ var _ = Describe("ethernetip input over the unconnected transport", func() {
 			Expect(c.ForwardCloses()).To(BeZero(), "Close sent a Forward Close for a connection that never existed")
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 			expectClientSockets(srv, 0, "Close left a socket open")
+		})
+
+	// A tag whose reply body does not fit its configured type, here a UDT
+	// configured as string, fails that tag alone: the session stays up, the
+	// skip path logs the tag by name, and the healthy tag keeps publishing
+	// poll after poll instead of the input reconnecting every poll.
+	It("skips a tag whose reply does not fit its type and keeps the session",
+		func(ctx SpecContext) {
+			srv := faulteip.New(GinkgoT())
+			putIdentityAttributes(srv)
+			srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+			// a structure handle, then a DINT 42 a string read takes for its
+			// length, and four bytes more
+			srv.PutTag(unconnectedTagPath("udt"), 0x02A0,
+				append([]byte{0x34, 0x12}, binary.LittleEndian.AppendUint64(nil, 42)...))
+			logs := &logRecords{}
+
+			input := unconnectedInput(srv, []*CIPReadItem{
+				{TagName: "good", CIPDatatype: gologix.CIPTypeDINT},
+				{TagName: "udt", CIPDatatype: gologix.CIPTypeSTRING},
+			}, logs)
+			Expect(input.Connect(ctx)).To(Succeed())
+
+			for range 2 {
+				batch, _, err := input.ReadBatch(ctx)
+				Expect(err).NotTo(HaveOccurred(), "the misfit tag made the input reconnect")
+				Expect(batch).To(HaveLen(1), "the healthy tag did not publish")
+				name, _ := batch[0].MetaGet("eip_tag_name")
+				Expect(name).To(Equal("good"))
+			}
+			Expect(input.CIP.Connected()).To(BeTrue(), "the misfit tag dropped the session")
+			Expect(srv.Conns()).To(HaveLen(1), "the input opened a new session")
+			Expect(logs.messages(slog.LevelWarn)).To(ContainElement(And(
+				ContainSubstring("Skipping udt"),
+				ContainSubstring("check the tag's type and length settings"),
+			)), "the skip log does not name the tag and what to check")
+
+			Expect(input.Close(ctx)).To(Succeed())
 		})
 
 	// A transport error drops the session — on this transport the client

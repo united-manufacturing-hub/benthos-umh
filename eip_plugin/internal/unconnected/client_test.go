@@ -58,10 +58,10 @@ func newTestClient(srv *faulteip.Server) *Client {
 // which may be empty: the zero-length route of a device that needs no
 // routing.
 func newTestClientPath(srv *faulteip.Server, path string) *Client {
+	GinkgoHelper()
+
 	parsed, err := gologix.ParsePath(path)
-	if err != nil {
-		panic(err)
-	}
+	Expect(err).NotTo(HaveOccurred(), "could not set the test up")
 
 	return NewClient(gologix.Controller{
 		IpAddress: srv.Host(),
@@ -162,8 +162,8 @@ var _ = Describe("Client", func() {
 				"the socket the second Connect refused was never open, so the absence window proved nothing")
 		})
 
-		// Pins the #537 contract on the new door: a connect that fails at
-		// RegisterSession leaves nothing open on the target. faulteip
+		// Pins that a connect that fails at RegisterSession leaves nothing
+		// open on the target. faulteip
 		// refuses with encapsulation status 0x69, as a target that does not
 		// support the protocol version must (Volume 2 §2-4.4.3), and the
 		// client must not use the handle such a reply carries, because it

@@ -89,7 +89,7 @@ func (c *Client) Connect() error {
 		var err error
 		route, err = paddedRoute(c.controller.Path.Bytes())
 		if err != nil {
-			return fmt.Errorf("the route path to the controller at %s is not a list of port segments; check the path setting: %w", c.endpoint(), err)
+			return fmt.Errorf("cannot route to the controller at %s; check the path setting: %w", c.endpoint(), err)
 		}
 	}
 
@@ -113,8 +113,9 @@ func (c *Client) Connect() error {
 	return nil
 }
 
-// Connected reports whether the session is up. A lost socket or a reply
-// the client cannot match or read drops it; a refused request does not.
+// Connected reports whether the session is up. A lost socket, a reply frame
+// the client cannot trust or an invalid session handle drops it; a refused
+// request or a reply that does not fit the configured type does not.
 func (c *Client) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -178,34 +179,35 @@ func (c *Client) registerSession(conn net.Conn, timeout time.Duration) (uint32, 
 	if replyHdr.SessionHandle == 0 {
 		return 0, fmt.Errorf("the controller at %s registered the session with handle 0, which this client does not use", c.endpoint())
 	}
+	// §2-3.7: the receiver "shall discard encapsulated packets with a
+	// non-zero option field"
+	if replyHdr.Options != 0 {
+		return 0, fmt.Errorf("the controller at %s answered the session registration with encapsulation options 0x%08X, which must be 0; check that it is an EtherNet/IP device", c.endpoint(), replyHdr.Options)
+	}
+	// Table 2-4.8: the body is the protocol version and the session
+	// options, two bytes each
+	if len(replyBody) != 4 {
+		return 0, fmt.Errorf("the controller at %s answered the session registration with %d bytes, not the 4 bytes of protocol version and session options; check that it is an EtherNet/IP device", c.endpoint(), len(replyBody))
+	}
 	// §2-4.4.3: "The Protocol Version field shall equal the requested
 	// version if the originator was successfully registered."
-	if len(replyBody) < 2 || binary.LittleEndian.Uint16(replyBody) != 1 {
-		return 0, fmt.Errorf("the controller at %s did not confirm encapsulation protocol version 1", c.endpoint())
+	if version := binary.LittleEndian.Uint16(replyBody); version != 1 {
+		return 0, fmt.Errorf("the controller at %s did not confirm encapsulation protocol version 1 (protocol version %d)", c.endpoint(), version)
+	}
+	// §2-4.4.3: the Options field returns the originator's value, which
+	// "shall be zero"
+	if options := binary.LittleEndian.Uint16(replyBody[2:]); options != 0 {
+		return 0, fmt.Errorf("the controller at %s registered the session with session options 0x%04X, not the 0 this client asked for", c.endpoint(), options)
 	}
 
 	return replyHdr.SessionHandle, nil
 }
 
-// unreadableError marks a reply that was framed and matched to its request
-// but whose body cannot be decoded.
-type unreadableError struct {
-	err error
-}
-
-func (e unreadableError) Error() string { return e.err.Error() }
-
-func (e unreadableError) Unwrap() error { return e.err }
-
-// unreadable wraps err, a decode error, as an unreadableError.
-func unreadable(err error) error {
-	return unreadableError{err: err}
-}
-
 // roundTrip sends embedded, an embedded request, as an Unconnected Send and
-// decodes the CIP reply with decode. A reply whose body cannot be decoded —
-// any error that is an unreadableError — drops the session: the answer the
-// request waits for may still be behind it.
+// decodes the CIP reply with decode. A reply whose items or CIP reply header
+// cannot be parsed drops the session, because the stream can no longer be
+// trusted. An error from decode, about a reply's body, keeps the session:
+// one misconfigured tag does not cost the other tags their reads.
 func roundTrip[T any](c *Client, embedded []byte, decode func(cipReply) (T, error)) (T, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -217,26 +219,13 @@ func roundTrip[T any](c *Client, embedded []byte, decode func(cipReply) (T, erro
 		return zero, err
 	}
 
-	value, err := decodeBody(body, embedded[0], decode)
-	if unreadableErr := (unreadableError{}); errors.As(err, &unreadableErr) {
-		return zero, c.dropLocked(fmt.Errorf("the controller at %s sent a reply this client cannot read; reconnecting: %w", c.endpoint(), err))
-	}
-
-	return value, err
-}
-
-// decodeBody decodes body, the body of a SendRRData reply to a request of
-// service, with decode.
-func decodeBody[T any](body []byte, service byte, decode func(cipReply) (T, error)) (T, error) {
-	var zero T
-
 	cip, err := unconnectedReplyItem(body)
 	if err != nil {
-		return zero, unreadable(err)
+		return zero, c.dropLocked(fmt.Errorf("the controller at %s sent a reply this client cannot read; reconnecting: %w", c.endpoint(), err))
 	}
-	reply, err := parseCIPReply(cip, service)
+	reply, err := parseCIPReply(cip, embedded[0])
 	if err != nil {
-		return zero, unreadable(err)
+		return zero, c.dropLocked(fmt.Errorf("the controller at %s sent a reply this client cannot read; reconnecting: %w", c.endpoint(), err))
 	}
 
 	return decode(reply)
@@ -250,7 +239,13 @@ func (c *Client) exchangeLocked(embedded []byte) ([]byte, error) {
 		return nil, fmt.Errorf("not connected to the controller at %s", c.endpoint())
 	}
 
-	body := buildSendRRData(buildUnconnectedSend(embedded, c.route))
+	cip := buildUnconnectedSend(embedded, c.route)
+	// Volume 2 §2-3.1: "a CIP UCMM message is still limited to 504 bytes
+	// even when encapsulated"
+	if len(cip) > ucmmMaxSize {
+		return nil, fmt.Errorf("the request is %d bytes, and an unconnected message carries at most %d; shorten the tag name or the path setting; the connection stays up", len(cip), ucmmMaxSize)
+	}
+	body := buildSendRRData(cip)
 
 	c.context++
 	context := c.context
@@ -272,6 +267,12 @@ func (c *Client) exchangeLocked(embedded []byte) ([]byte, error) {
 	if replyHdr.Command != cmdSendRRData {
 		return nil, c.dropLocked(fmt.Errorf("the controller at %s answered with another command; reconnecting (command 0x%04X, want 0x%04X)",
 			c.endpoint(), replyHdr.Command, cmdSendRRData))
+	}
+	// Volume 2 §2-3.7: the receiver "shall discard encapsulated packets
+	// with a non-zero option field", so such a reply is no answer, and the one
+	// this request waits for may still be behind it
+	if replyHdr.Options != 0 {
+		return nil, c.dropLocked(fmt.Errorf("the controller at %s sent a reply with encapsulation options 0x%08X, which must be 0; reconnecting", c.endpoint(), replyHdr.Options))
 	}
 	// Volume 2 §2-6.3.1: the sender context matches an unconnected reply to
 	// its request. A reply with another context is not this request's
