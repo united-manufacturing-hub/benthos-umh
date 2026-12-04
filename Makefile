@@ -46,6 +46,9 @@ CONNECT_VENDOR := .connect-patched
 PATCHED_MODFILE := go.patched.mod
 PATCHED_SUMFILE := go.patched.sum
 PATCHED_GOFLAGS := -modfile=$(PATCHED_MODFILE) -tags=connect_patched
+# Hash of go.mod, go.sum and both patches. patch-connect skips the copy while
+# it matches, so a second make target does not delete a copy a build is using.
+CONNECT_PATCH_STAMP := $(CONNECT_VENDOR)/.umh-patch-stamp
 
 .PHONY: all
 all: clean build
@@ -73,7 +76,12 @@ build: patch-connect
 
 .PHONY: patch-connect
 patch-connect:
-	@GOFLAGS= go mod download $(CONNECT_PKG) && \
+	@STAMP=$$(cat go.mod go.sum $(CONNECT_KEY_FILTER_PATCH) $(CONNECT_FORWARD_PATCH) | git hash-object --stdin) && \
+	if [ -f $(PATCHED_MODFILE) ] && [ "$$(cat $(CONNECT_PATCH_STAMP) 2>/dev/null)" = "$$STAMP" ]; then \
+	  echo "$(CONNECT_VENDOR) is current; build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""; \
+	  exit 0; \
+	fi && \
+	GOFLAGS= go mod download $(CONNECT_PKG) && \
 	CONNECT_SRC=$$(GOFLAGS= go list -m -f '{{.Dir}}' $(CONNECT_PKG)) && \
 	test -n "$$CONNECT_SRC" && \
 	rm -rf $(CONNECT_VENDOR) $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && mkdir -p $(CONNECT_VENDOR) && \
@@ -84,16 +92,14 @@ patch-connect:
 	  git apply -p1 ../$(CONNECT_FORWARD_PATCH) ) && \
 	cp go.mod $(PATCHED_MODFILE) && cp go.sum $(PATCHED_SUMFILE) && \
 	go mod edit -replace $(CONNECT_PKG)=./$(CONNECT_VENDOR) $(PATCHED_MODFILE) && \
+	echo "$$STAMP" > $(CONNECT_PATCH_STAMP) && \
 	echo "patched $(CONNECT_PKG) -> ./$(CONNECT_VENDOR); committed go.mod untouched." && \
 	echo "build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""
 
-# Runs the tests connect-key-filter.patch adds, against the patched copy.
-# recordsToBatch is shared by connect's own redpanda and kafka_franz inputs,
-# so these also pin that the patch leaves them unchanged without key_pattern.
 .PHONY: test-connect-patches
 test-connect-patches: patch-connect
 	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 \
-		-run 'TestRecordsToBatch|TestNewFranzReaderOrderedKeyPattern' \
+		-run 'TestRecordsToBatch|TestNewFranzReaderOrderedKeyPattern|TestNewFranzReaderToggledRefusesKeyPattern' \
 		$(CONNECT_PKG)/internal/impl/kafka
 
 .PHONY: unpatch-connect

@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/franz_reader_ordered.go b/internal/impl/kafka/franz_reader_ordered.go
-index 263a478..d5a3237 100644
+index 263a478..a2e1e30 100644
 --- a/internal/impl/kafka/franz_reader_ordered.go
 +++ b/internal/impl/kafka/franz_reader_ordered.go
 @@ -17,6 +17,8 @@ package kafka
@@ -19,17 +19,18 @@ index 263a478..d5a3237 100644
  )
  
  // commitPeriodField returns the commit_period field of the Kafka inputs that
-@@ -94,6 +97,17 @@ func FranzReaderOrderedConfigFields() []*service.ConfigField {
+@@ -94,6 +97,18 @@ func FranzReaderOrderedConfigFields() []*service.ConfigField {
  	}
  }
  
 +// FranzReaderOrderedKeyPatternField returns the key_pattern field. It is not
 +// part of FranzReaderOrderedConfigFields: an input that adds it must drop the
 +// empty placeholder messages it produces (see recordsToBatch). Only the
-+// ordered reader reads it; unordered_processing ignores it.
++// ordered reader reads it, so the toggled reader refuses it together with
++// unordered_processing.
 +func FranzReaderOrderedKeyPatternField() *service.ConfigField {
 +	return service.NewStringField(kroFieldKeyPattern).
-+		Description("An RE2 regular expression matched against each record's raw key. Records whose key does not match are dropped before a message is built; their offsets still commit. If the last record of a fetch does not match, it is kept as an empty message without metadata, which the input must drop.").
++		Description("An RE2 regular expression matched against each record's raw key. Records whose key does not match are dropped before a message is built; their offsets still commit. If the last record of a fetch does not match, it is kept as an empty message without metadata, which the input must drop. Cannot be combined with `unordered_processing`.").
 +		Default("").
 +		Advanced()
 +}
@@ -37,7 +38,7 @@ index 263a478..d5a3237 100644
  //------------------------------------------------------------------------------
  
  // FranzReaderOrdered implements a kafka reader using the franz-go library.
-@@ -109,6 +123,8 @@ type FranzReaderOrdered struct {
+@@ -109,6 +124,8 @@ type FranzReaderOrdered struct {
  	readBackOff           backoff.BackOff
  	topicLagRefreshPeriod time.Duration
  	batchMaxSize          uint64
@@ -46,7 +47,7 @@ index 263a478..d5a3237 100644
  
  	// lagMetricName is the name of the consumer lag gauge emitted by this
  	// reader. It is owned by the input rather than the reader so that inputs
-@@ -156,6 +172,15 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
+@@ -156,6 +173,15 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
  		return nil, err
  	}
  
@@ -62,7 +63,7 @@ index 263a478..d5a3237 100644
  	return &f, nil
  }
  
-@@ -170,24 +195,40 @@ type batchWithRecords struct {
+@@ -170,24 +196,40 @@ type batchWithRecords struct {
  	size uint64
  }
  
@@ -115,7 +116,7 @@ index 263a478..d5a3237 100644
  
  		// The record lives on for checkpointing, but we don't need the contents
  		// going forward so discard these. This looked fine to me but could
-@@ -632,7 +673,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
+@@ -632,7 +674,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
  					return
  				}
  
@@ -126,10 +127,10 @@ index 263a478..d5a3237 100644
  				}
 diff --git a/internal/impl/kafka/franz_reader_ordered_key_filter_test.go b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
 new file mode 100644
-index 0000000..772e538
+index 0000000..d1ba94b
 --- /dev/null
 +++ b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,211 @@
 +// Copyright 2026 Redpanda Data, Inc.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -148,6 +149,7 @@ index 0000000..772e538
 +
 +import (
 +	"regexp"
++	"sync"
 +	"testing"
 +
 +	"github.com/stretchr/testify/assert"
@@ -205,6 +207,21 @@ index 0000000..772e538
 +	}
 +}
 +
++func TestRecordsToBatchNoKeyFilterSetsLag(t *testing.T) {
++	lagCache := new(sync.Map)
++	lagCache.Store("t_0", int64(7))
++	consumerLag := &ConsumerLag{topicLagCache: lagCache}
++
++	batch := recordsToBatch(keyFilterTestRecords("a", "b"), consumerLag, nil, nil)
++
++	require.Len(t, batch.b, 2)
++	for _, m := range batch.b {
++		lag, ok := m.m.MetaGetMut("kafka_lag")
++		require.True(t, ok)
++		assert.Equal(t, int64(7), lag)
++	}
++}
++
 +func TestRecordsToBatchKeyFilter(t *testing.T) {
 +	keyOmitted := service.MockResources().Metrics().NewCounter("key_omitted_records")
 +	filter := regexp.MustCompile(`^keep`)
@@ -251,12 +268,34 @@ index 0000000..772e538
 +	})
 +}
 +
++const keyFilterTestBaseConfig = `
++seed_brokers: [ "localhost:9092" ]
++topics: [ "foo" ]
++consumer_group: cg
++`
++
 +func TestNewFranzReaderOrderedKeyPattern(t *testing.T) {
++	const base = keyFilterTestBaseConfig
++
 +	spec := service.NewConfigSpec().
 +		Fields(FranzConnectionFields()...).
 +		Fields(FranzConsumerFields()...).
 +		Fields(FranzReaderOrderedConfigFields()...).
 +		Field(FranzReaderOrderedKeyPatternField())
++
++	t.Run("an input that does not declare the field leaves the filter off", func(t *testing.T) {
++		undeclared := service.NewConfigSpec().
++			Fields(FranzConnectionFields()...).
++			Fields(FranzConsumerFields()...).
++			Fields(FranzReaderOrderedConfigFields()...)
++		conf, err := undeclared.ParseYAML(base, nil)
++		require.NoError(t, err)
++
++		rdr, err := NewFranzReaderOrderedFromConfig(conf, service.MockResources(), nil)
++		require.NoError(t, err)
++		assert.Nil(t, rdr.keyFilter)
++		assert.Nil(t, rdr.keyOmitted)
++	})
 +
 +	newReader := func(t *testing.T, yaml string) (*FranzReaderOrdered, error) {
 +		t.Helper()
@@ -264,12 +303,6 @@ index 0000000..772e538
 +		require.NoError(t, err)
 +		return NewFranzReaderOrderedFromConfig(conf, service.MockResources(), nil)
 +	}
-+
-+	const base = `
-+seed_brokers: [ "localhost:9092" ]
-+topics: [ "foo" ]
-+consumer_group: cg
-+`
 +
 +	t.Run("unset leaves the filter off", func(t *testing.T) {
 +		rdr, err := newReader(t, base)
@@ -291,3 +324,47 @@ index 0000000..772e538
 +		require.ErrorContains(t, err, "key_pattern")
 +	})
 +}
++
++func TestNewFranzReaderToggledRefusesKeyPatternWhenUnordered(t *testing.T) {
++	spec := service.NewConfigSpec().
++		Fields(FranzConnectionFields()...).
++		Fields(FranzConsumerFields()...).
++		Fields(FranzReaderToggledConfigFields()...).
++		Field(FranzReaderOrderedKeyPatternField())
++
++	conf, err := spec.ParseYAML(keyFilterTestBaseConfig+`
++key_pattern: '^umh\.v1\.'
++unordered_processing:
++  enabled: true
++`, nil)
++	require.NoError(t, err)
++
++	_, err = NewFranzReaderToggledFromConfig(conf, service.MockResources(), nil)
++	require.ErrorContains(t, err, "key_pattern cannot be combined with unordered_processing.enabled")
++}
+diff --git a/internal/impl/kafka/franz_reader_toggled.go b/internal/impl/kafka/franz_reader_toggled.go
+index 3246414..09e5e64 100644
+--- a/internal/impl/kafka/franz_reader_toggled.go
++++ b/internal/impl/kafka/franz_reader_toggled.go
+@@ -15,6 +15,8 @@
+ package kafka
+ 
+ import (
++	"fmt"
++
+ 	"github.com/Jeffail/shutdown"
+ 	"github.com/twmb/franz-go/pkg/kgo"
+ 
+@@ -70,6 +72,12 @@ func NewFranzReaderToggledFromConfig(conf *service.ParsedConfig, res *service.Re
+ 		return nil, err
+ 	}
+ 	if unordered {
++		// Only the ordered reader filters on key_pattern, so refuse it here
++		// rather than silently delivering every record.
++		if keyPattern, _ := conf.FieldString(kroFieldKeyPattern); keyPattern != "" {
++			return nil, fmt.Errorf("%v cannot be combined with %v.%v", kroFieldKeyPattern, krtFieldUnordered, krtFieldUnorderedEnabled)
++		}
++
+ 		f := FranzReaderUnordered{
+ 			res:     res,
+ 			log:     res.Logger(),

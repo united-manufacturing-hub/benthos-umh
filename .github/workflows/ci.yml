@@ -208,8 +208,8 @@ jobs:
         run: make build
       - name: Start the binary
         run: tmp/bin/benthos --version
-      # make build has just applied the connect patches; this runs the tests
-      # they carry against the patched copy.
+      # Runs the tests connect-key-filter.patch carries, against the copy
+      # make build has just patched (patch-connect reuses it).
       - name: Test the connect patches
         if: |
           needs.detect-changes.outputs.all == 'true' ||
