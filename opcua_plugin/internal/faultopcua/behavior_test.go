@@ -140,7 +140,7 @@ var _ = Describe("a node that misbehaves", func() {
 		Eventually(closed, "5s").Should(BeClosed(), "Close never returned: the held hook was never released")
 	})
 
-	// A cut is the one misbehaviour that lives below the services, so the
+	// A cut is the one misbehavior that lives below the services, so the
 	// evidence is a socket that closed, not a status code: Cuts is the
 	// witness beside the hook's own record.
 	It("cuts the session a write arrived on", func() {
@@ -151,7 +151,7 @@ var _ = Describe("a node that misbehaves", func() {
 		// caller's write returns the moment the hook cuts -- before the
 		// hook has recorded what the cut closed. hookRan increments
 		// first, so it is written before the client is released;
-		// cutDone is signalled last, so a spec that waits for it reads
+		// cutDone is signaled last, so a spec that waits for it reads
 		// a counter the hook has finished writing.
 		cutDone := make(chan struct{}, 1)
 		srv.Behave(v, faultopcua.Behavior{
@@ -206,7 +206,7 @@ var _ = Describe("a node that misbehaves", func() {
 	//
 	// The request is a real client's, so the connection the first hook
 	// cuts is a real one. The client never sees the answer -- cutting
-	// takes down the socket the response would have travelled on, which is
+	// takes down the socket the response would have traveled on, which is
 	// the point -- so the witness here is the second node's hook: it must
 	// not have run.
 	It("serves nothing more of a batch a hook has cut", func() {

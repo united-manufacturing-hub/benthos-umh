@@ -33,7 +33,7 @@ import (
 // and the same client proves both: the server announces a stored value to a
 // subscriber, and it does so without consulting the node's hooks.
 //
-// The second is the behaviour change the hook model brought: under the arm
+// The second is the behavior change the hook model brought: under the arm
 // methods a monitored item's read met an armed fault, and now it does not.
 // [Server.ns] answers it directly. The internal suite pins that against
 // Attribute itself; this pins it where a consumer would meet it, through a

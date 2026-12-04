@@ -119,12 +119,12 @@ func (ns *faultNamespace) write(c *Conn, id *ua.NodeID, attr ua.AttributeID, val
 // on one of the server's goroutines fails the test instead of killing the
 // binary. A hook that panicked has answered nothing, so the honest answer
 // stands.
-func (ns *faultNamespace) hookRead(c *Conn, hook func(*Conn) *ua.DataValue) (dv *ua.DataValue) {
+func (ns *faultNamespace) hookRead(c *Conn, hook func(*Conn) *ua.DataValue) *ua.DataValue {
 	defer ns.recoverHook("Read")
 	return hook(c)
 }
 
-func (ns *faultNamespace) hookWrite(c *Conn, hook func(*Conn, *ua.DataValue) (ua.StatusCode, bool), val *ua.DataValue) (code ua.StatusCode, handled bool) {
+func (ns *faultNamespace) hookWrite(c *Conn, hook func(*Conn, *ua.DataValue) (ua.StatusCode, bool), val *ua.DataValue) (ua.StatusCode, bool) {
 	defer ns.recoverHook("Write")
 	return hook(c, val)
 }
