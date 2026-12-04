@@ -97,10 +97,9 @@ test-schema-export: $(GOTESTSUM)
 # faulteip's tests use plain testing, which Ginkgo cannot report, so
 # gotestsum runs them and writes their JUnit report; every other eip package,
 # unconnected included, is a Ginkgo suite. check-surface.sh gates the
-# exported surface of faulteip and unconnected first, so a growth of it
-# stops the target that sees it. Each call passes the package's budget of
-# exported declarations; a pull request that grows one bumps it here and
-# updates the reason beside it.
+# exported surface of faulteip and unconnected first: each call passes the
+# package's exact number of exported declarations, and a pull request that
+# changes one updates it here with the reason beside it.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
 # 45: faulteip's fault server API
