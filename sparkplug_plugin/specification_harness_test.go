@@ -14,15 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Harness for the tests of sparkplug_plugin/SPECIFICATION.md. Each test runs the
-// real sparkplug_b input or output in a Benthos stream against the Mosquitto
-// broker that `make test-sparkplug-specification` starts. Two parts observe the
-// traffic: an observer client subscribed on the broker, and a proxy between the
-// plugin and the broker that records each packet in the order the plugin wrote
-// it. The proxy also creates the conditions that the specification marks as
-// timing-dependent: it drops connections, refuses reconnects, withholds
-// acknowledgements, rewrites a SUBACK and stops reading from the plugin. A test
-// asserts what the plugin does today, as the specification states it.
+// Harness for the SPECIFICATION.md tests: a broker observer and a fault-injecting proxy between the plugin and Mosquitto.
 
 package sparkplug_plugin_test
 
@@ -70,9 +62,7 @@ const (
 	mqttPacketSuback    byte = 9
 )
 
-// the plugin writes a packet of this size slower than the socket buffers of
-// both proxy ends can take it (macOS caps each at 4 MiB), so a proxy that stops
-// reading leaves the plugin inside the write
+// larger than both proxy socket buffers together (macOS caps each at 4 MiB), so a proxy that stops reading blocks the plugin's write
 const blockingValueSize = 24 << 20
 
 func brokerAddress() string {
@@ -120,8 +110,7 @@ func (r *logRecorder) count(substring string) int {
 	return strings.Count(r.text(), substring)
 }
 
-// printOnFailure writes the end of the plugin log to the spec report when the
-// spec failed.
+// printOnFailure writes the end of the plugin log to the report of a failed spec.
 func (r *logRecorder) printOnFailure() {
 	if !CurrentSpecReport().Failed() {
 		return
@@ -205,10 +194,7 @@ func (o *observer) topics() []string {
 
 // --- Test clients that publish directly to the broker ----------------------
 
-// clearRetainedSparkplugMessages removes every retained message under
-// spBv1.0/# that earlier specs left on the broker. Mosquitto sends the retained
-// messages of a subscription before any message published after the SUBACK, so
-// the marker ends the wait.
+// clearRetainedSparkplugMessages removes retained spBv1.0/# messages; Mosquitto sends retained messages first, so a marker ends the wait.
 func clearRetainedSparkplugMessages() {
 	marker := "spBv1.0/" + uniqueName("marker") + "/NDATA/marker"
 	collector := newObserver("spBv1.0/#")
@@ -225,8 +211,7 @@ func clearRetainedSparkplugMessages() {
 	}
 }
 
-// connectTestClient fails the spec in its cleanup when the client lost its
-// broker connection, because every absence check on it would then pass.
+// connectTestClient fails the spec when the client lost its connection, because every absence check on it would then pass.
 func connectTestClient(clientID string) mqtt.Client {
 	var lost atomic.Pointer[error]
 	options := mqtt.NewClientOptions().
@@ -359,8 +344,7 @@ func readRemainingLength(reader io.Reader, encoded *bytes.Buffer) (int, error) {
 	return 0, errors.New("malformed remaining length")
 }
 
-// readPacketHead reads the fixed header and, for a PUBLISH, the topic. The
-// bytes read so far are kept in consumed.
+// readPacketHead reads the fixed header and, for a PUBLISH, the topic; consumed keeps the bytes read so far.
 func readPacketHead(reader io.Reader) (packetHead, *bytes.Buffer, error) {
 	consumed := &bytes.Buffer{}
 	first := make([]byte, 1)
@@ -413,8 +397,7 @@ func readPacketRest(reader io.Reader, head packetHead, consumed *bytes.Buffer) (
 	return packet, nil
 }
 
-// bodyBytesRead returns how many bytes after the fixed header readPacketHead
-// has consumed: the topic of a PUBLISH, nothing else.
+// bodyBytesRead returns the bytes after the fixed header that readPacketHead consumed: a PUBLISH topic, nothing else.
 func bodyBytesRead(head packetHead) int {
 	if head.packetType != mqttPacketPublish {
 		return 0
@@ -442,8 +425,7 @@ type proxyEvent struct {
 	duplicate  bool
 	payload    []byte
 	swallowed  bool
-	// held: a broker rule withheld the packet; released: the held packet was
-	// written to the plugin; replaced: a broker rule replaced its bytes
+	// held: withheld by a broker rule; released: a held packet was written later; replaced: a broker rule replaced the bytes
 	held     bool
 	released bool
 	replaced bool
@@ -461,8 +443,7 @@ const (
 // pluginPacketRule decides about a packet the plugin wrote, after its head.
 type pluginPacketRule func(connection int, head packetHead) pluginAction
 
-// brokerPacketRule may hold a packet from the broker until a channel closes,
-// while later packets pass, and may replace the packet's bytes.
+// brokerPacketRule may hold a broker packet until a channel closes, while later packets pass, and may replace its bytes.
 type brokerPacketRule func(connection int, packet mqttPacket) (hold <-chan struct{}, replacement []byte)
 
 type proxiedConnection struct {
@@ -510,8 +491,7 @@ func newFaultProxy() *faultProxy {
 			GinkgoWriter.Printf("proxy packets:\n%s\n", describeEvents(proxy.events()))
 		}
 	})
-	// the accept goroutine records a failed dial instead of calling Fail, which
-	// outside the spec goroutine needs GinkgoRecover and can outlive the spec
+	// a failed dial is recorded, because Fail outside the spec goroutine needs GinkgoRecover and can outlive the spec
 	DeferCleanup(proxy.expectBrokerReached)
 	return proxy
 }
@@ -723,8 +703,7 @@ func (p *faultProxy) events() []proxyEvent {
 	return append([]proxyEvent(nil), p.recorded...)
 }
 
-// pluginPublishTopic returns the topic of the last PUBLISH with this packet ID
-// that the plugin wrote on the connection.
+// pluginPublishTopic returns the topic of the plugin's last PUBLISH with this packet ID on the connection.
 func (p *faultProxy) pluginPublishTopic(connection int, packetID uint16) string {
 	events := p.events()
 	for index := len(events) - 1; index >= 0; index-- {
@@ -750,8 +729,7 @@ func (p *faultProxy) waitForEvent(description string, match func(proxyEvent) boo
 	return found
 }
 
-// pluginPublishes lists the PUBLISH packets the plugin wrote on a connection,
-// in the order it wrote them.
+// pluginPublishes lists the plugin's PUBLISH packets on a connection in write order.
 func (p *faultProxy) pluginPublishes(connection int) []proxyEvent {
 	var publishes []proxyEvent
 	for _, event := range p.events() {
@@ -772,8 +750,7 @@ func (p *faultProxy) pluginPacketTypes(connection int) []byte {
 	return types
 }
 
-// silentListener accepts TCP connections and never answers, so an MQTT client
-// waits for its CONNACK until its connect timeout.
+// silentListener accepts TCP connections and never answers, so an MQTT client waits for CONNACK until its connect timeout.
 type silentListener struct {
 	listener net.Listener
 	mu       sync.Mutex
@@ -925,8 +902,7 @@ func (i *inputUnderTest) consume(ctx context.Context, message *service.Message) 
 	return nil
 }
 
-// blockConsumer makes the next consumed message wait, so the input's reads
-// stop at the pipeline and later messages stay in the input's buffer.
+// blockConsumer makes the next consumed message wait, so later messages stay in the input's buffer.
 func (i *inputUnderTest) blockConsumer() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -968,9 +944,7 @@ func (i *inputUnderTest) waitForLog(substring string) {
 	Eventually(i.logs.text, 30*time.Second, 20*time.Millisecond).Should(ContainSubstring(substring))
 }
 
-// pluginSourceContains reports whether a non-test Go file of the plugin
-// contains text, so a check for an absent counter or log line fails when the
-// plugin no longer produces that counter or line at all.
+// pluginSourceContains checks the plugin's non-test source, so an absence check fails once the plugin no longer has that text at all.
 func pluginSourceContains(text string) bool {
 	files, err := filepath.Glob("*.go")
 	Expect(err).NotTo(HaveOccurred(), "could not set the test up: listing the plugin source")
@@ -987,18 +961,13 @@ func pluginSourceContains(text string) bool {
 	return false
 }
 
-// pluginLogText returns text after checking that the plugin source still
-// contains it; pass the constant part of a formatted log line.
+// pluginLogText returns text after checking that the plugin source still contains it; pass the constant part of a log line.
 func pluginLogText(text string) string {
 	Expect(pluginSourceContains(text)).To(BeTrue(), "could not set the test up: no plugin source file contains the log text %q", text)
 	return text
 }
 
-// counter reads a counter of the input from the Prometheus endpoint. The
-// endpoint lists a counter only after its first increment, so a counter that
-// was never incremented reads as 0. The name is first checked against the
-// plugin source, so a misspelled or removed counter fails the setup instead of
-// reading as 0.
+// counter reads an input counter from Prometheus; an unincremented counter reads as 0, so the name is checked against the source first.
 func (i *inputUnderTest) counter(name string) float64 {
 	Expect(pluginSourceContains(`NewCounter("`+name+`")`)).To(BeTrue(),
 		"could not set the test up: the input registers no counter %s, so it would always read as 0", name)

@@ -14,11 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b output against section 5.1 of SPECIFICATION.md:
-// session and bdSeq (OUT-SESS), host state (OUT-STATE), deaths (OUT-DEATH) and
-// commands (OUT-CMD). The relay in this file keeps the whole CONNECT and
-// SUBSCRIBE packets the plugin writes, which the harness proxy does not, so the
-// tests can read the Will, the clean session flag and the subscriptions.
+// Tests of the sparkplug_b output against OUT-SESS, OUT-STATE, OUT-DEATH and OUT-CMD, with a relay that keeps whole CONNECT and SUBSCRIBE packets.
 
 package sparkplug_plugin_test
 
@@ -50,8 +46,7 @@ type outSessionPacket struct {
 	packet     mqttPacket
 }
 
-// outSessionRelay forwards each plugin connection to target and records every
-// packet the plugin writes, whole, with the time the relay read it.
+// outSessionRelay forwards each plugin connection to target and records every packet the plugin writes, with the time it was read.
 type outSessionRelay struct {
 	listener net.Listener
 	target   string
@@ -159,8 +154,7 @@ func (r *outSessionRelay) refuseConnections(refuse bool) {
 	r.refusing = refuse
 }
 
-// dropConnections closes both sides without an MQTT DISCONNECT, so the broker
-// publishes the Will.
+// dropConnections closes both sides without an MQTT DISCONNECT, so the broker publishes the Will.
 func (r *outSessionRelay) dropConnections() {
 	r.mu.Lock()
 	connections := append([]*proxiedConnection(nil), r.connections...)
@@ -176,8 +170,7 @@ func (r *outSessionRelay) connectionCount() int {
 	return len(r.connections)
 }
 
-// packetsOfType lists the packets of one type the plugin wrote, on every
-// connection, in the order the relay read them.
+// packetsOfType lists the plugin's packets of one type on every connection, in the order the relay read them.
 func (r *outSessionRelay) packetsOfType(packetType byte) []outSessionPacket {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -223,16 +216,14 @@ func (r *outSessionRelay) waitForPublish(connection int, topic string) outSessio
 	})
 }
 
-// waitForDisconnect waits for the plugin's DISCONNECT. The plugin writes it
-// last, so every packet it wrote before is recorded once this returns.
+// waitForDisconnect waits for the plugin's DISCONNECT, which it writes last, so every earlier packet is recorded.
 func (r *outSessionRelay) waitForDisconnect() outSessionPacket {
 	return r.waitForPacket("DISCONNECT", func(candidate outSessionPacket) bool {
 		return candidate.packet.head.packetType == outSessionPacketDisconnect
 	})
 }
 
-// publishTopics lists the topic of every PUBLISH the plugin wrote, on every
-// connection, in the order the relay read them.
+// publishTopics lists the topic of every PUBLISH the plugin wrote, in the order the relay read them.
 func (r *outSessionRelay) publishTopics() []string {
 	var topics []string
 	for _, recorded := range r.packetsOfType(mqttPacketPublish) {
@@ -241,8 +232,7 @@ func (r *outSessionRelay) publishTopics() []string {
 	return topics
 }
 
-// subscriptions lists the topic filters and QoS of every SUBSCRIBE the plugin
-// wrote on a connection.
+// subscriptions lists the topic filters and QoS of every SUBSCRIBE the plugin wrote on a connection.
 func (r *outSessionRelay) subscriptions(connection int) []outSessionSubscription {
 	var subscriptions []outSessionSubscription
 	for _, recorded := range r.packetsOfType(mqttPacketSubscribe) {
@@ -274,8 +264,7 @@ func outSessionPacketBody(packet mqttPacket) []byte {
 	return packet.raw[len(packet.raw)-packet.head.remainingLength:]
 }
 
-// outSessionReadField reads a length-prefixed field (MQTT 3.1.1 §1.5.3) and
-// returns it with the offset after it.
+// outSessionReadField reads a length-prefixed field (MQTT 3.1.1 §1.5.3) and returns it with the offset after it.
 func outSessionReadField(body []byte, offset int) ([]byte, int) {
 	length := int(binary.BigEndian.Uint16(body[offset : offset+2]))
 	start := offset + 2
@@ -336,15 +325,13 @@ func outSessionYAML(settings outputSettings, mqttLines string) string {
 	return strings.Replace(settings.yaml(), anchor, anchor+mqttLines, 1)
 }
 
-// outSessionYAMLWithout removes one line of the generated YAML, so the plugin
-// uses that field's default.
+// outSessionYAMLWithout removes one line of the YAML, so the plugin uses that field's default.
 func outSessionYAMLWithout(yaml string, line string) string {
 	Expect(yaml).To(ContainSubstring(line))
 	return strings.Replace(yaml, line, "", 1)
 }
 
-// outSessionBdSeq reads the bdSeq metric and fails when it carries no Int64 or
-// UInt64 value, because GetLongValue reads a missing value as 0.
+// outSessionBdSeq fails when bdSeq carries no Int64 or UInt64 value, because GetLongValue reads a missing value as 0.
 func outSessionBdSeq(payload *sparkplugb.Payload) uint64 {
 	metric := metricNamed(payload, "bdSeq")
 	Expect(metric).NotTo(BeNil(), "bdSeq metric")
@@ -352,8 +339,7 @@ func outSessionBdSeq(payload *sparkplugb.Payload) uint64 {
 	return metric.GetLongValue()
 }
 
-// outSessionHoldPubacks makes the proxy hold every PUBACK for a PUBLISH on
-// topic until release closes, and records whether it held one.
+// outSessionHoldPubacks holds every PUBACK for a PUBLISH on topic until release closes, and records whether it held one.
 func outSessionHoldPubacks(proxy *faultProxy, topic string, release <-chan struct{}) *atomic.Bool {
 	held := &atomic.Bool{}
 	proxy.setBrokerRule(func(connection int, packet mqttPacket) (<-chan struct{}, []byte) {
@@ -369,8 +355,7 @@ func outSessionHoldPubacks(proxy *faultProxy, topic string, release <-chan struc
 	return held
 }
 
-// outSessionExpectHeld declines the spec when the proxy never held a PUBACK,
-// so the spec does not measure the case without the fault.
+// outSessionExpectHeld declines the spec when no PUBACK was held, so it does not measure the case without the fault.
 func outSessionExpectHeld(held *atomic.Bool, what string) {
 	Eventually(held.Load, 30*time.Second, 10*time.Millisecond).
 		Should(BeTrue(), "could not set the test up: the proxy never held the PUBACK of the %s", what)
@@ -581,8 +566,7 @@ var _ = Describe("OUT-SESS-08: the bdSeq metric has datatype UInt64", Label(spec
 		will := decodeSparkplug(relay.waitForConnect(1).willPayload)
 		Expect(metricNamed(will, "bdSeq").GetDatatype()).To(Equal(uint32(8)))
 
-		// read the NDEATH the plugin wrote, because the Will that the broker
-		// publishes when no NDEATH arrives has the same datatype
+		// read the plugin's NDEATH, because the broker's Will for a missing NDEATH has the same datatype
 		output.stop()
 		ndeath := decodeSparkplug(relay.waitForPublish(1, settings.topic("NDEATH")).packet.payload)
 		Expect(metricNamed(ndeath, "bdSeq").GetDatatype()).To(Equal(uint32(8)))
@@ -622,8 +606,7 @@ var _ = Describe("OUT-SESS-10: bdSeq has no upper limit", Label(specificationLab
 		watcher.waitForTopic(nbirthTopic, 1)
 		host := connectTestClient(uniqueName("host"))
 
-		// one request at a time: the handler waits for its NBIRTH PUBACK inside the
-		// paho message handler, and a second NCMD in that time stops it (P-51)
+		// one request at a time: the handler waits for its NBIRTH PUBACK inside the paho handler, and a second NCMD then stops it (P-51)
 		for request := 1; request <= 256; request++ {
 			publishTo(host, settings.topic("NCMD"), rebirthRequestPayload())
 			watcher.waitForTopic(nbirthTopic, request+1)
@@ -725,9 +708,7 @@ var _ = Describe("OUT-STATE-01: no primary host setting, births without waiting 
 	})
 })
 
-// outSessionFieldNames lists the dotted names of every field in a Benthos
-// config spec as FormatJSON prints it. A field is an object with a name and a
-// kind; its children are the fields of an object field.
+// outSessionFieldNames lists the dotted name of every field in a Benthos config spec as FormatJSON prints it.
 func outSessionFieldNames(node any, prefix string) []string {
 	var names []string
 	switch typed := node.(type) {
@@ -873,8 +854,7 @@ var _ = Describe("OUT-DEATH-03: the NDEATH payload holds seq 0 and only bdSeq", 
 		lastData := decodeSparkplug(watcher.waitForTopic(settings.deviceTopic("DDATA", "plant:line1"), 3)[2].Payload)
 		Expect(lastData.GetSeq()).To(Equal(uint64(4)))
 
-		// read the NDEATH the plugin wrote, because the Will that the broker
-		// publishes when no NDEATH arrives has the same seq and metric
+		// read the plugin's NDEATH, because the broker's Will for a missing NDEATH has the same seq and metric
 		output.stop()
 		shutdownDeath := relay.waitForPublish(1, settings.topic("NDEATH")).packet.payload
 		for _, raw := range [][]byte{relay.waitForConnect(1).willPayload, shutdownDeath} {
@@ -928,8 +908,7 @@ var _ = Describe("OUT-DEATH-04: DDEATH messages", Label(specificationLabel), fun
 		Expect(relay.waitForConnect(1).willTopic).To(Equal(ddeathTopic))
 		output.stop()
 		relay.waitForDisconnect()
-		// read the DDEATH the plugin wrote, because the Will that the broker
-		// publishes when no DDEATH arrives has the same seq and metric
+		// read the plugin's DDEATH, because the broker's Will for a missing DDEATH has the same seq and metric
 		ddeath := decodeSparkplug(relay.waitForPublish(1, ddeathTopic).packet.payload)
 		Expect(ddeath.Seq).NotTo(BeNil())
 		Expect(ddeath.GetSeq()).To(BeZero())
@@ -1060,9 +1039,7 @@ var _ = Describe("OUT-CMD-03: no DCMD subscription, and NCMD metrics other than 
 		output := startOutput(settings.yaml())
 		watcher.waitForTopic(settings.deviceTopic("DBIRTH", "static"), 1)
 
-		// Write waits for the NBIRTH mutex, which onConnect holds until its
-		// SUBSCRIBE is acknowledged, so after this DDATA every subscription of
-		// the connect is recorded
+		// Write waits for the NBIRTH mutex, which onConnect holds until its SUBACK, so after this DDATA every subscription is recorded
 		Expect(output.send(tagMessage("plant.line1", "temperature"), `{"value": 1}`)).To(Succeed())
 		watcher.waitForTopic(settings.deviceTopic("DDATA", "static"), 1)
 		Expect(relay.subscriptions(1)).To(Equal([]outSessionSubscription{{filter: settings.topic("NCMD"), qos: 1}}))

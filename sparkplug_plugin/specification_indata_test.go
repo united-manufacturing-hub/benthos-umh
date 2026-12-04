@@ -14,8 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b input against the requirements IN-BIRTH, IN-DATA,
-// IN-SEQ, IN-DEATH and IN-VAL of SPECIFICATION.md.
+// Tests of the sparkplug_b input against IN-BIRTH, IN-DATA, IN-SEQ, IN-DEATH and IN-VAL of SPECIFICATION.md.
 
 package sparkplug_plugin_test
 
@@ -110,8 +109,7 @@ func indataAliasOnlyLong(alias uint64, value uint64) *sparkplugb.Payload_Metric 
 	}
 }
 
-// indataValueText returns the JSON text of the "value" key of an emitted
-// metric message.
+// indataValueText returns the JSON text of the "value" key of an emitted metric message.
 func indataValueText(message *service.Message) string {
 	body, err := message.AsBytes()
 	Expect(err).NotTo(HaveOccurred())
@@ -160,8 +158,7 @@ func indataDecodeDeathEvent(message *service.Message) (indataDeathEvent, []strin
 	return event, indataJSONKeys(message)
 }
 
-// indataMessageWhere returns the emitted messages whose metadata has every
-// given key and value.
+// indataMessageWhere returns the emitted messages whose metadata has every given key and value.
 func indataMessagesWhere(input *inputUnderTest, wanted map[string]string) []*service.Message {
 	var matching []*service.Message
 	for _, message := range input.messages() {
@@ -192,8 +189,7 @@ func indataDeathEvents(input *inputUnderTest) []*service.Message {
 	return input.messagesWith("event_type", "device_offline")
 }
 
-// indataRebirthRequestsUnder counts the rebirth requests the observer saw on
-// any topic.
+// indataRebirthRequestsUnder counts the rebirth requests the observer saw on any topic.
 func indataRebirthRequestsUnder(watcher *observer) int {
 	return countMatching(watcher.all(), func(message observedMessage) bool { return isRebirthRequest(message.Payload) })
 }
@@ -206,18 +202,14 @@ func indataStartSubscribedInput(settings inputSettings) *inputUnderTest {
 	return input
 }
 
-// indataWaitForArrival waits until the input's MQTT handler logged a message on
-// the topic, so the message reached the input and not only the broker.
+// indataWaitForArrival waits for the input's MQTT handler log, so the message reached the input and not only the broker.
 func indataWaitForArrival(input *inputUnderTest, topic string) {
 	Eventually(input.logs.text, 30*time.Second, 20*time.Millisecond).
 		Should(ContainSubstring("messageHandler: received message on topic "+topic+","),
 			"could not set the test up: the input did not receive the message on %s", topic)
 }
 
-// indataHoldPipeline blocks the consumer at a filler message and queues more
-// fillers behind it, so a message published afterwards stays unread in the
-// input's buffer until the consumer is released. The pipeline reads at most
-// two or three messages ahead of the blocked consumer.
+// indataHoldPipeline blocks the consumer at a filler and queues more fillers, because the pipeline reads two or three messages ahead.
 func indataHoldPipeline(input *inputUnderTest, edge mqtt.Client, settings inputSettings) {
 	input.blockConsumer()
 	publishTo(edge, settings.nodeTopic("NBIRTH", "filler"), sparkplugPayload(0, indataNamedLong("filler", 0)))
@@ -228,9 +220,7 @@ func indataHoldPipeline(input *inputUnderTest, edge mqtt.Client, settings inputS
 	}
 }
 
-// indataCheckEventStampedAtProcessing keeps a death message in the input's
-// buffer behind a blocked consumer, after the input received it, and checks
-// that the event carries a time after the release.
+// indataCheckEventStampedAtProcessing holds a death message in the buffer and checks that its event time is after the release.
 func indataCheckEventStampedAtProcessing(messageType string, deviceSuffix string, deathPayload []byte) {
 	settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
 	input := indataStartSubscribedInput(settings)

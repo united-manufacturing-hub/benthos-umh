@@ -14,14 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b input against SPECIFICATION.md, section 5.2,
-// subsections "Session", "Host state (STATE)" and "Commands and rebirth": the
-// requirements IN-SESS-*, IN-STATE-* and IN-CMD-* that run 1 did not test.
-//
-// Besides the harness, these tests use a recording relay between the plugin and
-// the broker (or the harness proxy). It parses every packet the plugin writes in
-// full, so a test can read the Will of a CONNECT, the filters of a SUBSCRIBE and
-// the QoS and retain flags of a PUBLISH, with the time each packet arrived.
+// Tests of the sparkplug_b input against IN-SESS, IN-STATE and IN-CMD, with a relay that parses every packet the plugin writes.
 
 package sparkplug_plugin_test
 
@@ -68,8 +61,7 @@ type inSessionWire struct {
 	packets     []inSessionWirePacket
 }
 
-// inSessionNewWire relays between the plugin and upstream (host:port) and
-// records every packet the plugin writes.
+// inSessionNewWire relays between the plugin and upstream (host:port) and records every packet the plugin writes.
 func inSessionNewWire(upstream string) *inSessionWire {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
@@ -146,6 +138,7 @@ func (w *inSessionWire) forwardFromPlugin(index int, plugin net.Conn, upstream n
 		if err != nil {
 			return
 		}
+// forwardFromPlugin closes upstream with FIN, because a reset right after the DISCONNECT can make Mosquitto publish the Will.
 		packet, err := readPacketRest(plugin, head, consumed)
 		if err != nil {
 			return
@@ -165,6 +158,7 @@ func inSessionForwardToPlugin(plugin net.Conn, upstream net.Conn) {
 
 func (w *inSessionWire) record(index int, packet mqttPacket) {
 	w.mu.Lock()
+// inSessionForwardToPlugin leaves upstream to forwardFromPlugin, which may still have to forward the DISCONNECT.
 	defer w.mu.Unlock()
 	w.packets = append(w.packets, inSessionWirePacket{connection: index, at: time.Now(), packet: packet})
 }
@@ -175,8 +169,7 @@ func (w *inSessionWire) refuseConnections(refuse bool) {
 	w.refusing = refuse
 }
 
-// dropConnections resets both sides, so the broker sees the plugin's
-// connection end without a DISCONNECT and publishes its Will.
+// dropConnections resets both sides, so the broker sees no DISCONNECT and publishes the Will.
 func (w *inSessionWire) dropConnections() {
 	w.mu.Lock()
 	connections := append([]net.Conn(nil), w.connections...)
@@ -248,8 +241,7 @@ func (w *inSessionWire) waitForPublishes(topic string, count int) []inSessionWir
 	return w.publishesOn(topic)
 }
 
-// waitForDisconnect waits for the relay to read the DISCONNECT, which can be
-// after the stream has stopped, and checks that there is exactly one.
+// waitForDisconnect waits for exactly one DISCONNECT, which the relay can read after the stream has stopped.
 func (w *inSessionWire) waitForDisconnect() []inSessionWirePacket {
 	Eventually(func() int { return len(w.ofType(inSessionPacketDisconnect)) }, 5*time.Second, 10*time.Millisecond).
 		Should(BeNumerically(">=", 1), "DISCONNECT packets")
@@ -290,8 +282,7 @@ func inSessionReadString(body []byte, offset int) (string, int) {
 	return string(body[offset+2 : end]), end
 }
 
-// inSessionParseConnect reads the MQTT 3.1.1 CONNECT variable header and
-// payload (§3.1.2, §3.1.3).
+// inSessionParseConnect reads the MQTT 3.1.1 CONNECT variable header and payload (§3.1.2, §3.1.3).
 func inSessionParseConnect(packet mqttPacket) inSessionConnect {
 	body := inSessionBody(packet)
 	_, offset := inSessionReadString(body, 0)
@@ -348,8 +339,7 @@ type inSessionSubscriber struct {
 	received []inSessionReceived
 }
 
-// inSessionSubscribe subscribes with QoS 2, so a message arrives with the QoS
-// it was published with.
+// inSessionSubscribe subscribes with QoS 2, so a message arrives with the QoS it was published with.
 func inSessionSubscribe(filter string) *inSessionSubscriber {
 	subscriber := &inSessionSubscriber{}
 	client := connectTestClient(uniqueName("subscriber"))
@@ -376,8 +366,7 @@ func (s *inSessionSubscriber) all() []inSessionReceived {
 	return append([]inSessionReceived(nil), s.received...)
 }
 
-// live leaves out the retained messages the broker sends on subscribing, which
-// earlier tests leave behind.
+// live leaves out the retained messages that earlier tests left behind.
 func (s *inSessionSubscriber) live() []inSessionReceived {
 	var live []inSessionReceived
 	for _, message := range s.all() {
@@ -409,15 +398,13 @@ func (s *inSessionSubscriber) waitFor(count int) []inSessionReceived {
 	return s.live()
 }
 
-// waitForRetained waits for the messages of a subscriber that subscribed after
-// they were published, so they arrive retained.
+// waitForRetained waits for messages published before the subscription, which arrive retained.
 func (s *inSessionSubscriber) waitForRetained(count int) []inSessionReceived {
 	Eventually(s.count, 30*time.Second, 20*time.Millisecond).Should(BeNumerically(">=", count), "retained messages on the subscriber")
 	return s.all()
 }
 
-// inSessionClearRetained runs as a cleanup, where DeferCleanup is not allowed,
-// so it disconnects its own client.
+// inSessionClearRetained disconnects its own client, because it runs as a cleanup, where DeferCleanup is not allowed.
 func inSessionClearRetained(topics ...string) {
 	options := mqtt.NewClientOptions().
 		AddBroker("tcp://" + brokerAddress()).
@@ -451,8 +438,7 @@ func inSessionQoSLine(settings inputSettings) string {
 	return fmt.Sprintf("    qos: %d\n", settings.qos)
 }
 
-// inSessionStartError builds and runs a stream with the input and returns the
-// error that stops it.
+// inSessionStartError runs a stream with the input and returns the error that stops it.
 func inSessionStartError(inputYAML string) error {
 	builder := service.NewStreamBuilder()
 	Expect(builder.AddInputYAML(inputYAML)).To(Succeed())
@@ -877,9 +863,7 @@ var _ = Describe("IN-STATE-10: the input does not process STATE messages of othe
 		})
 	}
 
-	// not a statement of the specification: evidence for a new problem. A
-	// message that ReadBatch turns into an empty batch makes Benthos wait with
-	// its read backoff (100 ms, growing by 1.5 up to 1 s) before the next read.
+	// not a requirement: an empty batch from ReadBatch makes Benthos wait its read backoff before the next read
 	It("delays the next message by the Benthos read backoff for each dropped STATE message", func() {
 		clearRetainedSparkplugMessages()
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -968,8 +952,7 @@ var _ = Describe("IN-STATE-11: the host ID is identity.edge_node_id in every rol
 	}
 })
 
-// inSessionBrokerRejections counts the connections Mosquitto closed because a
-// packet was invalid; its log line names no client ID.
+// inSessionBrokerRejections counts connections Mosquitto closed for an invalid packet; that log line names no client ID.
 func inSessionBrokerRejections() int {
 	return strings.Count(brokerContainerLogs(), "disconnected: bad socket read/write: Invalid input")
 }

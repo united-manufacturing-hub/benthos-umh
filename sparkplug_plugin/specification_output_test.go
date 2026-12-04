@@ -57,8 +57,7 @@ func (s outputSettings) yaml() string {
 %s`, yamlList(s.urls...), s.clientID, s.qos, s.groupID, s.edgeNodeID, s.deviceID, s.topLevel)
 }
 
-// newOutputSettings returns settings for an output with a unique client, group
-// and edge node, connected through the given URLs.
+// newOutputSettings returns settings with a unique client, group and edge node, connected through the given URLs.
 func newOutputSettings(urls ...string) outputSettings {
 	return outputSettings{
 		urls:       urls,
@@ -101,8 +100,7 @@ var _ = Describe("OUT-SESS-01 note: a connect timeout with several brokers leave
 	})
 })
 
-// brokerTakeovers counts the connections the broker closed because another
-// connection with the same client ID arrived (MQTT 3.1.1 §3.1.4).
+// brokerTakeovers counts connections the broker closed because another one arrived with the same client ID (MQTT 3.1.1 §3.1.4).
 func brokerTakeovers(clientID string) int {
 	takeovers := 0
 	for _, line := range strings.Split(brokerContainerLogs(), "\n") {
@@ -145,8 +143,7 @@ var _ = Describe("OUT-BIRTH-01 note and OUT-BIRTH-03 note: messages before the N
 		Expect(decodeSparkplug(lost.payload).GetSeq()).To(Equal(uint64(3)))
 		Consistently(inFlight, 500*time.Millisecond).ShouldNot(Receive())
 
-		// paho completes the waiting token without error when it resends the
-		// packet on the new connection (paho client.go resume, messageids.go claimID)
+		// paho completes the waiting token without error when it resends the packet on the new connection (client.go resume, messageids.go claimID)
 		proxy.dropConnections()
 		Eventually(inFlight, 30*time.Second).Should(Receive(BeNil()))
 		resent := proxy.waitForEvent("DDATA on connection 2", func(event proxyEvent) bool {
@@ -173,8 +170,7 @@ var _ = Describe("OUT-BIRTH-01 note and OUT-BIRTH-03 note: messages before the N
 		output := startOutput(settings.yaml())
 		watcher.waitForTopic(nbirthTopic, 1)
 
-		// connection 1 loses the DBIRTH of the Write; connection 2 loses the NBIRTH,
-		// so the NBIRTH flag of the output stays false on connection 2
+		// connection 1 loses the Write's DBIRTH and connection 2 the NBIRTH, so the output's NBIRTH flag stays false on connection 2
 		proxy.setPluginRule(func(connection int, head packetHead) pluginAction {
 			if connection == 1 && head.topic == dbirthTopic {
 				return swallowPacket
@@ -202,8 +198,7 @@ var _ = Describe("OUT-BIRTH-01 note and OUT-BIRTH-03 note: messages before the N
 		AddReportEntry("seq of the DDATA on connection 2", decodeSparkplug(ddata.payload).GetSeq())
 		AddReportEntry("publishes on connection 2", describeEvents(proxy.pluginPublishes(2)))
 
-		// onConnect holds the NBIRTH mutex while it waits for the PUBACK, and
-		// Write takes the same mutex before its 10-second wait
+		// onConnect holds the NBIRTH mutex while it waits for the PUBACK, and Write takes that mutex before its 10-second wait
 		later := output.sendInBackground(tagMessage("plant.line1", "temperature"), `{"value": 2}`)
 		Consistently(later, 15*time.Second).ShouldNot(Receive())
 		proxy.setPluginRule(nil)
@@ -247,8 +242,7 @@ func lastIndexOfTopic(topics []string, topic string) int {
 	return last
 }
 
-// stopReadingAtLargePublish makes the proxy stop reading the plugin's
-// connection when it starts writing a PUBLISH of blockingValueSize on topic.
+// stopReadingAtLargePublish makes the proxy stop reading when the plugin starts a PUBLISH of blockingValueSize on topic.
 func stopReadingAtLargePublish(proxy *faultProxy, topic string) {
 	proxy.setPluginRule(func(_ int, head packetHead) pluginAction {
 		if head.topic == topic && head.remainingLength > 1<<20 {
@@ -258,10 +252,7 @@ func stopReadingAtLargePublish(proxy *faultProxy, topic string) {
 	})
 }
 
-// failLargePublish sends a message whose DATA publish the proxy blocks, then
-// drops the connection, so the write fails, and waits for the reconnect.
-// beforeDrop waits for what must reach the broker before the drop, because the
-// drop discards what the proxy has not yet written to the broker.
+// failLargePublish blocks a DATA publish and drops the connection; beforeDrop waits for what must reach the broker, because the drop discards unforwarded bytes.
 func failLargePublish(output *outputUnderTest, proxy *faultProxy, dataTopic string, metadata map[string]string, beforeDrop func()) {
 	stopReadingAtLargePublish(proxy, dataTopic)
 	connections := proxy.connectionCount()
@@ -353,8 +344,7 @@ var _ = Describe("OUT-CMD-05: DATA while a rebirth request is handled", Label(sp
 		Expect(output.send(tagMessage("plant.line1", "temperature"), `{"value": 1}`)).To(Succeed())
 		watcher.waitForTopic(ddataTopic, 1)
 
-		// the rebirth handler waits for the PUBACK of its NBIRTH before it
-		// publishes the DBIRTHs
+		// the rebirth handler waits for the PUBACK of its NBIRTH before it publishes the DBIRTHs
 		releaseRebirth := make(chan struct{})
 		held := outSessionHoldPubacks(proxy, nbirthTopic, releaseRebirth)
 		host := connectTestClient(uniqueName("host"))
@@ -400,8 +390,7 @@ var _ = Describe("OUT-ALIAS-01: a configured alias of -1 makes the next dynamic 
 	})
 })
 
-// outSessionAlias reads the alias of a metric and fails when the metric or its
-// alias is missing, because GetAlias reads both as alias 0.
+// outSessionAlias fails when the metric or its alias is missing, because GetAlias reads both as alias 0.
 func outSessionAlias(metric *sparkplugb.Payload_Metric) uint64 {
 	Expect(metric).NotTo(BeNil(), "metric")
 	Expect(metric.Alias).NotTo(BeNil(), "alias of metric %q", metric.GetName())

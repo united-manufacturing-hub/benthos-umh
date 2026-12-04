@@ -14,8 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b output against SPECIFICATION.md section 5.1: the
-// births, DATA messages, aliases, identifiers, values and the UMH mapping.
+// Tests of the sparkplug_b output against SPECIFICATION.md section 5.1: births, DATA, aliases, identifiers, values and the UMH mapping.
 
 package sparkplug_plugin_test
 
@@ -79,8 +78,7 @@ func outdataPayloadAt(watcher *observer, topic string, index int) *sparkplugb.Pa
 	return decodeSparkplug(watcher.waitForTopic(topic, index+1)[index].Payload)
 }
 
-// outdataSendStructured sends a message whose content is a Go value, as a
-// Bloblang mapping produces it, instead of JSON bytes.
+// outdataSendStructured sends a Go value as the content, as a Bloblang mapping produces it, instead of JSON bytes.
 func outdataSendStructured(output *outputUnderTest, metadata map[string]string, structured any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -102,9 +100,7 @@ func outdataSendWithMutableMetadata(output *outputUnderTest, metadata map[string
 	return output.produce(ctx, message)
 }
 
-// outdataWaitForNCMDSubscription waits until the output has subscribed to its
-// NCMD topic for the given number of connects; a rebirth request sent earlier
-// is lost.
+// outdataWaitForNCMDSubscription waits for the NCMD subscription of the given number of connects; an earlier rebirth request is lost.
 func outdataWaitForNCMDSubscription(output *outputUnderTest, connects int) {
 	Eventually(func() int { return output.logs.count("Successfully subscribed to node rebirth commands") }, 30*time.Second, 20*time.Millisecond).
 		Should(BeNumerically(">=", connects))
@@ -146,8 +142,7 @@ func outdataAwaitNewConnection(proxy *faultProxy, connectionsBefore int) {
 		"could not set the test up: the output opened no new connection through the proxy after the drop")
 }
 
-// outdataAwaitPrecondition waits for messages the scenario needs before its
-// verdict, so a timeout reads as a decline and not as a verdict.
+// outdataAwaitPrecondition waits for the scenario's messages before the verdict, so a timeout reads as a decline.
 func outdataAwaitPrecondition(watcher *observer, topic string, count int, reason string) {
 	Eventually(func() int { return len(watcher.onTopic(topic)) }, 30*time.Second, 20*time.Millisecond).
 		Should(BeNumerically(">=", count), "could not set the test up: %s", reason)
@@ -169,8 +164,7 @@ func newOutdataFlagRecorder() *outdataFlagRecorder {
 	return &outdataFlagRecorder{byTopic: make(map[string][]outdataPublishFlags)}
 }
 
-// rule reads QoS and retain from the PUBLISH fixed header (MQTT 3.1.1 §3.3.1)
-// https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718038
+// rule reads QoS and retain from the PUBLISH fixed header, MQTT 3.1.1 §3.3.1 https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718038
 func (r *outdataFlagRecorder) rule(_ int, head packetHead) pluginAction {
 	if head.packetType != mqttPacketPublish {
 		return forwardPacket
@@ -190,9 +184,7 @@ func (r *outdataFlagRecorder) flags(topic string) []outdataPublishFlags {
 	return append([]outdataPublishFlags(nil), r.byTopic[topic]...)
 }
 
-// outdataRunWithQoS runs an output with the given mqtt.qos, or without the
-// field when qos is negative, and makes it publish NBIRTH, NDATA, DBIRTH, DDATA
-// and a rebirth. It returns the flags of every PUBLISH the output wrote.
+// outdataRunWithQoS runs an output with mqtt.qos (omitted when negative) through NBIRTH, NDATA, DBIRTH, DDATA and a rebirth, and returns every PUBLISH's flags.
 func outdataRunWithQoS(qos int) (outputSettings, *outdataFlagRecorder) {
 	proxy := newFaultProxy()
 	recorder := newOutdataFlagRecorder()
@@ -839,8 +831,7 @@ var _ = Describe("OUT-ALIAS-02: one alias per metric name", Label(specificationL
 		output := startOutput(settings.yaml())
 		watcher.waitForTopic(settings.topic("NBIRTH"), 1)
 
-		// line2 sends another metric first, so an alias counter per device would
-		// give temperature a different alias on line2
+		// line2 sends another metric first, so a per-device alias counter would give temperature a different alias there
 		Expect(output.send(tagMessage(outdataLocation, "temperature"), `{"value": 1}`)).To(Succeed())
 		Expect(output.send(tagMessage("plant.line2", "pressure"), `{"value": 2}`)).To(Succeed())
 		Expect(output.send(tagMessage("plant.line2", "temperature"), `{"value": 3}`)).To(Succeed())
@@ -1191,8 +1182,7 @@ var _ = Describe("OUT-UMH-01: metrics from UMH messages", Label(specificationLab
 		for _, message := range dropped {
 			Expect(output.send(message.metadata, message.payload)).To(Succeed(), message.description)
 		}
-		// MetaSet deletes a key whose value is empty; a Bloblang meta assignment
-		// keeps it through MetaSetMut
+		// MetaSet deletes a key with an empty value; a Bloblang meta assignment keeps it through MetaSetMut
 		emptyTagName := map[string]any{"tag_name": "", "location_path": outdataLocation}
 		Expect(outdataSendWithMutableMetadata(output, emptyTagName, `{"value": 1}`)).To(Succeed())
 		customContract := withMetadata(tagMessage("plant.marker", "custom"), "data_contract", "_custom")

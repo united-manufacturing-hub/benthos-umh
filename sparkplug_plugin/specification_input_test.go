@@ -63,8 +63,7 @@ func (s inputSettings) yaml() string {
 %s%s`, yamlList(s.urls...), s.clientID, s.qos, s.cleanSession, s.groupID, s.edgeNodeID, s.role, subscription, s.topLevel)
 }
 
-// newInputSettings returns settings for an input with a unique client, group
-// and host ID, connected through the given URLs.
+// newInputSettings returns settings with a unique client, group and host ID, connected through the given URLs.
 func newInputSettings(role string, urls ...string) inputSettings {
 	return inputSettings{
 		urls:         urls,
@@ -158,8 +157,7 @@ var _ = Describe("IN-SESS-02 note: clean_session false", Label(specificationLabe
 		queuedTopic := settings.nodeTopic("NBIRTH", "queued")
 		publishTo(edge, queuedTopic, sparkplugPayload(0, longMetric("temperature", 1, 20)))
 
-		// the connect handler subscribes the second group only after the SUBACK
-		// of the first, which the broker sends after the queued message
+		// the connect handler subscribes the second group only after the first SUBACK, which the broker sends after the queued message
 		proxy.setBrokerRule(func(_ int, packet mqttPacket) (<-chan struct{}, []byte) {
 			if packet.head.packetType == mqttPacketSuback {
 				return releasedAfter(time.Second), nil
@@ -190,9 +188,7 @@ var _ = Describe("IN-SESS-02 note: clean_session false", Label(specificationLabe
 		duringTopic := settings.nodeTopic("NBIRTH", "during")
 		publishTo(edge, duringTopic, sparkplugPayload(0, longMetric("temperature", 1, 20)))
 
-		// as in the test above: the queued message must arrive before the
-		// connect handler subscribes the second group again, because paho adds a
-		// route when Subscribe is called
+		// the queued message must arrive before the second SUBSCRIBE, because paho adds a route when Subscribe is called
 		proxy.setBrokerRule(func(_ int, packet mqttPacket) (<-chan struct{}, []byte) {
 			if packet.head.packetType == mqttPacketSuback {
 				return releasedAfter(time.Second), nil
@@ -208,9 +204,7 @@ var _ = Describe("IN-SESS-02 note: clean_session false", Label(specificationLabe
 	})
 })
 
-// inSessionQueuedBeforeResubscribe returns "" when the broker delivered the
-// message on topic over a reconnected connection before the plugin sent its
-// second SUBSCRIBE there, and otherwise the reason it did not.
+// inSessionQueuedBeforeResubscribe returns "" when the queued message arrived before the second SUBSCRIBE, otherwise the reason.
 func inSessionQueuedBeforeResubscribe(proxy *faultProxy, topic string) string {
 	subscribes := map[int]int{}
 	for _, event := range proxy.events() {
@@ -229,9 +223,7 @@ func inSessionQueuedBeforeResubscribe(proxy *faultProxy, topic string) string {
 	return "the broker delivered the queued message on no reconnected connection"
 }
 
-// inSessionRefusalReturnCodes returns "" when at least one SUBACK was rewritten
-// and every rewritten SUBACK parses with only the return code 0x80, and
-// otherwise the reason.
+// inSessionRefusalReturnCodes returns "" when a SUBACK was rewritten and every rewritten one has only return code 0x80, otherwise the reason.
 func inSessionRefusalReturnCodes(refusals [][]byte) string {
 	if len(refusals) == 0 {
 		return "the proxy rewrote no SUBACK"
@@ -270,8 +262,7 @@ var _ = Describe("IN-SESS-03 and IN-STATE-12: a subscription error ends the conn
 		input.waitForLog("Failed to subscribe to topic spBv1.0/#/#")
 
 		edge := connectTestClient(uniqueName("edge"))
-		// "late" first: the broker forwards in order, so if the later group were
-		// subscribed the input would emit "late" before "early"
+		// "late" first: the broker forwards in order, so a subscribed later group would make the input emit "late" before "early"
 		publishTo(edge, "spBv1.0/"+laterGroup+"/NDATA/late", sparkplugPayload(1, longMetric("temperature", 1, 20)))
 		publishTo(edge, settings.nodeTopic("NDATA", "early"), sparkplugPayload(1, longMetric("temperature", 1, 20)))
 		input.waitForMessageWith("spb_edge_node_id", "early")
@@ -357,17 +348,13 @@ var _ = Describe("IN-SESS-04 note: a node that kept publishing during an outage"
 	})
 })
 
-// queueSequenceGapDuringOutage leaves a DATA message with a seq gap unread in
-// the input's buffer, drops the connection, refuses reconnects and then lets
-// the input read the message, so the input sends its rebirth request while
-// paho reconnects.
+// queueSequenceGapDuringOutage buffers a DATA with a seq gap, drops the connection and refuses reconnects, so the rebirth request is sent while paho reconnects.
 func queueSequenceGapDuringOutage(input *inputUnderTest, proxy *faultProxy, settings inputSettings, watcher *observer) {
 	edge := connectTestClient(uniqueName("edge"))
 	publishTo(edge, settings.nodeTopic("NBIRTH", "node1"), sparkplugPayload(0, longMetric("temperature", 7, 20)))
 	input.waitForMessageWith("spb_message_type", "NBIRTH")
 
-	// the first DATA message blocks the consumer; the pipeline takes one or two
-	// more, and the rest stay in the input's buffer
+	// the pipeline takes one or two messages past the blocked consumer; the rest stay in the input's buffer
 	input.blockConsumer()
 	for seq := uint64(1); seq <= 4; seq++ {
 		publishTo(edge, settings.nodeTopic("NDATA", "node1"), sparkplugPayload(seq, longMetric("", 7, 20+seq)))
