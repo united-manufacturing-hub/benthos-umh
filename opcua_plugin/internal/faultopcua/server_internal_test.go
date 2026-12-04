@@ -117,12 +117,12 @@ var _ = Describe("the server as it closes", func() {
 
 		Expect(doomedReads.Load()).To(BeZero(), "the node after the held one was served after Close began")
 		Expect(resp.Results[1].Status).To(Equal(ua.StatusBadServerHalted))
-		Expect(rec.reported()).To(BeEmpty(), "closing the server is not a misbehaviour")
+		Expect(rec.reported()).To(BeEmpty(), "closing the server is not a misbehavior")
 	})
 
 	// The after-a-cut half of the same rule, where the status is
 	// observable. A real client cannot see it, because the cut takes down
-	// the socket the response would have travelled on; the external suite
+	// the socket the response would have traveled on; the external suite
 	// covers that half through a real client and watches the second
 	// node's hook instead. Here onDrop stands in for the proxy, so the cut
 	// succeeds and the handler answers the rest of the batch itself.

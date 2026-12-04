@@ -74,7 +74,7 @@ type Server struct {
 }
 
 // New builds a server whose nodes all answer honestly, which is the control a
-// misbehaviour test runs beside. New fails the test if the server cannot be
+// misbehavior test runs beside. New fails the test if the server cannot be
 // built, and registers Close with t.Cleanup.
 //
 // The server's port is chosen here rather than on Start, so several servers
@@ -173,7 +173,7 @@ func (s *Server) AddVariable(name string, value any) *Variable {
 // before. Behavior{} is an honest node, so it is also how a node is put back.
 //
 // A Variable from another server fails the test: its node is in the other
-// server's namespace, and the behaviour would sit here answering nothing.
+// server's namespace, and the behavior would sit here answering nothing.
 func (s *Server) Behave(v *Variable, b Behavior) {
 	s.t.Helper()
 	if v == nil {
