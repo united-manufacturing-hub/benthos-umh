@@ -35,6 +35,10 @@ output:
     # endpoint, username, password, securityMode, securityPolicy, serverCertificateFingerprint, clientCertificate
     # see OPC UA Input for more information
 
+    autoReconnect: false    # default. true rebuilds a lost session by itself.
+                            # With false, one network interruption stops every
+                            # later write until the bridge is restarted.
+
     # Static configuration example
     nodeMappings:
       - nodeId: "ns=2;s=MySetpoint"
@@ -691,7 +695,7 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
   - Every run that ends with an outcome is handed back with the outcome in the error text (see [How a run ends](#how-a-run-ends)). A run that stopping the output interrupted, and a message that never reached the script because the output could not connect, are handed back without one. A delivered run is acknowledged, even while the output is stopping.
   - The output does not retry, and does not send anything to a dead-letter queue itself. The bridge's input decides, and the `uns` input loses the message (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)).
   - An error quotes at most about 128 bytes of a value that could not be converted. Other text, such as the `detail` a script passes, is not shortened.
-  - A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, the client rebuilds the session, and the reconnect is not logged. With it off, which is the default, every later write fails until the output is restarted, so retries cannot fix it.
+  - A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, the client rebuilds the session, and the reconnect is not logged. With it off, which is the default, every later write fails until the output is restarted, so retries cannot fix it: one network interruption is enough to stop every write to the machine. Restart the bridge to recover, and set `autoReconnect: true`, or turn on **Auto Reconnect** in the bridge's advanced settings, to keep it from happening again.
 - **Limits**:
   - Not suited for a machine that publishes no state the script can read (rule 11 under [Rules for a script](#rules-for-a-script)).
   - One message is handled at a time per output. A machine with two different handshakes needs two outputs and two connections. Some servers, such as some Siemens PLCs, drop one connection when the other opens.
