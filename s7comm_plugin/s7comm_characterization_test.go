@@ -115,7 +115,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 			Expect(parsed).To(HaveLen(1))
 
 			item := parsed[0].Item
-			got := parsedItem{item.Area, item.WordLength, item.DBNumber, item.ByteOffset, item.Amount, item.Bit, len(item.Data)}
+			got := parsedItem{item.AreaCode, item.TypeCode, item.DBNumber, item.ByteOffset, item.Amount, item.Bit, len(item.Data)}
 			Expect(got).To(Equal(want))
 			Expect(parsed[0].Address).To(Equal(address))
 		},
@@ -578,7 +578,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 			Expect(err).NotTo(HaveOccurred())
 
 			item := parsed[0].Item
-			Expect(parsedEdge{item.WordLength, item.Bit, item.Amount, len(item.Data)}).To(Equal(want))
+			Expect(parsedEdge{item.TypeCode, item.Bit, item.Amount, len(item.Data)}).To(Equal(want))
 		},
 		Entry("the highest bit", "DB1.X0.7", parsedEdge{0x01, 7, 1, 1}),
 		Entry("the lowest bit", "DB1.X0.0", parsedEdge{0x01, 0, 1, 1}),

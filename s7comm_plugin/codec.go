@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-func determineConversion(dtype dataType) converterFunc {
+func determineConversion(dtype typeToken) converterFunc {
 	switch dtype {
 	case typeBit:
 		return func(buf []byte) any {

@@ -63,8 +63,8 @@ func AddressRegexpForTest() string { return addressRegexp }
 
 // DataTypeTokensForTest lists every type token of an address.
 func DataTypeTokensForTest() []string {
-	tokens := make([]string, 0, len(wordLenMap))
-	for token := range wordLenMap {
+	tokens := make([]string, 0, len(typeCodes))
+	for token := range typeCodes {
 		tokens = append(tokens, string(token))
 	}
 	return tokens
@@ -72,8 +72,8 @@ func DataTypeTokensForTest() []string {
 
 // AreaTokensForTest lists every area token of an address.
 func AreaTokensForTest() []string {
-	tokens := make([]string, 0, len(areaMap))
-	for token := range areaMap {
+	tokens := make([]string, 0, len(areaCodes))
+	for token := range areaCodes {
 		tokens = append(tokens, string(token))
 	}
 	return tokens

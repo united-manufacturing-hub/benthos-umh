@@ -60,8 +60,8 @@ func (c *gos7Client) ReadItems(_ context.Context, items []Item) error {
 	gosItems := make([]gos7.S7DataItem, len(items))
 	for index, item := range items {
 		gosItems[index] = gos7.S7DataItem{
-			Area:     item.Area,
-			WordLen:  item.WordLength,
+			Area:     item.AreaCode,
+			WordLen:  item.TypeCode,
 			DBNumber: item.DBNumber,
 			Start:    item.ByteOffset,
 			Bit:      item.Bit,

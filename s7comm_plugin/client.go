@@ -32,16 +32,16 @@ type Client interface {
 	Close() error
 }
 
-// Item is one S7 memory access in protocol terms. Area and WordLength are S7
-// protocol codes (areaMap, wordLenMap), not library types.
+// Item is one S7 memory access in protocol terms. AreaCode and TypeCode are S7
+// protocol codes (areaCodes, typeCodes), not library types.
 type Item struct {
-	Area       int
-	WordLength int
-	DBNumber   int
+	AreaCode int
+	TypeCode int
+	DBNumber int
 	// ByteOffset is the start byte. For a bit access, Bit is the bit within it.
 	ByteOffset int
 	Bit        int
-	// Amount is how many elements of WordLength to transfer: one for a bit, a
+	// Amount is how many elements of TypeCode to transfer: one for a bit, a
 	// word or a real, the number of characters for a string.
 	Amount int
 	// Data receives the bytes read. Its length is the buffer the caller sizes.
