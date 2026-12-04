@@ -119,7 +119,7 @@ An unconnected reply carries about 504 bytes of data per tag, where a Large Forw
 * A tag that needs more than about 504 bytes, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the ceiling.
 * A user-defined type or an Add-On Instruction cannot be checked at startup, because its wire size lives in the controller's template. It starts anyway: if it is too big, its read fails every poll and the input logs it by name, with the bytes that did fit included in the log line. Pinning `messagingMode: unconnected` is an explicit decision, and it reads what fits.
 
-A tag whose read comes back bigger than the reply — general status `0x06` — is never published: the input logs it by name with the partial data, and publishes the other tags of the same poll. The connection (or, in `unconnected` mode, the session) survives it.
+A tag whose read comes back bigger than the reply — general status `0x06` — is never published: the input logs it by name and publishes the other tags of the same poll. The partial bytes ride only in `unconnected` mode, whose error carries them; in `connected` mode the same read surfaces as the driver's `error 60: insufficient packet space`, which carries no data, so the log line names the tag but shows no partial data. The connection (or, in `unconnected` mode, the session) survives it either way.
 
 **Attributes**
 
@@ -198,9 +198,17 @@ In `unconnected` mode the input opens a session and logs `EIP unconnected sessio
 
 The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. Each poll publishes one message per tag that could be read and hands the batch to the pipeline, which delivers it at least once. A tag that fails its read is not published for that poll, and a value that changes between polls is missed: polling samples, it does not subscribe. A poll's values exist only in memory until the pipeline has delivered them, so a crash in between loses that one poll's values, and the next poll reads fresh ones.
 
+### State
+
+The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
+
+### Time
+
+The input carries no timestamps of its own: a CIP read returns values, not the time at which the controller held them. A value's time is therefore the time the pipeline reads it, which approximates the moment the controller held the value to within one `pollRate`. The input checks none of the assumptions for time-series data itself; whatever timestamp a message carries is stamped after it leaves the input.
+
 ### Errors
 
-A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: an over-budget read returns the same partial reply every time, so a retry would return the same failure (ENG-8530). A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate`. Which connection refusals are worth another attempt at all is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
+A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: an over-budget read returns the same partial reply every time, so a retry would return the same failure (ENG-8530). A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate` only when the session has not delivered a poll — a session that delivered at least one reconnects after Benthos's fixed delay of 100 ms, as the Connection handling section describes. Which connection refusals are worth another attempt at all is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
 
 ### Limits
 
