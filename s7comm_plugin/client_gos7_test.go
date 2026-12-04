@@ -17,6 +17,8 @@ package s7comm_plugin_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -137,5 +139,47 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).NotTo(ContainSubstring("connecting to S7 PLC"))
+	})
+
+	It("closes the connection when the PDU negotiation fails, and returns that error", func() {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(listener.Close)
+
+		// A PLC that accepts the ISO connection and then answers the PDU
+		// negotiation with an error code. gos7 leaves the socket open then.
+		clientClosed := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			request := make([]byte, 25)
+			_, readErr := io.ReadFull(conn, request[:22]) // ISO connection request
+			Expect(readErr).NotTo(HaveOccurred())
+			isoConfirm := make([]byte, 22)
+			copy(isoConfirm, []byte{3, 0, 0, 22, 17, 0xD0})
+			_, writeErr := conn.Write(isoConfirm)
+			Expect(writeErr).NotTo(HaveOccurred())
+			_, readErr = io.ReadFull(conn, request) // PDU negotiation request
+			Expect(readErr).NotTo(HaveOccurred())
+			refusal := make([]byte, 27)
+			copy(refusal, []byte{3, 0, 0, 27, 2, 0xF0, 0x80, 0x32, 3})
+			refusal[17] = 0x81 // error class
+			_, writeErr = conn.Write(refusal)
+			Expect(writeErr).NotTo(HaveOccurred())
+			_, _ = io.Copy(io.Discard, conn) // returns when the client closes
+			close(clientClosed)
+		}()
+
+		// The idle timer closes the socket after the timeout as well, so the
+		// timeout is long and the wait short: only an explicit close passes.
+		_, err = s7comm_plugin.ConnectGos7ForTest(context.Background(), listener.Addr().String(), 0, 1, 30*time.Second)
+
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("PDU"))
+		Eventually(clientClosed).WithTimeout(2 * time.Second).Should(BeClosed())
 	})
 })

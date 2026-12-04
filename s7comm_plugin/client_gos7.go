@@ -44,6 +44,9 @@ func newGos7Client(_ context.Context, conn connectionConfig) (Client, error) {
 	handler.Timeout = conn.timeout
 	handler.IdleTimeout = conn.timeout
 	if err := handler.Connect(); err != nil {
+		// gos7 leaves the TCP connection open when the PDU negotiation fails.
+		_ = handler.Close()
+
 		return nil, err
 	}
 
