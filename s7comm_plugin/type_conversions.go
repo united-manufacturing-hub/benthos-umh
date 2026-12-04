@@ -24,19 +24,19 @@ import (
 func determineConversion(dtype dataType) converterFunc {
 	switch dtype {
 	case typeBit:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return buf[0] != 0
 		}
 	case typeByte:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return buf[0]
 		}
 	case typeChar:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return string(buf[0])
 		}
 	case typeString:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			if len(buf) <= 2 {
 				return ""
 			}
@@ -54,28 +54,28 @@ func determineConversion(dtype dataType) converterFunc {
 			return string(result)
 		}
 	case typeWord:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return binary.BigEndian.Uint16(buf)
 		}
 	case typeInt:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return int16(binary.BigEndian.Uint16(buf))
 		}
 	case typeDWord:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return binary.BigEndian.Uint32(buf)
 		}
 	case typeDInt:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return int32(binary.BigEndian.Uint32(buf))
 		}
 	case typeReal:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			x := binary.BigEndian.Uint32(buf)
 			return math.Float32frombits(x)
 		}
 	case typeDateTime:
-		return func(buf []byte) interface{} {
+		return func(buf []byte) any {
 			return dateTimeAt(buf).UnixNano()
 		}
 	}

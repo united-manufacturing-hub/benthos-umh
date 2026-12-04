@@ -80,7 +80,7 @@ type S7CommInput struct {
 	newClient clientFactory
 }
 
-type converterFunc func([]byte) interface{}
+type converterFunc func([]byte) any
 
 // S7CommConfigSpec defines the configuration options available for the S7CommInput plugin.
 // It outlines the required information to establish a connection with the PLC and the data to be read.
