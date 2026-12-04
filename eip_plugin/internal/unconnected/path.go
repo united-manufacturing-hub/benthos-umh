@@ -37,15 +37,11 @@ type tagPath struct {
 // does, the reference implementation for the Logix tag-name grammar: the
 // name is lowercased and split on "."; each part is one ANSI symbolic
 // segment (0x91, the length, the bytes, and the pad of an odd one), except
-// that an array part "[…]" also carries one element segment per index —
-// 8-bit, 16-bit or 32-bit by the index's size — and a numeric part of at
-// most 31 is a bit access, which sends nothing. A part longer than 255
-// bytes cannot ride in a 0x91 segment's one-byte length and is refused
-// here, where gologix would corrupt the request with a truncated length.
-//
-// The element segment is not in Volume 1's text; every client that reads a
-// Logix array sends it, and gologix's ioi.go is the reference
-// implementation here, not a citation (see the package doc).
+// that an array part "[…]" also carries one element segment per index,
+// and a numeric part of at most 31 is a bit access, which sends nothing. A
+// part longer than 255 bytes cannot ride in a 0x91 segment's one-byte
+// length and is refused here, where gologix would corrupt the request with
+// a truncated length.
 func parseTagPath(tag string) (tagPath, error) {
 	parsed := tagPath{path: make([]byte, 0, 64)}
 
@@ -109,9 +105,11 @@ func symbolicSegment(name string) ([]byte, error) {
 	return segment, nil
 }
 
-// elementSegment builds the element segment of one array index: 8-bit
-// (0x28), 16-bit (0x29) or 32-bit (0x2A) by the index's size, in the
-// layout gologix's ioi.go writes.
+// elementSegment builds the segment of one array index, by the index's
+// size: 0x28 and 0x29 are the 8-bit and 16-bit logical Member ID segments
+// of Volume 1 §C-1.4.2, in a Padded EPATH. 0x2A, a 32-bit Member ID, is
+// beyond the spec, which allows the 32-bit format only for Instance ID and
+// Connection Point; it follows Logix practice, as gologix's ioi.go does.
 func elementSegment(index int) []byte {
 	switch {
 	case index < 256:

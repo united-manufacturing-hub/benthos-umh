@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package unconnected_test
+package unconnected
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/danomagnum/gologix"
 
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
-	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
 // tagPathBytes is the requested path of a tag name: one ANSI symbolic
@@ -52,7 +53,7 @@ func putDint(srv *faulteip.Server, name string, value int32) *faulteip.Tag {
 
 // connectedClient puts a tag in the target's table and returns a client
 // connected to it.
-func connectedClient(t *testing.T, srv *faulteip.Server) *unconnected.Client {
+func connectedClient(t *testing.T, srv *faulteip.Server) *Client {
 	t.Helper()
 
 	client := newTestClient(srv)
@@ -64,9 +65,9 @@ func connectedClient(t *testing.T, srv *faulteip.Server) *unconnected.Client {
 	return client
 }
 
-// TestReadTagDint pins the whole read against the byte string rung 4
-// pinned the target to: a DINT 12345 reads back as one unconnected Read
-// Tag, answered CC 00 00 00 C4 00 39 30 00 00.
+// TestReadTagDint pins the whole read against faulteip's reply bytes: a
+// DINT 12345 reads back as one unconnected Read Tag, answered
+// CC 00 00 00 C4 00 39 30 00 00.
 func TestReadTagDint(t *testing.T) {
 	srv := faulteip.New(t)
 	putDint(srv, "dint", 12345)
@@ -281,8 +282,8 @@ func TestReadAProgramScopedTagWithAnArrayIndex(t *testing.T) {
 
 // TestReadWithAnEmptyRoutePath pins the no-default-route contract: a
 // controller configured with no path is asked with a zero-length route
-// path, and never routed through a backplane guess. Rung 1 made the empty
-// path legal; the target serves whatever route arrives.
+// path, and never routed through a backplane guess. The target serves
+// whatever route arrives.
 func TestReadWithAnEmptyRoutePath(t *testing.T) {
 	srv := faulteip.New(t)
 	putDint(srv, "dint", 7)
@@ -327,7 +328,7 @@ func TestGetAttrSingle(t *testing.T) {
 
 // TestARefusedReadSurfacesItsStatusThroughTheHelper pins the status
 // surfacing: a read the target refuses comes back as an error whose status
-// is read through StatusOf — the general status and every additional word
+// is a statusError — the general status and every additional word
 // in wire order — with the tag named, and the session survives the
 // refusal, because the target answered.
 func TestARefusedReadSurfacesItsStatusThroughTheHelper(t *testing.T) {
@@ -352,18 +353,18 @@ func TestARefusedReadSurfacesItsStatusThroughTheHelper(t *testing.T) {
 		t.Errorf("the error %q does not name the tag", err)
 	}
 
-	status, ok := unconnected.StatusOf(err)
+	status, ok := statusOf(err)
 	if !ok {
-		t.Fatalf("StatusOf found no status in %q", err)
+		t.Fatalf("statusOf found no status in %q", err)
 	}
-	if status.GeneralStatus() != 0x04 {
-		t.Errorf("GeneralStatus = 0x%02X, want 0x04", status.GeneralStatus())
+	if status.general != 0x04 {
+		t.Errorf("general status = 0x%02X, want 0x04", status.general)
 	}
-	if !slices.Equal(status.AdditionalStatus(), []uint16{0x0311, 0x0312}) {
-		t.Errorf("AdditionalStatus = %04X, want 0311 0312 in wire order", status.AdditionalStatus())
+	if !slices.Equal(status.additional, []uint16{0x0311, 0x0312}) {
+		t.Errorf("additional status = %04X, want 0311 0312 in wire order", status.additional)
 	}
-	if len(status.ReplyData()) != 0 {
-		t.Errorf("a refused read attached %d bytes of data, want none", len(status.ReplyData()))
+	if len(status.data) != 0 {
+		t.Errorf("a refused read attached %d bytes of data, want none", len(status.data))
 	}
 	if !strings.Contains(err.Error(), "0x0311") || !strings.Contains(err.Error(), "0x0312") {
 		t.Errorf("the error %q does not show the additional status words", err)
@@ -402,12 +403,12 @@ func TestAnUnknownTagSurfacesItsStatus(t *testing.T) {
 	if err == nil {
 		t.Fatal("the read of an unknown tag succeeded")
 	}
-	status, ok := unconnected.StatusOf(err)
+	status, ok := statusOf(err)
 	if !ok {
-		t.Fatalf("StatusOf found no status in %q", err)
+		t.Fatalf("statusOf found no status in %q", err)
 	}
-	if status.GeneralStatus() != 0x05 {
-		t.Errorf("GeneralStatus = 0x%02X, want 0x05 (path destination unknown)", status.GeneralStatus())
+	if status.general != 0x05 {
+		t.Errorf("general status = 0x%02X, want 0x05 (path destination unknown)", status.general)
 	}
 	if !client.Connected() {
 		t.Error("an unknown tag dropped the session")
@@ -415,7 +416,7 @@ func TestAnUnknownTagSurfacesItsStatus(t *testing.T) {
 }
 
 // TestARefusedAttributeSurfacesItsStatus pins that the attribute read's
-// refusals surface through the same helper: the arm method refuses both
+// refusals surface as the same statusError: the arm method refuses both
 // read services of a tag.
 func TestARefusedAttributeSurfacesItsStatus(t *testing.T) {
 	srv := faulteip.New(t)
@@ -430,14 +431,57 @@ func TestARefusedAttributeSurfacesItsStatus(t *testing.T) {
 	if refuse.Count() != 1 {
 		t.Fatalf("the target never refused the read, so this test proved nothing")
 	}
-	status, ok := unconnected.StatusOf(err)
+	status, ok := statusOf(err)
 	if !ok {
-		t.Fatalf("StatusOf found no status in %q", err)
+		t.Fatalf("statusOf found no status in %q", err)
 	}
-	if status.GeneralStatus() != 0x08 {
-		t.Errorf("GeneralStatus = 0x%02X, want 0x08", status.GeneralStatus())
+	if status.general != 0x08 {
+		t.Errorf("general status = 0x%02X, want 0x08", status.general)
 	}
 	if !client.Connected() {
 		t.Error("a refused attribute read dropped the session")
+	}
+}
+
+// TestConcurrentReadsEachGetTheirOwnReply pins that a Client is safe to
+// call concurrently: each exchange holds the client, so every read gets
+// its own tag's value and the session stays up.
+func TestConcurrentReadsEachGetTheirOwnReply(t *testing.T) {
+	srv := faulteip.New(t)
+	putDint(srv, "a", 1)
+	putDint(srv, "b", 2)
+	client := connectedClient(t, srv)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8*20)
+	for g := range 8 {
+		tag, want := "a", int32(1)
+		if g%2 == 1 {
+			tag, want = "b", 2
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				var v int32
+				if err := client.Read(tag, &v); err != nil {
+					errs <- err
+					return
+				}
+				if v != want {
+					errs <- fmt.Errorf("tag %s read %d, want %d", tag, v, want)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
+	if !client.Connected() {
+		t.Error("concurrent reads dropped the session")
 	}
 }

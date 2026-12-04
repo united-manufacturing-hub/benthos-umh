@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package unconnected_test
+package unconnected
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -25,12 +26,10 @@ import (
 	"testing"
 
 	"github.com/danomagnum/gologix"
-
-	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
 // A raw target this file scripts, for the replies faulteip cannot produce:
-// a partial transfer, a wrapper-level failure, an illegal reply service, a
+// a partial transfer, a routing error, an illegal reply service, a
 // reply with the wrong sender context, an encapsulation-status refusal, a
 // RegisterSession reply no honest target sends, and the replies that stop
 // one byte short of a length guard. It answers RegisterSession honestly
@@ -246,14 +245,14 @@ func rrReply(cip []byte) []byte {
 }
 
 // fakeClient returns a client connected to the scripted target.
-func fakeClient(t *testing.T, target *fakeTarget) *unconnected.Client {
+func fakeClient(t *testing.T, target *fakeTarget) *Client {
 	t.Helper()
 
 	path, err := gologix.ParsePath("1,0")
 	if err != nil {
 		t.Fatalf("could not set the test up: %v", err)
 	}
-	client := unconnected.NewClient(gologix.Controller{
+	client := NewClient(gologix.Controller{
 		IpAddress: target.Host(),
 		Port:      target.Port(),
 		Path:      path,
@@ -266,7 +265,7 @@ func fakeClient(t *testing.T, target *fakeTarget) *unconnected.Client {
 	return client
 }
 
-// TestAPartialTransferIsNeverAValue pins C3: a reply with general status
+// TestAPartialTransferIsNeverAValue pins that a reply with general status
 // 0x06 carries data and is never a value. An over-budget Read Tag comes
 // back as an error whose status carries the bytes that fit, the
 // destination is not written, the session survives — the target answered —
@@ -290,12 +289,12 @@ func TestAPartialTransferIsNeverAValue(t *testing.T) {
 		t.Errorf("the partial transfer wrote %v into the destination, want it untouched", arr)
 	}
 
-	status, ok := unconnected.StatusOf(err)
+	status, ok := statusOf(err)
 	if !ok {
-		t.Fatalf("StatusOf found no status in %q", err)
+		t.Fatalf("statusOf found no status in %q", err)
 	}
-	if status.GeneralStatus() != 0x06 {
-		t.Errorf("GeneralStatus = 0x%02X, want 0x06", status.GeneralStatus())
+	if status.general != 0x06 {
+		t.Errorf("general status = 0x%02X, want 0x06", status.general)
 	}
 	// the type word is the reply's framing, not the data: the bytes that
 	// fit are what the status carries
@@ -303,8 +302,8 @@ func TestAPartialTransferIsNeverAValue(t *testing.T) {
 	if !strings.Contains(err.Error(), fmt.Sprintf("% X", want)) {
 		t.Errorf("the error %q does not show the partial data % X", err, want)
 	}
-	if !slices.Equal(status.ReplyData(), want) {
-		t.Errorf("ReplyData = % X, want the bytes that fit 39 30 00 00", status.ReplyData())
+	if !slices.Equal(status.data, want) {
+		t.Errorf("data = % X, want the bytes that fit 39 30 00 00", status.data)
 	}
 	if !strings.Contains(err.Error(), "partial data") {
 		t.Errorf("the error %q does not name its partial data", err)
@@ -321,42 +320,84 @@ func TestAPartialTransferIsNeverAValue(t *testing.T) {
 	}
 }
 
-// TestAWrapperLevelFailureArrivesAsTheUnconnectedSendsOwnReply pins the
-// second legal reply service code: a Connection Manager that would not
-// route the request answers with the Unconnected Send's own reply (0xD2),
-// and its status — the route-path reason in its additional words —
-// surfaces through the helper like any refusal.
-func TestAWrapperLevelFailureArrivesAsTheUnconnectedSendsOwnReply(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0xD2, 0x00, 0x01, 0x01, 0x11, 0x03}}
-	})
-	client := fakeClient(t, target)
+// TestARoutingErrorCarriesTheRemainingPathSize pins Volume 1 Tables
+// 3-5.24 and 3-5.25: a routing error (here 0x01 with additional status
+// 0x0311, an invalid port in the route path) carries one more byte, the
+// Remaining Path Size, which is exposed as such and never as partial data.
+// It is classified by its status, whichever reply service code carries it,
+// and the session survives: the router answered.
+func TestARoutingErrorCarriesTheRemainingPathSize(t *testing.T) {
+	for _, service := range []byte{0xD2, 0xCC} {
+		t.Run(fmt.Sprintf("reply service 0x%02X", service), func(t *testing.T) {
+			target := newFakeTarget(t)
+			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+				return fakeReply{cip: []byte{service, 0x00, 0x01, 0x01, 0x11, 0x03, 0x02}}
+			})
+			client := fakeClient(t, target)
 
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("a wrapper-level failure was handed over as a value")
-	}
-	if v != 0 {
-		t.Errorf("the wrapper-level failure wrote %d into the destination, want it untouched", v)
-	}
+			var v int32
+			err := client.Read("dint", &v)
+			if err == nil {
+				t.Fatal("a routing error was handed over as a value")
+			}
+			if v != 0 {
+				t.Errorf("the routing error wrote %d into the destination, want it untouched", v)
+			}
 
-	status, ok := unconnected.StatusOf(err)
-	if !ok {
-		t.Fatalf("StatusOf found no status in %q", err)
+			status, ok := statusOf(err)
+			if !ok {
+				t.Fatalf("statusOf found no status in %q", err)
+			}
+			if status.general != 0x01 || !slices.Equal(status.additional, []uint16{0x0311}) {
+				t.Errorf("status 0x%02X %04X, want 0x01 0311", status.general, status.additional)
+			}
+			if !status.routing || status.remainingPath != 2 {
+				t.Errorf("routing %v, remaining path %d, want a routing error with 2 words left", status.routing, status.remainingPath)
+			}
+			if len(status.data) != 0 {
+				t.Errorf("the remaining path size rode as partial data % X", status.data)
+			}
+			if !strings.Contains(err.Error(), "2 words of the route path") || strings.Contains(err.Error(), "partial data") {
+				t.Errorf("the error %q does not name the remaining path size, or names partial data", err)
+			}
+			if !client.Connected() {
+				t.Error("a routing error dropped the session")
+			}
+		})
 	}
-	if status.GeneralStatus() != 0x01 {
-		t.Errorf("GeneralStatus = 0x%02X, want 0x01", status.GeneralStatus())
-	}
-	if len(status.AdditionalStatus()) != 1 || status.AdditionalStatus()[0] != 0x0311 {
-		t.Errorf("AdditionalStatus = %04X, want the Connection Manager's 0311", status.AdditionalStatus())
-	}
-	if !strings.Contains(err.Error(), "Connection Manager") {
-		t.Errorf("the error %q does not say the wrapper, not the tag, refused", err)
-	}
-	if !client.Connected() {
-		t.Error("a wrapper-level refusal dropped the session")
+}
+
+// TestAStatusOutsideTheRoutingTableIsTheTargetsOwn pins the other side of
+// the classification: a 0xD2 reply whose status is not in Table 3-5.25 is
+// an ordinary refusal, and a routing status that carries no Remaining Path
+// Size byte is the target's own, not a router's.
+func TestAStatusOutsideTheRoutingTableIsTheTargetsOwn(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cip  []byte
+	}{
+		{"service not supported on 0xD2", []byte{0xD2, 0x00, 0x08, 0x00}},
+		{"a routing status with no remaining path byte", []byte{0xD2, 0x00, 0x01, 0x01, 0x11, 0x03}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target := newFakeTarget(t)
+			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+				return fakeReply{cip: tt.cip}
+			})
+			client := fakeClient(t, target)
+
+			var v int32
+			status, ok := statusOf(client.Read("dint", &v))
+			if !ok {
+				t.Fatal("the refusal carried no status")
+			}
+			if status.routing {
+				t.Error("an ordinary refusal was classified as a routing error")
+			}
+			if !client.Connected() {
+				t.Error("a refusal dropped the session")
+			}
+		})
 	}
 }
 
@@ -389,7 +430,7 @@ func TestAnIllegalReplyServiceIsRejected(t *testing.T) {
 }
 
 // TestAReplyWithTheWrongSenderContextIsNotTheAnswer pins the reply
-// matching, and closes ENG-8438 for this path: a reply that does not carry
+// matching: a reply that does not carry
 // the waiting request's sender context is not its answer, the stale value
 // is not consumed, and the session is dropped, so the next read cannot
 // take this reply for its own and publish a value under the wrong tag.
@@ -470,7 +511,7 @@ func TestARegisterSessionReplyWithTheWrongSenderContextIsNotTheAnswer(t *testing
 	target := newFakeTarget(t)
 	wrongContext := uint64(0x0100000000000001)
 	target.setRegisterScript(registerScript{context: &wrongContext})
-	client := unconnected.NewClient(gologix.Controller{
+	client := NewClient(gologix.Controller{
 		IpAddress: target.Host(),
 		Port:      target.Port(),
 	}, testTimeout)
@@ -498,7 +539,7 @@ func TestARegisterSessionReplyWithTheWrongSenderContextIsNotTheAnswer(t *testing
 func TestARegisterSessionReplyOneByteShortOfTheProtocolVersionIsRefused(t *testing.T) {
 	target := newFakeTarget(t)
 	target.setRegisterScript(registerScript{body: []byte{0x01}})
-	client := unconnected.NewClient(gologix.Controller{
+	client := NewClient(gologix.Controller{
 		IpAddress: target.Host(),
 		Port:      target.Port(),
 	}, testTimeout)
@@ -527,14 +568,14 @@ func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
 		cip  []byte
 		want string
 		// call is the read whose parse holds the guard.
-		call func(*unconnected.Client) error
+		call func(*Client) error
 	}{
 		{
 			name: "a reply one byte short of the type word",
 			// the type word is two bytes; the reply carries one
 			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4},
 			want: "carries no type word",
-			call: func(c *unconnected.Client) error {
+			call: func(c *Client) error {
 				var v int32
 				return c.Read("dint", &v)
 			},
@@ -545,7 +586,7 @@ func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
 			// reply carries one byte of it
 			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
 			want: "no structure header",
-			call: func(c *unconnected.Client) error {
+			call: func(c *Client) error {
 				var v any
 				return c.Read("udt", &v)
 			},
@@ -559,7 +600,7 @@ func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
 				[]byte("Hello"),
 			),
 			want: "announces 6 bytes and the reply carries 5",
-			call: func(c *unconnected.Client) error {
+			call: func(c *Client) error {
 				var s string
 				return c.Read("str", &s)
 			},
@@ -579,54 +620,171 @@ func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
 	}
 }
 
-// TestAStructReplyShortOfItsHeaderDropsTheSession pins the trust rule the
-// short-reply guards share: a success-status reply that stops short of the
-// two-byte structure header it announced is unreadable — the frame was
-// fully read and its sender context matched — not a refusal, so the
-// session is dropped, exactly as a reply too short for its type word is.
-func TestAStructReplyShortOfItsHeaderDropsTheSession(t *testing.T) {
-	target := newFakeTarget(t)
-	// the reply to a Read Tag of a struct: the type word, then one byte
-	// of the two-byte structure header
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42}}
-	})
-	client := fakeClient(t, target)
+// TestAnUnreadableReplyBodyDropsTheSession pins the one rule for a reply
+// that was framed and matched to its request but whose body cannot be
+// decoded: the read fails and the session is dropped, because the answer
+// the request waits for may still be behind it.
+func TestAnUnreadableReplyBodyDropsTheSession(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cip  []byte
+		want string
+		call func(*Client) error
+	}{
+		{
+			name: "no type word",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00},
+			want: "no type word",
+			call: func(c *Client) error { var v int32; return c.Read("dint", &v) },
+		},
+		{
+			name: "a struct reply short of its header",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
+			want: "no structure header",
+			call: func(c *Client) error { var v any; return c.Read("udt", &v) },
+		},
+		{
+			name: "a DINT cut short",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00},
+			want: "ends inside its",
+			call: func(c *Client) error { var v int32; return c.Read("dint", &v) },
+		},
+		{
+			name: "an array cut short",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02},
+			want: "element 1",
+			call: func(c *Client) error { return c.Read("arr", make([]int32, 2)) },
+		},
+		{
+			name: "a string cut short of its header",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x05},
+			want: "string 0",
+			call: func(c *Client) error { var s string; return c.Read("str", &s) },
+		},
+		{
+			name: "a string cut short of its bytes",
+			cip: slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
+				binary.LittleEndian.AppendUint32(nil, 6),
+				[]byte("Hello"),
+			),
+			want: "announces 6 bytes",
+			call: func(c *Client) error { var s string; return c.Read("str", &s) },
+		},
+		{
+			name: "the value of a bit access cut short",
+			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
+			want: "ends inside its",
+			call: func(c *Client) error { var b bool; return c.Read("dint.5", &b) },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target := newFakeTarget(t)
+			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+				return fakeReply{cip: tt.cip}
+			})
+			client := fakeClient(t, target)
 
-	var v any
-	err := client.Read("udt", &v)
-	if err == nil {
-		t.Fatal("a reply short of its structure header was handed over as a value")
-	}
-	if !strings.Contains(err.Error(), "no structure header") {
-		t.Errorf("the error %q does not name the missing structure header", err)
-	}
-	if client.Connected() {
-		t.Error("an unreadable struct reply left the session up")
+			err := tt.call(client)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("the read returned %v, want an error naming %q", err, tt.want)
+			}
+			if !strings.Contains(err.Error(), "reconnecting") {
+				t.Errorf("the error %q does not say what happens next", err)
+			}
+			if client.Connected() {
+				t.Error("an unreadable reply left the session up")
+			}
+		})
 	}
 }
 
-// TestAWrapperReplyWithASuccessStatusCarriesNoValue pins the shape that
-// cannot be an answer: the Unconnected Send's own reply service with a
-// success status. A wrapper-level reply carries a refusal, never the
-// embedded request's value, so it is an error, and the session is dropped:
-// the reply the request waits for may still be behind it.
-func TestAWrapperReplyWithASuccessStatusCarriesNoValue(t *testing.T) {
+// TestAReplyOfAnotherTypeIsAMismatchThatKeepsTheSession pins that the
+// reply's type word, not the configured type, decides how the value is
+// parsed: a DINT reply to a struct or string read is a type mismatch, not
+// a struct's bytes, and the session survives, because the reply was
+// readable.
+func TestAReplyOfAnotherTypeIsAMismatchThatKeepsTheSession(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"a struct read", func(c *Client) error { var v any; return c.Read("udt", &v) }},
+		{"a string read", func(c *Client) error { var s string; return c.Read("str", &s) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target := newFakeTarget(t)
+			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+				return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
+			})
+			client := fakeClient(t, target)
+
+			err := tt.call(client)
+			if err == nil || !strings.Contains(err.Error(), "the tag holds CIP type") {
+				t.Fatalf("the read returned %v, want the type-mismatch error", err)
+			}
+			if !client.Connected() {
+				t.Error("a readable reply of another type dropped the session")
+			}
+		})
+	}
+}
+
+// TestAnEmptyStringReadsAsEmpty pins the empty STRING at the end of a
+// reply: the length 0 and no bytes after it read as "", not as an error.
+func TestAnEmptyStringReadsAsEmpty(t *testing.T) {
 	target := newFakeTarget(t)
 	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00}}
+		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x00, 0x00, 0x00, 0x00}}
+	})
+	client := fakeClient(t, target)
+
+	s := "untouched"
+	if err := client.Read("str", &s); err != nil {
+		t.Fatalf("Read of an empty string: %v", err)
+	}
+	if s != "" {
+		t.Errorf("Read got %q, want the empty string", s)
+	}
+	if !client.Connected() {
+		t.Error("an empty string dropped the session")
+	}
+}
+
+// TestASuccessfulReplyMayCarryTheUnconnectedSendsServiceCode pins Volume 1
+// §3-5.5.4 and Table 3-5.23: a successful reply may carry 0xD2 with the
+// embedded service's data, which is parsed exactly like the embedded
+// service's own reply, for a Read Tag and a Get Attribute Single.
+func TestASuccessfulReplyMayCarryTheUnconnectedSendsServiceCode(t *testing.T) {
+	target := newFakeTarget(t)
+	target.setHandler(func(_ rawHeader, body []byte) fakeReply {
+		// the embedded service sits behind the SendRRData items (16 bytes)
+		// and the Unconnected Send's head (10 bytes)
+		if body[16+10] == 0x0E {
+			return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE}}
+		}
+
+		return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
 	})
 	client := fakeClient(t, target)
 
 	var v int32
-	if err := client.Read("dint", &v); err == nil {
-		t.Fatal("a wrapper reply with a success status was taken for a value")
+	if err := client.Read("dint", &v); err != nil {
+		t.Fatalf("Read: %v", err)
 	}
-	if v != 0 {
-		t.Errorf("the wrapper reply wrote %d into the destination, want it untouched", v)
+	if v != 12345 {
+		t.Errorf("Read got %d, want 12345", v)
 	}
-	if client.Connected() {
-		t.Error("a wrapper reply with a success status left the session up")
+
+	item, err := client.GetAttrSingle(gologix.CIPClass(1), gologix.CIPInstance(1), gologix.CIPAttribute(6))
+	if err != nil {
+		t.Fatalf("GetAttrSingle: %v", err)
+	}
+	if serial, err := item.Uint32(); err != nil || serial != 0xDEADBEEF {
+		t.Errorf("GetAttrSingle got 0x%08X, %v, want 0xDEADBEEF", serial, err)
+	}
+	if !client.Connected() {
+		t.Error("a successful 0xD2 reply dropped the session")
 	}
 }
 
@@ -675,5 +833,58 @@ func TestAnotherEncapsulationStatusIsAnErrorThatKeepsTheSession(t *testing.T) {
 	}
 	if !client.Connected() {
 		t.Error("an encapsulation refusal about one request dropped the session")
+	}
+}
+
+// TestTheRoutePathGoesOutPadded pins the route on the wire: an IP address
+// segment gologix's ParsePath leaves odd is sent padded, behind a
+// Route_Path_Size that counts every word of it.
+func TestTheRoutePathGoesOutPadded(t *testing.T) {
+	target := newFakeTarget(t)
+	requests := make(chan []byte, 1)
+	target.setHandler(func(_ rawHeader, body []byte) fakeReply {
+		requests <- slices.Clone(body)
+
+		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00}}
+	})
+	path, err := gologix.ParsePath("2,10.0.0.12")
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+	client := NewClient(gologix.Controller{IpAddress: target.Host(), Port: target.Port(), Path: path}, testTimeout)
+	if err := client.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect() })
+
+	var v int32
+	if err := client.Read("dint", &v); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	request := <-requests
+	route := slices.Concat([]byte{0x06, 0x00}, []byte{0x12, 0x09}, []byte("10.0.0.12"), []byte{0x00})
+	if !slices.Equal(request[len(request)-len(route):], route) {
+		t.Errorf("the request ends % X, want the route size, Reserved and the padded route % X", request, route)
+	}
+}
+
+// TestConnectRefusesARoutePathThatIsNotPortSegments pins the route check:
+// a path that cannot be read as port segments fails Connect, naming the
+// path setting, before anything is dialed.
+func TestConnectRefusesARoutePathThatIsNotPortSegments(t *testing.T) {
+	target := newFakeTarget(t)
+	client := NewClient(gologix.Controller{
+		IpAddress: target.Host(),
+		Port:      target.Port(),
+		Path:      bytes.NewBuffer([]byte{0x20, 0x06}),
+	}, testTimeout)
+
+	err := client.Connect()
+	if err == nil || !strings.Contains(err.Error(), "path setting") {
+		t.Fatalf("Connect returned %v, want the route path error", err)
+	}
+	if client.Connected() {
+		t.Error("a bad route path left the client connected")
 	}
 }
