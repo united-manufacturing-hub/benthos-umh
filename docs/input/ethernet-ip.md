@@ -117,17 +117,17 @@ input:
 `messagingMode` decides how the input talks to the controller. Both modes first open a session: the EtherNet/IP registration on the TCP connection that every request travels in.
 
 * `connected` also opens a CIP connection with a Forward Open request, the way the input always read before. Leave the field unset for the same behaviour.
-* `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open, the error says that it may still be readable without a connection and names this setting.
+* `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open with a CIP status, the error says that it may still be readable without a connection and names this setting.
 
 The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed. The field deliberately has no default. An unset field is not the same as `connected`: a later version will give it its own meaning ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
 
 **How much a tag can hold**
 
-In `connected` mode the input first asks for a Large Forward Open of 4000 bytes. If the controller refuses it, the input falls back to a standard Forward Open of about 500 bytes.
+In `connected` mode the input first asks for a Large Forward Open of 4000 bytes. If that attempt fails, it falls back to a standard Forward Open of 511 bytes.
 
 In `unconnected` mode the input reads about 500 bytes of data per tag. This is a limit of how this input reads: it sends one Read Tag request per tag and does not split a tag over several requests. It is not a limit of the tag itself. Because of that:
 
-* A tag of a fixed-size type that needs more, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the limit.
+* A tag of a fixed-size type that needs more, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the approximate limit.
 * The input cannot size a user-defined type, an Add-On Instruction, a STRING or an attribute at startup. Their size is known only to the controller. The input starts anyway. If such an item is too big, its read fails every poll and the input logs it by name ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
 
 When a read does not fit, the controller sends only the bytes that fit and marks the reply with general status `0x06` (partial transfer). In `unconnected` mode the input never publishes such a tag. It logs the tag by name, with the bytes that did fit, and publishes the other tags of the same poll. The session stays open, even when this tag is the only one configured. In `connected` mode a user-defined type or an Add-On Instruction that does not fit is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)). A scalar or an array that does not fit fails with a decode error and is not published.
@@ -199,8 +199,8 @@ If the PLC refuses a connection, the input closes the TCP connection of that att
 
 If the input loses a connection before it has delivered the values of a poll, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. The input reports the lost connection to Benthos before that wait, not after it. If the input has delivered at least one poll on the connection, it reconnects after Benthos's fixed delay of 100 ms. If none of the configured tags and attributes can be read, the input waits one `pollRate`. Whether it reconnects depends on why the reads failed:
 
-* In `unconnected` mode, if the controller answered every failed read with an error status, such as a partial transfer or an unknown tag, the session works. The input keeps it and polls again.
-* Otherwise the input closes the connection and reconnects. In `connected` mode the driver's errors often do not show whether the controller answered, so the input usually reconnects.
+* In `unconnected` mode, if the controller answered every failed read with an error status, such as a partial transfer or an unknown tag, the session works. The input keeps it and polls again. A refusal by a communication module on the CIP route, for example because the CPU was removed or the Unconnected Send timed out, also counts as such an answer: the input keeps the session and logs the failure every poll instead of reconnecting.
+* Otherwise the input closes the connection and reconnects. In `connected` mode the driver's errors do not carry the controller's status, so the input always reconnects.
 
 The input reads the device information (vendor, device type, product code, serial and name) once, on its first successful connection, and logs it. If the PLC drops the connection while the input reads the device information, that connection attempt fails. The next attempt does not read the device information.
 
@@ -210,7 +210,7 @@ In `unconnected` mode the input opens a session and logs `EIP unconnected sessio
 
 ### Delivery and acknowledgement
 
-The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. Each poll publishes one message per tag that could be read and hands the batch to the pipeline, which delivers it at least once. A tag that fails its read is not published for that poll, and a value that changes between polls is missed: polling samples, it does not subscribe. A poll's values exist only in memory until the pipeline has delivered them, so a crash in between loses that one poll's values, and the next poll reads fresh ones.
+The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. Each poll publishes one message per tag that could be read and hands the batch to the pipeline, which delivers it at least once. A tag that fails its read is not published for that poll, and a value that changes between polls is missed: polling samples, it does not subscribe.
 
 ### State
 
@@ -222,7 +222,7 @@ The input carries no timestamps of its own: a CIP read returns values, not the t
 
 ### Errors
 
-A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate` only when the session has not delivered a poll — a session that delivered at least one reconnects after Benthos's fixed delay of 100 ms, as the Connection handling section describes. Which connection refusals are worth another attempt at all is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
+A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate` only when the session has not delivered a poll or when none of the configured items could be read — a session that delivered at least one reconnects after Benthos's fixed delay of 100 ms, as the Connection handling section describes. How a refused connection backs off, and which refusals stop the retries, is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
 
 ### Limits
 
