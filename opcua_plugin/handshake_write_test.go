@@ -234,7 +234,7 @@ opcua.write({ nodeId: "`+done.ID()+`", dataType: "Boolean" }, true);
 // tell a write that was held from one that was never held: a hook that holds
 // closes it at Close, and one that did not would close it the moment the
 // write arrived.
-func holdWriteUntilClose(srv *faultopcua.Server) (b faultopcua.Behavior, hits *atomic.Int64, released <-chan struct{}) {
+func holdWriteUntilClose(srv *faultopcua.Server) (faultopcua.Behavior, *atomic.Int64, <-chan struct{}) {
 	var n atomic.Int64
 	out := make(chan struct{})
 	var once sync.Once
