@@ -1,0 +1,3 @@
+kind: improvements
+body: 'EtherNet/IP input (ethernetip): the error of a refused CIP connection now names the additional status words that a controller manual lists the reason under, e.g. `general status 0x01 (connection failure), additional status 0x0100`, and, for a routing error, the remaining path size. The reworded warning when the input falls back from a large to a standard connection carries them too. (ENG-8463)'
+time: 2026-12-04T18:40:28.438673295Z
