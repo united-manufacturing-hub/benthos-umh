@@ -48,7 +48,8 @@ var _ = Describe("autoReconnect: false", func() {
 		dialsAfterConnect := srv.Dials()
 		Expect(dialsAfterConnect).To(BeNumerically(">", 0), "the server saw no dial")
 
-		drop := srv.DropSession(flag)
+		hook, hits, cutDone := cutHook()
+		srv.Behave(flag, hook)
 		id, err := ua.ParseNodeID(flag.ID())
 		Expect(err).NotTo(HaveOccurred())
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -56,7 +57,12 @@ var _ = Describe("autoReconnect: false", func() {
 			NodesToRead: []*ua.ReadValueID{{NodeID: id, AttributeID: ua.AttributeIDValue}},
 		})
 		cancel()
-		Expect(drop.Fired()).To(BeTrue(), "the drop fault never took effect")
+		// Cut releases the client from inside the hook, so the read above
+		// returns while the hook is still running. hits is written before the
+		// cut and cutDone after it, so waiting on cutDone is what makes
+		// anything the hook recorded after the cut safe to read.
+		Expect(hits.Load()).To(BeNumerically(">", 0), "the session-dropping hook never ran")
+		Eventually(cutDone, "5s").Should(Receive(), "the session-dropping hook never finished")
 		Expect(srv.Cuts()).To(BeNumerically(">", 0), "the server dropped no connection")
 
 		// gopcua's first redial after a drop is immediate.
