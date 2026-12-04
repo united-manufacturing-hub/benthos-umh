@@ -564,7 +564,7 @@ The input emits a `device_offline` event for every NDEATH, also for a late NDEAT
 
 ## Sparkplug B compatibility
 
-The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behavior that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behavior that differs from either version. The ID in each row appears in the name of the test that pins this behavior, in `sparkplug_plugin/specification_*_test.go` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
 
 The `primary` role is the least compatible: its STATE topic follows 3.0 and its payload follows 2.2, so edge nodes of neither version read it correctly. Use one of the secondary roles unless every edge node on the broker has been tested with it.
 
