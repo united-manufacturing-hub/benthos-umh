@@ -1073,7 +1073,7 @@ var startControl = sync.OnceValue(func() error {
 	// ends. Serve returns only when it could not start, for example when
 	// its UDP port 2222 is taken.
 	served := make(chan error, 1)
-	go func() { served <- srv.Serve() }()
+	go func() { served <- srv.ListenAndServe() }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
