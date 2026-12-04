@@ -27,6 +27,12 @@ on:
   # the staging-only push filter never produces. Each pull request already
   # gets its own sha- image from the pull_request trigger above.
 
+# A new push to a pull request cancels its older run. Each push to staging gets
+# a group of its own, so every staging commit gets its image.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-docker:
     permissions:
