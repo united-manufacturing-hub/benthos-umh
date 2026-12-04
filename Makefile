@@ -103,7 +103,7 @@ test-schema-export: $(GOTESTSUM)
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
 # 46: faulteip's fault server API
-	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 46
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 47
 # 8: Client, NewClient, the five CIPReader methods on Client, and IsStatusReply
 	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 8
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip ./eip_plugin/...
