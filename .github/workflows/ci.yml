@@ -104,9 +104,10 @@ jobs:
             uns:
               - 'uns_plugin/**'
               - '!uns_plugin/**/*.md'
+            # predicate-quantifier: every ANDs the patterns of a filter, so
+            # alternatives go in one brace pattern.
             connect_patches:
-              - 'patches/**'
-              - 'scripts/patch-connect.sh'
+              - '{patches/**,scripts/patch-connect.sh}'
             makefile:
               - 'Makefile*'
             nodered_js:
@@ -137,8 +138,7 @@ jobs:
             gomod:
               - '{go.{mod,sum},third_party/**}'
             scripts:
-              - '.github/scripts/**'
-              - 'scripts/**'
+              - '{.github/scripts/**,.github/workflows/ci.yml,scripts/**}'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
@@ -254,23 +254,15 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - name: Test resolve-release.sh
-        run: .github/scripts/resolve-release.test.sh
-      - name: Test bump-umh-core.sh
-        run: .github/scripts/bump-umh-core.test.sh
-      - name: Test retry.sh
-        run: .github/scripts/retry.test.sh
-      # The build scripts call go; they live outside .github/ because the
-      # Dockerfile needs them and .dockerignore leaves .github/ out.
+      # The build scripts call go. Plain setup-go: the shared action also
+      # installs GoReleaser, which these tests do not need.
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
           cache: false
-      - name: Test patch-connect.sh
-        run: scripts/patch-connect.test.sh
-      - name: Test verify-patched.sh
-        run: scripts/verify-patched.test.sh
+      - name: Test the scripts
+        run: make test-scripts
 
   test-opcua:
     needs: [detect-changes, lint]

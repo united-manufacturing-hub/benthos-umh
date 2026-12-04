@@ -61,7 +61,7 @@ Write each entry like any other one. Start with the component's public name and 
 `make build`, `make run` and the `make test-connect-*` targets apply `patches/*.patch` to the pinned Connect module (see `make patch-connect` in the Makefile); the Dockerfile and the release binaries use `make build`. Tests, lint and a plain `go build` use the committed `go.mod`, without the patches. Renovate opens Connect bumps in their own PR. When a bump makes `make patch-connect` fail, regenerate the patch that no longer applies:
 
 1. `make patch-connect` stops at the first patch that does not apply. The patches before it are applied in `.connect-patched/`, a throwaway git repository.
-2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
+2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost -c commit.gpgsign=false commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
 3. Delete the `.rej` files, run `git add -A -f` and write the patch back with `git diff --cached > ../patches/<name>.patch`. Run `make patch-connect` again for the next patch.
 4. Run `make test-connect-patches` and `make build`. `make build` fails if the binary is not patched.
 
@@ -80,6 +80,8 @@ Write each entry like any other one. Start with the component's public name and 
 | `templates/` | The `umh_*` Benthos templates. |
 | `proto/` | Sparkplug B protobuf definitions. |
 | `tests/` | Docker Compose setups for protocol tests. |
+| `patches/` | Patches to the pinned Redpanda Connect module, applied by `make patch-connect`. |
+| `scripts/` | Build scripts the Dockerfile also runs (`patch-connect.sh`, `verify-patched.sh`) and their tests. |
 | `.changelog/` | changie fragments and released versions. |
 
 Plugins by role:

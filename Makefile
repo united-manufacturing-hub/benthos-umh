@@ -105,6 +105,14 @@ test-connect-patches: patch-connect
 test-connect-upstream: patch-connect
 	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout 15m -skip '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
 
+.PHONY: test-scripts
+test-scripts:
+	@.github/scripts/resolve-release.test.sh
+	@.github/scripts/bump-umh-core.test.sh
+	@.github/scripts/retry.test.sh
+	@scripts/patch-connect.test.sh
+	@scripts/verify-patched.test.sh
+
 .PHONY: unpatch-connect
 unpatch-connect:
 	@rm -rf go.patched.mod go.patched.sum .connect-patched .connect-patched.tmp.* && \

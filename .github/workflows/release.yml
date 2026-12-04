@@ -86,7 +86,7 @@ jobs:
     if: needs.resolve.outputs.release == 'true'
     permissions:
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       matrix:
         include:

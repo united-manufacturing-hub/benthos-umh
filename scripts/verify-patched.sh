@@ -24,7 +24,8 @@
 # The commit is read from the build settings (go version -m), not from the
 # variable's bytes: that works for a binary of any GOOS and GOARCH and does not
 # depend on the linker keeping the unused variable. Run it from the directory
-# the binary was built in.
+# the binary was built in. Go leaves -ldflags out of the build settings when
+# -trimpath is set, so a -trimpath build always fails this check.
 #
 # Usage: verify-patched.sh <binary>
 

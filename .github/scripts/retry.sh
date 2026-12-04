@@ -25,6 +25,12 @@ set -euo pipefail
 
 attempts="${RETRY_ATTEMPTS:-3}"
 delay="${RETRY_WAIT:-15}"
+case "$attempts$delay" in
+  '' | *[!0-9]*)
+    echo "retry.sh: RETRY_ATTEMPTS and RETRY_WAIT must be whole numbers" >&2
+    exit 2
+    ;;
+esac
 if [ "$#" -eq 0 ]; then
   echo "usage: retry.sh <command> [args...]" >&2
   exit 2
