@@ -281,7 +281,14 @@ input:
 
 **Auto Reconnect**
 
-If the connection is lost, the plugin will automatically reconnect to the OPC UA server. This is useful if the OPC UA server is unstable or if the network is unstable.
+Whether the bridge rebuilds a lost session by itself. The default is `false`.
+
+With `autoReconnect: true`, a dropped session is rebuilt and reading continues. If the server kept the subscription, the bridge also asks for the values it missed during the break, as far as the server still holds them.
+
+With `autoReconnect: false`, a dropped session stays lost and the bridge stops delivering data until it is restarted. There are two exceptions, and in both the bridge reconnects on its own:
+
+- In pull mode, when a read fails with a session or connection status such as `BadSessionIdInvalid`, or gets no answer within 10 seconds.
+- When **Use Heartbeat** is on and ten seconds pass without any message.
 
 ```yaml
 input:
@@ -466,12 +473,20 @@ Counter tracking OPC UA subscription failures by reason and node ID.
 
 ## Delivery guarantees
 
-- **Delivery**: at-least-once while the input is running. A batch is acknowledged by Benthos, and a nacked batch is retried from memory (`service.AutoRetryNacksBatched`), so a message can arrive downstream more than once. There is no buffer that survives a restart: the input keeps no record of what it has delivered, so nothing is replayed after one.
+- **Delivery**: at-least-once, for a batch the bridge has already read. If the flow cannot take a batch, the bridge sends it again from memory, so a message can arrive downstream more than once. Nothing is kept on disk: the bridge has no record of what it delivered, so nothing is replayed after a restart. Values the bridge never read, because it was disconnected, are a separate matter — see **Limits**.
 - **State**: the input holds the connection, the browsed node list and, in subscription mode, the server's subscription. A failed browse closes the connection and the node list is rebuilt on the next connect. None of this is written to disk.
-- **Time**: in subscription mode the server decides when a value arrives, and the input waits at most 3 seconds for one before returning an empty batch. In pull mode the input reads every node once per `pollRate` milliseconds (default 1000). With `useHeartbeat`, ten seconds without any message closes the connection so that it is rebuilt.
-- **Errors**: with `autoReconnect` on, the client rebuilds a lost session and reading continues. With it off, which is the default, the input reconnects only in these cases:
-  - In pull mode, when a read fails with a session or connection status such as `BadSessionIdInvalid`, or gets no answer within 10 seconds (`BadTimeout`). The input closes the connection and Benthos opens a new one.
-  - When `useHeartbeat` is on and ten seconds pass without any message. The watchdog closes the connection and Benthos opens a new one.
+- **Time**: in subscription mode the server decides when a value arrives, and the input waits at most 3 seconds for one before returning an empty batch. In pull mode the bridge reads every node, then waits `pollRate` milliseconds (default 1000) before reading again. The read's own duration adds to that: a read taking 500 ms with `pollRate: 1000` starts the next read about 1.5 seconds after the last one started, not 1 second. With `useHeartbeat`, ten seconds without any message closes the connection so that it is rebuilt.
+- **Errors**: what happens to a lost session is decided by **Auto Reconnect**, which is off by default. That section says what each setting does, and the two cases in which the bridge still reconnects on its own.
 
-  In every other case the session stays lost. In pull mode, a connection the server closes makes each read fail with a transport error such as `EOF`. In subscription mode, the input logs no error and returns empty batches. Without `useHeartbeat`, the input then stays down until it is restarted. Subscription failures for individual nodes are reported per node through the `subscription_failures` metric with a reason, and the other nodes keep working.
-- **Limits**: values missed while the input was disconnected are not recovered — the server's own history is not read, and whether a rebuilt subscription re-reports a node's current value is the server's choice, not something this plugin guarantees. Deadband filters apply to numeric types only. One connection per input; two servers need two inputs.
+  In every other case the session stays lost. In pull mode, a connection the server closes makes each read fail with a transport error such as `EOF`. In subscription mode nothing is logged as an error and the bridge returns empty batches, but every 3 seconds it logs this warning:
+
+  > Subscribe timeout: this will happen if the server does not send any data updates within 3s
+
+  The bridge then stays down until it is restarted. To keep it from happening again, turn on **Auto Reconnect** in the bridge's advanced settings, or set `autoReconnect: true`.
+
+  A subscription failure on a single node is a different thing, and the other nodes keep working. Those are counted per node, with a reason, in the `opcua_subscription_failures_total` metric.
+- **Limits**: whether values missed during a break come back depends on the setting and on the server.
+  - With `autoReconnect: true`, and a server that kept the session, the bridge asks for the values it missed and gets back as many as the server still holds.
+  - Otherwise the values from the break are lost. Whether the server reports a node's current value again after the reconnect is the server's choice, not something this bridge guarantees.
+
+  The server's own history is never read, in either case. Deadband filters apply to numeric types only. One connection per input; two servers need two inputs.
