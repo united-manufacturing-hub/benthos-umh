@@ -16,7 +16,10 @@ package opcua_plugin
 
 import (
 	"context"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +47,14 @@ import (
 // client so a held service loop cannot stall the client's CloseSession.
 func newWriteTestOutput(t *testing.T, srv *faultopcua.Server, script, onSuccess string) *OPCUAOutput {
 	t.Helper()
+	return newWriteTestOutputWithin(t, srv, script, onSuccess, 5*time.Second)
+}
+
+// newWriteTestOutputWithin is newWriteTestOutput with the script's own
+// runtime budget, for a scenario that has to end on that budget rather than
+// on the machine.
+func newWriteTestOutputWithin(t *testing.T, srv *faultopcua.Server, script, onSuccess string, maxScriptRuntime time.Duration) *OPCUAOutput {
+	t.Helper()
 	yaml := `
 endpoint: "` + srv.Endpoint() + `"
 securityMode: "None"
@@ -51,7 +62,7 @@ securityPolicy: "None"
 insecure: true
 directConnect: true
 handshake:
-  maxScriptRuntimeMs: 5000
+  maxScriptRuntimeMs: ` + strconv.FormatInt(maxScriptRuntime.Milliseconds(), 10) + `
   maxOnSuccessRuntimeMs: 5000
   script: |
 ` + indentScript(script)
@@ -191,7 +202,8 @@ func TestHandshakeWrite_ADeliveryStandsWhenOnSuccessFails(t *testing.T) {
 	srv := faultopcua.New(t)
 	setpoint := srv.AddVariable("Setpoint", int32(0))
 	done := srv.AddVariable("Done", false)
-	fault := srv.RefuseWrite(done, ua.StatusBadTypeMismatch)
+	hook, hits := refuseWrite(ua.StatusBadTypeMismatch)
+	srv.Behave(done, hook)
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("start fault server: %v", err)
 	}
@@ -209,7 +221,81 @@ opcua.write({ nodeId: "`+done.ID()+`", dataType: "Boolean" }, true);
 	if got := setpoint.Value(); got != int32(42) {
 		t.Errorf("the machine holds %v, want 42", got)
 	}
-	// Without the fault firing, onSuccess succeeded and the test proved
-	// only the delivered case again.
-	assertFired(t, fault, "RefuseWrite on Done")
+	// Without the hook running, onSuccess succeeded and the test proved only
+	// the delivered case again.
+	assertHookRan(t, hits, "the write-refusing hook on Done")
+}
+
+// holdWriteUntilClose is a Write hook that never answers: it holds the
+// service loop until the server closes, which is the release contract every
+// blocking hook has to keep.
+//
+// released is closed only after Done has let the hook go, so a scenario can
+// tell a write that was held from one that was never held: a hook that holds
+// closes it at Close, and one that did not would close it the moment the
+// write arrived.
+func holdWriteUntilClose(srv *faultopcua.Server) (b faultopcua.Behavior, hits *atomic.Int64, released <-chan struct{}) {
+	var n atomic.Int64
+	out := make(chan struct{})
+	var once sync.Once
+	return faultopcua.Behavior{
+		Write: func(_ *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+			n.Add(1)
+			<-srv.Done()
+			once.Do(func() { close(out) })
+			return ua.StatusBadServerHalted, true // answered nothing, stored nothing
+		},
+	}, &n, out
+}
+
+// The machine never answers the committing write. Nothing comes back, so the
+// only thing that can end the run is its own deadline: a Write that waited on
+// the machine would hold the pipeline for as long as the machine stayed
+// silent, and a silent machine is the one case that has no end of its own.
+func TestHandshakeWrite_AWriteTheMachineNeverAnswersEndsOnTheRunsDeadline(t *testing.T) {
+	srv, node := startFaultServer(t, "Apply", false)
+	hook, hits, released := holdWriteUntilClose(srv)
+	srv.Behave(node, hook)
+
+	out := newWriteTestOutputWithin(t, srv, `
+opcua.write({ nodeId: "`+node.ID()+`", dataType: "Boolean" }, true);
+return opcua.success({});
+`, "", 700*time.Millisecond)
+
+	start := time.Now()
+	err := writeMessage(t, out, `{"value":true}`)
+	waited := time.Since(start)
+
+	assertOutcome(t, err, "persistent")
+	assertHookRan(t, hits, "the never-answering write hook on Apply")
+	if waited > 2500*time.Millisecond {
+		t.Errorf("Write took %v, so it waited on the machine rather than on the run's own deadline", waited)
+	}
+	// The hook is still holding at the moment Write gives up. Without this
+	// the deadline could have ended a write the machine had already
+	// answered, and the scenario would prove nothing.
+	select {
+	case <-released:
+		t.Error("the hook had already let go when Write gave up, so the deadline ended something other than a held write")
+	default:
+	}
+	if n := node.Writes(); n != 1 {
+		t.Errorf("the node saw %d write(s), want exactly 1", n)
+	}
+	if got := node.Value(); got != false {
+		t.Errorf("the machine holds %v; a write it never answered must not land", got)
+	}
+
+	// Close releases the held hook and returns. A Close that hung here would
+	// mean a blocking hook can wedge the server for good.
+	closed := make(chan struct{})
+	go func() {
+		_ = srv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close never returned: the held hook was never released")
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +44,8 @@ import (
 // it back finds out, and the message must not be acknowledged.
 func TestFault_AWriteTheMachineNeverApplies(t *testing.T) {
 	srv, node := startFaultServer(t, "Setpoint", int32(7))
-	fault := srv.AcceptWriteNeverApply(node)
+	hook, hits := acceptWriteNeverApply()
+	srv.Behave(node, hook)
 
 	err := runFaultHandshake(t, srv, handshake.Config{
 		Script: `
@@ -66,7 +68,7 @@ func TestFault_AWriteTheMachineNeverApplies(t *testing.T) {
 	if err != nil && !strings.Contains(err.Error(), "the machine did not take the setpoint") {
 		t.Errorf("the failure should be the script's read-back detail, got %v", err)
 	}
-	assertFired(t, fault, "AcceptWriteNeverApply on Setpoint")
+	assertHookRan(t, hits, "the write-never-applies hook on Setpoint")
 }
 
 // TestFault_AReadTheMachineRefuses is the classification the whole outcome
@@ -84,7 +86,8 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Ready", true)
-			fault := srv.RefuseRead(node, tc.status)
+			hook, hits := refuseRead(tc.status)
+			srv.Behave(node, hook)
 
 			err := runFaultHandshake(t, srv, handshake.Config{
 				Script: `
@@ -107,7 +110,7 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 			if name := statusName(tc.status); err != nil && !strings.Contains(err.Error(), name) {
 				t.Errorf("the failure should name %s, got %v", name, err)
 			}
-			assertFired(t, fault, "RefuseRead on Ready")
+			assertHookRan(t, hits, "the read-refusing hook on Ready")
 		})
 	}
 }
@@ -117,15 +120,32 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 // machine is working; it is just not finished yet.
 func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
-	// The 500ms window starts when the fault is armed, so it is armed after
-	// the client has connected: connection setup must not eat the window.
-	// start is taken when the fault is armed too, so connection time does
-	// not count towards the wait.
-	var fault *faultopcua.Fault
+	// The 500ms window starts when the hook is installed, so it is installed
+	// after the client has connected: connection setup must not eat the
+	// window. start is taken then too, so connection time does not count
+	// towards the wait.
+	//
+	// This window is a clock rather than a channel the scenario closes,
+	// unlike the package's own specs. The flag has to come up while the
+	// engine is inside its own wait, and the scenario is blocked in
+	// runHandshake for all of that wait, so there is no point at which it
+	// could close a channel. The engine owns the timing here, and the window
+	// is what it has to outlast. A stall of the scenario's goroutine can only
+	// make waited larger, never smaller, so it cannot fail a correct run.
+	var hits atomic.Int64
 	var start time.Time
 	arm := func() {
-		fault = srv.RaiseFlagLate(node, false, 500*time.Millisecond)
-		start = time.Now()
+		armed := time.Now()
+		start = armed
+		srv.Behave(node, faultopcua.Behavior{
+			Read: func(_ *faultopcua.Conn) *ua.DataValue {
+				hits.Add(1)
+				if time.Since(armed) < 500*time.Millisecond {
+					return faultopcua.Reading(false)
+				}
+				return nil // then the value the node really holds
+			},
+		})
 	}
 
 	err := runFaultHandshakeArmed(t, srv, handshake.Config{
@@ -141,7 +161,7 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	if waited := time.Since(start); waited < 400*time.Millisecond {
 		t.Errorf("the run finished in %v, so it never waited for the flag", waited)
 	}
-	assertFired(t, fault, "RaiseFlagLate on Loaded")
+	assertHookRan(t, &hits, "the late-flag hook on Loaded")
 }
 
 // TestFault_AMachineThatAnswersTooLate is the deadline. The machine answers
@@ -149,7 +169,8 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 // the run has to end on its own timing rather than on the machine's.
 func TestFault_AMachineThatAnswersTooLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Ready", true)
-	fault := srv.AnswerLate(node, 3*time.Second)
+	hook, hits := answerLate(srv, 3*time.Second)
+	srv.Behave(node, hook)
 
 	// start is taken just before the message runs, so connection setup and
 	// compiling the script do not count towards the deadline.
@@ -167,7 +188,7 @@ func TestFault_AMachineThatAnswersTooLate(t *testing.T) {
 	if waited := time.Since(start); waited > 2500*time.Millisecond {
 		t.Errorf("the run took %v, so it waited on the machine rather than on its own deadline", waited)
 	}
-	assertFired(t, fault, "AnswerLate on Ready")
+	assertHookRan(t, hits, "the late-answer hook on Ready")
 }
 
 // TestFault_TheSessionDropsOnTheCommittingWrite is the half-state onError
@@ -175,7 +196,8 @@ func TestFault_AMachineThatAnswersTooLate(t *testing.T) {
 // answer, and nobody can now say whether it landed.
 func TestFault_TheSessionDropsOnTheCommittingWrite(t *testing.T) {
 	srv, node := startFaultServer(t, "Apply", false)
-	fault := srv.DropSession(node)
+	hook, hits, cutDone := cutHook()
+	srv.Behave(node, hook)
 
 	err := runFaultHandshake(t, srv, handshake.Config{
 		Script: `
@@ -190,7 +212,8 @@ func TestFault_TheSessionDropsOnTheCommittingWrite(t *testing.T) {
 	// known state, and a dropped session is a machine that may answer next
 	// time, so the message goes back to the flow to be retried.
 	assertOutcome(t, err, "transient")
-	assertFired(t, fault, "DropSession on Apply")
+	assertHookRan(t, hits, "the session-dropping hook on Apply")
+	awaitHook(t, cutDone, "the session-dropping hook on Apply")
 	if n := srv.Cuts(); n == 0 {
 		t.Error("no connection was closed, so the run failed for some other reason")
 	}
@@ -289,17 +312,128 @@ func assertOutcome(t *testing.T, err error, want string) {
 	}
 }
 
-// assertFired is the second half of every scenario. The handle the arm
-// method returned is the whole of the evidence that the misbehavior
-// happened: a fault that silently failed to arm reads exactly like a fault
-// the client handled, and the scenario then proves nothing about what it is
-// named for. What names the fault in the failure message, because the
-// handle itself carries no kind or node the test can read.
-func assertFired(t *testing.T, f *faultopcua.Fault, what string) {
+// assertHookRan is the second half of every scenario. A hook that silently
+// failed to run reads exactly like a machine the client handled, and the
+// scenario then proves nothing about what it is named for. what names the
+// hook in the failure message, because a counter carries no node or kind the
+// test can read.
+//
+// The counter says the hook ran, not that the node misbehaved, because every
+// hook below increments it as its first statement on every path. That is the
+// rule faultopcua's doc.go states: a counter inside the misbehaving branch
+// says only that the branch was reached. Where a scenario needs more than
+// "the hook ran" -- that the flag was really down, that a socket really
+// closed -- it asserts that separately.
+func assertHookRan(t *testing.T, hits *atomic.Int64, what string) {
 	t.Helper()
-	if !f.Fired() {
-		t.Errorf("the %s fault never took effect, so this scenario proved nothing; it fired %d time(s)",
-			what, f.Count())
+	if hits.Load() == 0 {
+		t.Errorf("%s never ran, so this scenario proved nothing", what)
+	}
+}
+
+// The hooks below are the misbehaviours these scenarios drive the handshake
+// against. Each returns the Behavior to hand to Server.Behave and the counter
+// the scenario asserts on, and each increments that counter as its first
+// statement.
+
+// acceptWriteNeverApply answers a write Good and leaves the node holding its
+// old value, as some controllers do in a state that does not take the
+// parameter. Only a read-back finds it.
+func acceptWriteNeverApply() (faultopcua.Behavior, *atomic.Int64) {
+	var hits atomic.Int64
+	return faultopcua.Behavior{
+		Write: func(_ *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+			hits.Add(1)
+			return ua.StatusOK, true // answered Good, stored nothing
+		},
+	}, &hits
+}
+
+// refuseRead answers a read with status instead of a value.
+func refuseRead(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+	var hits atomic.Int64
+	return faultopcua.Behavior{
+		Read: func(_ *faultopcua.Conn) *ua.DataValue {
+			hits.Add(1)
+			return faultopcua.Status(status)
+		},
+	}, &hits
+}
+
+// refuseWrite answers a write with status and changes nothing.
+func refuseWrite(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+	var hits atomic.Int64
+	return faultopcua.Behavior{
+		Write: func(_ *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+			hits.Add(1)
+			return status, true
+		},
+	}, &hits
+}
+
+// answerLate answers reads and writes correctly, but delay late. It selects
+// on Done as well, so a request it is holding when the server closes is let
+// go: a write released that way is answered BadServerHalted and not stored,
+// because the store itself refuses once the server is closing.
+func answerLate(srv *faultopcua.Server, delay time.Duration) (faultopcua.Behavior, *atomic.Int64) {
+	var hits atomic.Int64
+	hold := func() {
+		select {
+		case <-time.After(delay):
+		case <-srv.Done():
+		}
+	}
+	return faultopcua.Behavior{
+		Read: func(_ *faultopcua.Conn) *ua.DataValue {
+			hits.Add(1)
+			hold()
+			return nil // then the value the node really holds
+		},
+		Write: func(_ *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
+			hits.Add(1)
+			hold()
+			return ua.StatusOK, false // then store it, as an honest server would
+		},
+	}, &hits
+}
+
+// flapValue alternates the node between other and its real value on every
+// read, starting with other, as a machine with two controllers does.
+func flapValue(other any) (faultopcua.Behavior, *atomic.Int64) {
+	var reads atomic.Int64
+	return faultopcua.Behavior{
+		Read: func(_ *faultopcua.Conn) *ua.DataValue {
+			// The counter is also the phase, which keeps the increment
+			// first: odd reads answer other, so the flag is down on the
+			// first read and the wait has to come back for another.
+			if reads.Add(1)%2 == 1 {
+				return faultopcua.Reading(other)
+			}
+			return nil
+		},
+	}, &reads
+}
+
+// serveInstead answers served instead of the node's value on every read, so
+// a flag the script waits for never comes up.
+func serveInstead(served any) (faultopcua.Behavior, *atomic.Int64) {
+	var hits atomic.Int64
+	return faultopcua.Behavior{
+		Read: func(_ *faultopcua.Conn) *ua.DataValue {
+			hits.Add(1)
+			return faultopcua.Reading(served)
+		},
+	}, &hits
+}
+
+// awaitHook waits for a hook that cuts to finish, which a scenario must do
+// before reading anything the hook wrote after the cut.
+func awaitHook(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s never finished", what)
 	}
 }
 
@@ -333,8 +467,10 @@ func TestFault_AMachineThatIsNeverReady(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Ready", true)
-			// Held down for longer than the wait, so the flag never comes.
-			fault := srv.RaiseFlagLate(node, false, time.Hour)
+			// The flag never comes up at all, which is what this scenario is
+			// named for; there is no window for the wait to outlast.
+			hook, hits := serveInstead(false)
+			srv.Behave(node, hook)
 
 			err := runFaultHandshake(t, srv, handshake.Config{
 				Script: `
@@ -347,7 +483,7 @@ func TestFault_AMachineThatIsNeverReady(t *testing.T) {
 			}, map[string]any{})
 
 			assertOutcome(t, err, tc.want)
-			assertFired(t, fault, "RaiseFlagLate on Ready")
+			assertHookRan(t, hits, "the never-ready hook on Ready")
 		})
 	}
 }
@@ -371,7 +507,8 @@ func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Setpoint", int32(0))
-			fault := srv.RefuseWrite(node, tc.status)
+			hook, hits := refuseWrite(tc.status)
+			srv.Behave(node, hook)
 
 			err := runFaultHandshake(t, srv, handshake.Config{
 				Script: `
@@ -383,7 +520,7 @@ func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 			}, map[string]any{})
 
 			assertOutcome(t, err, tc.want)
-			assertFired(t, fault, "RefuseWrite on Setpoint")
+			assertHookRan(t, hits, "the write-refusing hook on Setpoint")
 		})
 	}
 }
@@ -396,7 +533,8 @@ func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 // See handshake.TestUAT19_FlappingFlagReadSkew.
 func TestFault_AFlagThatFlaps(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
-	fault := srv.FlapValue(node, false)
+	hook, reads := flapValue(false)
+	srv.Behave(node, hook)
 
 	err := runFaultHandshake(t, srv, handshake.Config{
 		Script: `
@@ -411,15 +549,15 @@ func TestFault_AFlagThatFlaps(t *testing.T) {
 	// What this scenario pins is that it is satisfied by a read that saw
 	// the flag up, rather than by a stale or skipped one.
 	assertOutcome(t, err, "delivered")
-	assertFired(t, fault, "FlapValue on Loaded")
+	assertHookRan(t, reads, "the flapping hook on Loaded")
 
 	// Asserting "delivered" alone would pass against a flag that never
 	// flapped at all, so count the reads: the flag is down on the first one
 	// and the wait has to come back for another. One read means the
-	// scenario never exercised the flapping it is named for. The handle
-	// counts every read the fault answered, which is the same count.
-	if reads := fault.Count(); reads < 2 {
-		t.Errorf("the flag was read %d time(s); the wait was satisfied without ever seeing it down", reads)
+	// scenario never exercised the flapping it is named for. The hook counts
+	// every read it answered, which is the same count.
+	if n := reads.Load(); n < 2 {
+		t.Errorf("the flag was read %d time(s); the wait was satisfied without ever seeing it down", n)
 	}
 }
 
