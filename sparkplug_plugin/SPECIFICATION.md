@@ -12,7 +12,7 @@ The specification test suite checks each requirement against a Mosquitto broker.
 
 A change to the behaviour of either plugin updates the matching requirement and its test in the same pull request. A fix for a difference changes the status of the requirement.
 
-Aaron Berger maintains this specification. Changes are reviewed by Jeremy Theocharis.
+Aaron Berger maintains this specification.
 
 ### Status values
 
@@ -166,7 +166,7 @@ One row per requirement whose status is a difference. Rows are grouped by the sa
 | OUT-DATA-01 | Differs from 2.2 and 3.0 (failure) | A birth or DATA message whose publish fails still takes a seq, so the next published message skips one seq number | MUST be one greater than the previous message (p.59) | MUST be one greater than the previous seq sent | Hosts that check seq see a gap and send a rebirth request | none | |
 | OUT-DATA-05 | Differs from 3.0 only (SHOULD) | Every pipeline message that yields a metric is published; no report by exception | no rule against unchanged values; DATA MUST include the changed metrics, which the output meets (p.59, p.60); time-based NDATA allowed (p.15) | SHOULD publish only on change | Bandwidth; hosts see repeated values | none | The pipeline decides what is sent. The downsampler with deadband threshold 0 drops unchanged values |
 | OUT-DATA-08 | Differs from 3.0 only (SHOULD) | Metrics of several pipeline messages are never combined into one DATA message | MAY: DDATA "can contain one or more metric values" (p.16); no aggregation rule | SHOULD aggregate several metrics per DATA | Bandwidth and broker load at high message rates | none | One UMH message becomes one DATA message, so no value waits for others |
-| OUT-DATA-06 | Differs from 3.0 only | NDATA and DDATA use `mqtt.qos` (default 1) | no rule | MUST use QoS 0 | 3.0 hosts and the TCK | none | QoS 1 delivers each value at least once. Users can set `mqtt.qos` to 0 |
+| OUT-DATA-06 | Differs from 3.0 only | NDATA and DDATA use `mqtt.qos` (default 1) | no rule | MUST use QoS 0 | 3.0 hosts and the TCK | none | QoS 1 delivers each value at least once. `mqtt.qos` also sets the QoS of the NDEATH Will (OUT-SESS-04), so setting it to 0 breaks the 3.0 rule for the Will |
 | OUT-DATA-03 | Differs from 3.0 only (SHOULD) | DATA metrics carry a datatype | no rule | SHOULD NOT carry one | none in practice | none | |
 | **Deaths and offline handling** | | | | | | | |
 | OUT-DEATH-04 | Differs from 2.2 and 3.0 (see appendix, statement 20) | Without `identity.device_id`, no DDEATH is ever published for a device | required: "it is the responsibility of the EoN node to publish a DDEATH" (p.16), and the specification "requires that an DDEATH be published" (p.25); p.67 says "should" | MUST publish DDEATH | Every host and every UNS consumer: a stopped device keeps its last values as current | none | |
