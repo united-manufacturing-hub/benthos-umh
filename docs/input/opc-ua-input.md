@@ -119,7 +119,7 @@ input:
     subscribeEnabled: false | true # optional (default: false)
     useHeartbeat: false | true # optional (default: false)
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the OPC UA server when not using subscriptions
-    autoReconnect: false | true # optional (default: false)
+    autoReconnect: false | true # optional (default: true)
     reconnectIntervalInSeconds: 5 # optional (default: 5) The rate in seconds at which to reconnect to the OPC UA server when the connection is lost
     # Advanced options - only modify if you understand your OPC UA server's behavior
     queueSize: 10 # optional (default: 10) Number of subscription notifications to buffer
@@ -281,7 +281,7 @@ input:
 
 **Auto Reconnect**
 
-Whether the bridge rebuilds a lost session by itself. The default is `false`.
+Whether the bridge rebuilds a lost session by itself. The default is `true`.
 
 With `autoReconnect: true`, a dropped session is rebuilt and reading continues. If the server kept the subscription, the bridge also asks for the values it missed during the break, as far as the server still holds them.
 
@@ -476,9 +476,9 @@ Counter tracking OPC UA subscription failures by reason and node ID.
 - **Delivery**: at-least-once, for a batch the bridge has already read. If the flow cannot take a batch, the bridge sends it again from memory, so a message can arrive downstream more than once. Nothing is kept on disk: the bridge has no record of what it delivered, so nothing is replayed after a restart. Values the bridge never read, because it was disconnected, are a separate matter — see **Limits**.
 - **State**: the input holds the connection, the browsed node list and, in subscription mode, the server's subscription. A failed browse closes the connection and the node list is rebuilt on the next connect. None of this is written to disk.
 - **Time**: in subscription mode the server decides when a value arrives, and the input waits at most 3 seconds for one before returning an empty batch. In pull mode the bridge reads every node, then waits `pollRate` milliseconds (default 1000) before reading again. The read's own duration adds to that: a read taking 500 ms with `pollRate: 1000` starts the next read about 1.5 seconds after the last one started, not 1 second. With `useHeartbeat`, ten seconds without any message closes the connection so that it is rebuilt.
-- **Errors**: what happens to a lost session is decided by **Auto Reconnect**, which is off by default. That section says what each setting does, and the two cases in which the bridge still reconnects on its own.
+- **Errors**: what happens to a lost session is decided by **Auto Reconnect**, which is on by default. That section says what each setting does, and the two cases in which the bridge still reconnects on its own with it turned off.
 
-  In every other case the session stays lost. In pull mode, a connection the server closes makes each read fail with a transport error such as `EOF`. In subscription mode nothing is logged as an error and the bridge returns empty batches, but every 3 seconds it logs this warning:
+  With it turned off, the session stays lost in every other case. In pull mode, a connection the server closes makes each read fail with a transport error such as `EOF`. In subscription mode nothing is logged as an error and the bridge returns empty batches, but every 3 seconds it logs this warning:
 
   > Subscribe timeout: this will happen if the server does not send any data updates within 3s
 

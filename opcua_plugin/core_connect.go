@@ -187,7 +187,11 @@ func (g *OPCUAConnection) GetOPCUAClientOptions(
 	}
 	opts = append(opts, opcua.ApplicationName("benthos-umh-predefined"))
 
-	// gopcua reconnects unless told otherwise, so false is passed too.
+	// gopcua reconnects unless told otherwise, so false is passed too: until
+	// this was fixed the option was only set when the field was true, which
+	// is why autoReconnect: false never did anything. The field defaults to
+	// true, so a config that does not mention it keeps reconnecting, and
+	// only an explicit false opts out.
 	opts = append(opts, opcua.AutoReconnect(g.AutoReconnect))
 	if g.AutoReconnect {
 		reconnectInterval := time.Duration(g.ReconnectIntervalInSeconds) * time.Second

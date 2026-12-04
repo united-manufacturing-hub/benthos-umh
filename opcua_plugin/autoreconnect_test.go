@@ -28,6 +28,41 @@ import (
 
 // A reconnect rebuilds the session without logging anything, so the only
 // evidence of one is a new dial on the server.
+// autoReconnect is this change's compatibility flag, so a config that does
+// not mention it has to keep the behaviour every bridge has today. The
+// handbook's rule is that a missing flag always means the old behaviour, and
+// the old behaviour is reconnecting: until this pull request the option was
+// only passed when the field was true, so gopcua's own default reconnected
+// whatever the config said. Parsing is what decides that, so the pin is here
+// rather than on a live connection.
+var _ = Describe("a config that does not mention autoReconnect", func() {
+	It("reconnects, because a missing compatibility flag keeps the old behaviour", func() {
+		conf, err := OPCUAConnectionConfigSpec.ParseYAML(`
+endpoint: "opc.tcp://127.0.0.1:50000"
+nodeIDs: []
+`, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		conn, err := ParseConnectionConfig(conf, service.MockResources())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conn.AutoReconnect).To(BeTrue(),
+			"a config that never names autoReconnect stopped reconnecting, which is the behaviour change this flag exists to prevent")
+	})
+
+	It("stops reconnecting only when the config says so", func() {
+		conf, err := OPCUAConnectionConfigSpec.ParseYAML(`
+endpoint: "opc.tcp://127.0.0.1:50000"
+nodeIDs: []
+autoReconnect: false
+`, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		conn, err := ParseConnectionConfig(conf, service.MockResources())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conn.AutoReconnect).To(BeFalse(), "an explicit opt-out was ignored")
+	})
+})
+
 var _ = Describe("autoReconnect: false", func() {
 	It("does not redial after the server drops the session", func(ctx SpecContext) {
 		// New registers its own Close with the spec's cleanup.
