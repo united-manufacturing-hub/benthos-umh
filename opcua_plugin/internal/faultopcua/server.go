@@ -272,7 +272,8 @@ func (s *Server) Close() error {
 // getEndpoints answers with every endpoint the server has, each naming the
 // proxy. gopcua v0.9.1's handler answers only endpoints whose URL equals the
 // one the client asked about, and its endpoints name the listener, so a
-// client asking about Endpoint() would get none.
+// client asking about Endpoint() would get none. Answering all of them is a
+// deviation from what a real server does; ENG-8568.
 func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
 	req, ok := r.(*ua.GetEndpointsRequest)
 	if !ok {
@@ -307,7 +308,7 @@ func (s *Server) findServers(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.
 // Only discovery is rewritten. CreateSession is gopcua's, and its
 // ServerEndpoints lists only endpoints whose URL is the one the client asked
 // for, which through the proxy is none. gopcua's client accepts that; a
-// client that checks the list against discovery would not.
+// client that checks the list against discovery would not. ENG-8568.
 func (s *Server) advertised() []*ua.EndpointDescription {
 	url := s.Endpoint()
 	eps := s.srv.Endpoints()
