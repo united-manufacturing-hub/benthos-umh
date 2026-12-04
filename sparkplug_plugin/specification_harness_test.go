@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Harness for the SPECIFICATION.md tests: a broker observer and a fault-injecting proxy between the plugin and Mosquitto.
+// Harness for the specification tests: a broker observer and a fault-injecting proxy between the plugin and Mosquitto.
 
 package sparkplug_plugin_test
 

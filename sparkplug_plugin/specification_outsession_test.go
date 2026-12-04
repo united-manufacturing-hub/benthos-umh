@@ -402,6 +402,7 @@ func outSessionMillisecondsNow() uint64 {
 
 // --- OUT-SESS ---------------------------------------------------------------
 
+// Sparkplug 2.2 p.15 §7.1.1, p.22-23 §8.2, p.32 §11; 3.0 message-flow-edge-node-birth-publish-will-message, message-flow-edge-node-birth-publish-will-message-topic, message-flow-edge-node-birth-publish-will-message-payload and 2 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-SESS-02: the NDEATH Will holds the bdSeq metric", Label(specificationLabel), func() {
 	It("registers a Will on the NDEATH topic with a protobuf bdSeq payload, which the broker publishes when the connection drops", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -428,6 +429,7 @@ var _ = Describe("OUT-SESS-02: the NDEATH Will holds the bdSeq metric", Label(sp
 	})
 })
 
+// Sparkplug 2.2 p.15 §7.1.1; 3.0 message-flow-edge-node-birth-publish-will-message-topic, topics-ndeath-topic. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("OUT-SESS-03: with identity.device_id the Will is a DDEATH", Label(specificationLabel), func() {
 	It("registers the Will on the DDEATH topic of the configured device", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -455,6 +457,7 @@ var _ = Describe("OUT-SESS-03: with identity.device_id the Will is a DDEATH", La
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 message-flow-edge-node-birth-publish-will-message-qos, message-flow-edge-node-birth-publish-will-message-will-retained, payloads-ndeath-will-message-qos and 1 more. Differs from 3.0 only.
 var _ = Describe("OUT-SESS-04: the Will QoS and retain flag", Label(specificationLabel), func() {
 	It("uses QoS 1 by default and retain true, and the broker keeps the Will as a retained message", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -497,6 +500,7 @@ var _ = Describe("OUT-SESS-04: the Will QoS and retain flag", Label(specificatio
 	}
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 topics-nbirth-bdseq-increment. Differs from 2.2 and 3.0 (SHOULD in 2.2).
 var _ = Describe("OUT-SESS-05: bdSeq starts at 0 every time the output starts", Label(specificationLabel), func() {
 	It("starts a new output instance with bdSeq 0 after the previous one reached bdSeq 1", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -518,6 +522,7 @@ var _ = Describe("OUT-SESS-05: bdSeq starts at 0 every time the output starts", 
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 topics-nbirth-bdseq-increment. Differs from 2.2 and 3.0 (SHOULD in 2.2).
 var _ = Describe("OUT-SESS-06: bdSeq stays the same when the client reconnects", Label(specificationLabel), func() {
 	It("sends the same Will and the same bdSeq on every automatic reconnect", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -538,6 +543,7 @@ var _ = Describe("OUT-SESS-06: bdSeq stays the same when the client reconnects",
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 topics-nbirth-bdseq-matching, payloads-nbirth-bdseq-repeat, operational-behavior-data-commands-rebirth-action-3 and 1 more. Differs from 2.2 and 3.0 (SHOULD in 2.2).
 var _ = Describe("OUT-SESS-07: a rebirth request increments bdSeq, and the Will keeps the old value", Label(specificationLabel), func() {
 	It("publishes NBIRTHs with bdSeq 1 after a rebirth request, also after a reconnect, while the Will keeps bdSeq 0", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -565,6 +571,7 @@ var _ = Describe("OUT-SESS-07: a rebirth request increments bdSeq, and the Will 
 	})
 })
 
+// Sparkplug 2.2 p.61 §17.1, p.67 §17.7; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("OUT-SESS-08: the bdSeq metric has datatype UInt64", Label(specificationLabel), func() {
 	It("uses datatype 8 in the NBIRTH, the Will and the NDEATH published on shutdown", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -584,6 +591,7 @@ var _ = Describe("OUT-SESS-08: the bdSeq metric has datatype UInt64", Label(spec
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 principles-persistence-clean-session-311. Differs from 3.0 only (non-default setting).
 var _ = Describe("OUT-SESS-09: the clean session flag", Label(specificationLabel), func() {
 	It("connects with clean session true by default", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -608,6 +616,7 @@ var _ = Describe("OUT-SESS-09: the clean session flag", Label(specificationLabel
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("OUT-SESS-10: bdSeq has no upper limit", Label(specificationLabel), func() {
 	It("sets bdSeq to 256 on the 256th rebirth request", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -633,6 +642,7 @@ var _ = Describe("OUT-SESS-10: bdSeq has no upper limit", Label(specificationLab
 	})
 })
 
+// Sparkplug 2.2 p.9 §3.7.1; 3.0 no tck-id. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-SESS-11: the MQTT client ID", Label(specificationLabel), func() {
 	It("connects with the client ID benthos-sparkplug-output by default", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -665,6 +675,7 @@ var _ = Describe("OUT-SESS-11: the MQTT client ID", Label(specificationLabel), f
 
 // --- OUT-STATE --------------------------------------------------------------
 
+// Sparkplug 2.2 p.22 §8.2; 3.0 message-flow-edge-node-birth-publish-phid-wait, message-flow-edge-node-birth-publish-phid-wait-id, message-flow-edge-node-birth-publish-phid-wait-online and 7 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-STATE-01: no primary host setting, births without waiting for STATE", Label(specificationLabel), func() {
 	It("declares no configuration field for a primary host or STATE", func() {
 		spec, found := service.GlobalEnvironment().GetOutputConfig("sparkplug_b")
@@ -744,6 +755,7 @@ func outSessionFieldNames(node any, prefix string) []string {
 	return names
 }
 
+// Sparkplug 2.2 p.30 §10, p.19 §8; 3.0 operational-behavior-primary-application-state-with-multiple-servers-state-subs, operational-behavior-primary-application-state-with-multiple-servers-walk, operational-behavior-edge-node-birth-sequence-wait. Differs from 2.2 and 3.0 (SHOULD in 3.0, non-default setting).
 var _ = Describe("OUT-STATE-02: several brokers and the primary host STATE", Label(specificationLabel), func() {
 	It("never subscribes to STATE and stays on the first broker while the primary host is OFFLINE there", func() {
 		first := newOutSessionRelay(brokerAddress())
@@ -768,6 +780,7 @@ var _ = Describe("OUT-STATE-02: several brokers and the primary host STATE", Lab
 
 // --- OUT-DEATH --------------------------------------------------------------
 
+// Sparkplug 2.2 p.32 §11; 3.0 operational-behavior-edge-node-intentional-disconnect-ndeath, operational-behavior-edge-node-intentional-disconnect-packet, payloads-ndeath-will-message-publisher and 1 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-DEATH-01: the NDEATH on a clean shutdown", Label(specificationLabel), func() {
 	It("publishes an NDEATH on the Will topic with the current bdSeq, then sends DISCONNECT", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -819,6 +832,7 @@ var _ = Describe("OUT-DEATH-01: the NDEATH on a clean shutdown", Label(specifica
 	})
 })
 
+// Sparkplug: not covered.
 var _ = Describe("OUT-DEATH-02: QoS and retain flag of the death message on shutdown", Label(specificationLabel), func() {
 	for _, configured := range []int{-1, 0, 2} {
 		name := fmt.Sprintf("uses mqtt.qos %d and retain true", configured)
@@ -852,6 +866,7 @@ var _ = Describe("OUT-DEATH-02: QoS and retain flag of the death message on shut
 	}
 })
 
+// Sparkplug 2.2 p.60 §16.8, p.46 §15.1.1, p.67 §17.7; 3.0 topics-ndeath-payload, topics-ndeath-seq, payloads-ndeath-seq. Differs from 3.0 only.
 var _ = Describe("OUT-DEATH-03: the NDEATH payload holds seq 0 and only bdSeq", Label(specificationLabel), func() {
 	It("publishes seq 0 and the single metric bdSeq in the Will and in the NDEATH after DATA messages", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -878,6 +893,7 @@ var _ = Describe("OUT-DEATH-03: the NDEATH payload holds seq 0 and only bdSeq", 
 	})
 })
 
+// Sparkplug 2.2 p.16 §7.3.2, p.25 §8.3, p.60 §16.7, p.67 §17.8; 3.0 operational-behavior-device-ddeath, topics-ddeath-topic, topics-ddeath-mqtt and 5 more. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-DEATH-04: DDEATH messages", Label(specificationLabel), func() {
 	It("never publishes a DDEATH without identity.device_id, also not for the Will or on shutdown", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -931,6 +947,7 @@ var _ = Describe("OUT-DEATH-04: DDEATH messages", Label(specificationLabel), fun
 	})
 })
 
+// Sparkplug 2.2 p.60 §16.8, p.67 §17.7; 3.0 no tck-id. Same as 2.2 and 3.0.
 var _ = Describe("OUT-DEATH-05: the NDEATH payload timestamp", Label(specificationLabel), func() {
 	It("holds the time of Connect in the Will and the shutdown time in the NDEATH published on shutdown", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -963,6 +980,7 @@ var _ = Describe("OUT-DEATH-05: the NDEATH payload timestamp", Label(specificati
 	})
 })
 
+// Sparkplug 2.2 p.32 §11; 3.0 operational-behavior-edge-node-intentional-disconnect-ndeath, payloads-ndeath-will-message-publisher-disconnect-mqtt311. Differs from 3.0 only (non-default setting).
 var _ = Describe("OUT-DEATH-06: the DDEATH on a clean shutdown with identity.device_id", Label(specificationLabel), func() {
 	It("publishes a DDEATH on the Will topic with the current bdSeq and the shutdown time, no NDEATH, then DISCONNECT", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -998,6 +1016,7 @@ var _ = Describe("OUT-DEATH-06: the DDEATH on a clean shutdown with identity.dev
 
 // --- OUT-CMD ----------------------------------------------------------------
 
+// Sparkplug 2.2 p.23 §8.2; 3.0 message-flow-edge-node-ncmd-subscribe. Same as 2.2 and 3.0.
 var _ = Describe("OUT-CMD-01: the NCMD subscription after every connect", Label(specificationLabel), func() {
 	It("subscribes to the NCMD topic with QoS 1 on the first connection and after each reconnect", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -1018,6 +1037,7 @@ var _ = Describe("OUT-CMD-01: the NCMD subscription after every connect", Label(
 	})
 })
 
+// Sparkplug 2.2 p.23 §8.2; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("OUT-CMD-02: the NCMD subscription follows the NBIRTH", Label(specificationLabel), func() {
 	It("writes no SUBSCRIBE until the NBIRTH publish is acknowledged", func() {
 		proxy := newFaultProxy()
@@ -1041,6 +1061,7 @@ var _ = Describe("OUT-CMD-02: the NCMD subscription follows the NBIRTH", Label(s
 	})
 })
 
+// Sparkplug 2.2 p.23 §8.2; 3.0 message-flow-device-dcmd-subscribe. Same as 2.2 and 3.0.
 var _ = Describe("OUT-CMD-03: no DCMD subscription, and NCMD metrics other than the rebirth request are ignored", Label(specificationLabel), func() {
 	It("subscribes to no DCMD topic, also with identity.device_id", func() {
 		relay := newOutSessionRelay(brokerAddress())
@@ -1104,6 +1125,7 @@ func outSessionOutputMessages(watcher *observer) []observedMessage {
 	return published
 }
 
+// Sparkplug: not covered.
 var _ = Describe("OUT-CMD-06: a rebirth request by alias 1 without a name", Label(specificationLabel), func() {
 	It("handles a metric with alias 1, no name and Boolean true as a rebirth request, and no other alias or value", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())

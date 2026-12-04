@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b input against IN-BIRTH, IN-DATA, IN-SEQ, IN-DEATH and IN-VAL of SPECIFICATION.md.
+// Tests that pin the sparkplug_b input's IN-BIRTH, IN-DATA, IN-SEQ, IN-DEATH and IN-VAL behavior.
 
 package sparkplug_plugin_test
 
@@ -298,6 +298,7 @@ func indataCheckBirthEmitsAndCaches(role string) {
 	}
 }
 
+// Sparkplug 2.2 p.15 §7.1.2, p.16 §7.3.1, p.47 §15.1.2; 3.0 payloads-alias-birth-requirement. Same as 2.2 and 3.0.
 var _ = Describe("IN-BIRTH-01: births emit one message per metric, set the node state record and cache aliases with name and datatype per device key", Label(specificationLabel), func() {
 	for _, role := range indataAllRoles {
 		It("in the role "+role, func() {
@@ -306,6 +307,7 @@ var _ = Describe("IN-BIRTH-01: births emit one message per metric, set the node 
 	}
 })
 
+// Sparkplug: not covered.
 var _ = Describe("IN-BIRTH-02: a new birth adds and overwrites aliases, removes none, and an NBIRTH leaves the device caches unchanged", Label(specificationLabel), func() {
 	It("resolves an alias the new birth no longer lists to its old name", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -336,6 +338,7 @@ var _ = Describe("IN-BIRTH-02: a new birth adds and overwrites aliases, removes 
 	})
 })
 
+// Sparkplug: not covered.
 var _ = Describe("IN-BIRTH-03: the stored bdSeq and spb_bdseq", Label(specificationLabel), func() {
 	It("stores a birth's bdSeq only with an existing record, a payload timestamp and a value other than 0, and adds the stored value to every metric message", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -379,6 +382,7 @@ var _ = Describe("IN-BIRTH-03: the stored bdSeq and spb_bdseq", Label(specificat
 
 // --- IN-DATA -----------------------------------------------------------------
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-alias-data-cmd-requirement. Same as 2.2 and 3.0.
 var _ = Describe("IN-DATA-01: DATA restores name and datatype from the alias cache of the same device key", Label(specificationLabel), func() {
 	It("emits one message per metric with the cached name and datatype, and does not resolve from another device key", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -453,6 +457,7 @@ func indataCheckAliasZero(role string) {
 	Expect(input.counter("alias_rebirths")).To(Equal(1.0))
 }
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-alias-data-cmd-requirement. Differs from 2.2 and 3.0.
 var _ = Describe("IN-DATA-02: alias 0 is never cached and never resolved", Label(specificationLabel), func() {
 	for _, role := range indataAllRoles {
 		It("in the role "+role+": emits DATA alias 0 as alias_0 without a rebirth request", func() {
@@ -484,6 +489,7 @@ func indataCheckDiscoveryRebirth(role string, requestBirthOnConnect bool) {
 	Expect(input.counter("rebirths_suppressed")).To(Equal(1.0))
 }
 
+// Sparkplug 2.2 no rule; 3.0 no tck-id. Same as 2.2 and 3.0.
 var _ = Describe("IN-DATA-04: DATA from a node without a node state record", Label(specificationLabel), func() {
 	for _, role := range indataAllRoles {
 		It("in the role "+role+" with request_birth_on_connect true (default) is emitted, and a rebirth request follows in the active roles", func() {
@@ -528,6 +534,7 @@ var _ = Describe("IN-DATA-04: DATA from a node without a node state record", Lab
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2, p.44 §14.2; 3.0 no tck-id. Differs from 2.2 and 3.0 (SHOULD).
 var _ = Describe("IN-DATA-06: the is_transient flag is ignored", Label(specificationLabel), func() {
 	It("emits a transient metric with the same keys as a plain metric and no transient metadata", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -548,6 +555,7 @@ var _ = Describe("IN-DATA-06: the is_transient flag is ignored", Label(specifica
 	})
 })
 
+// Sparkplug: not covered.
 var _ = Describe("IN-DATA-07: spb_timestamp", Label(specificationLabel), func() {
 	It("carries the metric timestamp, else the payload timestamp, and is absent when neither is set", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -606,6 +614,7 @@ func indataCheckSequenceChecks(role string) {
 	Consistently(func() int { return rebirthRequestsOn(watcher, ncmdTopic) }, 2*time.Second).Should(BeZero())
 }
 
+// Sparkplug 2.2 p.46 §15.1.1; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("IN-SEQ-01: seq is checked only on NDATA and DDATA, against the same edge node; births set the reference; a missing seq counts as 0", Label(specificationLabel), func() {
 	for _, role := range indataAllRoles {
 		It("in the role "+role, func() {
@@ -641,6 +650,7 @@ func indataCheckDeviceDeathSequence(role string) {
 	Consistently(func() int { return rebirthRequestsOn(watcher, ncmdTopic) }, 2*time.Second).Should(BeZero())
 }
 
+// Sparkplug 2.2 p.60 §16.7, p.67 §17.8; 3.0 topics-ddeath-seq-num, payloads-ddeath-seq-number. Differs from 3.0 only.
 var _ = Describe("IN-SEQ-03: a DDEATH does not update the node's last seq", Label(specificationLabel), func() {
 	for _, role := range indataAllRoles {
 		It("in the role "+role+": the NDATA after a DDEATH with the next seq counts as a gap", func() {
@@ -651,6 +661,7 @@ var _ = Describe("IN-SEQ-03: a DDEATH does not update the node's last seq", Labe
 
 // --- IN-DEATH ----------------------------------------------------------------
 
+// Sparkplug 2.2 p.15 §7.1.1, p.23 §8.2; 3.0 operational-behavior-edge-node-termination-host-action-ndeath-node-offline. Same as 2.2 and 3.0.
 var _ = Describe("IN-DEATH-01: every decodable NDEATH emits one DeviceOffline event for the node", Label(specificationLabel), func() {
 	It("emits the event for a node it has never seen, once per NDEATH, with the processing time, and none for an undecodable payload", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -688,6 +699,7 @@ var _ = Describe("IN-DEATH-01: every decodable NDEATH emits one DeviceOffline ev
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 operational-behavior-edge-node-termination-host-action-ndeath-devices-offline. Differs from 3.0 only.
 var _ = Describe("IN-DEATH-02: an NDEATH emits no offline event for the node's devices", Label(specificationLabel), func() {
 	It("emits one event for the node and none for its two born devices", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -709,6 +721,7 @@ var _ = Describe("IN-DEATH-02: an NDEATH emits no offline event for the node's d
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1, p.67 §17.7; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("IN-DEATH-03: an NDEATH whose bdSeq does not match the session still emits the event", Label(specificationLabel), func() {
 	It("emits the event for a late Will, for the matching NDEATH and for a duplicate, and logs the mismatch warning", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -740,6 +753,7 @@ var _ = Describe("IN-DEATH-03: an NDEATH whose bdSeq does not match the session 
 	})
 })
 
+// Sparkplug 2.2 p.15 §7.1.1, p.16 §7.3.2, p.23 §8.2, p.25 §8.3; 3.0 operational-behavior-edge-node-termination-host-action-ndeath-node-tags-stale, operational-behavior-edge-node-termination-host-action-ndeath-devices-tags-stale, operational-behavior-edge-node-termination-host-action-ddeath-devices-tags-stale. Differs from 2.2 and 3.0 (SHOULD in 2.2).
 var _ = Describe("IN-DEATH-04: no metric is marked stale after NDEATH or DDEATH", Label(specificationLabel), func() {
 	It("emits only the DeviceOffline events and no message per metric", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -767,6 +781,7 @@ var _ = Describe("IN-DEATH-04: no metric is marked stale after NDEATH or DDEATH"
 	})
 })
 
+// Sparkplug 2.2 p.16 §7.3.2; 3.0 operational-behavior-edge-node-termination-host-action-ddeath-devices-offline. Differs from 3.0 only.
 var _ = Describe("IN-DEATH-05: every decodable DDEATH emits one DeviceOffline event for the device", Label(specificationLabel), func() {
 	It("emits the event for an unknown device, once per DDEATH, with the processing time, and none for an undecodable payload", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -833,6 +848,7 @@ func indataTypedMetric(name string, datatype uint32, value any) *sparkplugb.Payl
 	return metric
 }
 
+// Sparkplug: not covered.
 var _ = Describe("IN-VAL-01: value conversion", Label(specificationLabel), func() {
 	It("drops NaN and infinite Float and Double values with a log line and counts them in no metric", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())

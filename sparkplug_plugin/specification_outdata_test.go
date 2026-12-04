@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b output against SPECIFICATION.md section 5.1: births, DATA, aliases, identifiers, values and the UMH mapping.
+// Tests that pin the sparkplug_b output's births, DATA, aliases, identifiers, values and UMH mapping.
 
 package sparkplug_plugin_test
 
@@ -216,6 +216,7 @@ func outdataRunWithQoS(qos int) (outputSettings, *outdataFlagRecorder) {
 
 // --- Births ----------------------------------------------------------------
 
+// Sparkplug 2.2 p.14 §7.1; 3.0 principles-birth-certificates-order, message-flow-device-birth-publish-nbirth-wait. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("OUT-BIRTH-02: births with identity.device_id", Label(specificationLabel), func() {
 	setpoint := outdataMetricConfig{"setpoint", 10, "int64", "sp"}
 
@@ -269,6 +270,7 @@ var _ = Describe("OUT-BIRTH-02: births with identity.device_id", Label(specifica
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 topics-nbirth-timestamp, payloads-nbirth-timestamp, topics-nbirth-bdseq-included and 8 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-BIRTH-04: the content of the NBIRTH", Label(specificationLabel), func() {
 	It("holds a payload timestamp, seq, bdSeq with alias 0, Node Control/Rebirth false, and every configured metric with a value or is_null", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -314,6 +316,7 @@ var _ = Describe("OUT-BIRTH-04: the content of the NBIRTH", Label(specificationL
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1; 3.0 operational-behavior-data-commands-rebirth-name-aliases. Differs from 3.0 only.
 var _ = Describe("OUT-BIRTH-05: the alias of Node Control/Rebirth", Label(specificationLabel), func() {
 	It("is 1 in the NBIRTH", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -326,6 +329,7 @@ var _ = Describe("OUT-BIRTH-05: the alias of Node Control/Rebirth", Label(specif
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-name-birth-data-requirement. Differs from 3.0 only.
 var _ = Describe("OUT-BIRTH-06: metric timestamps in births", Label(specificationLabel), func() {
 	It("leaves them out for bdSeq and Node Control/Rebirth and sets the publish time on every other birth metric, also when the message has timestamp_ms", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -356,6 +360,7 @@ var _ = Describe("OUT-BIRTH-06: metric timestamps in births", Label(specificatio
 	})
 })
 
+// Sparkplug 2.2 p.16 §7.3.1, p.59 §16.2; 3.0 topics-dbirth-topic, topics-dbirth-seq, topics-dbirth-timestamp and 8 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-BIRTH-08: the DBIRTH of a device's first message", Label(specificationLabel), func() {
 	It("follows the NBIRTH and holds a timestamp, the next seq, the configured metrics with their last value and the device metrics", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -401,6 +406,7 @@ var _ = Describe("OUT-BIRTH-08: the DBIRTH of a device's first message", Label(s
 	})
 })
 
+// Sparkplug 2.2 p.59 §16.2; 3.0 topics-dbirth-metric-reqs, operational-behavior-data-publish-dbirth. Differs from 2.2 and 3.0 (failure).
 var _ = Describe("OUT-BIRTH-09: a new metric for a known device", Label(specificationLabel), func() {
 	It("produces a DBIRTH that lists every known metric, before the DDATA with the new metric", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -460,6 +466,7 @@ var _ = Describe("OUT-BIRTH-09: a new metric for a known device", Label(specific
 	})
 })
 
+// Sparkplug 2.2 p.16 §7.3.1, p.15 §7.1.2; 3.0 payloads-dbirth-order, payloads-ddata-order, payloads-ndata-order. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-BIRTH-10: devices after a reconnect", Label(specificationLabel), func() {
 	It("publishes no DBIRTH for a device that got one before, so its next DDATA follows the NBIRTH without a DBIRTH", func() {
 		proxy := newFaultProxy()
@@ -489,6 +496,7 @@ var _ = Describe("OUT-BIRTH-10: devices after a reconnect", Label(specificationL
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 payloads-dbirth-order. Differs from 3.0 only.
 var _ = Describe("OUT-BIRTH-11: a device that appears mid-session", Label(specificationLabel), func() {
 	It("gets its DBIRTH when its first message arrives, after DDATA of other devices", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -509,6 +517,7 @@ var _ = Describe("OUT-BIRTH-11: a device that appears mid-session", Label(specif
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 topics-nbirth-mqtt, topics-dbirth-mqtt, message-flow-edge-node-birth-publish-nbirth-qos and 7 more. Differs from 3.0 only.
 var _ = Describe("OUT-BIRTH-12: QoS and retain of NBIRTH and DBIRTH", Label(specificationLabel), func() {
 	DescribeTable("publishes the births with QoS mqtt.qos and retain true",
 		func(configuredQoS int, expectedQoS byte) {
@@ -530,6 +539,7 @@ var _ = Describe("OUT-BIRTH-12: QoS and retain of NBIRTH and DBIRTH", Label(spec
 
 // --- DATA, sequence numbers and aliases ------------------------------------
 
+// Sparkplug 2.2 p.15 §7.2, p.16 §7.4, p.46 §15.1.1, p.59 §16.3, p.59; 3.0 topics-ndata-topic, topics-ddata-topic, topics-ndata-seq-num and 11 more. Differs from 2.2 and 3.0 (failure).
 var _ = Describe("OUT-DATA-01: DATA topics and the shared seq counter", Label(specificationLabel), func() {
 	It("publishes DDATA and NDATA on their topics with a timestamp and the next seq of one counter that wraps from 255 to 0", func() {
 		proxy := newFaultProxy()
@@ -576,6 +586,7 @@ var _ = Describe("OUT-DATA-01: DATA topics and the shared seq counter", Label(sp
 	})
 })
 
+// Sparkplug 2.2 p.43 §14.2, p.47 §15.1.2; 3.0 payloads-alias-data-cmd-requirement, payloads-name-requirement. Same as 2.2 and 3.0.
 var _ = Describe("OUT-DATA-02: DATA metrics carry the alias and no name", Label(specificationLabel), func() {
 	It("leaves out the name in NDATA and DDATA metrics and sets the alias of the birth", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -601,6 +612,7 @@ var _ = Describe("OUT-DATA-02: DATA metrics carry the alias and no name", Label(
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 payloads-metric-datatype-not-req. Differs from 3.0 only (SHOULD).
 var _ = Describe("OUT-DATA-03: DATA metrics carry a datatype", Label(specificationLabel), func() {
 	It("sets the datatype of the birth on NDATA and DDATA metrics", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -623,6 +635,7 @@ var _ = Describe("OUT-DATA-03: DATA metrics carry a datatype", Label(specificati
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-name-birth-data-requirement. Same as 2.2 and 3.0.
 var _ = Describe("OUT-DATA-04: DATA metric timestamps", Label(specificationLabel), func() {
 	const publishTime uint64 = 0
 
@@ -678,6 +691,7 @@ var _ = Describe("OUT-DATA-04: DATA metric timestamps", Label(specificationLabel
 	})
 })
 
+// Sparkplug 2.2 p.59 §16.3, p.60 §16.4, p.64 §17.3, p.65 §17.4, p.15 §7.2, p.16 §7.4, p.25 §8.3; 3.0 principles-rbe-recommended, operational-behavior-data-publish-nbirth-change, operational-behavior-data-publish-dbirth-change and 2 more. Differs from 3.0 only (SHOULD).
 var _ = Describe("OUT-DATA-05: one DATA message per pipeline message", Label(specificationLabel), func() {
 	It("publishes unchanged values again, acknowledges a message without a metric without a publish, and fails a payload that is not JSON", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -709,6 +723,7 @@ var _ = Describe("OUT-DATA-05: one DATA message per pipeline message", Label(spe
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 topics-ndata-mqtt, topics-ddata-mqtt, payloads-ndata-qos and 3 more. Differs from 3.0 only.
 var _ = Describe("OUT-DATA-06: QoS and retain of NDATA and DDATA", Label(specificationLabel), func() {
 	DescribeTable("publishes DATA with QoS mqtt.qos and retain false",
 		func(configuredQoS int, expectedQoS byte) {
@@ -729,6 +744,7 @@ var _ = Describe("OUT-DATA-06: QoS and retain of NDATA and DDATA", Label(specifi
 	)
 })
 
+// Sparkplug 2.2 no rule; 3.0 operational-behavior-data-publish-nbirth-order, operational-behavior-data-publish-dbirth-order. Same as 2.2 and 3.0.
 var _ = Describe("OUT-DATA-07: at most one value per metric name", Label(specificationLabel), func() {
 	It("publishes one metric for two configured metrics with the same name", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -756,6 +772,7 @@ func outdataBirthAliases(payload *sparkplugb.Payload) []string {
 	return entries
 }
 
+// Sparkplug 2.2 p.16 §7.4; 3.0 no tck-id. Differs from 3.0 only (SHOULD).
 var _ = Describe("OUT-DATA-08: no aggregation of pipeline messages", Label(specificationLabel), func() {
 	It("publishes one DATA message per pipeline message, also for messages that wait while a publish is in flight", func() {
 		proxy := newFaultProxy()
@@ -824,6 +841,7 @@ var _ = Describe("OUT-DATA-08: no aggregation of pipeline messages", Label(speci
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-alias-uniqueness. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-ALIAS-02: one alias per metric name", Label(specificationLabel), func() {
 	It("gives the same metric name under two devices the same alias", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -850,6 +868,7 @@ var _ = Describe("OUT-ALIAS-02: one alias per metric name", Label(specificationL
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-alias-uniqueness. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("OUT-ALIAS-03: configured aliases are not checked", Label(specificationLabel), func() {
 	It("accepts aliases 0, 1, duplicates and negative numbers and lists them in the NBIRTH and in every DBIRTH", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -905,6 +924,7 @@ var _ = Describe("OUT-ALIAS-03: configured aliases are not checked", Label(speci
 
 // --- Identifiers and topics ------------------------------------------------
 
+// Sparkplug 2.2 p.12 §6.1; 3.0 topic-structure, topic-structure-namespace-a, topic-structure-namespace-device-id-associated-message-types and 4 more. Same as 2.2 and 3.0.
 var _ = Describe("OUT-ID-01: topic structure", Label(specificationLabel), func() {
 	deviceMessageTypes := map[string]bool{"DBIRTH": true, "DDATA": true, "DDEATH": true}
 
@@ -963,6 +983,7 @@ var _ = Describe("OUT-ID-01: topic structure", Label(specificationLabel), func()
 	})
 })
 
+// Sparkplug 2.2 p.46 §15.1.2; 3.0 no tck-id. Differs from 2.2 and 3.0 (SHOULD).
 var _ = Describe("OUT-ID-03: the metric name separator", Label(specificationLabel), func() {
 	It("joins the virtual path and the tag name with colons", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -978,6 +999,7 @@ var _ = Describe("OUT-ID-03: the metric name separator", Label(specificationLabe
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 case-sensitivity-sparkplug-ids, case-sensitivity-metric-names. Differs from 3.0 only (SHOULD).
 var _ = Describe("OUT-ID-04: IDs and metric names that differ only in letter case", Label(specificationLabel), func() {
 	It("publishes them as separate edge nodes, devices and metrics", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -1003,6 +1025,7 @@ var _ = Describe("OUT-ID-04: IDs and metric names that differ only in letter cas
 	})
 })
 
+// Sparkplug: not covered.
 var _ = Describe("OUT-ID-05: the device ID", Label(specificationLabel), func() {
 	It("is the location_path with dots replaced by colons, so a.b and a:b of configured metrics are one device, and a dynamic metric with a colon is dropped", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -1042,6 +1065,7 @@ var _ = Describe("OUT-ID-05: the device ID", Label(specificationLabel), func() {
 	})
 })
 
+// Sparkplug 2.2 p.46 §15.1.2; 3.0 no tck-id. Differs from 2.2 and 3.0 (SHOULD).
 var _ = Describe("OUT-ID-06: a metric name that is also a folder", Label(specificationLabel), func() {
 	It("publishes the metrics motor and motor:temperature side by side", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -1062,6 +1086,7 @@ var _ = Describe("OUT-ID-06: a metric name that is also a folder", Label(specifi
 
 // --- From UMH messages to Sparkplug metrics ----------------------------------
 
+// Sparkplug: not covered.
 var _ = Describe("OUT-UMH-01: metrics from UMH messages", Label(specificationLabel), func() {
 	configured := []outdataMetricConfig{
 		{"setpoint", 10, "int64", "sp"},
@@ -1250,6 +1275,7 @@ func outdataAliasList(payload *sparkplugb.Payload) []uint64 {
 
 // --- Value types and conversion --------------------------------------------
 
+// Sparkplug 2.2 p.47 §15.1.2, p.51 §15.2.1; 3.0 payloads-metric-datatype-value-type, payloads-metric-datatype-value. Same as 2.2 and 3.0.
 var _ = Describe("OUT-VAL-01: datatypes", Label(specificationLabel), func() {
 	It("uses the configured type, Double for an unknown type name, and infers the datatype from the first value of a dynamic metric", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -1323,6 +1349,7 @@ var _ = Describe("OUT-VAL-01: datatypes", Label(specificationLabel), func() {
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2, p.58 §16.1, p.59 §16.2; 3.0 topics-nbirth-metrics, topics-dbirth-metrics, operational-behavior-data-publish-nbirth-values and 1 more. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-VAL-02: values the output cannot encode", Label(specificationLabel), func() {
 	type encodingCase struct {
 		config    outdataMetricConfig
@@ -1419,6 +1446,7 @@ var _ = Describe("OUT-VAL-02: values the output cannot encode", Label(specificat
 	})
 })
 
+// Sparkplug 2.2 p.46 §15.1.1, p.47 §15.1.2; 3.0 no tck-id. Same as 2.2 and 3.0.
 var _ = Describe("OUT-VAL-03: timestamps are UTC milliseconds since the Unix epoch", Label(specificationLabel), func() {
 	It("sets payload and metric timestamps of births, DATA and the NDEATH within the wall-clock milliseconds of the publish", func() {
 		// in UTC a timestamp built from local wall-clock fields would be correct, so the spec needs a non-UTC zone

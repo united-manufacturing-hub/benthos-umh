@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b output against section 5.1 of SPECIFICATION.md.
+// Tests that pin the sparkplug_b output's behavior; each test name starts with its requirement ID.
 
 package sparkplug_plugin_test
 
@@ -80,6 +80,7 @@ func tagMessage(locationPath string, tagName string) map[string]string {
 	return map[string]string{"location_path": locationPath, "tag_name": tagName}
 }
 
+// Sparkplug 2.2 p.30 §10, p.9 §3.7.1; 3.0 operational-behavior-primary-application-state-with-multiple-servers-single-server. Differs from 2.2 and 3.0 (failure, non-default setting).
 var _ = Describe("OUT-SESS-01 note: a connect timeout with several brokers leaves a second client with the same client ID", Label(specificationLabel), func() {
 	It("makes the broker disconnect one client each time the other connects", func() {
 		silent := newSilentListener()
@@ -121,6 +122,7 @@ func connectPackets(proxy *faultProxy, clientID string) int {
 	return connects
 }
 
+// Sparkplug 2.2 p.14 §7.1, p.15 §7.1.2, p.22 §8.2, p.23 §8.2; 3.0 principles-birth-certificates-order, message-flow-edge-node-birth-publish-connect, topics-nbirth-topic and 2 more. Differs from 2.2 and 3.0 (timing).
 var _ = Describe("OUT-BIRTH-01 note and OUT-BIRTH-03 note: messages before the NBIRTH after a reconnect", Label(specificationLabel), func() {
 	It("sends a DDATA that was unacknowledged when the connection dropped again on the new connection, with the seq of the earlier connection", func() {
 		proxy := newFaultProxy()
@@ -270,6 +272,7 @@ func failLargePublish(output *outputUnderTest, proxy *faultProxy, dataTopic stri
 	Eventually(proxy.connectionCount, 30*time.Second).Should(BeNumerically(">", connections))
 }
 
+// Sparkplug 2.2 p.58 §16.1, p.59 §16.2; 3.0 operational-behavior-data-publish-nbirth-values, operational-behavior-data-publish-dbirth-values. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("OUT-BIRTH-13 note: a value whose publish failed", Label(specificationLabel), func() {
 	It("is used in later births", func() {
 		proxy := newFaultProxy()
@@ -299,6 +302,7 @@ var _ = Describe("OUT-BIRTH-13 note: a value whose publish failed", Label(specif
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1, p.66 §17.5, p.59 §16.2; 3.0 operational-behavior-data-commands-rebirth-action-2, operational-behavior-data-publish-dbirth. Differs from 2.2 and 3.0 (failure).
 var _ = Describe("OUT-CMD-04 note: the rebirth DBIRTH after a failed DATA publish", Label(specificationLabel), func() {
 	It("leaves out a metric without a last value when another metric of the device has one, and lists every metric with nil when none has one", func() {
 		proxy := newFaultProxy()
@@ -331,6 +335,7 @@ var _ = Describe("OUT-CMD-04 note: the rebirth DBIRTH after a failed DATA publis
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 operational-behavior-data-commands-rebirth-action-1. Differs from 3.0 only (timing).
 var _ = Describe("OUT-CMD-05: DATA while a rebirth request is handled", Label(specificationLabel), func() {
 	It("publishes a DDATA between the rebirth NBIRTH and the rebirth DBIRTH", func() {
 		proxy := newFaultProxy()
@@ -364,6 +369,7 @@ var _ = Describe("OUT-CMD-05: DATA while a rebirth request is handled", Label(sp
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2; 3.0 payloads-alias-uniqueness. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-ALIAS-01: a configured alias of -1 makes the next dynamic alias 0", Label(specificationLabel), func() {
 	It("gives the first dynamic metric alias 0, which bdSeq also has", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -397,6 +403,7 @@ func outSessionAlias(metric *sparkplugb.Payload_Metric) uint64 {
 	return metric.GetAlias()
 }
 
+// Sparkplug 2.2 p.12 §6.1.2, p.13 §6.1.4, p.10 §4.1; 3.0 intro-group-id-chars, intro-edge-node-id-chars, intro-device-id-chars and 3 more. Differs from 2.2 and 3.0.
 var _ = Describe("OUT-ID-02 note: an empty group ID", Label(specificationLabel), func() {
 	It("publishes on topics with an empty group level", func() {
 		settings := newOutputSettings("tcp://" + brokerAddress())
@@ -413,6 +420,7 @@ var _ = Describe("OUT-ID-02 note: an empty group ID", Label(specificationLabel),
 	})
 })
 
+// Sparkplug 2.2 p.58 §16.1, p.28 §9.1; 3.0 topics-nbirth-metric-reqs, operational-behavior-data-publish-nbirth. Same as 2.2 and 3.0.
 var _ = Describe("OUT-BIRTH-07 note: the output's own rebirth for new node-level metrics", Label(specificationLabel), func() {
 	const ownRebirthLog = "Triggering rebirth sequence due to new metrics"
 

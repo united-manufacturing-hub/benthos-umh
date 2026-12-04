@@ -178,7 +178,7 @@ test-snowflake-put: $(GOTESTSUM)
 test-sparkplug:
 	$(GINKGO_CMD) $(GINKGO_FLAGS) ./sparkplug_plugin/...
 
-# Runs the tests of sparkplug_plugin/SPECIFICATION.md against a Mosquitto broker
+# Runs the Sparkplug B specification tests (sparkplug_plugin/specification_*_test.go) against a Mosquitto broker
 # in Docker. The tests drop and hold connections, so they run on one process.
 SPARKPLUG_SPEC_CONTAINER ?= sparkplug-specification-mosquitto
 SPARKPLUG_SPEC_PORT ?= 18830

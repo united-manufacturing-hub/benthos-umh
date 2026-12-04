@@ -513,6 +513,7 @@ func inSessionSendsRebirths(role string) bool {
 
 // --- Session ---------------------------------------------------------------
 
+// Sparkplug: not covered.
 var _ = Describe("IN-SESS-05: the input buffers up to 1000 received messages", Label(specificationLabel), func() {
 	It("drops the messages that arrive while the buffer is full and counts them in messages_dropped", func() {
 		const burst = 1200
@@ -543,6 +544,7 @@ var _ = Describe("IN-SESS-05: the input buffers up to 1000 received messages", L
 	})
 })
 
+// Sparkplug 2.2 p.9 §3.7.1; 3.0 no tck-id. Differs from 2.2 and 3.0.
 var _ = Describe("IN-SESS-06: the client ID is mqtt.client_id, default benthos-sparkplug-input, and is not made unique", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("connects with the client ID benthos-sparkplug-input when mqtt.client_id is not set, role "+role, func() {
@@ -572,6 +574,7 @@ var _ = Describe("IN-SESS-06: the client ID is mqtt.client_id, default benthos-s
 
 // --- Host state (STATE) ----------------------------------------------------
 
+// Sparkplug 2.2 p.17 §7.5; 3.0 host-topic-phid-birth-topic, host-topic-phid-death-topic, operational-behavior-host-application-connect-will-topic and 3 more. Differs from 2.2 only (non-default setting).
 var _ = Describe("IN-STATE-01: the primary host publishes STATE on spBv1.0/STATE/<identity.edge_node_id>", Label(specificationLabel), func() {
 	It("publishes its STATE birth on spBv1.0/STATE/<edge_node_id> and on no other STATE topic", func() {
 		wire := inSessionWireToBroker()
@@ -586,6 +589,7 @@ var _ = Describe("IN-STATE-01: the primary host publishes STATE on spBv1.0/STATE
 	})
 })
 
+// Sparkplug 2.2 p.17 §7.5.1, p.60 §16.9; 3.0 host-topic-phid-death-payload, host-topic-phid-death-payload-timestamp-connect, operational-behavior-host-application-connect-will-payload and 2 more. Differs from 3.0 only.
 var _ = Describe("IN-STATE-02: the STATE Will payload is the text OFFLINE", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("registers the Will payload OFFLINE, which the broker publishes when the connection drops, role "+role, func() {
@@ -609,6 +613,7 @@ var _ = Describe("IN-STATE-02: the STATE Will payload is the text OFFLINE", Labe
 	}
 })
 
+// Sparkplug 2.2 p.17 §7.5.1, p.20 §8.1; 3.0 host-topic-phid-death-required, host-topic-phid-death-qos, host-topic-phid-death-retain and 5 more. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("IN-STATE-03: the STATE Will has retain true and QoS mqtt.qos on every connect", Label(specificationLabel), func() {
 	for _, qos := range []int{0, 1, 2} {
 		It(fmt.Sprintf("registers the Will with retain true and QoS %d on the first and the second connect", qos), func() {
@@ -665,6 +670,7 @@ func inSessionPayloads(received []inSessionReceived, payload string) []inSession
 	return matching
 }
 
+// Sparkplug 2.2 p.26 §8.4; 3.0 intro-sparkplug-host-state, components-ph-state, conformance-primary-host and 4 more. Differs from 2.2 and 3.0.
 var _ = Describe("IN-STATE-04: the secondary roles register the retained OFFLINE Will and publish no STATE birth and no STATE death", Label(specificationLabel), func() {
 	for _, role := range []string{"secondary_passive", "secondary_active"} {
 		It("registers the retained OFFLINE Will on spBv1.0/STATE/<edge_node_id>, publishes no STATE birth and no STATE death on a clean stop, role "+role, func() {
@@ -707,6 +713,7 @@ var _ = Describe("IN-STATE-04: the secondary roles register the retained OFFLINE
 	}
 })
 
+// Sparkplug 2.2 p.17 §7.5.1, p.60 §16.9; 3.0 host-topic-phid-birth-payload, host-topic-phid-birth-payload-timestamp, message-flow-phid-sparkplug-state-publish-payload and 3 more. Differs from 3.0 only (non-default setting).
 var _ = Describe("IN-STATE-06: the STATE birth payload is the text ONLINE", Label(specificationLabel), func() {
 	It("publishes the six bytes ONLINE as the STATE birth", func() {
 		wire := inSessionWireToBroker()
@@ -719,6 +726,7 @@ var _ = Describe("IN-STATE-06: the STATE birth payload is the text ONLINE", Labe
 	})
 })
 
+// Sparkplug 2.2 p.17 §7.5.1; 3.0 host-topic-phid-birth-retain, host-topic-phid-birth-qos, operational-behavior-host-application-connect-birth-retained and 2 more. Differs from 2.2 and 3.0 (non-default setting).
 var _ = Describe("IN-STATE-07: the STATE birth has retain false and QoS mqtt.qos", Label(specificationLabel), func() {
 	for _, qos := range []int{0, 1, 2} {
 		It(fmt.Sprintf("publishes the STATE birth with retain false and QoS %d, and the broker keeps no retained birth", qos), func() {
@@ -761,6 +769,7 @@ var _ = Describe("IN-STATE-07: the STATE birth has retain false and QoS mqtt.qos
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 host-topic-phid-birth-sub-required, host-topic-phid-birth-required, payloads-state-subscribe and 3 more. Differs from 3.0 only.
 var _ = Describe("IN-STATE-08: the primary host does not subscribe to its own STATE topic and does not answer a foreign OFFLINE", Label(specificationLabel), func() {
 	It("subscribes only to its group topics and publishes no second birth after another client publishes OFFLINE on its STATE topic", func() {
 		wire := inSessionWireToBroker()
@@ -797,6 +806,7 @@ var _ = Describe("IN-STATE-08: the primary host does not subscribe to its own ST
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 operational-behavior-host-application-termination, operational-behavior-host-application-death-payload, operational-behavior-host-application-death-qos and 3 more. Differs from 3.0 only (non-default setting).
 var _ = Describe("IN-STATE-09: on a clean shutdown the primary host publishes OFFLINE with QoS mqtt.qos and retain false, then disconnects", Label(specificationLabel), func() {
 	for _, qos := range []int{0, 1, 2} {
 		It(fmt.Sprintf("publishes the text OFFLINE with retain false and QoS %d, then sends DISCONNECT", qos), func() {
@@ -887,6 +897,7 @@ func inSessionMinimumReadBackoff(count int) time.Duration {
 	return total
 }
 
+// Sparkplug: not covered.
 var _ = Describe("IN-STATE-10: the input does not process STATE messages of other hosts", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("drops spBv1.0/STATE/<id> in the topic parser and never receives STATE/<id>, role "+role, func() {
@@ -944,6 +955,7 @@ var _ = Describe("IN-STATE-10: the input does not process STATE messages of othe
 	})
 })
 
+// Sparkplug 2.2 p.17 §7.5, p.10 §4.1; 3.0 operational-behavior-host-application-host-id. Differs from 2.2 only.
 var _ = Describe("IN-STATE-11: the host ID is identity.edge_node_id in every role, checked only by the primary and only for being empty", Label(specificationLabel), func() {
 	It("refuses to start the primary role with an empty identity.edge_node_id", func() {
 		settings := newInputSettings("primary", "tcp://"+brokerAddress())
@@ -1010,6 +1022,7 @@ func inSessionBrokerRejections() int {
 
 // --- Commands and rebirth --------------------------------------------------
 
+// Sparkplug 2.2 p.17 §7.6, p.60 §16.5, p.66 §17.5., p.46 §15.1.1, p.66; 3.0 topics-ncmd-topic, topics-ncmd-timestamp, topics-ncmd-payload and 10 more. Same as 2.2 and 3.0.
 var _ = Describe("IN-CMD-01: the rebirth request NCMD", Label(specificationLabel), func() {
 	for _, role := range []string{"secondary_active", "primary"} {
 		It("is an NCMD on spBv1.0/<group>/NCMD/<node> with a payload timestamp, no seq, and one metric Node Control/Rebirth = true without alias and metric timestamp, role "+role, func() {
@@ -1040,6 +1053,7 @@ var _ = Describe("IN-CMD-01: the rebirth request NCMD", Label(specificationLabel
 	}
 })
 
+// Sparkplug 2.2 p.66 §17.5; 3.0 payloads-metric-datatype-not-req. Differs from 3.0 only (SHOULD, non-default setting).
 var _ = Describe("IN-CMD-02: the rebirth metric carries the datatype Boolean", Label(specificationLabel), func() {
 	It("sets datatype 11 (Boolean) on Node Control/Rebirth", func() {
 		settings := newInputSettings("secondary_active", "tcp://"+brokerAddress())
@@ -1054,6 +1068,7 @@ var _ = Describe("IN-CMD-02: the rebirth metric carries the datatype Boolean", L
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 topics-ncmd-mqtt, payloads-ncmd-qos. Differs from 3.0 only (non-default setting).
 var _ = Describe("IN-CMD-03: the rebirth NCMD has QoS mqtt.qos (default 1) and retain false", Label(specificationLabel), func() {
 	for _, qos := range []int{0, 1, 2} {
 		It(fmt.Sprintf("publishes the rebirth request with QoS %d and retain false", qos), func() {
@@ -1083,6 +1098,7 @@ var _ = Describe("IN-CMD-03: the rebirth NCMD has QoS mqtt.qos (default 1) and r
 	})
 })
 
+// Sparkplug 2.2 p.19 §8, p.28 §9.1; 3.0 no tck-id. Differs from 3.0 only (SHOULD, non-default setting).
 var _ = Describe("IN-CMD-04: secondary_active and primary send rebirth requests, secondary_passive sends none", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("handles a discovery, a sequence-gap and an unresolved-alias trigger, role "+role, func() {
@@ -1123,6 +1139,7 @@ var _ = Describe("IN-CMD-04: secondary_active and primary send rebirth requests,
 	}
 })
 
+// Sparkplug: not covered.
 var _ = Describe("IN-CMD-05: NCMD and DCMD messages are emitted as one message per metric with UMH metadata", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("emits each metric of a foreign NCMD and DCMD, except a NaN Double that IN-VAL-01 drops, role "+role, func() {

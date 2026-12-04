@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the sparkplug_b input against section 5.2 of SPECIFICATION.md.
+// Tests that pin the sparkplug_b input's session, STATE and command behavior; each test name starts with its requirement ID.
 
 package sparkplug_plugin_test
 
@@ -126,6 +126,7 @@ func pluginPublishIndex(proxy *faultProxy, connection int, topic string, payload
 	return -1
 }
 
+// Sparkplug 2.2 p.9 §3.7.1; 3.0 no tck-id. Differs from 2.2 and 3.0 (failure, non-default setting).
 var _ = Describe("IN-SESS-01 note: a connect timeout with several brokers leaves a second client with the same client ID", Label(specificationLabel), func() {
 	It("makes the broker disconnect one client each time the other connects", func() {
 		silent := newSilentListener()
@@ -141,6 +142,7 @@ var _ = Describe("IN-SESS-01 note: a connect timeout with several brokers leaves
 	})
 })
 
+// Sparkplug 2.2 no rule; 3.0 message-flow-phid-sparkplug-clean-session-311. Differs from 3.0 only (non-default setting).
 var _ = Describe("IN-SESS-02 note: clean_session false", Label(specificationLabel), func() {
 	It("drops a message the broker queued for the session when it arrives before the connect handler subscribed its group", func() {
 		proxy := newFaultProxy()
@@ -251,6 +253,7 @@ func inSessionRefusalReturnCodes(refusals [][]byte) string {
 	return ""
 }
 
+// Sparkplug 2.2 p.21 §8.1; 3.0 message-flow-phid-sparkplug-subscription, host-topic-phid-birth-sub-required. Differs from 3.0 only (failure).
 var _ = Describe("IN-SESS-03 and IN-STATE-12: a subscription error ends the connect handler", Label(specificationLabel), func() {
 	It("fails the group # on every connect, keeps the earlier groups, skips the later groups and the STATE birth, and sends a rebirth request as the first publish", func() {
 		proxy := newFaultProxy()
@@ -317,6 +320,7 @@ var _ = Describe("IN-SESS-03 and IN-STATE-12: a subscription error ends the conn
 	})
 })
 
+// Sparkplug 2.2 p.21 §8.1; 3.0 no tck-id. Differs from 3.0 only.
 var _ = Describe("IN-SESS-04 note: a node that kept publishing during an outage", Label(specificationLabel), func() {
 	It("shows a seq gap after the reconnect, and the input keeps its alias cache", func() {
 		proxy := newFaultProxy()
@@ -369,6 +373,7 @@ func queueSequenceGapDuringOutage(input *inputUnderTest, proxy *faultProxy, sett
 	input.waitForLog(fmt.Sprintf("Sending sequence-gap rebirth for %s/node1", settings.groupID))
 }
 
+// Sparkplug 2.2 p.17 §7.5.1, p.30 §10, p.20-21 §8.1; 3.0 host-topic-phid-birth-message, operational-behavior-host-application-connect-birth, operational-behavior-primary-application-state-with-multiple-servers-state and 1 more. Differs from 2.2 and 3.0 (timing, non-default setting).
 var _ = Describe("IN-STATE-05 and its note: a rebirth request before the STATE birth", Label(specificationLabel), func() {
 	It("publishes a rebirth request triggered by a message that arrives between the subscription and the STATE birth", func() {
 		proxy := newFaultProxy()
@@ -432,6 +437,7 @@ var _ = Describe("IN-STATE-05 and its note: a rebirth request before the STATE b
 	})
 })
 
+// Sparkplug 2.2 p.66 §17.5; 3.0 operational-behavior-host-reordering-param, operational-behavior-host-reordering-start, operational-behavior-host-reordering-rebirth and 1 more. Differs from 3.0 only (SHOULD).
 var _ = Describe("IN-SEQ-02: rebirth requests while paho reconnects", Label(specificationLabel), func() {
 	It("with QoS 0 discards the request and still counts it in rebirths_requested", func() {
 		proxy := newFaultProxy()
@@ -471,6 +477,7 @@ var _ = Describe("IN-SEQ-02: rebirth requests while paho reconnects", Label(spec
 	})
 })
 
+// Sparkplug 2.2 p.66 §17.5; 3.0 no tck-id. Same as 2.2 and 3.0.
 var _ = Describe("IN-DATA-03: unknown aliases with a name, and in commands", Label(specificationLabel), func() {
 	It("emits a DATA metric with a name and an unknown alias under its name without a rebirth request, and gives an unknown alias in NCMD and DCMD the name alias_<n>", func() {
 		settings := newInputSettings("secondary_active", "tcp://"+brokerAddress())
@@ -498,6 +505,7 @@ var _ = Describe("IN-DATA-03: unknown aliases with a name, and in commands", Lab
 	})
 })
 
+// Sparkplug 2.2 p.47 §15.1.2, p.44 §14.2; 3.0 no tck-id. Differs from 2.2 and 3.0 (SHOULD).
 var _ = Describe("IN-DATA-05 note: historical values", Label(specificationLabel), func() {
 	It("are emitted with the same UMH metadata as current values and carry spb_is_historical", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
@@ -524,6 +532,7 @@ var _ = Describe("IN-DATA-05 note: historical values", Label(specificationLabel)
 	})
 })
 
+// Sparkplug 2.2 p.12 §6.1; 3.0 topic-structure, topic-structure-namespace-a. Same as 2.2 and 3.0.
 var _ = Describe("IN-ID-01: the StateChange path", Label(specificationLabel), func() {
 	It("emits a StateChange event for spBv1.0/<group>/STATE/<id> and creates the node state record with seq 0", func() {
 		settings := newInputSettings("secondary_active", "tcp://"+brokerAddress())
@@ -553,6 +562,7 @@ var _ = Describe("IN-ID-01: the StateChange path", Label(specificationLabel), fu
 	})
 })
 
+// Sparkplug: not covered.
 var _ = Describe("IN-UMH-01 note: spb_device_id set by the UMH conversion, and location levels that start with _", Label(specificationLabel), func() {
 	It("sets spb_device_id to the edge node ID for node-level metrics", func() {
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
