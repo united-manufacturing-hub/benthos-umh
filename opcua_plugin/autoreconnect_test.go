@@ -26,17 +26,11 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/opcua_plugin/internal/faultopcua"
 )
 
-// A reconnect rebuilds the session without logging anything, so the only
-// evidence of one is a new dial on the server.
-// autoReconnect is this change's compatibility flag, so a config that does
-// not mention it has to keep the behaviour every bridge has today. The
-// handbook's rule is that a missing flag always means the old behaviour, and
-// the old behaviour is reconnecting: until this pull request the option was
-// only passed when the field was true, so gopcua's own default reconnected
-// whatever the config said. Parsing is what decides that, so the pin is here
-// rather than on a live connection.
+// A config that never names autoReconnect reconnects; only an explicit false
+// turns it off. Parsing decides the default, so these specs go through
+// ParseYAML rather than build an OPCUAConnection directly.
 var _ = Describe("a config that does not mention autoReconnect", func() {
-	It("reconnects, because a missing compatibility flag keeps the old behaviour", func() {
+	It("defaults to reconnecting", func() {
 		conf, err := OPCUAConnectionConfigSpec.ParseYAML(`
 endpoint: "opc.tcp://127.0.0.1:50000"
 nodeIDs: []
@@ -46,7 +40,7 @@ nodeIDs: []
 		conn, err := ParseConnectionConfig(conf, service.MockResources())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(conn.AutoReconnect).To(BeTrue(),
-			"a config that never names autoReconnect stopped reconnecting, which is the behaviour change this flag exists to prevent")
+			"a config without autoReconnect does not reconnect")
 	})
 
 	It("stops reconnecting only when the config says so", func() {
@@ -63,6 +57,8 @@ autoReconnect: false
 	})
 })
 
+// A reconnect rebuilds the session without logging anything, so the only
+// evidence of one is a new dial on the server.
 var _ = Describe("autoReconnect: false", func() {
 	It("does not redial after the server drops the session", func(ctx SpecContext) {
 		// New registers its own Close with the spec's cleanup.
@@ -92,16 +88,8 @@ var _ = Describe("autoReconnect: false", func() {
 			NodesToRead: []*ua.ReadValueID{{NodeID: id, AttributeID: ua.AttributeIDValue}},
 		})
 		cancel()
-		// Cut releases the client from inside the hook, so the read above
-		// returns while the hook is still running. hits is written before the
-		// cut and cutDone after it, so waiting on cutDone is what makes
-		// anything the hook recorded after the cut safe to read.
-		//
-		// Neither assertion below needs that today: hits is written before
-		// the cut, and Cuts is interlocked by the proxy's own lock. The wait
-		// is here so that an assertion added after the cut is safe by
-		// construction rather than by whoever adds it noticing.
 		Expect(hits.Load()).To(BeNumerically(">", 0), "the session-dropping hook never ran")
+		// The read returns while the hook is still running; see cutHook.
 		Eventually(cutDone, "5s").Should(Receive(), "the session-dropping hook never finished")
 		Expect(srv.Cuts()).To(BeNumerically(">", 0), "the server dropped no connection")
 
