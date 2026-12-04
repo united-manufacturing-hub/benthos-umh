@@ -26,9 +26,10 @@ output:
     # endpoint, username, password, securityMode, securityPolicy, serverCertificateFingerprint, clientCertificate
     # see OPC UA Input for more information
 
-    autoReconnect: false    # default. true rebuilds a lost session by itself.
-                            # With false, one network interruption stops every
-                            # later write until the bridge is restarted.
+    autoReconnect: true     # default. The bridge rebuilds a lost session by
+                            # itself. With false, one network interruption
+                            # stops every later write until the bridge is
+                            # restarted.
 
     # Static configuration example
     nodeMappings:
@@ -220,5 +221,5 @@ With Benthos, the “at least once” acknowledgment ensures that if writing fai
 - **Time**: `readbackTimeoutMs` bounds the read-back, `timeBetweenRetriesMs` the pause between write attempts. No deadline is ever taken from the message.
 - **Errors**: the message the output finally hands back carries no error class, so whether to retry again or dead-letter it is the flow's decision. A lost connection surfaces as the transport error the operation hit, such as `EOF` or `write: broken pipe`.
 
-  What happens next is decided by `autoReconnect`, which is `false` by default. With it on, the bridge rebuilds the session underneath and writing continues with nothing logged. **With it off, one network interruption is enough to stop every later write to the machine, and it stays that way until the bridge is restarted.** Restart the bridge to recover. To keep it from happening again, set `autoReconnect: true`, or turn on **Auto Reconnect** in the bridge's advanced settings.
+  What happens next is decided by `autoReconnect`, which is `true` by default: the bridge rebuilds the session underneath and writing continues with nothing logged. **With `autoReconnect: false`, one network interruption is enough to stop every later write to the machine, and it stays that way until the bridge is restarted.** Restart the bridge to recover. To keep it from happening again, remove the setting or set it back to `true`, or turn on **Auto Reconnect** in the bridge's advanced settings.
 - **Limits**: one message is in flight per output; two machines need two outputs. Every write and read-back is its own round trip — there is no batching. Writing an array is not supported.
