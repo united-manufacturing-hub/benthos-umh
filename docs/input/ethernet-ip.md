@@ -116,10 +116,10 @@ input:
 
 `messagingMode` decides how the input talks to the controller. Both modes first open a session: the EtherNet/IP registration on the TCP connection that every request travels in.
 
-* `connected` also opens a CIP connection with a Forward Open request, the way the input always read before. Leave the field unset for the same behaviour.
+* `connected` also opens a CIP connection with a Forward Open request, the way the input always read before. Today an unset field behaves the same way.
 * `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open with a CIP status, the error says that it may still be readable without a connection and names this setting.
 
-The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed. The field deliberately has no default. An unset field is not the same as `connected`: a later version will give it its own meaning ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
+The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed. The field deliberately has no default. Today an unset field behaves like `connected`, but it is not the same as `connected`: a later version will give it its own meaning ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
 
 **How much a tag can hold**
 
@@ -222,12 +222,14 @@ The input carries no timestamps of its own: a CIP read returns values, not the t
 
 ### Errors
 
-A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect; the delay between attempts grows by a factor of 1.5 from 100 ms to one second, and before a reconnect the input waits one `pollRate` only when the session has not delivered a poll or when none of the configured items could be read — a session that delivered at least one reconnects after Benthos's fixed delay of 100 ms, as the Connection handling section describes. How a refused connection backs off, and which refusals stop the retries, is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
+A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect. The delay between attempts grows by a factor of 1.5 from 100 ms to one second. The Connection handling section describes the wait before a reconnect. The input waits one `pollRate` when the session has not delivered a poll yet. It also waits one `pollRate` when none of the configured items could be read. Otherwise it reconnects after Benthos's fixed delay of 100 ms. How a refused connection backs off, and which refusals stop the retries, is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
 
 ### Limits
 
-* In `unconnected` mode the input reads about 500 bytes of data per tag. A tag of a fixed-size type that needs more is refused at startup. A tag that does not fit at read time is logged by name with the bytes that fit and never published. The input does not switch to `unconnected` by itself when a controller refuses a Forward Open ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
-* In `unconnected` mode a user-defined type, an Add-On Instruction, a STRING or an attribute cannot be size-checked at startup ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)). It reads if it fits and fails per read by name if it does not.
-* In `connected` mode a user-defined type or an Add-On Instruction that does not fit the connection is published truncated, because the driver does not check the reply's status ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)).
+The first three limits are described under "How much a tag can hold" in the Messaging mode section.
+
+* In `unconnected` mode a tag gets about 500 bytes of data. The input does not switch to `unconnected` by itself when a controller refuses a Forward Open ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
+* In `unconnected` mode a user-defined type, an Add-On Instruction, a STRING or an attribute cannot be size-checked at startup. Such an item is read if it fits and is logged by name on every read that does not ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
+* In `connected` mode a user-defined type or an Add-On Instruction that does not fit the connection is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)).
 * A refused Forward Open names the controller's general status today, because that is all the driver surfaces. The controller's full reason, every additional status word, is [ENG-8525](https://linear.app/united-manufacturing-hub/issue/ENG-8525).
 * The values of a poll are held only in memory between the read and their delivery. A crash in that time loses them. The pipeline retries a failed batch only in memory too ([ENG-6683](https://linear.app/united-manufacturing-hub/issue/ENG-6683)).
