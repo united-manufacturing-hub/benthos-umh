@@ -54,6 +54,19 @@
       "allowedVersions": "<2.0.0"
     },
     {
+      "description": "The build takes gologix from the UMH fork through the replace directive in go.mod, so a bump of this require line would change nothing in the binary.",
+      "matchDepNames": ["github.com/danomagnum/gologix"],
+      "matchManagers": ["gomod"],
+      "enabled": false
+    },
+    {
+      "description": "A new fork tag changes what the EtherNet/IP input does, so it is bumped by hand, with a changelog fragment and a line in the go.mod comment. The fork also carries upstream's tags, which lack our patches, so only -umh.N tags are allowed should this rule ever be enabled.",
+      "matchDepNames": ["github.com/united-manufacturing-hub/gologix"],
+      "matchManagers": ["gomod"],
+      "allowedVersions": "/-umh\\.\\d+$/",
+      "enabled": false
+    },
+    {
       "matchPackagePatterns": ["^github\\.com/RuneRoven/go-ads/v2"],
       "enabled": false
     }
