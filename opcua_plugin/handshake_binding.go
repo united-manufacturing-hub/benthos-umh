@@ -1151,32 +1151,48 @@ var dateTimeFormats = []string{
 	"2006-01-02",
 }
 
-// The DateTimes the OPC UA encoder sends unchanged. gopcua v0.9.1's
-// ua.Buffer.WriteTime encodes a time through time.Time.UnixNano, which is
-// only defined between these two instants (an int64 of nanoseconds since
-// 1970); outside them the ticks it sends wrap around to some other date.
-// Each bound is the outermost whole 100 ns tick inside that range, because
-// a time between ticks is refused too.
+// The DateTimes a script may write. This is our bound, not the wire's: OPC UA
+// carries 1601 to 9999, and gopcua has encoded that whole range since v0.9.4
+// (ua/buffer.go WriteTime). It was the wire's bound once, which is where the
+// numbers come from -- gopcua v0.9.1 encoded through time.Time.UnixNano, an
+// int64 of nanoseconds since 1970, and sent anything outside it as some other
+// date -- and it is kept deliberately now that the encoder is wider.
+//
+// The reason to keep it: in a write to a plant, a year outside this range is a
+// script that computed its date wrongly far more often than an operator who
+// meant it, and a timestamp that is wrong but valid-looking is the expensive
+// kind. Refusing it names the mistake at the point it was made. Widen this if a
+// real machine ever needs a date outside it; nothing below depends on the
+// width.
+//
+// Each bound is the outermost whole 100 ns tick inside the old range, because a
+// time between ticks is refused by the separate check in parseDateTime.
 var (
-	minEncodableDateTime = time.Unix(0, math.MinInt64/dateTimeTick*dateTimeTick).UTC()
-	maxEncodableDateTime = time.Unix(0, math.MaxInt64/dateTimeTick*dateTimeTick).UTC()
+	minWritableDateTime = time.Unix(0, math.MinInt64/dateTimeTick*dateTimeTick).UTC()
+	maxWritableDateTime = time.Unix(0, math.MaxInt64/dateTimeTick*dateTimeTick).UTC()
 )
 
 // dateTimeTick is the resolution of an OPC UA DateTime: 100 ns.
 const dateTimeTick = 100
 
-// parseDateTime parses a DateTime the script passed as a string. A date the
-// encoder would send as a different date is refused, as persistent: writing
-// it would put a wrong, valid-looking date on the machine. That includes a
-// time finer than one 100 ns tick, which the encoder would move to a
-// neighbouring tick. The zero time (0001-01-01T00:00:00Z) is kept: the encoder
-// sends it as tick 0, the OPC UA minimum DateTime.
+// parseDateTime parses a DateTime the script passed as a string. It refuses
+// two different things, both as persistent, and they no longer share a reason:
+//
+//   - A date outside minWritableDateTime..maxWritableDateTime, which is the
+//     bound this package chooses. See the comment on those two.
+//   - A time finer than one 100 ns tick, which the encoder would move to a
+//     neighboring tick. That one is still the wire's: ua.Buffer.WriteTime
+//     computes t.Nanosecond()/100 and truncates, in v0.9.4 as in v0.9.1.
+//
+// Either way the point is the same: writing the value would put a wrong,
+// valid-looking date on the machine. The zero time (0001-01-01T00:00:00Z) is
+// kept: the encoder sends it as tick 0, the OPC UA minimum DateTime.
 func parseDateTime(s string) (time.Time, error) {
 	for _, format := range dateTimeFormats {
 		if t, err := time.Parse(format, s); err == nil {
-			if !t.IsZero() && (t.Before(minEncodableDateTime) || t.After(maxEncodableDateTime)) {
+			if !t.IsZero() && (t.Before(minWritableDateTime) || t.After(maxWritableDateTime)) {
 				return time.Time{}, persistentErr("value %q is outside the DateTime range the OPC UA output can send, %s to %s",
-					clipped(s), formatTime(minEncodableDateTime), formatTime(maxEncodableDateTime))
+					clipped(s), formatTime(minWritableDateTime), formatTime(maxWritableDateTime))
 			}
 			// A whole second is a whole number of ticks, so the
 			// nanoseconds within the second decide the alignment.
@@ -1338,10 +1354,10 @@ func scalarToValue(v any) (any, error) {
 }
 
 // formatTime renders a DateTime the server holds for a script. The time
-// comes decoded: gopcua v0.9.1's ua.Buffer.ReadTime converts the wire's ticks
-// to int64 nanoseconds since 1970, so a DateTime before 1677-09-21 or after
-// 2262-04-11 arrives as some other date in that range, and the binding cannot
-// tell it from a real one. gopcua v0.9.2 decodes the full range.
+// arrives decoded, over the whole OPC UA range: gopcua's ua.Buffer.ReadTime
+// has read 1601 to 9999 since v0.9.2, which is below the v0.9.4 this builds
+// against. So a read is not bounded the way a write is, and a script can be
+// handed a date it would not be allowed to write back.
 func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
 
 // widen converts a slice of any narrower integer type into int64s.
