@@ -83,7 +83,7 @@ const (
 	metaValueBudget = 120
 
 	// caseNameWidth pads the case name so the golden file's columns line up.
-	caseNameWidth = 34
+	caseNameWidth = 40
 )
 
 // topicMeta sets the metadata tag_processor builds the UNS topic from. Most
@@ -963,9 +963,6 @@ tag_processor:
     msg.payload = "set-but-never-returned";
 `, []any{1})
 
-	// tag_processor stamps _initialMetadata and _incomingKeys before a script
-	// runs, so the script sees them and they leave on the wire (ENG-8350). The
-	// incoming key keeps _incomingKeys from traveling empty.
 	// The output timestamp comes from the timestamp_ms metadata, as Unix
 	// milliseconds or RFC 3339, then from timestamp. These are recorded
 	// verbatim, so a change in unit or precedence changes the line.
@@ -1007,6 +1004,9 @@ tag_processor:
     return msg;
 `})
 
+	// tag_processor stamps _initialMetadata and _incomingKeys before a script
+	// runs, so the script sees them and they leave on the wire (ENG-8350). The
+	// incoming key keeps _incomingKeys from traveling empty.
 	reportCase(t, probeCase{name: "tagproc/script-sees-own-metadata", inputs: []any{1}, meta: map[string]string{"source": "upstream"}, config: `
 tag_processor:
   defaults: |
