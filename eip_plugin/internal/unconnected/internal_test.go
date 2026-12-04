@@ -15,16 +15,19 @@
 package unconnected
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/danomagnum/gologix"
 )
 
 // These tests pin the bytes the client builds and parses, at the functions
 // that build and parse them. The wire format is Volume 1 Tables 2-4.1 and
 // 3-5.22 and Volume 2's common packet format; the tick values carry their
 // arithmetic in the comment on the constants, and the tests pin the bytes
-// so the arithmetic cannot silently become wrong again.
+// so the arithmetic cannot silently go wrong.
 
 // TestBuildUnconnectedSendFramesTable3_5_22 pins the Unconnected Send
 // frame, field for field: the service, the request path to the Connection
@@ -72,6 +75,110 @@ func TestBuildUnconnectedSendFramesTable3_5_22(t *testing.T) {
 	)
 	if got := buildUnconnectedSend(odd, nil); !slices.Equal(got, emptyRoute) {
 		t.Fatalf("buildUnconnectedSend built % X for an empty route, want % X", got, emptyRoute)
+	}
+}
+
+// TestPaddedRoutePadsEveryExtendedPortSegment pins the Padded EPATH of the
+// route path (Volume 1 Table 3-5.22, §C-1.4.1): gologix's ParsePath writes
+// an IP address port segment without its pad, and paddedRoute inserts the
+// pad after that segment, wherever it sits, so the route is whole words.
+func TestPaddedRoutePadsEveryExtendedPortSegment(t *testing.T) {
+	for _, tt := range []struct {
+		path string
+		want []byte
+	}{
+		{"", []byte{}},
+		{"1,0", []byte{0x01, 0x00}},
+		{
+			// port 2 with the 9-byte link address "10.0.0.12": 11 bytes,
+			// padded to 12
+			"2,10.0.0.12",
+			slices.Concat([]byte{0x12, 0x09}, []byte("10.0.0.12"), []byte{0x00}),
+		},
+		{
+			// the 11-byte "192.168.2.1" is padded in the middle of the
+			// route, before the segments behind it
+			"1,0,2,192.168.2.1,1,0",
+			slices.Concat(
+				[]byte{0x01, 0x00},
+				[]byte{0x12, 0x0B}, []byte("192.168.2.1"), []byte{0x00},
+				[]byte{0x01, 0x00},
+			),
+		},
+		{
+			// an even link address carries no pad
+			"2,10.0.0.1",
+			slices.Concat([]byte{0x12, 0x08}, []byte("10.0.0.1")),
+		},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			parsed, err := gologix.ParsePath(tt.path)
+			if err != nil {
+				t.Fatalf("could not set the test up: %v", err)
+			}
+			got, err := paddedRoute(parsed.Bytes())
+			if err != nil {
+				t.Fatalf("paddedRoute: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("paddedRoute built % X, want % X", got, tt.want)
+			}
+
+			// the Route_Path_Size the frame announces counts every byte
+			frame := buildUnconnectedSend([]byte{0x4C, 0x00}, got)
+			size := frame[12]
+			if int(size)*2 != len(got) || !slices.Equal(frame[14:], got) {
+				t.Fatalf("the frame announces %d words for a %d-byte route", size, len(got))
+			}
+		})
+	}
+
+	// a route that is not port segments is refused, not sent with a
+	// truncated word count
+	for _, route := range [][]byte{
+		{0x20, 0x06},       // a logical segment
+		{0x12},             // an extended segment with no size byte
+		{0x12, 0x09, '1'},  // an extended segment shorter than its size
+		{0x01},             // a port segment with no link address
+		{0x0F, 0x12, 0x00}, // an extended port identifier with no link address
+	} {
+		if got, err := paddedRoute(route); err == nil {
+			t.Errorf("paddedRoute(% X) = % X, want an error", route, got)
+		}
+	}
+}
+
+// TestNewStatusErrorClassifiesRoutingErrorsByStatus pins Volume 1 Tables
+// 3-5.24 and 3-5.25: the byte behind the additional status is the
+// Remaining Path Size only for a routing status, never partial data; any
+// other status keeps its data, with a Read Tag's type word left out.
+func TestNewStatusErrorClassifiesRoutingErrorsByStatus(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		reply         cipReply
+		typeWord      bool
+		wantRouting   bool
+		wantRemaining byte
+		wantData      []byte
+	}{
+		{"0x01 0x0204, a timeout at a router", cipReply{general: 0x01, additional: []uint16{0x0204}, data: []byte{0x03}}, true, true, 3, nil},
+		{"0x01 0x0312, an invalid node address", cipReply{general: 0x01, additional: []uint16{0x0312}, data: []byte{0x01}}, false, true, 1, nil},
+		{"0x01 0x0315, an invalid segment type", cipReply{general: 0x01, additional: []uint16{0x0315}, data: []byte{0x00}}, true, true, 0, nil},
+		{"0x02, a router out of resources", cipReply{general: 0x02, data: []byte{0x04}}, true, true, 4, nil},
+		{"0x04, a router's parse error", cipReply{general: 0x04, data: []byte{0x02}}, true, true, 2, nil},
+		{"0x04 with additional status is the target's", cipReply{general: 0x04, additional: []uint16{0x0000}}, true, false, 0, nil},
+		{"0x01 0x0100 is no routing error", cipReply{general: 0x01, additional: []uint16{0x0100}, data: []byte{0x02}}, false, false, 0, []byte{0x02}},
+		{"a partial transfer keeps its data", cipReply{general: 0x06, data: []byte{0xC4, 0x00, 0x39, 0x30}}, true, false, 0, []byte{0x39, 0x30}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newStatusError(tt.reply, tt.typeWord)
+			if e.routing != tt.wantRouting || e.remainingPath != tt.wantRemaining {
+				t.Errorf("routing %v with %d words, want %v with %d", e.routing, e.remainingPath, tt.wantRouting, tt.wantRemaining)
+			}
+			if !slices.Equal(e.data, tt.wantData) {
+				t.Errorf("data % X, want % X", e.data, tt.wantData)
+			}
+		})
 	}
 }
 
@@ -149,8 +256,8 @@ func TestUnconnectedReplyItemRejectsWhatItCannotParse(t *testing.T) {
 // TestParseCIPReplyAcceptsBothLegalServiceCodesAndRejectsTheRest pins the
 // reply parse: both legal reply service codes, the additional status words
 // in wire order, and the data after them — and every other shape an error,
-// because accepting an illegal code would take a wrapper-level routing
-// failure for an embedded reply. The two length cases each carry exactly
+// because a reply with any other service byte is not an answer to this
+// request. The two length cases each carry exactly
 // one byte less than their guard requires, so a guard relaxed by one byte
 // reads past the reply and takes the test down instead of refusing with
 // the same message.
@@ -170,11 +277,11 @@ func TestParseCIPReplyAcceptsBothLegalServiceCodesAndRejectsTheRest(t *testing.T
 		t.Errorf("data % X, want none", reply.data)
 	}
 
-	// the wrapper's own reply: the Unconnected Send's service with the
-	// reply bit, whatever status it carries
+	// the Unconnected Send's own reply service, which Volume 1 §3-5.5.4
+	// allows for any status
 	reply, err = parseCIPReply([]byte{0xD2, 0x00, 0x01, 0x00}, 0x4C)
 	if err != nil {
-		t.Fatalf("parsing a wrapper reply: %v", err)
+		t.Fatalf("parsing a 0xD2 reply: %v", err)
 	}
 	if reply.service != 0xD2 || reply.general != 0x01 {
 		t.Fatalf("service 0x%02X, general 0x%02X, want D2 and 01", reply.service, reply.general)
@@ -322,4 +429,12 @@ func TestParseTagPathBuildsTheGologixGrammar(t *testing.T) {
 
 func contains(s string, sub string) bool {
 	return strings.Contains(s, sub)
+}
+
+// statusOf returns the CIP status err carries, through any number of %w
+// wraps, and whether it carries one.
+func statusOf(err error) (*statusError, bool) {
+	var status *statusError
+
+	return status, errors.As(err, &status)
 }

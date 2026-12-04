@@ -17,23 +17,18 @@ package unconnected
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 
 	"github.com/danomagnum/gologix"
 )
 
-// Read reads the tag into data, over an Unconnected Send. The data
-// parameter is the same shape gologix's Client.Read takes: a pointer to a
-// scalar or a string, a pointer to any for a struct, or a slice for an
-// array. A []bool must be a whole number of 32 elements, because CIP packs
-// BOOL arrays 32 bits to a word and the request reads one word per 32
-// elements, as gologix's does.
-//
-// A reply with general status 0x06 is a partial transfer: an over-budget
-// Read Tag is never a value — the bytes that fit ride in the error's
-// status for diagnosis, and a retry would return the same partial reply,
-// so the request is sent once.
+// Read reads tag into data, which takes the shapes gologix's Client.Read
+// takes: a pointer to a scalar or a string, a *any for a struct's bytes, or
+// a slice for an array. A []bool holds a multiple of 32 elements. A value
+// too large for one reply is an error, not a partial value.
 func (c *Client) Read(tag string, data any) error {
 	switch data := data.(type) {
 	case *bool:
@@ -67,27 +62,21 @@ func (c *Client) Read(tag string, data any) error {
 		if err != nil {
 			return err
 		}
-		if len(values) != 1 {
-			return fmt.Errorf("reading tag %q: the reply carried %d values, want 1", tag, len(values))
-		}
 		*data = values[0]
 		return nil
 	case []bool:
 		if len(data)%32 != 0 {
-			return fmt.Errorf("reading tag %q: slice length must be a multiple of 32 for []bool, got %d", tag, len(data))
+			return fmt.Errorf("reading tag %q: a BOOL array is read in whole 32-bit words, so its length must be a multiple of 32, not %d", tag, len(data))
 		}
 		// the request reads one word per 32 elements
 		values, err := c.readTag(tag, gologix.CIPTypeUDINT, uint16(len(data)/32))
 		if err != nil {
 			return err
 		}
-		if len(values) != len(data)/32 {
-			return fmt.Errorf("reading tag %q: the reply carried %d words, want %d", tag, len(values), len(data)/32)
-		}
 		for w, value := range values {
 			word, ok := value.(uint32)
 			if !ok {
-				return fmt.Errorf("reading tag %q: the reply carried %T, want a word", tag, value)
+				return fmt.Errorf("reading tag %q: the tag holds %T values, not the 32-bit words a BOOL array is read in; check the tag's type setting", tag, value)
 			}
 			for i := range 32 {
 				data[w*32+i] = word&(1<<i) != 0
@@ -121,50 +110,31 @@ func (c *Client) Read(tag string, data any) error {
 	}
 }
 
-// GetAttrSingle reads one attribute over an Unconnected Send and returns
-// it as a CIPItem whose Data holds the attribute's bytes and whose read
-// position starts at zero, so a caller reads it with the item's own
-// methods or with the bytes behind them. A Get Attribute Single reply
-// carries no type word: the attribute's type is the one its object
-// defines.
+// GetAttrSingle reads one attribute and returns its bytes as a CIPItem,
+// read from the start.
 func (c *Client) GetAttrSingle(class gologix.CIPClass, instance gologix.CIPInstance, attr gologix.CIPAttribute) (*gologix.CIPItem, error) {
 	path := slices.Concat(class.Bytes(), instance.Bytes(), attr.Bytes())
 	embedded := append([]byte{byte(gologix.CIPService_GetAttributeSingle), byte(len(path) / 2)}, path...)
 
-	cip, err := c.exchange(embedded)
+	item, err := roundTrip(c, embedded, func(reply cipReply) (*gologix.CIPItem, error) {
+		if reply.general != 0 {
+			return nil, newStatusError(reply, false)
+		}
+
+		// a Get Attribute Single reply carries the attribute with no type
+		// word: its type is the one the object defines
+		return &gologix.CIPItem{Data: reply.data}, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("getting attribute %v.%v.%v: %w", class, instance, attr, err)
 	}
 
-	reply, err := parseCIPReply(cip, byte(gologix.CIPService_GetAttributeSingle))
-	if err != nil {
-		// a reply that is not shaped like an answer leaves the stream
-		// untrustworthy
-		c.dropSession()
-
-		return nil, fmt.Errorf("getting attribute %v.%v.%v: %w", class, instance, attr, err)
-	}
-	if reply.general != 0 {
-		// a Get Attribute Single reply carries its value with no type
-		// word, so the data after the status is the refusal's own
-		return nil, fmt.Errorf("getting attribute %v.%v.%v: %w", class, instance, attr,
-			newStatusError(reply.general, reply.additional, reply.data, reply.service == serviceUnconnectedSendReply))
-	}
-	if reply.service == serviceUnconnectedSendReply {
-		// a 0xD2 with a success status carries no attribute
-		c.dropSession()
-
-		return nil, fmt.Errorf("getting attribute %v.%v.%v: the Connection Manager's reply carried no attribute", class, instance, attr)
-	}
-
-	return &gologix.CIPItem{Data: reply.data}, nil
+	return item, nil
 }
 
 // readTag sends a Read Tag for elements of tag, requested as CIP type ct,
 // and returns the reply's values. A reply with a general status comes back
-// as a *StatusError wrapped with the tag's name, so the per-tag skip path
-// logs which tag failed and why; the bytes a partial reply carried ride in
-// the status and are never handed over as a value.
+// as a *statusError.
 func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any, error) {
 	path, err := parseTagPath(tag)
 	if err != nil {
@@ -174,74 +144,59 @@ func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any
 	request := append([]byte{byte(gologix.CIPService_Read), byte(len(path.path) / 2)}, path.path...)
 	request = binary.LittleEndian.AppendUint16(request, elements)
 
-	cip, err := c.exchange(request)
-	if err != nil {
-		return nil, fmt.Errorf("reading tag %q: %w", tag, err)
-	}
-
-	reply, err := parseCIPReply(cip, byte(gologix.CIPService_Read))
-	if err != nil {
-		// a reply that is not shaped like an answer leaves the stream
-		// untrustworthy
-		c.dropSession()
-
-		return nil, fmt.Errorf("reading tag %q: %w", tag, err)
-	}
-	if reply.general != 0 {
-		// a Read Tag reply frames whatever data it carries behind a type
-		// word, a partial transfer included; the word is not the data
-		data := reply.data
-		if reply.service != serviceUnconnectedSendReply && len(data) >= 2 {
-			data = data[2:]
+	values, err := roundTrip(c, request, func(reply cipReply) ([]any, error) {
+		if reply.general != 0 {
+			return nil, newStatusError(reply, true)
 		}
 
-		return nil, fmt.Errorf("reading tag %q: %w", tag,
-			newStatusError(reply.general, reply.additional, data, reply.service == serviceUnconnectedSendReply))
-	}
-	if reply.service == serviceUnconnectedSendReply {
-		// a 0xD2 with a success status carries no value
-		c.dropSession()
-
-		return nil, fmt.Errorf("reading tag %q: the Connection Manager's reply carried no value", tag)
-	}
-	if len(reply.data) < 2 {
-		c.dropSession()
-
-		return nil, fmt.Errorf("reading tag %q: the reply of %d bytes carries no type word", tag, len(reply.data))
+		return decodeReadTag(reply.data, ct, path, elements)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading tag %q: %w", tag, err)
 	}
 
-	// the Read Tag reply's type word: the type code, then the pad byte
-	typ := gologix.CIPType(reply.data[0])
-	data := reply.data[2:]
+	return values, nil
+}
+
+// decodeReadTag decodes the data of a successful Read Tag reply: the type
+// word, then the value. An error that is not an unreadableError means the
+// reply was readable but is not the configured type.
+func decodeReadTag(data []byte, ct gologix.CIPType, path tagPath, elements uint16) ([]any, error) {
+	if len(data) < 2 {
+		return nil, unreadable(fmt.Errorf("the reply of %d bytes carries no type word", len(data)))
+	}
+
+	// the type word: the type code, then a byte gologix reads as a pad
+	typ := gologix.CIPType(data[0])
+	data = data[2:]
 
 	switch {
-	case ct == gologix.CIPTypeSTRING:
-		return readStringValues(tag, data, elements)
-
-	case ct == gologix.CIPTypeStruct:
-		// a structure: the two-byte header gologix's cipStructHeader reads,
-		// then the structure's bytes, which is what a *any receives
-		if len(data) < 2 {
-			// a reply too short to hold the structure header it announced
-			// is unreadable, not a refusal, so the session is dropped, as
-			// the type-word guard above drops it
-			c.dropSession()
-
-			return nil, fmt.Errorf("reading tag %q: the reply carries no structure header", tag)
+	case ct == gologix.CIPTypeSTRING || ct == gologix.CIPTypeStruct:
+		// a Logix STRING is a structure too, and both carry a two-byte
+		// structure handle behind the type word
+		if typ != gologix.CIPTypeStruct {
+			return nil, typeMismatch(typ, ct)
 		}
+		if ct == gologix.CIPTypeSTRING {
+			return readStringValues(data, elements)
+		}
+		if len(data) < 2 {
+			return nil, unreadable(errors.New("the reply carries no structure header"))
+		}
+
 		return []any{data[2:]}, nil
 
 	case ct == gologix.CIPTypeBOOL && path.bitAccess && typ != gologix.CIPTypeBOOL && elements == 1:
-		// a bit of a wider value: CIP sends no bit on the wire; the value
-		// comes back whole and the bit is taken from it, as gologix's
+		// a bit of a wider value: CIP sends no bit on the wire, so the
+		// value comes back whole and the bit is taken from it, as gologix's
 		// Read_single does
 		value, err := readCIPValue(typ, bytes.NewReader(data))
 		if err != nil {
-			return nil, fmt.Errorf("reading tag %q: %w", tag, err)
+			return nil, err
 		}
 		bit, err := bitOf(typ, value, path.bitPosition)
 		if err != nil {
-			return nil, fmt.Errorf("reading tag %q: %w", tag, err)
+			return nil, err
 		}
 
 		return []any{bit}, nil
@@ -252,13 +207,19 @@ func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any
 		for i := range elements {
 			value, err := readCIPValue(typ, reader)
 			if err != nil {
-				return nil, fmt.Errorf("reading tag %q: element %d: %w", tag, i, err)
+				return nil, fmt.Errorf("element %d: %w", i, err)
 			}
 			values = append(values, value)
 		}
 
 		return values, nil
 	}
+}
+
+// typeMismatch is the error for a reply of CIP type typ to a read
+// configured as ct.
+func typeMismatch(typ gologix.CIPType, ct gologix.CIPType) error {
+	return fmt.Errorf("the tag holds CIP type %s, not the configured %s; check the tag's type setting", typ, ct)
 }
 
 // readInto reads one value of tag into *data, whose Go type says what to
@@ -284,13 +245,10 @@ func readScalar[T gologix.GoLogixTypes](c *Client, tag string) (T, error) {
 	if err != nil {
 		return zero, err
 	}
-	if len(values) != 1 {
-		return zero, fmt.Errorf("reading tag %q: the reply carried %d values, want 1", tag, len(values))
-	}
 
 	value, ok := values[0].(T)
 	if !ok {
-		return zero, fmt.Errorf("reading tag %q: the reply carried %T, want %T", tag, values[0], zero)
+		return zero, fmt.Errorf("reading tag %q: the tag holds a %T value, not the configured %T; check the tag's type setting", tag, values[0], zero)
 	}
 
 	return value, nil
@@ -304,13 +262,10 @@ func readSlice[T gologix.GoLogixTypes](c *Client, tag string, data []T) error {
 	if err != nil {
 		return err
 	}
-	if len(values) != len(data) {
-		return fmt.Errorf("reading tag %q: the reply carried %d values, want %d", tag, len(values), len(data))
-	}
 	for i := range data {
 		value, ok := values[i].(T)
 		if !ok {
-			return fmt.Errorf("reading tag %q: element %d carried %T, want %T", tag, i, values[i], data[i])
+			return fmt.Errorf("reading tag %q: the tag holds %T values, not the configured %T; check the tag's type setting", tag, values[i], data[i])
 		}
 		data[i] = value
 	}
@@ -319,23 +274,21 @@ func readSlice[T gologix.GoLogixTypes](c *Client, tag string, data []T) error {
 }
 
 // readStringValues parses the strings of a Read Tag reply, in the shape
-// gologix's Read_single parses: each string is a two-word header — two
-// bytes gologix reads as unknown, then the length as a uint32 — followed
-// by the bytes. A single string carries exactly its length; each element
-// of an array carries the fixed 82 bytes the structure pads every element
-// to, which is the shape gologix reads and the reference this package
-// copies (see the package doc).
-func readStringValues(tag string, data []byte, elements uint16) ([]any, error) {
+// gologix's Read_single parses: each string is a two-byte structure handle
+// and a uint32 length, followed by the bytes. A single string carries
+// exactly its length; each element of an array carries the fixed 82 bytes
+// of a Logix STRING's data. Every error is an unreadableError.
+func readStringValues(data []byte, elements uint16) ([]any, error) {
 	values := make([]any, 0, elements)
 	reader := bytes.NewReader(data)
 
 	for i := range elements {
 		var header struct {
-			Unknown uint16
-			Length  uint32
+			Handle uint16
+			Length uint32
 		}
 		if err := binary.Read(reader, binary.LittleEndian, &header); err != nil {
-			return nil, fmt.Errorf("reading tag %q: string %d: %w", tag, i, err)
+			return nil, unreadable(fmt.Errorf("string %d: %w", i, err))
 		}
 
 		size := int(header.Length)
@@ -343,11 +296,11 @@ func readStringValues(tag string, data []byte, elements uint16) ([]any, error) {
 			size = 82 // the fixed size of an array element
 		}
 		if size > reader.Len() {
-			return nil, fmt.Errorf("reading tag %q: string %d announces %d bytes and the reply carries %d", tag, i, size, reader.Len())
+			return nil, unreadable(fmt.Errorf("string %d announces %d bytes and the reply carries %d", i, size, reader.Len()))
 		}
 		str := make([]byte, size)
-		if _, err := reader.Read(str); err != nil {
-			return nil, fmt.Errorf("reading tag %q: string %d: %w", tag, i, err)
+		if _, err := io.ReadFull(reader, str); err != nil {
+			return nil, unreadable(fmt.Errorf("string %d: %w", i, err))
 		}
 		if elements == 1 {
 			values = append(values, string(str))
@@ -355,7 +308,7 @@ func readStringValues(tag string, data []byte, elements uint16) ([]any, error) {
 			continue
 		}
 		if int(header.Length) > len(str) {
-			return nil, fmt.Errorf("reading tag %q: string %d announces %d bytes in an 82-byte element", tag, i, header.Length)
+			return nil, unreadable(fmt.Errorf("string %d announces %d bytes in an 82-byte element", i, header.Length))
 		}
 		values = append(values, string(str[:header.Length]))
 	}
@@ -365,7 +318,8 @@ func readStringValues(tag string, data []byte, elements uint16) ([]any, error) {
 
 // readCIPValue reads one value of CIP type t, in the mapping gologix's
 // readValue uses: each CIP type into the Go type the connected transport
-// hands the input.
+// hands the input. A value cut short is an unreadableError; a type this
+// client does not read is not.
 func readCIPValue(t gologix.CIPType, r *bytes.Reader) (any, error) {
 	var (
 		value any
@@ -430,11 +384,11 @@ func readCIPValue(t gologix.CIPType, r *bytes.Reader) (any, error) {
 		err = binary.Read(r, binary.LittleEndian, &v)
 		value = v
 	default:
-		return nil, fmt.Errorf("reading a value of CIP type %s", t)
+		return nil, fmt.Errorf("the tag holds CIP type %s, which this client does not read", t)
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("problem reading %s: %w", t, err)
+		return nil, unreadable(fmt.Errorf("the reply ends inside its %s value: %w", t, err))
 	}
 
 	return value, nil

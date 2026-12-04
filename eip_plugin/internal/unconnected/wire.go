@@ -31,43 +31,34 @@ const (
 	itemUnconnectedData uint16 = 0x00B2
 
 	// encapStatusInvalidSession is Volume 2 Table 2-3.3's 0x0064: "An
-	// originator used an invalid session handle."
+	// originator used an invalid session handle when sending an
+	// encapsulation message to the target."
 	encapStatusInvalidSession uint32 = 0x0064
 )
 
 const (
-	// serviceUnconnectedSend is the Unconnected Send service, Volume 1
-	// Table 3-5.22. The same byte is also Read Tag Fragmented's service
-	// code: a fragmented read travels embedded inside an Unconnected Send,
-	// so the byte appears twice in one request, at two layers. This
-	// transport sends no fragmented reads.
+	// serviceUnconnectedSend is the Connection Manager's Unconnected_Send
+	// service, Volume 1 Table 3-5.7. The same byte is also Read Tag
+	// Fragmented's service code; this transport sends no fragmented reads.
 	serviceUnconnectedSend byte = 0x52
 
 	// serviceUnconnectedSendReply is the Unconnected Send's own reply
-	// service: the service with the reply bit. Volume 1 §3-5.5.4 allows a
-	// reply to an embedded request to carry the embedded service with the
-	// reply bit, or this code, which a wrapper-level failure arrives as —
-	// a Connection Manager that would not route the request answers with
-	// its own status, and its route-path reasons (0x0311, 0x0312, 0x0315)
-	// ride in the reply's additional status words.
+	// service. Volume 1 §3-5.5.4 lets a reply carry either the embedded
+	// service with the reply bit or this code, for a success as well as a
+	// failure (Tables 3-5.23 and 3-5.24), so both are parsed the same way.
 	serviceUnconnectedSendReply byte = 0xD2
 
 	// connectionManager is the request path of an Unconnected Send: class
-	// 0x06, the Connection Manager, instance 1 — two words, in the
-	// element form gologix and every other CIP client sends.
+	// 0x06, the Connection Manager, instance 1.
 	connectionManager = "\x20\x06\x24\x01"
 
 	// unconnectedTimeTick and unconnectedTimeoutTicks fill the tick fields
-	// of Table 3-5.22, which tell the target how long the message may take.
-	// The budget is 2^time_tick × ticks, and tick 0 is 1 ms (Volume 1,
-	// Edition 3.3, Tables 3-5.10 and 3-5.11), so 0x03 and 0xFA are 8 ms per
-	// tick × 250 ticks = 2000 ms. The first value this transport's spike
-	// tried, 0x00 0x0E, is 14 ms, not the two seconds it reads like, and a
-	// controller honoring that budget answers 0x01 with additional status
-	// 0x0204 ("not enough time left to continue this transaction") or
-	// drops the request (ENG-8529). 2000 ms covers a busy controller's
-	// read and stays under the socket timeout, so the controller's own
-	// refusal reaches the client instead of the socket deadline.
+	// of Table 3-5.22. The budget is 2^time_tick × ticks ms (Volume 1
+	// Tables 3-5.10 and 3-5.11): 0x03 and 0xFA are 8 ms × 250 = 2000 ms.
+	// The budget is meant to stay below the default 10 s socket timeout,
+	// so a router that runs out of time answers with its own status
+	// (0x01, additional status 0x0204) before the socket deadline ends the
+	// exchange.
 	unconnectedTimeTick     byte = 0x03
 	unconnectedTimeoutTicks byte = 0xFA
 )
@@ -85,12 +76,8 @@ type header struct {
 }
 
 // buildUnconnectedSend frames embedded, the CIP part of an embedded
-// request, the way Volume 1 Tables 2-4.1 and 3-5.22 frame an Unconnected
-// Send: the service, the request path to the Connection Manager, the tick
-// fields, the embedded size, the embedded request, the pad of an odd one —
-// so the route path size is not read one byte late — then the route path
-// size, the Reserved byte behind it ("Reserved byte. Shall be set to zero
-// (0)." — the table's row, verbatim) and the route path behind them.
+// request, as an Unconnected Send (Volume 1 Tables 2-4.1 and 3-5.22).
+// route must be a padded route path of whole words, as paddedRoute returns.
 func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	out := make([]byte, 0, 16+len(embedded)+len(route))
 	out = append(out, serviceUnconnectedSend)
@@ -100,28 +87,66 @@ func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	out = binary.LittleEndian.AppendUint16(out, uint16(len(embedded)))
 	out = append(out, embedded...)
 	if len(embedded)%2 == 1 {
-		out = append(out, 0x00)
+		out = append(out, 0x00) // Pad: "Only present if Message_Request_Size is an odd value"
 	}
-	// The route path size counts words and truncates: byte(len(route)/2)
-	// announces 5 words for an 11-byte route path. Route paths come from
-	// gologix's ParsePath, whose extended (IP) segments are not padded, so
-	// odd lengths are real; they are trusted as-is here, as gologix's own
-	// connected transport carries the same odd path into Forward Open with
-	// the same truncation.
-	out = append(out, byte(len(route)/2), 0x00) // route path size, Reserved
+	out = append(out, byte(len(route)/2), 0x00) // Route_Path_Size in words, Reserved
 
 	return append(out, route...)
+}
+
+// paddedRoute returns route, a sequence of port segments as gologix's
+// ParsePath writes them, as the Padded EPATH Route_Path must be (Volume 1
+// Table 3-5.22): every port segment whose link address is longer than one
+// byte padded to an even length (§C-1.4.1). gologix's ParsePath writes an
+// IP address segment without that pad.
+func paddedRoute(route []byte) ([]byte, error) {
+	out := make([]byte, 0, len(route)+len(route)/2)
+
+	for i := 0; i < len(route); {
+		segment := route[i]
+		if segment&0xE0 != 0 {
+			return nil, fmt.Errorf("byte %d (0x%02X) does not start a port segment", i, segment)
+		}
+
+		// §C-1.4.1: bit 4 announces a link address size byte; port
+		// identifier 15 announces a 16-bit extended port identifier
+		size, linkSize := 1, 1
+		extended := segment&0x10 != 0
+		if extended {
+			if i+1 >= len(route) {
+				return nil, fmt.Errorf("the port segment at byte %d ends before its link address size", i)
+			}
+			linkSize = int(route[i+1])
+			size++
+		}
+		if segment&0x0F == 0x0F {
+			size += 2
+		}
+		size += linkSize
+		if i+size > len(route) {
+			return nil, fmt.Errorf("the port segment at byte %d announces %d bytes and the path carries %d", i, size, len(route)-i)
+		}
+
+		out = append(out, route[i:i+size]...)
+		if extended && size%2 == 1 {
+			out = append(out, 0x00) // the pad, not counted in the link address size
+		}
+		i += size
+	}
+
+	return out, nil
 }
 
 // buildSendRRData wraps cip, an Unconnected Send's CIP part, in the common
 // packet format of a SendRRData request: the interface handle, the
 // timeout, two items — the null address item and the unconnected data item.
-// The timeout field is 0, as gologix writes there too: the deadline that
-// bounds the exchange is the client's own socket timeout, not the target's.
 func buildSendRRData(cip []byte) []byte {
 	out := binary.LittleEndian.AppendUint32(nil, 0) // interface handle
-	out = binary.LittleEndian.AppendUint16(out, 0)  // timeout
-	out = binary.LittleEndian.AppendUint16(out, 2)  // item count
+	// timeout 0: the encapsulation layer has no timeout of its own and
+	// relies on the encapsulated protocol's, here the Unconnected Send's
+	// ticks (Volume 2 §2-4.7.2)
+	out = binary.LittleEndian.AppendUint16(out, 0)
+	out = binary.LittleEndian.AppendUint16(out, 2) // item count
 	out = binary.LittleEndian.AppendUint16(out, itemNull)
 	out = binary.LittleEndian.AppendUint16(out, 0) // the null address item's length
 	out = binary.LittleEndian.AppendUint16(out, itemUnconnectedData)
@@ -183,12 +208,9 @@ type cipReply struct {
 
 // parseCIPReply parses the CIP part of a reply to an embedded request of
 // service: the reply service, the general status, the additional status
-// words in wire order and the bytes after them. It accepts both legal reply
-// service codes — Volume 1 §3-5.5.4 allows the embedded service with the
-// reply bit, and 0xD2, the Unconnected Send's own reply, which a
-// wrapper-level failure arrives as — and rejects any other service byte:
-// accepting illegal codes would take a wrapper-level routing failure for
-// an embedded one.
+// words in wire order and the bytes after them. Both legal reply service
+// codes of Volume 1 §3-5.5.4 are accepted, the embedded service with the
+// reply bit and 0xD2; any other service byte is an error.
 func parseCIPReply(cip []byte, service byte) (cipReply, error) {
 	if len(cip) < 4 {
 		return cipReply{}, fmt.Errorf("parsing CIP reply of %d bytes: no reply header", len(cip))

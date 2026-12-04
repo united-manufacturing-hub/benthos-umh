@@ -28,12 +28,11 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
-// The unconnected transport is a CIPReader like gologix's connected client,
-// and nothing is wired to the config until rung 10 ships messagingMode, so
-// these specs hold it in the input's CIP field by hand: the input's connect,
-// device-properties query, poll and cleanup all run over Unconnected Send,
-// and the per-tag skip path receives the transport's refusals through the
-// one helper the status is read with.
+// The unconnected transport is a CIPReader like gologix's connected client.
+// Until the input exposes this transport in its config, these specs put it
+// in the input's CIP field by hand: the input's connect, device-properties
+// query, poll and cleanup all run over Unconnected Send, and the per-tag
+// skip path logs the transport's refusals.
 
 // the transport implements the input's seam
 var _ CIPReader = (*unconnected.Client)(nil)

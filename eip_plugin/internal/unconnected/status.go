@@ -15,115 +15,93 @@
 package unconnected
 
 import (
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/danomagnum/gologix"
 )
 
-// ReplyStatus is the status a CIP reply carries: its general status, every
-// additional status word in wire order, and the data a reply attached after
-// its status.
-//
-// It is deliberately not named CIPStatus: gologix, which this package
-// imports, already exports CIPStatus, a byte, and a second type of the same
-// name in the same file's scope would be two types under one name.
-//
-// The fields are unexported, so a status cannot be built outside this
-// package: every ReplyStatus comes off a reply this transport parsed.
-type ReplyStatus struct {
-	// general is the reply's general status byte.
+// statusError is the error for a reply that carries a CIP general status: a
+// refused request, a routing error, or a partial transfer. The target
+// answered, so the session stays up.
+type statusError struct {
 	general byte
 	// additional holds the reply's additional status words in wire order.
-	// A Connection Manager that would not route a request names its reason
-	// here; the error's text shows the words.
 	additional []uint16
-	// data is whatever the reply carried after its status. A partial
-	// transfer — general status 0x06 — carries the bytes that did fit.
+	// data is whatever the reply carried after its status, a Read Tag's
+	// type word left out. A partial transfer (general status 0x06) carries
+	// the bytes that did fit.
 	data []byte
+	// routing is set for a routing error of Volume 1 Table 3-5.25, whose
+	// reply carries remainingPath, the number of route path words left at
+	// the router that detected the error (Table 3-5.24), instead of data.
+	routing       bool
+	remainingPath byte
 }
 
-// GeneralStatus returns the reply's general status.
-func (s ReplyStatus) GeneralStatus() byte {
-	return s.general
-}
-
-// AdditionalStatus returns every additional status word of the reply, in
-// wire order.
-func (s ReplyStatus) AdditionalStatus() []uint16 {
-	return s.additional
-}
-
-// ReplyData returns the data the reply carried after its status. Whether
-// the reply carried data is len(ReplyData()) > 0: a partial transfer, a
-// general status 0x06 Read Tag, carries the bytes that fit into the reply
-// packet, and they ride here for diagnosis.
-func (s ReplyStatus) ReplyData() []byte {
-	return s.data
-}
-
-// StatusError is the error a transport returns for a reply that carries a
-// CIP status: a refused read, a Connection Manager that would not route
-// the request, or a partial transfer whose partial data rides in the
-// status. The status is read through [StatusOf]; nothing outside this
-// package needs the type.
-type StatusError struct {
-	status ReplyStatus
-	// wrapper is set when the reply arrived as the Unconnected Send's own
-	// reply service (0xD2) rather than the embedded service's: the status
-	// is then the Connection Manager's, not the embedded request's.
-	wrapper bool
-}
-
-// Error names the status the reply carried, with gologix's own wording for
-// the general status, every additional status word in wire order and, when
-// the reply carried data, the partial data, so the per-tag skip path's log
-// line shows all of it.
-func (e *StatusError) Error() string {
+func (e *statusError) Error() string {
 	var b strings.Builder
 
-	if e.wrapper {
-		b.WriteString("the Connection Manager refused the unconnected send: ")
-	} else {
-		b.WriteString("CIP reply: ")
+	switch {
+	case e.routing:
+		fmt.Fprintf(&b, "a router on the route path could not forward the request, with %d words of the route path still to go", e.remainingPath)
+	case e.general == 0x06:
+		b.WriteString("the value does not fit into one reply, and this client does not send fragmented reads")
+	default:
+		b.WriteString("the controller refused the request")
 	}
-	fmt.Fprintf(&b, "general status 0x%02X (%s)", e.status.general, gologix.CIPStatus(e.status.general))
+	b.WriteString("; the connection stays up")
 
-	if len(e.status.additional) > 0 {
-		words := make([]string, len(e.status.additional))
-		for i, w := range e.status.additional {
+	fmt.Fprintf(&b, " [general status 0x%02X: %s", e.general, strings.TrimSuffix(gologix.CIPStatus(e.general).String(), "."))
+	if len(e.additional) > 0 {
+		words := make([]string, len(e.additional))
+		for i, w := range e.additional {
 			words[i] = fmt.Sprintf("0x%04X", w)
 		}
-		fmt.Fprintf(&b, ", additional status [%s]", strings.Join(words, " "))
+		fmt.Fprintf(&b, "; additional status %s", strings.Join(words, " "))
 	}
-	if len(e.status.data) > 0 {
-		fmt.Fprintf(&b, ", partial data [% X]", e.status.data)
+	if len(e.data) > 0 {
+		fmt.Fprintf(&b, "; partial data % X", e.data)
 	}
+	b.WriteString("]")
 
 	return b.String()
 }
 
-// newStatusError builds the error for a reply that carries a status.
-func newStatusError(general byte, additional []uint16, data []byte, wrapper bool) *StatusError {
-	return &StatusError{status: ReplyStatus{
-		general:    general,
-		additional: additional,
-		data:       data,
-	}, wrapper: wrapper}
-}
+// newStatusError builds the error for reply, whose general status is not
+// zero. typeWord is set for a Read Tag reply, which frames whatever data it
+// carries behind a type word that is not the data.
+func newStatusError(reply cipReply, typeWord bool) *statusError {
+	e := &statusError{general: reply.general, additional: reply.additional}
 
-// StatusOf returns the CIP status the error carries and whether it carries
-// one. It is the one helper for reading a status out of an error, so a
-// caller never type-asserts for itself. Nothing outside this package reads
-// a status yet. It finds the status through any number of %w wraps, so a
-// transport may add its own context around the refusal; an error without a
-// status, or a nil error, reports false.
-func StatusOf(err error) (ReplyStatus, bool) {
-	var statusErr *StatusError
-	if errors.As(err, &statusErr) {
-		return statusErr.status, true
+	// Table 3-5.24: the Remaining Path Size byte is "only present with
+	// routing type errors", and Table 3-5.25 says which those are; without
+	// the byte the status is the target's own
+	if isRoutingStatus(reply.general, reply.additional) && len(reply.data) == 1 {
+		e.routing = true
+		e.remainingPath = reply.data[0]
+
+		return e
 	}
 
-	return ReplyStatus{}, false
+	e.data = reply.data
+	if typeWord && len(e.data) >= 2 {
+		e.data = e.data[2:]
+	}
+
+	return e
+}
+
+// isRoutingStatus reports whether general and additional are one of the
+// routing errors of Volume 1 Table 3-5.25.
+func isRoutingStatus(general byte, additional []uint16) bool {
+	switch general {
+	case 0x01:
+		return len(additional) == 1 && slices.Contains([]uint16{0x0204, 0x0311, 0x0312, 0x0315}, additional[0])
+	case 0x02, 0x04:
+		return len(additional) == 0
+	default:
+		return false
+	}
 }

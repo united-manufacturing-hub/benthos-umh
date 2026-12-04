@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package unconnected_test
+package unconnected
 
 import (
 	"errors"
@@ -25,12 +25,11 @@ import (
 	"github.com/danomagnum/gologix"
 
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
-	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
 // These tests pin the client against faulteip, the fault-injecting target
-// rung 4 taught to serve an unconnected read. The replies faulteip cannot
-// produce — a partial transfer, a wrapper-level failure, a reply with the
+// that serves unconnected reads. The replies faulteip cannot
+// produce — a partial transfer, a routing error, a reply with the
 // wrong sender context — are scripted by the raw target in
 // replyshape_test.go, for the reason faulteip's own refusal tests give:
 // the bytes cannot be produced by a client either, and a parser may only
@@ -51,20 +50,20 @@ const (
 
 // newTestClient returns a client for srv with the route path "1,0" and the
 // test's socket timeout.
-func newTestClient(srv *faulteip.Server) *unconnected.Client {
+func newTestClient(srv *faulteip.Server) *Client {
 	return newTestClientPath(srv, "1,0")
 }
 
 // newTestClientPath returns a client for srv with the given route path,
 // which may be empty: the zero-length route of a device that needs no
 // routing.
-func newTestClientPath(srv *faulteip.Server, path string) *unconnected.Client {
+func newTestClientPath(srv *faulteip.Server, path string) *Client {
 	parsed, err := gologix.ParsePath(path)
 	if err != nil {
 		panic(err)
 	}
 
-	return unconnected.NewClient(gologix.Controller{
+	return NewClient(gologix.Controller{
 		IpAddress: srv.Host(),
 		Port:      srv.Port(),
 		Path:      parsed,
@@ -324,12 +323,12 @@ func TestAFailedDialLeavesNothingToClose(t *testing.T) {
 		t.Fatalf("could not set the test up: %v", err)
 	}
 
-	client := unconnected.NewClient(gologix.Controller{
+	client := NewClient(gologix.Controller{
 		IpAddress: addr.IP.String(),
 		Port:      uint(addr.Port),
 	}, testTimeout)
 
-	if err := client.Connect(); err == nil || !strings.Contains(err.Error(), "cannot connect to controller") {
+	if err := client.Connect(); err == nil || !strings.Contains(err.Error(), "cannot connect to the controller") {
 		t.Fatalf("Connect against nothing listening returned %v, want the dial error", err)
 	}
 	if client.Connected() {
@@ -364,7 +363,7 @@ func TestReadWhileNotConnected(t *testing.T) {
 // port.
 func TestConnectsAtTheConfiguredPort(t *testing.T) {
 	srv := faulteip.New(t)
-	client := unconnected.NewClient(gologix.Controller{
+	client := NewClient(gologix.Controller{
 		IpAddress: srv.Host(),
 		Port:      srv.Port(),
 	}, testTimeout)
