@@ -103,17 +103,17 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("CIP route path to the device: comma-separated numbers from 0 to 255, in pairs of port and link address. "+
+	Field(service.NewStringField("path").Description("CIP route path from the device at endpoint to the controller: comma-separated numbers from 0 to 255, in pairs of port and link address. Each number is sent as one byte, so only ports 1 to 14 can be written. "+
 		"Port 1 is the backplane, where the link address is the chassis slot. "+
 		"'1,0' is backplane slot 0; '1,3' is slot 3; '1,2,2,5,1,0' goes over the backplane to a bridge in slot 2, out its port 2 to node 5, then to backplane slot 0. "+
 		"Leave it empty for a device that needs no routing, such as a Micro820. "+
 		"An Ethernet hop (IP address) cannot be written in this syntax. "+
-		"The path must have an even number of numbers.").
+		"A path with an odd number of bytes is refused at startup unless allowOddLengthPath is true.").
 		Default("1,0").
 		Examples("1,0", "1,3", "")).
 	Field(service.NewBoolField("allowOddLengthPath").
 		Description("Lets the input start with a path that has an odd number of bytes, which it otherwise refuses at startup. "+
-			"gologix appends the Message Router path after it, so a controller that follows CIP misreads the route; set this only if such a path, e.g. '1,0,1', worked with your device before. "+
+			"The input adds the controller's Message Router address right after the path, so with an odd path a controller that follows CIP misreads the route; set this only if such a path, e.g. '1,0,1', worked with your device before. "+
 			"While it is set and the path is odd, the input warns at startup; set it back to false to restore the check.").
 		Default(false).
 		Examples(true, false).
@@ -211,7 +211,7 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	if allowOddLengthPath && controller.Path.Len()%2 != 0 {
 		// The escape hatch of the even-byte guard is in use: the user is
 		// told here, once, at startup.
-		mgr.Logger().Warnf("allowOddLengthPath is set and path %q has an odd number of bytes: gologix appends the Message Router path after it, so a controller that follows CIP misreads the route. Set allowOddLengthPath back to false to restore the check.", path)
+		mgr.Logger().Warnf("allowOddLengthPath is set and path %q has an odd number of bytes: the input adds the Message Router address right after it, so a controller that follows CIP misreads the route. Set allowOddLengthPath back to false to restore the check.", path)
 	}
 
 	m := &EIPInput{
