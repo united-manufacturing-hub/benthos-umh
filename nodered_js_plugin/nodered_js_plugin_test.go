@@ -15,9 +15,11 @@
 package nodered_js_plugin_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"os"
@@ -884,6 +886,65 @@ nodered_js:
 			Consistently(func() int64 {
 				return atomic.LoadInt64(&consumerCount)
 			}, "500ms").Should(Equal(int64(0)))
+		})
+
+		It("should report a compile error on the user's line 1 as Line 1", func() {
+			builder := service.NewStreamBuilder()
+			_, err := builder.AddProducerFunc()
+			Expect(err).NotTo(HaveOccurred())
+
+			err = builder.AddProcessorYAML(`
+nodered_js:
+  code: |
+    this is not javascript
+    return msg;
+`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(builder.AddConsumerFunc(func(context.Context, *service.Message) error { return nil })).To(Succeed())
+
+			stream, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// The processor is constructed when the stream starts, so the
+			// compile error comes back from Run.
+			runErr := stream.Run(ctx)
+			Expect(runErr).To(HaveOccurred())
+			Expect(runErr.Error()).To(ContainSubstring("nodered-fn.js: Line 1:"))
+		})
+
+		It("should log a throw on the user's line 1 as line 1, with the code as the user wrote it", func() {
+			logs := &syncBuffer{}
+			builder := service.NewStreamBuilder()
+			builder.SetLogger(slog.New(slog.NewTextHandler(logs, nil)))
+
+			msgHandler, err := builder.AddProducerFunc()
+			Expect(err).NotTo(HaveOccurred())
+
+			code := "throw new Error(\"boom\");\nreturn msg;"
+			err = builder.AddProcessorYAML(fmt.Sprintf("nodered_js:\n  code: %q\n", code))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(builder.AddConsumerFunc(func(context.Context, *service.Message) error { return nil })).To(Succeed())
+
+			stream, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			go func() {
+				_ = stream.Run(ctx)
+			}()
+
+			testMsg := service.NewMessage(nil)
+			testMsg.SetStructured("test")
+			Expect(msgHandler(ctx, testMsg)).To(Succeed())
+
+			Eventually(logs.String, "2s").Should(ContainSubstring("JavaScript execution failed"))
+			// The text handler quotes the message, so newlines and tabs appear as \n and \t.
+			Expect(logs.String()).To(ContainSubstring(`Stack: Error: boom\n\tat nodered-fn.js:1:`))
+			Expect(logs.String()).To(ContainSubstring(`Code:\nthrow new Error(\"boom\");\nreturn msg;\nMessage content:`))
 		})
 
 		It("should drop the throwing message and continue the batch when a mid-batch message throws", func() {
@@ -2518,3 +2579,22 @@ var _ = Describe("counterCaptureMetrics labeled capture", func() {
 		Expect(exporter.labeledValue("messages_processed")).To(Equal(int64(5)))
 	})
 })
+
+// syncBuffer is a bytes.Buffer that the stream's logger and the test can use
+// from different goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

@@ -47,10 +47,11 @@ type NodeREDJSProcessor struct {
 	vmPoolMisses      *service.MetricCounter
 }
 
-// NewNodeREDJSProcessor creates a new NodeREDJSProcessor instance.
+// NewNodeREDJSProcessor creates a new NodeREDJSProcessor instance. code is the
+// user's script as written; it is wrapped with WrapScript before it is compiled.
 func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service.Metrics, c cache.Cache) (*NodeREDJSProcessor, error) {
 	// Compile the JavaScript code once
-	program, err := goja.Compile("nodered-fn.js", code, false)
+	program, err := goja.Compile("nodered-fn.js", WrapScript(code), false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile JavaScript code: %w", err)
 	}
@@ -686,7 +687,7 @@ func newNodeREDJSProcessor(conf *service.ParsedConfig, mgr *service.Resources) (
 		return nil, err
 	}
 
-	return NewNodeREDJSProcessor(WrapScript(code), mgr.Logger(), mgr.Metrics(), cache.NewMemoryStore(0))
+	return NewNodeREDJSProcessor(code, mgr.Logger(), mgr.Metrics(), cache.NewMemoryStore(0))
 }
 
 func init() {

@@ -17,84 +17,85 @@ package tag_processor_plugin_test
 import (
 	"context"
 	"errors"
-	"strings"
-	"testing"
 	"time"
 
-	_ "github.com/redpanda-data/benthos/v4/public/components/io"
-	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
-
-	_ "github.com/united-manufacturing-hub/benthos-umh/tag_processor_plugin"
 )
 
-// runStream builds and runs a complete stream around conf and returns the
-// error a user would see.
-//
-// Running it is the point. A processor is constructed lazily, when the stream
-// starts, so neither AddProcessorYAML nor Build reaches the plugin's
-// constructor: a config that cannot compile looks fine to both of them.
-func runStream(t *testing.T, conf string) error {
-	t.Helper()
+// processOne runs a stream with conf as its only processor, sends one message
+// with the given payload and returns the message the consumer receives. If the
+// stream fails to start (a processor is constructed only when the stream
+// runs, so Build does not see a script that fails to compile), it returns the
+// error stream.Run returned and a nil message.
+func processOne(conf string, payload string) (*service.Message, error) {
+	GinkgoHelper()
 	b := service.NewStreamBuilder()
-	if _, err := b.AddProducerFunc(); err != nil {
-		t.Fatalf("producer: %v", err)
-	}
-	if err := b.AddProcessorYAML(conf); err != nil {
-		t.Fatalf("config did not parse: %v", err)
-	}
-	if err := b.AddConsumerFunc(func(context.Context, *service.Message) error { return nil }); err != nil {
-		t.Fatalf("consumer: %v", err)
-	}
+	send, err := b.AddProducerFunc()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(b.AddProcessorYAML(conf)).To(Succeed())
+
+	received := make(chan *service.Message, 1)
+	Expect(b.AddConsumerFunc(func(_ context.Context, msg *service.Message) error {
+		received <- msg
+		return nil
+	})).To(Succeed())
+
 	stream, err := b.Build()
-	if err != nil {
-		return err
-	}
+	Expect(err).NotTo(HaveOccurred())
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- stream.Run(ctx) }()
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	runErr := <-done
-	if runErr != nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
-		return runErr
-	}
-	return nil
-}
 
-const defaultsPreamble = `msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";`
+	runErr := make(chan error, 1)
+	go func() { runErr <- stream.Run(ctx) }()
+	go func() { _ = send(ctx, service.NewMessage([]byte(payload))) }()
 
-// A stage whose last line is a // comment must start.
-//
-// RED before this change. tag_processor built its wrapper on one line, so the
-// closing })() landed on the user's last line and the comment swallowed it:
-// the plugin failed at construction and the whole bridge refused to start.
-// It needs a YAML scalar that strips the trailing newline — |- or a quoted
-// scalar — because the newline that | keeps happens to save it.
-func TestAStageEndingInALineCommentStarts(t *testing.T) {
-	for _, tc := range []struct{ name, conf string }{
-		{"defaults", "\ntag_processor:\n  defaults: |-\n    " + defaultsPreamble + "\n    return msg; // trailing comment"},
-		{"condition then", "\ntag_processor:\n  defaults: |-\n    " + defaultsPreamble + "\n    return msg;\n  conditions:\n    - if: msg.payload === 1\n      then: |-\n        return msg; // trailing comment"},
-		{"advanced", "\ntag_processor:\n  defaults: |-\n    " + defaultsPreamble + "\n    return msg;\n  advancedProcessing: |-\n    return msg; // trailing comment"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := runStream(t, tc.conf); err != nil {
-				t.Errorf("a stage ending in a line comment stopped the pipeline starting: %v", err)
-			}
-		})
+	select {
+	case msg := <-received:
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		Expect(stream.Stop(stopCtx)).To(Succeed())
+		return msg, nil
+	case err := <-runErr:
+		Expect(err).To(HaveOccurred(), "the stream stopped without an error before delivering the message")
+		return nil, err
+	case <-ctx.Done():
+		Fail("timed out waiting for the message or a stream error")
+		return nil, errors.New("unreachable")
 	}
 }
 
-// tag_processor's users have always read the line they wrote, and
-// must keep reading it: the new wrapper leaves its line numbers where they
-// were. A pin, not a fix.
-func TestCompileErrorStillNamesTheUsersLine(t *testing.T) {
-	err := runStream(t, "\ntag_processor:\n  defaults: |\n    this is not javascript\n")
-	if err == nil {
-		t.Fatal("expected the pipeline to refuse to start")
-	}
-	if !strings.Contains(err.Error(), "Line 1:") {
-		t.Errorf("the compile error does not place the user's line\n got: %v", err)
-	}
-}
+const defaultsPreamble = `msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "from_defaults";`
+
+var _ = Describe("Wrapping a stage's script", func() {
+	// The YAML uses |- so the stage's source ends in the comment, with no
+	// trailing newline after it.
+	DescribeTable("a stage whose last line is a // comment starts and runs",
+		func(conf string, wantTopic string) {
+			msg, err := processOne(conf, "1")
+			Expect(err).NotTo(HaveOccurred())
+			topic, ok := msg.MetaGet("umh_topic")
+			Expect(ok).To(BeTrue())
+			Expect(topic).To(Equal(wantTopic))
+		},
+		Entry("defaults",
+			"tag_processor:\n  defaults: |-\n    "+defaultsPreamble+"\n    return msg; // trailing comment",
+			"umh.v1.a.b._raw.from_defaults"),
+		Entry("condition then",
+			"tag_processor:\n  defaults: |-\n    "+defaultsPreamble+"\n    return msg;\n  conditions:\n    - if: msg.payload === 1\n      then: |-\n        msg.meta.tag_name = \"from_then\";\n        return msg; // trailing comment",
+			"umh.v1.a.b._raw.from_then"),
+		Entry("advancedProcessing",
+			"tag_processor:\n  defaults: |-\n    "+defaultsPreamble+"\n    return msg;\n  advancedProcessing: |-\n    msg.meta.tag_name = \"from_advanced\";\n    return msg; // trailing comment",
+			"umh.v1.a.b._raw.from_advanced"),
+	)
+
+	// Line 1 is the user's first line. Column 31 is the user's column 6 (the
+	// unexpected "is") plus the 25 characters of the wrapper's
+	// "(function(){'use strict';" prefix, which shares the user's first line.
+	It("reports a compile error on the user's line, at the wrapper-offset column", func() {
+		_, err := processOne("tag_processor:\n  defaults: |\n    this is not javascript\n", "1")
+		Expect(err).To(MatchError(ContainSubstring("Line 1:31 Unexpected identifier")))
+	})
+})
