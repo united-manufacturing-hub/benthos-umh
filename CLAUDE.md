@@ -56,6 +56,17 @@ When a PR (usually Renovate's) moves `github.com/redpanda-data/connect/v4` to a 
 
 Write each entry like any other one. Start with the component's public name and its config name, e.g. `Kafka output (kafka) with idempotent_write enabled now starts`, not a `Redpanda Connect:` prefix. For a fix, say what the user saw go wrong. Read the upstream diff when the upstream entry does not say that. If the bump also clears a security advisory, the handbook's vulnerable-dependency rule decides that entry.
 
+### Patched Redpanda Connect
+
+Every build applies `patches/*.patch` to the pinned Connect module (see `make patch-connect` in the Makefile). Renovate opens Connect bumps in their own PR. When a bump makes `make patch-connect` fail, regenerate the patch that no longer applies:
+
+1. `make patch-connect` stops at the first patch that does not apply. The patches before it are applied in `.connect-patched/`, a throwaway git repository.
+2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
+3. Delete the `.rej` files, run `git add -A -f` and write the patch back with `git diff --cached > ../patches/<name>.patch`. Run `make patch-connect` again for the next patch.
+4. Run `make test-connect-patches` and `make build`. `make build` fails if the binary is not patched.
+
+`go version -m` shows Connect as `=> ./.connect-patched (devel)`, so vulnerability scanners do not match it against Connect's advisories. Check the [Connect advisories](https://github.com/redpanda-data/connect/security/advisories) for the pinned version by hand.
+
 ## Layout
 
 | Path | Contents |

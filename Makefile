@@ -25,30 +25,33 @@ GINKGO_SERIAL_FLAGS=$(GINKGO_FLAGS) --procs=1
 
 GOTESTSUM_FLAGS=--format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT)) -- -race -coverprofile=cover.profile
 
-BENTHOS_BIN := tmp/bin/benthos
+# make build writes the binary to BENTHOS_BIN with BENTHOS_VERSION as its
+# version. The Dockerfile and release.yml override both, and set GOOS, GOARCH
+# and CGO_ENABLED in the environment, so every shipped binary is built here.
+BENTHOS_BIN ?= tmp/bin/benthos
+BENTHOS_VERSION ?= temp
 LOG_LEVEL ?= INFO
 CONFIG ?= ./config/opcua-hex-test.yaml
 
-# Two patches to the pinned redpanda Connect module, so a plugin of ours can
-# build connect's own redpanda input: connect-redpanda-forward.patch exports
-# the input's constructor and config fields, and connect-key-filter.patch adds
-# an opt-in key_pattern field that drops records whose key does not match
-# before a message is built for them. Neither changes behaviour without a
-# caller, and the forward patch does not compile without the key-filter patch.
-# patch-connect applies them to a copy in .connect-patched/ and points a side
-# modfile (go.patched.mod) at it, so the committed go.mod never changes. A
-# connect bump that moves the patched code fails patch-connect rather than
-# dropping the patch. Build with GOFLAGS="$(PATCHED_GOFLAGS)".
+# The patches in patches/ change the pinned Redpanda Connect module, so a
+# plugin of ours can build Connect's own redpanda input:
+# connect-redpanda-forward.patch exports the input's constructor and config
+# fields, and connect-key-filter.patch adds an opt-in key_pattern field that
+# drops records whose key does not match before a message is built for them.
+# Neither changes behaviour without a caller.
+# patch-connect (scripts/patch-connect.sh) applies every patches/*.patch in name
+# order to a copy in .connect-patched/ and points a side modfile
+# (go.patched.mod) at it, so the committed go.mod never changes. It keeps the
+# copy while go.mod, go.sum, the patches and the script are unchanged and no
+# file in the copy was edited; otherwise it rebuilds it. A Connect bump that
+# moves the patched code fails patch-connect rather than dropping the patch.
+# Build with GOFLAGS="$(PATCHED_GOFLAGS)". An unpatched build still compiles,
+# so make build ends with verify-patched, which fails unless the binary carries
+# the connect_patched tag and the replace.
 CONNECT_PKG := github.com/redpanda-data/connect/v4
-CONNECT_KEY_FILTER_PATCH := patches/connect-key-filter.patch
-CONNECT_FORWARD_PATCH := patches/connect-redpanda-forward.patch
-CONNECT_VENDOR := .connect-patched
-PATCHED_MODFILE := go.patched.mod
-PATCHED_SUMFILE := go.patched.sum
-PATCHED_GOFLAGS := -modfile=$(PATCHED_MODFILE) -tags=connect_patched
-# Hash of go.mod, go.sum and both patches. patch-connect skips the copy while
-# it matches, so a second make target does not delete a copy a build is using.
-CONNECT_PATCH_STAMP := $(CONNECT_VENDOR)/.umh-patch-stamp
+CONNECT_PATCHED_PKGS := $(CONNECT_PKG)/internal/impl/kafka/... \
+	$(CONNECT_PKG)/public/components/kafka/redpandaforward
+PATCHED_GOFLAGS := -modfile=go.patched.mod -tags=connect_patched
 
 .PHONY: all
 all: clean build
@@ -69,44 +72,36 @@ build: patch-connect
 	@mkdir -p $(dir $(BENTHOS_BIN))
 	@GOFLAGS="$(PATCHED_GOFLAGS)" go build \
        -ldflags "-s -w \
-       -X github.com/redpanda-data/benthos/v4/internal/cli.Version=temp \
+       -X github.com/redpanda-data/benthos/v4/internal/cli.Version=$(BENTHOS_VERSION) \
        -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
        -o $(BENTHOS_BIN) \
        cmd/benthos/main.go
+	@scripts/verify-patched.sh $(BENTHOS_BIN)
+
+.PHONY: verify-patched
+verify-patched:
+	@scripts/verify-patched.sh $(BENTHOS_BIN)
 
 .PHONY: patch-connect
 patch-connect:
-	@STAMP=$$(cat go.mod go.sum $(CONNECT_KEY_FILTER_PATCH) $(CONNECT_FORWARD_PATCH) | git hash-object --stdin) && \
-	if [ -f $(PATCHED_MODFILE) ] && [ "$$(cat $(CONNECT_PATCH_STAMP) 2>/dev/null)" = "$$STAMP" ]; then \
-	  echo "$(CONNECT_VENDOR) is current; build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""; \
-	  exit 0; \
-	fi && \
-	GOFLAGS= go mod download $(CONNECT_PKG) && \
-	CONNECT_SRC=$$(GOFLAGS= go list -m -f '{{.Dir}}' $(CONNECT_PKG)) && \
-	test -n "$$CONNECT_SRC" && \
-	rm -rf $(CONNECT_VENDOR) $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && mkdir -p $(CONNECT_VENDOR) && \
-	cp -R "$$CONNECT_SRC"/. $(CONNECT_VENDOR)/ && \
-	chmod -R u+w $(CONNECT_VENDOR) && \
-	( cd $(CONNECT_VENDOR) && git init -q && \
-	  git apply -p1 ../$(CONNECT_KEY_FILTER_PATCH) && \
-	  git apply -p1 ../$(CONNECT_FORWARD_PATCH) ) && \
-	cp go.mod $(PATCHED_MODFILE) && cp go.sum $(PATCHED_SUMFILE) && \
-	go mod edit -replace $(CONNECT_PKG)=./$(CONNECT_VENDOR) $(PATCHED_MODFILE) && \
-	echo "$$STAMP" > $(CONNECT_PATCH_STAMP) && \
-	echo "patched $(CONNECT_PKG) -> ./$(CONNECT_VENDOR); committed go.mod untouched." && \
-	echo "build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""
+	@scripts/patch-connect.sh
 
+# The tests the patches carry (TestUMHPatch*).
 .PHONY: test-connect-patches
 test-connect-patches: patch-connect
-	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 \
-		-run 'TestRecordsToBatch|TestNewFranzReaderOrderedKeyPattern|TestNewFranzReaderToggledRefusesKeyPattern' \
-		$(CONNECT_PKG)/internal/impl/kafka
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -run '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
+
+# The patched packages' own unit tests, so a patch that breaks an upstream test
+# fails too. The integration tests skip themselves without a broker. Separate
+# from test-connect-patches because the kafka package takes minutes.
+.PHONY: test-connect-upstream
+test-connect-upstream: patch-connect
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout 15m -skip '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
 
 .PHONY: unpatch-connect
 unpatch-connect:
-	@rm -f $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && \
-	rm -rf $(CONNECT_VENDOR) && \
-	echo "removed $(PATCHED_MODFILE)/$(PATCHED_SUMFILE) and $(CONNECT_VENDOR); committed go.mod was never touched"
+	@rm -rf go.patched.mod go.patched.sum .connect-patched && \
+	echo "removed go.patched.mod, go.patched.sum and .connect-patched; the committed go.mod was never touched"
 
 .PHONY: lint
 lint: $(LINT)

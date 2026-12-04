@@ -19,8 +19,15 @@ on:
   push:
     branches: [staging]
   pull_request:
-    # eng-* bases let a stacked pull request be gated (see ci.yml).
+    # eng-* bases give a stacked pull request an image to test too. This
+    # workflow is not a required check: ci.yml's aggregator does not wait for it.
     branches: [staging, 'eng-*']
+
+# A new push to a pull request replaces its image build. Every staging commit
+# keeps its own image, so staging runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/staging' }}
 
 jobs:
   build-docker:

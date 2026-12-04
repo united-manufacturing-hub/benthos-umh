@@ -19,6 +19,7 @@ on:
   pull_request:
     paths:
       - ".github/scripts/**"
+      - "scripts/**"
       - ".github/workflows/test-release-scripts.yml"
 
 permissions:
@@ -31,10 +32,18 @@ concurrency:
 jobs:
   test:
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
       - run: .github/scripts/resolve-release.test.sh
       - run: .github/scripts/bump-umh-core.test.sh
+      # The build scripts call go; they live outside .github/ because the
+      # Dockerfile needs them and .dockerignore leaves .github/ out.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: scripts/patch-connect.test.sh
+      - run: scripts/verify-patched.test.sh

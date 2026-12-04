@@ -105,6 +105,7 @@ jobs:
               - '!uns_plugin/**/*.md'
             connect_patches:
               - 'patches/**'
+              - 'scripts/patch-connect.sh'
             makefile:
               - 'Makefile*'
             nodered_js:
@@ -196,7 +197,8 @@ jobs:
   smoke-test-binary:
     needs: detect-changes
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 15
+    # The build and the patched Connect packages' tests take minutes each.
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -204,12 +206,14 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      # make build fails unless the binary is built against patched
+      # Redpanda Connect (verify-patched).
       - name: Build
         run: make build
       - name: Start the binary
         run: tmp/bin/benthos --version
-      # Runs the tests connect-key-filter.patch carries, against the copy
-      # make build has just patched (patch-connect reuses it).
+      # Runs the tests the patches carry, against the copy make build has just
+      # patched (patch-connect reuses it).
       - name: Test the connect patches
         if: |
           needs.detect-changes.outputs.all == 'true' ||
@@ -217,6 +221,16 @@ jobs:
           needs.detect-changes.outputs.makefile == 'true' ||
           needs.detect-changes.outputs.gomod == 'true'
         run: make test-connect-patches
+      # Upstream's unit tests of the patched packages. Its own step because the
+      # kafka package takes minutes.
+      - name: Test the patched Connect packages
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        timeout-minutes: 20
+        run: make test-connect-upstream
 
   test-opcua:
     needs: [detect-changes, lint]

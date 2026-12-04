@@ -127,20 +127,30 @@ jobs:
 
           echo "OUTPUT_NAME=benthos-${{ matrix.goos }}-${{ matrix.goarch }}${FILE_EXTENSION}" >> $GITHUB_ENV
 
+      # Fetches every module, so make build below (patch-connect included)
+      # finds them in the cache and does not need a retry of its own.
+      - name: Download modules
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        env:
+          GOPROXY: https://golangproxy.umh.app,https://proxy.golang.org,direct
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 15
+          timeout_minutes: 10
+          # warning_on_retry (default true) marks a retry on the run.
+          command: go mod download
+
+      # make build builds against patched Redpanda Connect and fails unless the
+      # binary is patched (see Makefile patch-connect and verify-patched).
+      # GOOS, GOARCH, OUTPUT_NAME and APP_VERSION come from "Set up Build
+      # Environment".
       - name: Build Binary
+        env:
+          CGO_ENABLED: "0"
+          GOPROXY: https://golangproxy.umh.app,https://proxy.golang.org,direct
         run: |
           mkdir -p ./dist
-          # Release binaries are built against patched redpanda Connect (see Makefile patch-connect).
-          GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct make patch-connect
-          GOOS=${{ env.GOOS }} GOARCH=${{ env.GOARCH }} \
-            CGO_ENABLED=0 GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct \
-            GOFLAGS="-modfile=go.patched.mod -tags=connect_patched" \
-            go build \
-            -ldflags "-s -w \
-            -X github.com/redpanda-data/benthos/v4/internal/cli.Version=${{ env.APP_VERSION }} \
-            -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -o ./dist/${{ env.OUTPUT_NAME }} \
-            cmd/benthos/main.go
+          make build BENTHOS_BIN="./dist/${OUTPUT_NAME}" BENTHOS_VERSION="${APP_VERSION}"
 
       # A re-run of this job replaces the binary of the earlier attempt.
       - name: Upload Artifact
