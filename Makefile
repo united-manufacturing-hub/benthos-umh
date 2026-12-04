@@ -108,8 +108,9 @@ test-noderedjs:
 		$(GINKGO_CMD) $(GINKGO_FLAGS) ./nodered_js_plugin/...
 
 .PHONY: test-js-behavior
-test-js-behavior:
-	@go test ./probe_behavior/ -count=1
+# No -race: under the race detector sync.Pool drops entries at random, which breaks the pool-reuse cases.
+test-js-behavior: $(GOTESTSUM)
+	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT)) -- -count=1 ./probe_behavior/
 
 .PHONY: test-unit-opc
 test-unit-opc:
