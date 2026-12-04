@@ -27,16 +27,21 @@ type Fault struct {
 	kind faultKind
 	srv  *Server
 
-	// status, remainingPathSize and additional are what a refusal answers
-	// with: the CIP general status, the number of connection path words the
-	// reply reports as unprocessed, and its additional status words in wire
-	// order. Only the refuse kinds read them.
-	status            byte
-	remainingPathSize byte
-	additional        []uint16
+	// refusal is what a refuse kind answers with; nil for every other kind
+	refusal *refusal
 
 	mu   sync.Mutex
 	hits int
+}
+
+// refusal is the error a refused Forward Open reports.
+type refusal struct {
+	status byte // CIP general status
+	// remainingPathSize is the Connection_Path size, in words, at the point
+	// the request failed, or 0 (Vol. 1 p. 3-68). The reply always carries it,
+	// as that page's format "for all Forward_Open failures" does.
+	remainingPathSize byte
+	additional        []uint16 // additional status words, in wire order
 }
 
 type faultKind int
@@ -54,8 +59,9 @@ const (
 )
 
 // slot is the request a fault answers in place of the honest server. A slot
-// can hold more than one fault, as long as no two of them answer the same
-// request.
+// can hold more than one fault as long as no two have the same precedence:
+// a fault that names its variants answers them before one that answers every
+// request in the slot.
 type slot int
 
 const (
@@ -201,8 +207,9 @@ func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, addition
 
 // RefuseLargeForwardOpen refuses only the Large Forward Open (service 0x5B)
 // with the given status, as RefuseForwardOpen does, and opens a standard one
-// honestly, as a PLC that supports only standard connections would. A client
-// that falls back gets connected.
+// honestly, as a PLC that supports only standard connections would, unless
+// another armed Forward Open fault answers it. A client that falls back gets
+// connected.
 func (s *Server) RefuseLargeForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
@@ -221,7 +228,11 @@ func (s *Server) armRefusal(kind faultKind, status byte, remainingPathSize byte,
 		return s.refuse(kind, "the reply announces the additional status words in a size byte, so %d of them overflow it", len(additional))
 	}
 
-	return s.arm(kind, status, remainingPathSize, additional)
+	return s.armWith(kind, &refusal{
+		status:            status,
+		remainingPathSize: remainingPathSize,
+		additional:        slices.Clone(additional),
+	})
 }
 
 // FailForwardOpenEncapsulation answers every Forward Open with encapsulation
@@ -231,7 +242,7 @@ func (s *Server) armRefusal(kind faultKind, status byte, remainingPathSize byte,
 func (s *Server) FailForwardOpenEncapsulation() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultFailForwardOpenEncapsulation, 0, 0, nil)
+	return s.arm(faultFailForwardOpenEncapsulation)
 }
 
 // TruncateForwardOpenReply answers every Forward Open with a success status and
@@ -241,7 +252,7 @@ func (s *Server) FailForwardOpenEncapsulation() *Fault {
 func (s *Server) TruncateForwardOpenReply() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultTruncateForwardOpenReply, 0, 0, nil)
+	return s.arm(faultTruncateForwardOpenReply)
 }
 
 // NeverAnswerForwardOpen never answers a Forward Open, as a PLC that hangs
@@ -250,7 +261,7 @@ func (s *Server) TruncateForwardOpenReply() *Fault {
 func (s *Server) NeverAnswerForwardOpen() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultNeverAnswerForwardOpen, 0, 0, nil)
+	return s.arm(faultNeverAnswerForwardOpen)
 }
 
 // DropOnForwardOpen closes the socket instead of answering a Forward Open, as a
@@ -260,7 +271,7 @@ func (s *Server) NeverAnswerForwardOpen() *Fault {
 func (s *Server) DropOnForwardOpen() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultDropOnForwardOpen, 0, 0, nil)
+	return s.arm(faultDropOnForwardOpen)
 }
 
 // NeverAnswerRegisterSession never answers RegisterSession, so the client
@@ -269,7 +280,7 @@ func (s *Server) DropOnForwardOpen() *Fault {
 func (s *Server) NeverAnswerRegisterSession() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultNeverAnswerRegisterSession, 0, 0, nil)
+	return s.arm(faultNeverAnswerRegisterSession)
 }
 
 // RefuseRegisterSession answers every RegisterSession with encapsulation
@@ -282,7 +293,7 @@ func (s *Server) NeverAnswerRegisterSession() *Fault {
 func (s *Server) RefuseRegisterSession() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultRefuseRegisterSession, 0, 0, nil)
+	return s.arm(faultRefuseRegisterSession)
 }
 
 // DropOnGetAttribute closes the socket instead of answering a connected Get
@@ -292,19 +303,21 @@ func (s *Server) RefuseRegisterSession() *Fault {
 func (s *Server) DropOnGetAttribute() *Fault {
 	s.t.Helper()
 
-	return s.arm(faultDropOnGetAttribute, 0, 0, nil)
+	return s.arm(faultDropOnGetAttribute)
 }
 
-func (s *Server) arm(kind faultKind, status byte, remainingPathSize byte, additional []uint16) *Fault {
+func (s *Server) arm(kind faultKind) *Fault {
 	s.t.Helper()
 
-	f := &Fault{
-		kind:              kind,
-		srv:               s,
-		status:            status,
-		remainingPathSize: remainingPathSize,
-		additional:        additional,
-	}
+	return s.armWith(kind, nil)
+}
+
+// armWith arms a fault of kind that answers with r, which is nil unless kind
+// is a refusal.
+func (s *Server) armWith(kind faultKind, r *refusal) *Fault {
+	s.t.Helper()
+
+	f := &Fault{kind: kind, srv: s, refusal: r}
 
 	s.mu.Lock()
 	var other faultKind
