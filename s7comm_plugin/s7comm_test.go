@@ -43,9 +43,9 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 
 	Describe("Parsing Addresses", func() {
 		type testCase struct {
-			address            string
-			inputBytesHex      string
-			expectedConversion any
+			address       string
+			inputBytesHex string
+			expectedValue any
 		}
 
 		It("correctly parses addresses and converts input bytes", func() {
@@ -67,13 +67,13 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 					Expect(err).NotTo(HaveOccurred())
 					Expect(parsedAddresses).To(HaveLen(1))
 
-					converterFunc := parsedAddresses[0].ConverterFunc
+					decode := parsedAddresses[0].Decode
 
 					inputBytes, err := hex.DecodeString(tc.inputBytesHex)
 					Expect(err).NotTo(HaveOccurred())
 
-					actualConversionResult := converterFunc(inputBytes)
-					Expect(actualConversionResult).To(Equal(tc.expectedConversion))
+					actualValue := decode(inputBytes)
+					Expect(actualValue).To(Equal(tc.expectedValue))
 				})
 			}
 		})

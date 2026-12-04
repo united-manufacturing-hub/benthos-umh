@@ -21,8 +21,10 @@ import (
 	"time"
 )
 
-func determineConversion(dtype typeToken) converterFunc {
-	switch dtype {
+// decoderFor returns the decoder for a type token: the function that turns the
+// bytes read for that type into a value.
+func decoderFor(token typeToken) decoderFunc {
+	switch token {
 	case typeBit:
 		return func(buf []byte) any {
 			return buf[0] != 0
