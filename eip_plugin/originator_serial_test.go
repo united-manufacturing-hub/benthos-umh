@@ -21,17 +21,11 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// The input builds its gologix client as a struct literal, and before
-// ENG-8528 that literal left the originator serial number zero: no other
-// EtherNet/IP client sends a zero one, a controller can treat it as part of
-// an invalid connection request, and gologix's own constructor draws a real
-// one. The spec below pins the serial non-zero through the whole Forward
-// Open the input sends, over a real socket, and pins with it everything a
-// wrong route to a real serial would have changed silently: a client rebuilt
-// through gologix's NewClient would carry a non-zero serial and, unseen, the
-// constructor's own Controller with the default path 1,0 and port 44818
-// (discarding the configured endpoint and path), AutoConnect on (the session
-// leak ENG-8436 describes), and gologix's own logger instead of cipLogger.
+// Pins the originator serial number non-zero through the whole Forward
+// Open the input sends, over a real socket, one per process, and pins the
+// rest of the request as it was: rebuilding the client through gologix's
+// NewClient would reach a real serial, and silently change the connection
+// path and the endpoint too.
 var _ = Describe("the originator serial number the input presents", func() {
 	It("is a real one in the Forward Open, and the request is otherwise what it was", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
