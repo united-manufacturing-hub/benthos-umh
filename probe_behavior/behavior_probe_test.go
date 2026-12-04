@@ -775,11 +775,9 @@ tag_processor:
         return msg;
 `, []any{1})
 
-	// 12b — two cases a UAT against the built binary found unwatched
-	// (2026-12-03). Both are inherent to WrapScript's shape rather than
-	// defects it introduced, and both are what a customer reads when their
-	// script will not start or throws, so they are pinned here: a change to
-	// either is a diff hunk, not a surprise.
+	// 12b — two cases inherent to WrapScript's shape. Both are what a
+	// customer reads when their script will not start or throws, so they are
+	// pinned here: a change to either is a diff hunk, not a surprise.
 	//
 	// When the offending token is the wrapper's own closing brace rather
 	// than anything the user typed, the position goja reports belongs to the
