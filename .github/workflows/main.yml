@@ -24,9 +24,11 @@ on:
     branches: [staging, 'eng-*']
 
 # A new push to a pull request replaces its image build. Every staging commit
-# keeps its own image, so staging runs are never cancelled.
+# gets its own group, keyed by its SHA, so each one builds its image: in a
+# shared group GitHub would keep only the newest pending run and drop the
+# commits in between.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/staging' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/staging' }}
 
 jobs:

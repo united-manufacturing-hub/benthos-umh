@@ -128,17 +128,13 @@ jobs:
           echo "OUTPUT_NAME=benthos-${{ matrix.goos }}-${{ matrix.goarch }}${FILE_EXTENSION}" >> $GITHUB_ENV
 
       # Fetches every module, so make build below (patch-connect included)
-      # finds them in the cache and does not need a retry of its own.
+      # finds them in the cache and does not need a retry of its own. retry.sh
+      # marks each retry with a warning.
       - name: Download modules
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        timeout-minutes: 10
         env:
           GOPROXY: https://golangproxy.umh.app,https://proxy.golang.org,direct
-        with:
-          max_attempts: 3
-          retry_wait_seconds: 15
-          timeout_minutes: 10
-          # warning_on_retry (default true) marks a retry on the run.
-          command: go mod download
+        run: .github/scripts/retry.sh go mod download
 
       # make build builds against patched Redpanda Connect and fails unless the
       # binary is patched (see Makefile patch-connect and verify-patched).

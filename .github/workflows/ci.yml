@@ -58,6 +58,7 @@ jobs:
       pkg: ${{ steps.filter.outputs.pkg }}
       cmd: ${{ steps.filter.outputs.cmd }}
       gomod: ${{ steps.filter.outputs.gomod }}
+      scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -135,6 +136,9 @@ jobs:
               - 'cmd/**'
             gomod:
               - 'go.{mod,sum}'
+            scripts:
+              - '.github/scripts/**'
+              - 'scripts/**'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
@@ -206,6 +210,11 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      # Fetches every module, so make build below finds them in the cache.
+      # retry.sh marks each retry with a warning.
+      - name: Download modules
+        timeout-minutes: 10
+        run: .github/scripts/retry.sh go mod download
       # make build fails unless the binary is built against patched
       # Redpanda Connect (verify-patched).
       - name: Build
@@ -231,6 +240,37 @@ jobs:
           needs.detect-changes.outputs.gomod == 'true'
         timeout-minutes: 20
         run: make test-connect-upstream
+
+  # The tests of the scripts the build and the release workflows run.
+  test-scripts:
+    needs: detect-changes
+    if: |
+      needs.detect-changes.outputs.all == 'true' ||
+      needs.detect-changes.outputs.scripts == 'true'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Test resolve-release.sh
+        run: .github/scripts/resolve-release.test.sh
+      - name: Test bump-umh-core.sh
+        run: .github/scripts/bump-umh-core.test.sh
+      - name: Test retry.sh
+        run: .github/scripts/retry.test.sh
+      # The build scripts call go; they live outside .github/ because the
+      # Dockerfile needs them and .dockerignore leaves .github/ out.
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test patch-connect.sh
+        run: scripts/patch-connect.test.sh
+      - name: Test verify-patched.sh
+        run: scripts/verify-patched.test.sh
 
   test-opcua:
     needs: [detect-changes, lint]
@@ -514,6 +554,7 @@ jobs:
       - license-eye
       - lint
       - smoke-test-binary
+      - test-scripts
       - test-opcua
       - test-modbus
       - test-s7

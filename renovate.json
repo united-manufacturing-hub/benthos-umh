@@ -39,7 +39,7 @@
     {
       "description": "Redpanda Connect gets its own pull request: patches/ must apply to the new version, so a bump that breaks them must not hold back the other dependency and security updates",
       "matchManagers": ["gomod"],
-      "matchPackageNames": ["github.com/redpanda-data/connect/v4", "github.com/redpanda-data/connect/public/bundle/free/v4"],
+      "matchPackageNames": ["github.com/redpanda-data/connect/v4", "github.com/redpanda-data/connect/public/bundle/free/v4", "github.com/redpanda-data/benthos/v4"],
       "groupName": "Redpanda Connect",
       "groupSlug": "redpanda-connect"
     },
