@@ -29,6 +29,8 @@ on:
 
 # A new push to a pull request cancels its older run. Each push to staging gets
 # a group of its own, so every staging commit gets its image.
+# Re-running an older run of a pull request joins the same group and cancels
+# the newest one, so re-run the newest run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
