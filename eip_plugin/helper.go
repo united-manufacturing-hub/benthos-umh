@@ -62,10 +62,9 @@ func parseController(endpoint string, pathStr string, allowOddLengthPath bool) (
 // like <port,slot> and is set by default to `1,0`. The empty path is a valid
 // zero-length route path for devices that need no routing, such as gologix's
 // own Micro820 example, so it returns an empty buffer instead of failing.
+// Only the exact empty string is that path: " " is an element "" and fails.
 //
-// allowOddLengthPath is the escape hatch of the even-byte guard below: it
-// sends a path of an odd number of bytes, which cannot be declared in a
-// Forward Open but which a tolerant controller may still accept.
+// allowOddLengthPath is the escape hatch of the even-byte guard below.
 func buildCIPPath(pathStr string, allowOddLengthPath bool) (*bytes.Buffer, error) {
 	if pathStr == "" {
 		// gologix substitutes a default backplane path when Path is nil, so a
@@ -74,31 +73,32 @@ func buildCIPPath(pathStr string, allowOddLengthPath bool) (*bytes.Buffer, error
 		return new(bytes.Buffer), nil
 	}
 
-	parts := strings.Split(pathStr, ",")
-	if len(parts) == 0 {
-		return nil, fmt.Errorf("empty CIP Path from split strings")
-	}
-
 	path := new(bytes.Buffer)
-	for _, p := range parts {
-		val, err := strconv.ParseUint(p, 10, 8)
+	for _, p := range strings.Split(pathStr, ",") {
+		// gologix's own ParsePath strips spaces too, so "1, 0" is "1,0"
+		element := strings.TrimSpace(p)
+		val, err := strconv.ParseUint(element, 10, 8)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid CIP path %q: element %q is not a number from 0 to 255", pathStr, element)
 		}
 		path.WriteByte(byte(val))
 	}
 
-	// gologix declares the path size of a Forward Open as bytes ÷ 2, so a
-	// path with an odd number of bytes would ship a request whose declared
-	// size disagrees with its bytes. In this syntax one element is one
-	// byte, so the byte count is the element count, and a well-formed path
-	// never has odd bytes: CIP Volume 1, Edition 3.3, Appendix C-1.4.2
-	// (Port Segment) requires a segment with a multi-byte link address to
-	// be padded "so that the length of the entire port segment is an even
-	// number of bytes". A tolerant controller reads the declared size and
-	// ignores the stray byte, so a path like "1,0,1" could connect by
-	// luck; allowOddLengthPath is the escape hatch that keeps such a
-	// config running, and the caller warns while it is set.
+	// Connection_Path and Route_Path are Padded EPATHs (CIP Volume 1,
+	// Edition 3.3, Tables 3-5.16 and 3-5.22), whose sizes are counted in
+	// 16-bit words, and Appendix C-1.3 says "Each segment of a Padded Path
+	// shall be 16-bit word aligned". C-1.4.1 (Port Segment) pads a
+	// multi-byte link address "so that the length of the entire port
+	// segment is an even number of bytes". In this syntax one element is
+	// one byte, so a well-formed path never has an odd element count.
+	//
+	// gologix appends the Message Router path 20 02 24 01 after the route
+	// path and declares the size as bytes ÷ 2. For "1,0,1" the wire reads
+	// 01 00 | 01 20 | 02 24 | 01: a controller that follows CIP reads the
+	// trailing 1 as a new port segment and refuses or misroutes the route.
+	// Only a device that ignores the connection path ever accepted such a
+	// path; allowOddLengthPath keeps that config running, and the caller
+	// warns while it is in use.
 	if size := path.Len(); size%2 != 0 && !allowOddLengthPath {
 		sizeWord := "bytes"
 		if size == 1 {

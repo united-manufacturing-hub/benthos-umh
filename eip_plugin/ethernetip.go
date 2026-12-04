@@ -103,15 +103,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("CIP route path to the device as comma-separated bytes: the first number is the port (1 is the backplane), the second is the chassis slot. " +
-		"Examples: '1,0' for backplane port 1, slot 0; '1,3' for backplane port 1, slot 3; '2,1,1,0' to route through a bridge module. " +
-		"The path must be an even number of bytes (the ordinary case is a port followed by a slot). Set `path: \"\"` for a device that needs no route path, such as a Micro820").
-		Default("1,0")).
+	Field(service.NewStringField("path").Description("CIP route path to the device: comma-separated numbers from 0 to 255, in pairs of port and link address. "+
+		"Port 1 is the backplane, where the link address is the chassis slot. "+
+		"'1,0' is backplane slot 0; '1,3' is slot 3; '1,2,2,5,1,0' goes over the backplane to a bridge in slot 2, out its port 2 to node 5, then to backplane slot 0. "+
+		"Leave it empty for a device that needs no routing, such as a Micro820. "+
+		"An Ethernet hop (IP address) cannot be written in this syntax. "+
+		"The path must have an even number of numbers.").
+		Default("1,0").
+		Examples("1,0", "1,3", "")).
 	Field(service.NewBoolField("allowOddLengthPath").
-		Description("Sends the path even when its byte length is odd, which the input refuses at startup because the request would declare a path size that disagrees with the path's bytes. " +
-			"Set this only if the controller accepted an odd path before, such as '1,0,1' on a tolerant controller that reads only the declared size. " +
-			"While it is set the input warns at startup; switch it back to false to restore the guard.").
-		Default(false)).
+		Description("Lets the input start with a path that has an odd number of bytes, which it otherwise refuses at startup. "+
+			"gologix appends the Message Router path after it, so a controller that follows CIP misreads the route; set this only if such a path, e.g. '1,0,1', worked with your device before. "+
+			"While it is set and the path is odd, the input warns at startup; set it back to false to restore the check.").
+		Default(false).
+		Examples(true, false).
+		Advanced()).
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
@@ -202,11 +208,10 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		return nil, err
 	}
 
-	if allowOddLengthPath {
-		// The escape hatch of the even-byte guard: the input is degraded
-		// until the hatch is switched off again, so the user is told here,
-		// once, at startup.
-		mgr.Logger().Warnf("allowOddLengthPath is set: the input sends the CIP path even when its byte length is odd, so the request's declared path size can disagree with its bytes and a strict controller refuses it. Switch allowOddLengthPath back to false to restore the guard.")
+	if allowOddLengthPath && controller.Path.Len()%2 != 0 {
+		// The escape hatch of the even-byte guard is in use: the user is
+		// told here, once, at startup.
+		mgr.Logger().Warnf("allowOddLengthPath is set and path %q has an odd number of bytes: gologix appends the Message Router path after it, so a controller that follows CIP misreads the route. Set allowOddLengthPath back to false to restore the check.", path)
 	}
 
 	m := &EIPInput{
