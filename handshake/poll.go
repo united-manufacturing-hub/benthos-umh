@@ -85,9 +85,11 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 			describe, timeoutMs, MaxInterval)
 	}
 
+	// A Config built in Go may leave PollInterval zero; ParseConfig always
+	// sets it.
 	poll := e.cfg.PollInterval
 	if poll <= 0 {
-		poll = 100 * time.Millisecond // the documented default
+		poll = DefaultPollInterval
 	}
 	poll = max(poll, time.Millisecond) // a sub-millisecond interval is no pause at all
 	if pollMs != nil {

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -330,7 +331,12 @@ type Engine[UnifiedAddress any] struct {
 
 	blocks map[string]*goja.Program // compiled script, onSuccess, onError
 	mu     sync.Mutex               // one transaction at a time; Close waits for it
+	closed atomic.Bool              // set by Close; Run then refuses
 }
+
+// ErrClosed is the Err of a Result that Run returns after Close. The run did
+// not touch the machine.
+var ErrClosed = errors.New("handshake: engine closed")
 
 // New compiles the configuration and returns an Engine bound to one binding. It returns
 // an error only for a configuration that cannot run; everything that can go wrong later
@@ -380,9 +386,15 @@ var builtinGlobals = sync.OnceValue(func() map[string]bool {
 // script sees it. Concurrent calls on the same Engine run one after another, because
 // a machine takes one transaction at a time. Canceling ctx ends the run as a deadline
 // does; OnError still runs.
+//
+// After Close, Run returns a Transient Result whose Err is ErrClosed, without running
+// any block: the machine was not asked, so the message is safe to run again elsewhere.
 func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Result {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return Result{Outcome: Transient, Err: ErrClosed}
+	}
 
 	// The script's own deadline, which a canceled caller ends the same way.
 	// It stops a runaway, not paces a machine.
@@ -452,10 +464,19 @@ func (e *Engine[UnifiedAddress]) runCleanup(block string, budget time.Duration) 
 	return nil
 }
 
-// Close waits for a Run already in flight to finish. Each run builds and
-// discards its own runtime, so there is nothing else to release.
+// Close marks the engine closed and waits for a Run already in flight to
+// finish. Every later Run returns ErrClosed. Each run builds and discards its
+// own runtime, so there is nothing else to release. Close may be called more
+// than once.
 func (e *Engine[UnifiedAddress]) Close() error {
+	e.closed.Store(true)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return nil
+}
+
+// Closed reports whether Close has been called. A caller checks it to refuse
+// work before doing its own setup, such as connecting.
+func (e *Engine[UnifiedAddress]) Closed() bool {
+	return e.closed.Load()
 }

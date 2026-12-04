@@ -17,6 +17,7 @@ package opcua_plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/gopcua/opcua/ua"
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
 // OPCUAOutput represents an OPC UA output plugin
@@ -34,11 +37,16 @@ type OPCUAOutput struct {
 	// Output-specific fields
 	NodeMappings []NodeMapping
 
-	// Handshake configuration
+	// Handshake configuration, deprecated shape: the fixed read-back
 	HandshakeEnabled     bool
 	ReadbackTimeoutMs    int
 	MaxWriteAttempts     int
 	TimeBetweenRetriesMs int
+
+	// handshakeEngine runs the programmable handshake (handshake.script and
+	// its blocks) when the config chose it. It is nil on the deprecated
+	// path, which the fields above configure.
+	handshakeEngine *handshake.Engine[address]
 }
 
 // NodeMapping defines how to map message fields to OPC UA nodes
@@ -47,6 +55,14 @@ type NodeMapping struct {
 	ValueFrom string                      `json:"valueFrom"`
 	DataType  *service.InterpolatedString `json:"dataType"`
 }
+
+// The deprecated read-back's defaults, for a config that omits a field.
+const (
+	defaultHandshakeEnabled     = true
+	defaultReadbackTimeoutMs    = 2000
+	defaultMaxWriteAttempts     = 1
+	defaultTimeBetweenRetriesMs = 1000
+)
 
 // opcuaOutputConfig creates and returns a configuration spec for the OPC UA output
 func opcuaOutputConfig() *service.ConfigSpec {
@@ -65,136 +81,339 @@ func opcuaOutputConfig() *service.ConfigSpec {
 				Description("The OPC UA data type for the value. Supports dynamic values through interpolation.").
 				Example("Int32").
 				Example("${! json(\"dataType\") }")).
-			Description("List of node mappings defining which message fields to write to which OPC UA nodes")).
-		Field(service.NewObjectField("handshake",
+			Description("List of node mappings defining which message fields to write to which OPC UA nodes. Optional only for the programmable handshake, whose script performs the writes.").
+			Optional()).
+		Field(service.NewObjectField("handshake", append([]*service.ConfigField{
+			// The deprecated read-back. The fields keep their meaning and
+			// defaults; a config that sets one of them together with any
+			// programmable field is refused at config time.
 			service.NewBoolField("enabled").
-				Description("Whether to enable read-back verification after writing.").
-				Default(true),
+				Description("Deprecated: whether to enable read-back verification after writing. Configure the programmable handshake (script) instead.").
+				Optional().Deprecated(),
 			service.NewIntField("readbackTimeoutMs").
-				Description("How long to wait for the server to show the updated value.").
-				Default(2000),
+				Description("Deprecated: how long to wait for the server to show the updated value. Configure the programmable handshake (script) instead.").
+				Optional().Deprecated(),
 			service.NewIntField("maxWriteAttempts").
-				Description("Number of write attempts if the server fails.").
-				Default(1),
+				Description("Deprecated: number of write attempts if the server fails. Configure the programmable handshake (script) instead.").
+				Optional().Deprecated(),
 			service.NewIntField("timeBetweenRetriesMs").
-				Description("Delay between write attempts.").
-				Default(1000)).
-			Description("Configuration for the read-back handshake.").
+				Description("Deprecated: delay between write attempts. Configure the programmable handshake (script) instead.").
+				Optional().Deprecated(),
+		}, handshake.ConfigFields("opcua")...)...).
+			Description("The handshake: either the deprecated read-back verification or the programmable handshake, never both.").
+			// The same refusal the constructor enforces, caught at lint time.
+			// The rule sees only what the user wrote, so the block's defaults
+			// never trigger it.
+			LintRule(handshakeConflictLint).
 			Default(map[string]any{
-				"enabled":              true,
-				"readbackTimeoutMs":    2000,
-				"maxWriteAttempts":     1,
-				"timeBetweenRetriesMs": 1000,
-			}))
+				"enabled":              defaultHandshakeEnabled,
+				"readbackTimeoutMs":    defaultReadbackTimeoutMs,
+				"maxWriteAttempts":     defaultMaxWriteAttempts,
+				"timeBetweenRetriesMs": defaultTimeBetweenRetriesMs,
+			})).
+		// nodeMappings sits outside the handshake block, so the block's rule
+		// cannot see it; this rule runs on the whole output config instead.
+		LintRule(nodeMappingsConflictLint)
+}
+
+// The deprecated and the programmable fields of the handshake block. Both
+// shapes live under the same key; a config that sets one of each is refused,
+// and the error names the two that conflict.
+var (
+	deprecatedHandshakeFields   = []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
+	programmableHandshakeFields = handshake.FieldNames
+)
+
+// The config refusals that both the lint rules and newOPCUAOutput report, as
+// format strings. newOPCUAOutput formats them with fmt.Errorf; the lint rules
+// embed each as a Bloblang string literal and call its .format method, which
+// formats with Go's fmt verbs too. So the two texts cannot drift.
+
+// bothShapesFormat refuses a handshake block that sets a deprecated and a
+// programmable field. Its arguments are the deprecated field, the
+// programmable field, and the lists of both shapes' fields.
+const bothShapesFormat = "the handshake block sets both the deprecated field %s and the programmable field %s: " +
+	"configure either the deprecated read-back (%s) or the programmable handshake (%s), not both"
+
+// noScriptFormat refuses a handshake block that sets a programmable field,
+// its argument, but no script.
+const noScriptFormat = "the handshake block sets the programmable field %s but no script: " +
+	"the script is the handshake, and the block cannot run without one"
+
+// nodeMappingsWithHandshakeFormat refuses nodeMappings next to a programmable
+// handshake field, its argument.
+const nodeMappingsWithHandshakeFormat = "nodeMappings cannot be combined with the programmable handshake field %s: " +
+	"the handshake script performs the writes, so remove nodeMappings or the programmable handshake fields"
+
+// noWritesMessage refuses a config that sets neither nodeMappings nor a
+// programmable handshake. It has no arguments, so it is a plain message.
+const noWritesMessage = "nothing would be written: set at least one node mapping in nodeMappings, " +
+	"or a handshake script that performs the writes"
+
+// bloblangList renders names as a Bloblang array literal.
+func bloblangList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// handshakeConflictLint refuses a handshake block that sets both shapes, or
+// programmable fields without a script, wherever the config is linted. The
+// upper-case words are Go values, replaced by Bloblang literals before the
+// rule is compiled.
+var handshakeConflictLint = strings.NewReplacer(
+	"DEPRECATED_FIELDS", bloblangList(deprecatedHandshakeFields),
+	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
+	"SCRIPT_FIELD", strconv.Quote(handshake.FieldScript),
+	"BOTH_SHAPES_FORMAT", strconv.Quote(bothShapesFormat),
+	"NO_SCRIPT_FORMAT", strconv.Quote(noScriptFormat),
+).Replace(`let obj = if this.type() == "object" { this } else { {} }
+let keys = $obj.keys()
+let deprecated_fields = DEPRECATED_FIELDS
+let programmable_fields = PROGRAMMABLE_FIELDS
+let deprecated = $deprecated_fields.filter(f -> $keys.contains(f))
+let programmable = $programmable_fields.filter(f -> $keys.contains(f))
+root = if $deprecated.length() > 0 && $programmable.length() > 0 {
+	BOTH_SHAPES_FORMAT.format($deprecated.index(0), $programmable.index(0), $deprecated_fields.join(", "), $programmable_fields.join(", "))
+} else if $programmable.length() > 0 && !$keys.contains(SCRIPT_FIELD) {
+	NO_SCRIPT_FORMAT.format($programmable.index(0))
+} else {
+	deleted()
+}`)
+
+// nodeMappingsConflictLint refuses a config that sets nodeMappings together
+// with a programmable handshake field, because the script performs the
+// writes, and a config that sets neither, because then nothing is written.
+// It counts only a non-empty list, as the constructor does. The upper-case
+// words are replaced as in handshakeConflictLint.
+var nodeMappingsConflictLint = strings.NewReplacer(
+	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
+	"NODE_MAPPINGS_FORMAT", strconv.Quote(nodeMappingsWithHandshakeFormat),
+	"NO_WRITES_MESSAGE", strconv.Quote(noWritesMessage),
+).Replace(`let obj = if this.type() == "object" { this } else { {} }
+let mappings = if $obj.nodeMappings.type() == "array" { $obj.nodeMappings.length() } else { 0 }
+let programmable = PROGRAMMABLE_FIELDS.filter(f -> $obj.exists("handshake." + f))
+root = if $mappings > 0 && $programmable.length() > 0 {
+	NODE_MAPPINGS_FORMAT.format($programmable.index(0))
+} else if $mappings == 0 && $programmable.length() == 0 {
+	NO_WRITES_MESSAGE
+} else {
+	deleted()
+}`)
+
+// firstFieldPresent returns the first of fields the config sets explicitly.
+func firstFieldPresent(conf *service.ParsedConfig, fields []string) string {
+	for _, f := range fields {
+		if conf.Contains(f) {
+			return f
+		}
+	}
+	return ""
 }
 
 // newOPCUAOutput creates a new OPC UA output based on the provided configuration
-func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (service.Output, error) {
-	var (
-		nodeIDInterp, dataTypeInterp *service.InterpolatedString
-		valueFrom                    string
-	)
-	// Parse the shared connection configuration
+func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAOutput, error) {
 	conn, err := ParseConnectionConfig(conf, mgr)
 	if err != nil {
 		return nil, err
 	}
 
-	output := &OPCUAOutput{
-		OPCUAConnection: conn,
-	}
-
-	// Parse node mappings
-	nodeMappingsConf, err := conf.FieldObjectList("nodeMappings")
+	handshakeConf := conf.Namespace("handshake")
+	programmableField, err := firstProgrammableField(handshakeConf)
 	if err != nil {
 		return nil, err
 	}
 
-	// Validate that we have at least one node mapping
-	if len(nodeMappingsConf) == 0 {
-		return nil, fmt.Errorf("at least one node mapping is required in the 'nodeMappings' configuration. Please refer to the documentation for examples")
-	}
-
-	for i := 0; i < len(nodeMappingsConf); i++ {
-		mapConf := nodeMappingsConf[i]
-
-		// Get nodeId as InterpolatedString
-		nodeIDInterp, err = mapConf.FieldInterpolatedString("nodeId")
-		if err != nil {
-			return nil, fmt.Errorf("nodeId is required in node mapping %d: %w", i, err)
-		}
-
-		// For validation during config parsing, we'll check if it's a static value
-		// Dynamic values will be validated at runtime
-		staticNodeID, exists := nodeIDInterp.Static()
-		if exists && staticNodeID != "" {
-			// Validate static nodeId format
-			if _, err = ua.ParseNodeID(staticNodeID); err != nil {
-				return nil, fmt.Errorf("invalid nodeId format in node mapping %d: %s. Expected format examples: 'ns=2;s=MyVariable', 'i=85', 'ns=3;i=1000'. Error: %w", i, staticNodeID, err)
-			}
-		}
-
-		// Get valueFrom and validate it
-		valueFrom, err = mapConf.FieldString("valueFrom")
-		if err != nil {
-			return nil, fmt.Errorf("valueFrom is required in node mapping %d: %w", i, err)
-		}
-		if valueFrom == "" {
-			return nil, fmt.Errorf("valueFrom in node mapping %d cannot be empty. Please specify the message field to read the value from (e.g., 'value', 'data.temperature')", i)
-		}
-
-		// Get dataType as InterpolatedString
-		dataTypeInterp, err = mapConf.FieldInterpolatedString("dataType")
-		if err != nil {
-			return nil, fmt.Errorf("dataType is required in node mapping %d: %w", i, err)
-		}
-
-		// For validation during config parsing, we'll check if it's a static value
-		// Dynamic values will be validated at runtime
-		staticDataType, exists := dataTypeInterp.Static()
-		if exists && staticDataType != "" {
-			// Validate static dataType is supported
-			supportedTypes := []string{
-				"Boolean", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32",
-				"Int64", "UInt64", "Float", "Double", "String", "DateTime",
-			}
-			validType := false
-			for _, t := range supportedTypes {
-				if staticDataType == t {
-					validType = true
-					break
-				}
-			}
-			if !validType {
-				return nil, fmt.Errorf("unsupported dataType '%s' in node mapping %d. Supported types are: %s",
-					staticDataType, i, strings.Join(supportedTypes, ", "))
-			}
-		}
-
-		output.NodeMappings = append(output.NodeMappings, NodeMapping{
-			NodeID:    nodeIDInterp,
-			ValueFrom: valueFrom,
-			DataType:  dataTypeInterp,
-		})
-	}
-
-	// Parse handshake configuration
-	handshakeConf := conf.Namespace("handshake")
-
-	if output.HandshakeEnabled, err = handshakeConf.FieldBool("enabled"); err != nil {
-		return nil, err
-	}
-	if output.ReadbackTimeoutMs, err = handshakeConf.FieldInt("readbackTimeoutMs"); err != nil {
-		return nil, err
-	}
-	if output.MaxWriteAttempts, err = handshakeConf.FieldInt("maxWriteAttempts"); err != nil {
-		return nil, err
-	}
-	if output.TimeBetweenRetriesMs, err = handshakeConf.FieldInt("timeBetweenRetriesMs"); err != nil {
+	output := &OPCUAOutput{OPCUAConnection: conn}
+	if output.NodeMappings, err = parseNodeMappings(conf, programmableField); err != nil {
 		return nil, err
 	}
 
+	if programmableField != "" {
+		if output.handshakeEngine, err = buildHandshakeEngine(handshakeConf, conn); err != nil {
+			return nil, err
+		}
+		return output, nil
+	}
+	if err = output.parseDeprecatedReadback(handshakeConf); err != nil {
+		return nil, err
+	}
 	return output, nil
+}
+
+// firstProgrammableField returns the first programmable field the handshake
+// block sets, or "" when it sets none and the block is the deprecated
+// read-back. It refuses a block that mixes both shapes or sets programmable
+// fields without a script.
+func firstProgrammableField(handshakeConf *service.ParsedConfig) (string, error) {
+	deprecatedField := firstFieldPresent(handshakeConf, deprecatedHandshakeFields)
+	programmableField := firstFieldPresent(handshakeConf, programmableHandshakeFields)
+	if deprecatedField != "" && programmableField != "" {
+		return "", fmt.Errorf(bothShapesFormat, deprecatedField, programmableField,
+			strings.Join(deprecatedHandshakeFields, ", "), strings.Join(programmableHandshakeFields, ", "))
+	}
+	if programmableField != "" && !handshakeConf.Contains(handshake.FieldScript) {
+		return "", fmt.Errorf(noScriptFormat, programmableField)
+	}
+	return programmableField, nil
+}
+
+// parseNodeMappings reads nodeMappings: required on the deprecated path and
+// refused on the programmable one, because there the script performs the
+// writes. programmableField is firstProgrammableField's result.
+func parseNodeMappings(conf *service.ParsedConfig, programmableField string) ([]NodeMapping, error) {
+	var mappingConfs []*service.ParsedConfig
+	if conf.Contains("nodeMappings") {
+		var err error
+		if mappingConfs, err = conf.FieldObjectList("nodeMappings"); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case programmableField != "" && len(mappingConfs) > 0:
+		return nil, fmt.Errorf(nodeMappingsWithHandshakeFormat, programmableField)
+	case programmableField == "" && len(mappingConfs) == 0:
+		return nil, errors.New(noWritesMessage)
+	}
+
+	var mappings []NodeMapping
+	for i, mappingConf := range mappingConfs {
+		mapping, err := parseNodeMapping(i, mappingConf)
+		if err != nil {
+			return nil, err
+		}
+		mappings = append(mappings, mapping)
+	}
+	return mappings, nil
+}
+
+// parseNodeMapping reads node mapping i. A static nodeId and dataType are
+// checked here; interpolated ones are checked per message in Write.
+func parseNodeMapping(i int, conf *service.ParsedConfig) (NodeMapping, error) {
+	nodeID, err := conf.FieldInterpolatedString("nodeId")
+	if err != nil {
+		return NodeMapping{}, fmt.Errorf("nodeId is required in node mapping %d: %w", i, err)
+	}
+	if err = checkStaticNodeID(i, nodeID); err != nil {
+		return NodeMapping{}, err
+	}
+
+	valueFrom, err := conf.FieldString("valueFrom")
+	if err != nil {
+		return NodeMapping{}, fmt.Errorf("valueFrom is required in node mapping %d: %w", i, err)
+	}
+	if valueFrom == "" {
+		return NodeMapping{}, fmt.Errorf("valueFrom in node mapping %d is empty: set the top-level message field to read the value from, such as value: a dot in the name is part of the key, not a path", i)
+	}
+
+	dataType, err := conf.FieldInterpolatedString("dataType")
+	if err != nil {
+		return NodeMapping{}, fmt.Errorf("dataType is required in node mapping %d: %w", i, err)
+	}
+	if err = checkStaticDataType(i, dataType); err != nil {
+		return NodeMapping{}, err
+	}
+
+	return NodeMapping{NodeID: nodeID, ValueFrom: valueFrom, DataType: dataType}, nil
+}
+
+// checkStaticNodeID refuses a static nodeId in node mapping i that is not a
+// node id.
+func checkStaticNodeID(i int, nodeID *service.InterpolatedString) error {
+	static, ok := nodeID.Static()
+	if !ok || static == "" {
+		return nil
+	}
+	if _, err := ua.ParseNodeID(static); err != nil {
+		return fmt.Errorf("invalid nodeId %s in node mapping %d, expected a node id such as ns=2;s=MyVariable, i=85 or ns=3;i=1000: %w", static, i, err)
+	}
+	return nil
+}
+
+// checkStaticDataType refuses a static dataType in node mapping i that the
+// output cannot convert to.
+func checkStaticDataType(i int, dataType *service.InterpolatedString) error {
+	static, ok := dataType.Static()
+	if !ok || static == "" || isSupportedDataType(static) {
+		return nil
+	}
+	return fmt.Errorf("unsupported dataType %q in node mapping %d: supported types are %s",
+		static, i, strings.Join(supportedDataTypeNames(), ", "))
+}
+
+// buildHandshakeEngine builds the programmable handshake. Everything that
+// cannot run is refused here, at config time: the engine compiles all three
+// blocks and checks the literal waits against the deadline.
+func buildHandshakeEngine(handshakeConf *service.ParsedConfig, conn *OPCUAConnection) (*handshake.Engine[address], error) {
+	cfg, err := handshake.ParseConfig(handshakeConf)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := handshake.New(cfg, newBinding(conn))
+	if err != nil {
+		return nil, fmt.Errorf("the handshake block cannot run: %w", err)
+	}
+	return engine, nil
+}
+
+// parseDeprecatedReadback reads the deprecated read-back's fields, with their
+// defaults for the ones the config omits, and refuses numbers that cannot
+// work.
+func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfig) error {
+	var err error
+	if o.HandshakeEnabled, err = optionalField(handshakeConf, "enabled", defaultHandshakeEnabled, (*service.ParsedConfig).FieldBool); err != nil {
+		return err
+	}
+	if o.ReadbackTimeoutMs, err = optionalField(handshakeConf, "readbackTimeoutMs", defaultReadbackTimeoutMs, (*service.ParsedConfig).FieldInt); err != nil {
+		return err
+	}
+	if o.MaxWriteAttempts, err = optionalField(handshakeConf, "maxWriteAttempts", defaultMaxWriteAttempts, (*service.ParsedConfig).FieldInt); err != nil {
+		return err
+	}
+	if o.TimeBetweenRetriesMs, err = optionalField(handshakeConf, "timeBetweenRetriesMs", defaultTimeBetweenRetriesMs, (*service.ParsedConfig).FieldInt); err != nil {
+		return err
+	}
+
+	// verifyWrite builds its context with exactly this timeout, so a zero
+	// one fails every read-back and the message is retried forever. The
+	// timeout is read only when the read-back is enabled, so a disabled one
+	// keeps accepting any value, as it did before these checks existed.
+	if o.HandshakeEnabled {
+		if o.ReadbackTimeoutMs < 1 {
+			return fmt.Errorf("handshake.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
+				"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
+		}
+		if err = handshake.CheckMaxMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
+			return err
+		}
+	}
+	// Write's retry loop runs MaxWriteAttempts times, so below 1 it writes
+	// nothing and reports every message delivered.
+	if o.MaxWriteAttempts < 1 {
+		return fmt.Errorf("handshake.maxWriteAttempts is %d: it must be at least 1, or nothing is ever written "+
+			"and every message is reported as delivered", o.MaxWriteAttempts)
+	}
+	// The delay is waited only between two attempts, so with a single attempt
+	// it is never read and, like a disabled read-back's timeout, not checked:
+	// such a config was accepted before these checks existed, and still is.
+	if o.MaxWriteAttempts == 1 {
+		return nil
+	}
+	if o.TimeBetweenRetriesMs < 0 {
+		return fmt.Errorf("handshake.timeBetweenRetriesMs is %d: a delay cannot be negative", o.TimeBetweenRetriesMs)
+	}
+	return handshake.CheckMaxMillis("handshake.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
+}
+
+// optionalField reads the field name of conf with read, a ParsedConfig getter
+// such as (*service.ParsedConfig).FieldInt, or returns def when conf omits it.
+func optionalField[T any](conf *service.ParsedConfig, name string, def T, read func(*service.ParsedConfig, ...string) (T, error)) (T, error) {
+	if !conf.Contains(name) {
+		return def, nil
+	}
+	return read(conf, name)
 }
 
 // Connect establishes a connection to the OPC UA server
@@ -207,13 +426,35 @@ func (o *OPCUAOutput) Connect(ctx context.Context) error {
 	return o.connect(ctx)
 }
 
+// Close releases the programmable handshake engine, then the connection. On
+// the deprecated path there is no engine and this is the connection's own
+// Close.
+func (o *OPCUAOutput) Close(ctx context.Context) error {
+	if o.handshakeEngine != nil {
+		if err := o.handshakeEngine.Close(); err != nil {
+			o.Log.Warnf("closing the handshake engine: %v", err)
+		}
+	}
+	return o.OPCUAConnection.Close(ctx)
+}
+
 // Write writes a message to the OPC UA server
 func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
+	// After Close, a Write is refused before it can reconnect.
+	if o.handshakeEngine != nil && o.handshakeEngine.Closed() {
+		return service.ErrNotConnected
+	}
 	// Establish connection if not connected
 	if o.Client == nil {
 		if err := o.Connect(ctx); err != nil {
 			return err
 		}
+	}
+
+	// The programmable handshake runs the message's procedure against the
+	// machine; the deprecated path, below, writes the node mappings.
+	if o.handshakeEngine != nil {
+		return o.runHandshake(ctx, msg)
 	}
 
 	// Get message content as structured data
@@ -230,7 +471,7 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 	}
 	var writes []nodeWrite
 
-	for _, mapping := range o.NodeMappings {
+	for i, mapping := range o.NodeMappings {
 		// Resolve the interpolated node ID
 		nodeID, err := mapping.NodeID.TryString(msg)
 		if err != nil {
@@ -249,21 +490,9 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 			return fmt.Errorf("dataType resolved to empty or null value")
 		}
 
-		// Validate dataType at runtime
-		supportedTypes := []string{
-			"Boolean", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32",
-			"Int64", "UInt64", "Float", "Double", "String", "DateTime",
-		}
-		validType := false
-		for _, t := range supportedTypes {
-			if dataType == t {
-				validType = true
-				break
-			}
-		}
-		if !validType {
-			return fmt.Errorf("unsupported dataType '%s'. Supported types are: %s",
-				dataType, strings.Join(supportedTypes, ", "))
+		if !isSupportedDataType(dataType) {
+			return fmt.Errorf("unsupported dataType %q in node mapping %d: supported types are %s",
+				dataType, i, strings.Join(supportedDataTypeNames(), ", "))
 		}
 
 		// Try to get the value from the structured content
@@ -391,6 +620,76 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 		}
 	}
 
+	return nil
+}
+
+// errOutputStopping is the cause a handshake run is cancelled with when the
+// caller's context ends, which is how the output learns it is stopping.
+var errOutputStopping = errors.New("the output is stopping")
+
+// runHandshake runs one message through the configured handshake script.
+// The output never retries a handshake itself: it hands the message back as
+// a *handshake.OutcomeError, whose text carries the class, and the flow
+// decides what to do with it.
+func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) error {
+	content, err := msg.AsStructured()
+	if err != nil {
+		return &handshake.OutcomeError{
+			Outcome: handshake.Persistent,
+			Err:     fmt.Errorf("the message is not JSON, so the script cannot see it: %w", err),
+		}
+	}
+	obj, ok := content.(map[string]any)
+	if !ok {
+		return &handshake.OutcomeError{
+			Outcome: handshake.Persistent,
+			Err:     fmt.Errorf("the message is %T, not a JSON object, so the script cannot see it", content),
+		}
+	}
+
+	// The engine runs on a context that only a stop cancels, and the stop
+	// cancels it with context.Canceled, whether the caller's context was
+	// canceled or ran out of time. The script's own deadline ends a run with
+	// context.DeadlineExceeded, so the two cannot be mistaken for each other,
+	// however late during onError the stop comes. A context that is already
+	// done is cancelled here, before the run, so no operation slips out
+	// before the AfterFunc fires.
+	runCtx, cancelRun := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer cancelRun(nil)
+	if ctx.Err() != nil {
+		cancelRun(errOutputStopping)
+	}
+	stopRun := context.AfterFunc(ctx, func() { cancelRun(errOutputStopping) })
+	defer stopRun()
+
+	result := o.handshakeEngine.Run(runCtx, obj)
+	if errors.Is(result.Err, handshake.ErrClosed) {
+		return service.ErrNotConnected
+	}
+	// A run cut short because the pipeline is stopping says nothing about the
+	// message: the engine reports it like its own deadline, as persistent, but
+	// the message is handed back without a class so it is not parked. Only a
+	// run the stop interrupted counts, which its error shows by wrapping
+	// context.Canceled: a script that ended persistent on its own, by its
+	// deadline or its own verdict, stays persistent even if the stop came
+	// while onError ran. A cleanup that did not finish is the other
+	// exception: onError runs on its own clock, so its failure is real, the
+	// machine's state is unknown, and the message must not be run again as if
+	// nothing happened.
+	interrupted := errors.Is(context.Cause(runCtx), errOutputStopping) && errors.Is(result.Err, context.Canceled)
+	if interrupted && result.Outcome != handshake.Delivered && result.CleanupErr == nil {
+		return fmt.Errorf("handshake interrupted because the output is stopping: %w", result.Err)
+	}
+	if result.Outcome != handshake.Delivered {
+		return &handshake.OutcomeError{Outcome: result.Outcome, Err: result.Err, CleanupErr: result.CleanupErr}
+	}
+	// The machine has the write request and acted on it. A cleanup that did
+	// not finish does not change that; the flow is told, not asked to run the
+	// message again.
+	if result.CleanupErr != nil {
+		o.Log.Warnf("handshake delivered, but onSuccess did not finish: %v", result.CleanupErr)
+	}
+	o.Log.Debugf("handshake delivered: %v", result.Data)
 	return nil
 }
 

@@ -145,3 +145,69 @@ func detailErr(what string, detail any) error {
 	}
 	return fmt.Errorf("%s: %s", what, b)
 }
+
+// String returns the outcome's name as the flow reads it: "delivered",
+// "transient" or "persistent".
+func (o Outcome) String() string {
+	switch o {
+	case Delivered:
+		return "delivered"
+	case Transient:
+		return "transient"
+	case Persistent:
+		return "persistent"
+	default:
+		return fmt.Sprintf("Outcome(%d)", uint8(o))
+	}
+}
+
+// An OutcomeError is a run that did not deliver, as an error: build it from a
+// Result whose Outcome is not Delivered. Its text starts with "handshake ended
+// transient:" or "handshake ended persistent:", because a flow sees only the
+// text and routes by that prefix. An outcome this package does not know reads
+// as persistent, the conservative side, and so does Delivered, which is not a
+// failure and has no OutcomeError of its own.
+//
+// Callers read Outcome for the class. errors.Is and errors.As reach the
+// wrapped faults, Err and CleanupErr, and so do not name the class: a
+// Transient OutcomeError whose fault is marked ErrPersistent still matches
+// errors.Is(err, ErrPersistent).
+type OutcomeError struct {
+	Outcome    Outcome
+	Err        error // Result.Err
+	CleanupErr error // Result.CleanupErr
+}
+
+// Error renders the outcome, the fault and, when there is one, the cleanup
+// that did not finish.
+func (e *OutcomeError) Error() string {
+	var b strings.Builder
+	switch e.Outcome {
+	case Transient, Persistent:
+		b.WriteString("handshake ended " + e.Outcome.String() + ": ")
+	default:
+		b.WriteString("handshake ended persistent: unknown outcome " + e.Outcome.String() + ": ")
+	}
+	if e.Err != nil {
+		b.WriteString(e.Err.Error())
+	} else {
+		b.WriteString("no error recorded")
+	}
+	if e.CleanupErr != nil {
+		b.WriteString("; the machine's state is unknown: ")
+		b.WriteString(e.CleanupErr.Error())
+	}
+	return b.String()
+}
+
+// Unwrap returns Err and CleanupErr, so errors.Is and errors.As reach the
+// binding's own errors through either.
+func (e *OutcomeError) Unwrap() []error {
+	errs := make([]error, 0, 2)
+	for _, err := range []error{e.Err, e.CleanupErr} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}

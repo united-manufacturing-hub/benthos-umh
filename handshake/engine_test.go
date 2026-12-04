@@ -869,3 +869,37 @@ func TestLiteralWaitScanner_CountsOnlyRealCalls(t *testing.T) {
 		})
 	}
 }
+
+// A Run after Close runs no block, touches nothing, and says why: its Err is
+// ErrClosed, so a caller can tell a closed engine from a failed run.
+func TestRun_AfterCloseIsRefused(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{"Ready": true}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+		c.OnError = `opcua.write({nodeId: "Reset"}, true);`
+	})
+	if engine.Closed() {
+		t.Fatal("a new engine must not report closed")
+	}
+	if err := engine.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !engine.Closed() {
+		t.Fatal("Closed must report true after Close")
+	}
+
+	res := engine.Run(t.Context(), map[string]any{})
+	if !errors.Is(res.Err, ErrClosed) {
+		t.Fatalf("a Run after Close must return ErrClosed, got outcome %v, err %v", res.Outcome, res.Err)
+	}
+	if res.Outcome != Transient {
+		t.Errorf("a Run after Close asked nothing of the machine, so it is transient, got %v", res.Outcome)
+	}
+	if len(b.ops) != 0 {
+		t.Errorf("a Run after Close must not touch the machine, it saw %v", b.ops)
+	}
+	// A second Close is harmless.
+	if err := engine.Close(); err != nil {
+		t.Errorf("a second Close: %v", err)
+	}
+}

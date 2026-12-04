@@ -1,0 +1,3 @@
+kind: improvements
+body: 'OPC UA output (opcua) with handshake.maxWriteAttempts set to 0 acknowledged every message without writing anything to the machine. That config now refuses to start. So do handshake.readbackTimeoutMs below 1 or above 3600000 while handshake.enabled is true, and handshake.timeBetweenRetriesMs below 0 or above 3600000 while handshake.maxWriteAttempts is above 1. If your bridge does not start after the update, set the value into that range (ENG-8172)'
+time: 2026-11-26T16:30:00.000000+01:00

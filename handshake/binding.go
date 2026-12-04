@@ -68,6 +68,20 @@ type Caller[UnifiedAddress any] interface {
 	Call(ctx context.Context, address UnifiedAddress, inputs []any) (CallResponse, error)
 }
 
+// waitKey marks the context of a read that wait_until sends.
+type waitKey struct{}
+
+// InWait reports whether ctx is that of a read wait_until sends, rather
+// than one opcua.read sends. A wait passes every value it reads to the
+// script's check, and confirms on the first that passes, so a binding whose
+// address can ask for a value under a non-Good quality must refuse that
+// address here: the check would otherwise confirm from a reading the
+// machine did not stand behind.
+func InWait(ctx context.Context) bool {
+	inWait, _ := ctx.Value(waitKey{}).(bool)
+	return inWait
+}
+
 // A ReadResponse is what one machine answered to one read. It is a struct, not a
 // bare value, so a binding with more to say has somewhere to put it.
 type ReadResponse struct {
