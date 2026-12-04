@@ -25,22 +25,6 @@ import (
 	"github.com/gopcua/opcua/uasc"
 )
 
-// faultKind names one way a machine can misbehave. It is unexported because
-// the API arms faults through methods, not kinds.
-type faultKind uint8
-
-const (
-	faultAcceptWriteNeverApply faultKind = iota
-	faultRefuseWrite
-	faultRefuseRead
-	faultRefuseReadFor
-	faultFlapValue
-	faultAnswerLate
-	faultNeverAnswer
-	faultDropSession
-	faultRaiseFlagLate
-)
-
 // The type IDs of the services the server answers with its own handlers.
 const (
 	idReadRequest         = id.ReadRequest_Encoding_DefaultBinary
@@ -53,34 +37,28 @@ const (
 // carries, such as gopcua reading a node for a monitored item.
 const noConnection = 0
 
-// faultNamespace sits in front of gopcua's namespace, so a read or a write
-// meets an armed fault before it reaches the node. It is the only place a
-// fault kind is interpreted.
+// faultNamespace sits in front of gopcua's namespace, so a read or a write of
+// a node's value meets that node's Behavior before it reaches the node.
 type faultNamespace struct {
 	*server.NodeNameSpace
 
-	// t receives the failures a fault reports from the server's goroutines.
+	// t receives the failures the server reports from its own goroutines.
 	t TB
 
-	// stored guards the nodes' attributes. gopcua stores a value without a
-	// lock, and a node is read from the service loop, from gopcua's
-	// monitored-item goroutines and from Variable.Value. release takes it,
-	// so no value is stored once the server is closing.
+	// stored guards the nodes' attributes. gopcua v0.9.1 stores a value
+	// without a lock, and a node is read from the service loop, from
+	// gopcua's monitored-item goroutines and from Variable.Value. release
+	// takes it, so no value is stored once the server is closing. Still
+	// there in v0.9.4; ENG-8551.
 	stored sync.RWMutex
 
-	mu     sync.Mutex
-	faults map[string]*Fault // keyed by the node's StringID; one per node
-	vars   map[string]*Variable
+	mu        sync.Mutex
+	behaviors map[string]Behavior  // keyed by the node's StringID; one per node
+	vars      map[string]*Variable // keyed by the node's StringID; one per node
 
-	// writingThrough counts the write-throughs in progress per node. A
-	// write-through notifies the node's subscribers, and the notification
-	// reads the node back through Attribute; that read must not meet the
-	// node's fault or count as a client read.
-	writingThrough map[string]int
-
-	// closed is closed by release when the server closes: hold lets go of
-	// the requests NeverAnswer and AnswerLate are holding, and the handlers
-	// stop serving.
+	// closed is closed by release when the server closes: it is what
+	// Server.Done hands a blocking hook, and the handlers serve nothing
+	// more once it is closed.
 	closed    chan struct{}
 	closeOnce sync.Once
 
@@ -89,150 +67,78 @@ type faultNamespace struct {
 	onDrop func(port int) int
 }
 
-// caller is one read or write request as the namespace sees it: the port of
-// the connection it arrived on, so DropSession cuts that client and no other,
-// and whether a DropSession has cut that connection. A read or write that no
-// client request carries has port noConnection.
-type caller struct {
-	port    int
-	dropped bool
-}
-
-// statusValue is a read result that carries only a status.
-func statusValue(code ua.StatusCode) *ua.DataValue {
-	return &ua.DataValue{
-		EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
-		ServerTimestamp: time.Now(),
-		Status:          code,
-	}
-}
-
 // Attribute is the read side for a read that no client request carries:
-// gopcua calls it from its own goroutine to answer a monitored item.
+// gopcua calls it from its own goroutine to answer a monitored item. A hook
+// is never reached here, so a monitored item is answered honestly.
 func (ns *faultNamespace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
-	return ns.read(&caller{port: noConnection}, id, attr)
-}
-
-// read answers one node of a read. Faults and counters apply to the value
-// attribute only, because a client also reads other attributes while it
-// connects, and a fault on those would fail the connect.
-func (ns *faultNamespace) read(c *caller, id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
-	if attr != ua.AttributeIDValue || ns.isWritingThrough(id) {
-		return ns.attribute(id, attr)
-	}
-	if v := ns.varFor(id); v != nil {
-		v.sawRead()
-	}
-	f, armed := ns.faultFor(id)
-	if !armed {
-		return ns.attribute(id, attr)
-	}
-	switch f.kind {
-	case faultDropSession:
-		f.tookEffect()
-		ns.drop(c, f)
-		return statusValue(ua.StatusBadConnectionClosed)
-	case faultRefuseRead:
-		f.tookEffect()
-		return statusValue(f.status)
-	case faultAnswerLate:
-		f.tookEffect()
-		ns.hold(f, time.After(f.delay))
-		return ns.attribute(id, attr)
-	case faultNeverAnswer:
-		f.tookEffect()
-		ns.hold(f, nil)
-		return statusValue(ua.StatusBadServerHalted)
-	case faultFlapValue:
-		f.tookEffect()
-		if f.toggle() {
-			return server.DataValueFromValue(f.served)
-		}
-		return ns.attribute(id, attr)
-	case faultRefuseReadFor:
-		// Only until f.after has passed since arming.
-		if time.Since(f.armedAt) < f.after {
-			f.tookEffect()
-			return statusValue(f.status)
-		}
-		return ns.attribute(id, attr)
-	case faultRaiseFlagLate:
-		// Only until f.after has passed since arming.
-		if time.Since(f.armedAt) < f.after {
-			f.tookEffect()
-			return server.DataValueFromValue(f.served)
-		}
-		return ns.attribute(id, attr)
-	default: // a write-side fault
-		return ns.attribute(id, attr)
-	}
+	return ns.attribute(id, attr)
 }
 
 // SetAttribute is the write side for a write that no client request carries.
+// As on the read side, no hook is reached.
 func (ns *faultNamespace) SetAttribute(id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
-	return ns.write(&caller{port: noConnection}, id, attr, val)
+	return ns.store(id, attr, val)
 }
 
-// write answers one node of a write. A node with no fault armed is written
-// through to gopcua's namespace. As on the read side, faults and counters
-// apply to the value attribute only.
-func (ns *faultNamespace) write(c *caller, id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
+// read answers one node of a read. A hook applies to the value attribute
+// only, because a client also reads other attributes while it connects, and
+// a refusal on those would fail the connect.
+func (ns *faultNamespace) read(c *Conn, id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
+	if attr != ua.AttributeIDValue {
+		return ns.attribute(id, attr)
+	}
+	hook := ns.behaviorFor(id).Read
+	if hook == nil {
+		return ns.attribute(id, attr)
+	}
+	if dv := ns.hookRead(c, hook); dv != nil {
+		return dv
+	}
+	return ns.attribute(id, attr)
+}
+
+// write answers one node of a write. The write is counted on the node's
+// handle first, hooked or not, so Writes reports what reached the machine
+// rather than what the machine did with it.
+func (ns *faultNamespace) write(c *Conn, id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
 	if attr != ua.AttributeIDValue {
 		return ns.store(id, attr, val)
 	}
 	if v := ns.varFor(id); v != nil {
 		v.sawWrite()
 	}
-	f, armed := ns.faultFor(id)
-	if !armed {
-		return ns.writeThrough(id, attr, val)
+	if hook := ns.behaviorFor(id).Write; hook != nil {
+		if code, handled := ns.hookWrite(c, hook, val); handled {
+			return code
+		}
 	}
-	switch f.kind {
-	case faultDropSession:
-		// The value is never stored, and the client cannot tell whether
-		// the write landed.
-		f.tookEffect()
-		ns.drop(c, f)
-		return ua.StatusBadConnectionClosed
-	case faultRefuseWrite:
-		f.tookEffect()
-		return f.status
-	case faultAcceptWriteNeverApply:
-		f.tookEffect()
-		return ua.StatusOK
-	case faultAnswerLate:
-		f.tookEffect()
-		ns.hold(f, time.After(f.delay))
-		return ns.writeThrough(id, attr, val)
-	case faultNeverAnswer:
-		f.tookEffect()
-		ns.hold(f, nil)
-		return ua.StatusBadServerHalted
-	default: // a read-side fault
-		return ns.writeThrough(id, attr, val)
-	}
-}
-
-// writeThrough stores the value while marking the node as being written
-// through, so the subscribers' read-back skips the node's fault and read
-// counter. The mark is per node, so any other read of the node during the
-// write-through skips them too.
-func (ns *faultNamespace) writeThrough(id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
-	key := id.StringID()
-	ns.mu.Lock()
-	ns.writingThrough[key]++
-	ns.mu.Unlock()
-	defer func() {
-		ns.mu.Lock()
-		ns.writingThrough[key]--
-		ns.mu.Unlock()
-	}()
 	return ns.store(id, attr, val)
 }
 
+// hookRead and hookWrite run a hook under a recover, so a panic in test code
+// on one of the server's goroutines fails the test instead of killing the
+// binary. A hook that panicked has answered nothing, so the honest answer
+// stands.
+func (ns *faultNamespace) hookRead(c *Conn, hook func(*Conn) *ua.DataValue) (dv *ua.DataValue) {
+	defer ns.recoverHook("Read")
+	return hook(c)
+}
+
+func (ns *faultNamespace) hookWrite(c *Conn, hook func(*Conn, *ua.DataValue) (ua.StatusCode, bool), val *ua.DataValue) (code ua.StatusCode, handled bool) {
+	defer ns.recoverHook("Write")
+	return hook(c, val)
+}
+
+func (ns *faultNamespace) recoverHook(side string) {
+	if r := recover(); r != nil {
+		ns.report("faultopcua: the %s hook panicked: %v", side, r)
+	}
+}
+
 // attribute reads a node's attribute from gopcua's namespace. A NodeClass
-// read takes the lock exclusively, because gopcua rewrites the stored
-// NodeClass from uint32 to int32 when it reads it.
+// read takes the lock exclusively, because gopcua v0.9.1 rewrites the stored
+// NodeClass from uint32 to int32 when it reads it, through a result that
+// aliases the node's own DataValue. Still there in v0.9.4; ENG-8550.
 func (ns *faultNamespace) attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
 	if attr == ua.AttributeIDNodeClass {
 		ns.stored.Lock()
@@ -264,8 +170,10 @@ func (ns *faultNamespace) store(id *ua.NodeID, attr ua.AttributeID, val *ua.Data
 }
 
 // set stores one attribute under the lock. Once the server is closing it
-// stores nothing and answers BadServerHalted, so a write a fault held until
-// Close does not land.
+// stores nothing and answers BadServerHalted, so a write a hook held until
+// Close does not land. The check and the store are one critical section, and
+// release closes under the same lock: Done unblocks a hook, it does not
+// license a write.
 func (ns *faultNamespace) set(n *server.Node, attr ua.AttributeID, val *ua.DataValue) ua.StatusCode {
 	ns.stored.Lock()
 	defer ns.stored.Unlock()
@@ -281,29 +189,9 @@ func (ns *faultNamespace) set(n *server.Node, attr ua.AttributeID, val *ua.DataV
 	}
 }
 
-// isWritingThrough reports whether a write-through of the node is in progress.
-func (ns *faultNamespace) isWritingThrough(id *ua.NodeID) bool {
-	if id == nil {
-		return false
-	}
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	return ns.writingThrough[id.StringID()] > 0
-}
-
-// hold blocks until done fires, the fault is disarmed, or the server closes.
-// A nil done holds until one of the other two.
-func (ns *faultNamespace) hold(f *Fault, done <-chan time.Time) {
-	select {
-	case <-done:
-	case <-f.disarmed:
-	case <-ns.closed:
-	}
-}
-
-// release lets go of every held request. It closes under stored, so a store
-// either lands before it or sees the server closing. Calling it again does
-// nothing.
+// release lets go of every hook waiting on Done. It closes under stored, so a
+// store either lands before it or sees the server closing. Calling it again
+// does nothing.
 func (ns *faultNamespace) release() {
 	ns.stored.Lock()
 	defer ns.stored.Unlock()
@@ -321,16 +209,16 @@ func (ns *faultNamespace) isClosed() bool {
 }
 
 // serveRead and serveWrite are the server's Read and Write service handlers.
-// They do what gopcua's do, and also tell the namespace which connection the
-// request arrived on, which gopcua's namespace interface cannot carry. Once
-// a DropSession has cut that connection or the server is closing, the
-// remaining nodes are answered by stopped.
+// They do what gopcua's do, and also carry the connection the request arrived
+// on, which gopcua's namespace interface cannot. Once a hook has cut that
+// connection or the server is closing, the remaining nodes are answered by
+// stopped and their hooks do not run.
 func (s *Server) serveRead(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
 	req, ok := r.(*ua.ReadRequest)
 	if !ok {
 		return nil, ua.StatusBadRequestTypeInvalid
 	}
-	c := &caller{port: portOf(sc)}
+	c := &Conn{ns: s.ns, port: portOf(sc)}
 	results := make([]*ua.DataValue, len(req.NodesToRead))
 	for i, n := range req.NodesToRead {
 		results[i] = s.readNode(c, n)
@@ -346,7 +234,7 @@ func (s *Server) serveWrite(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.
 	if !ok {
 		return nil, ua.StatusBadRequestTypeInvalid
 	}
-	c := &caller{port: portOf(sc)}
+	c := &Conn{ns: s.ns, port: portOf(sc)}
 	results := make([]ua.StatusCode, len(req.NodesToWrite))
 	for i, n := range req.NodesToWrite {
 		results[i] = s.writeNode(c, n)
@@ -359,24 +247,30 @@ func (s *Server) serveWrite(sc *uasc.SecureChannel, r ua.Request, _ uint32) (ua.
 }
 
 // readNode answers one node of a Read request.
-func (s *Server) readNode(c *caller, n *ua.ReadValueID) *ua.DataValue {
+func (s *Server) readNode(c *Conn, n *ua.ReadValueID) *ua.DataValue {
 	if code, stop := s.stopped(c); stop {
-		return statusValue(code)
+		return Status(code)
+	}
+	if n.NodeID == nil {
+		return Status(ua.StatusBadNodeIDUnknown)
 	}
 	if s.isOurs(n.NodeID) {
 		return s.ns.read(c, n.NodeID, n.AttributeID)
 	}
 	ns, err := s.srv.Namespace(int(n.NodeID.Namespace()))
 	if err != nil {
-		return statusValue(ua.StatusBad)
+		return Status(ua.StatusBad)
 	}
 	return ns.Attribute(n.NodeID, n.AttributeID)
 }
 
 // writeNode answers one node of a Write request.
-func (s *Server) writeNode(c *caller, n *ua.WriteValue) ua.StatusCode {
+func (s *Server) writeNode(c *Conn, n *ua.WriteValue) ua.StatusCode {
 	if code, stop := s.stopped(c); stop {
 		return code
+	}
+	if n.NodeID == nil {
+		return ua.StatusBadNodeIDUnknown
 	}
 	if s.isOurs(n.NodeID) {
 		return s.ns.write(c, n.NodeID, n.AttributeID, n.Value)
@@ -389,11 +283,11 @@ func (s *Server) writeNode(c *caller, n *ua.WriteValue) ua.StatusCode {
 }
 
 // stopped reports whether the rest of a request goes unserved, and the status
-// each remaining node gets: BadConnectionClosed once a DropSession has cut the
+// each remaining node gets: BadConnectionClosed once a hook has cut the
 // connection, BadServerHalted once the server is closing.
-func (s *Server) stopped(c *caller) (ua.StatusCode, bool) {
+func (s *Server) stopped(c *Conn) (ua.StatusCode, bool) {
 	switch {
-	case c.dropped:
+	case c.cut.Load():
 		return ua.StatusBadConnectionClosed, true
 	case s.ns.isClosed():
 		return ua.StatusBadServerHalted, true
@@ -432,47 +326,27 @@ func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {
 	}
 }
 
-// drop cuts the caller's connection and marks it dropped, so the handler
-// serves nothing more of the request.
-//
-// A drop that cuts nothing fails the test, because the fault has already
-// recorded a firing. A read gopcua makes for a monitored item has no
-// connection, so DropSession firing on one fails the test. While the server
-// is closing, the proxy is already shut down and a drop that cuts nothing is
-// expected.
-func (ns *faultNamespace) drop(c *caller, f *Fault) {
-	c.dropped = true
-	if cut := ns.onDrop(c.port); cut == 0 && !ns.isClosed() {
-		ns.report("faultopcua: DropSession: fired on %q with no connection to cut (port %d), so it recorded a firing it did not perform; "+
-			"arm DropSession on a node the client reads or writes, not one it only monitors", f.node, c.port)
-	}
-}
-
-// report fails the test from one of the server's goroutines. GinkgoT's
-// Errorf panics after recording the failure, which would crash the test
-// binary on a goroutine that is not the spec's, so the panic is recovered
-// as GinkgoRecover would.
+// report fails the test from one of the server's goroutines. GinkgoT's Errorf
+// panics after recording the failure, which would crash the test binary on a
+// goroutine that is not the spec's, so the panic is recovered as
+// GinkgoRecover would.
 func (ns *faultNamespace) report(format string, args ...any) {
 	defer func() { _ = recover() }()
 	ns.t.Errorf(format, args...)
 }
 
-// faultFor finds the fault armed against a node, if any.
-func (ns *faultNamespace) faultFor(id *ua.NodeID) (*Fault, bool) {
-	if id == nil {
-		return nil, false
-	}
+// behaviorFor is the Behavior of a node, or the honest one. The id is one
+// the request handlers have already matched against this namespace, so it is
+// never nil.
+func (ns *faultNamespace) behaviorFor(id *ua.NodeID) Behavior {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	f, ok := ns.faults[id.StringID()]
-	return f, ok
+	return ns.behaviors[id.StringID()]
 }
 
-// varFor finds the handle of one of our nodes.
+// varFor finds the handle of one of our nodes. As in behaviorFor, the id has
+// already been matched against this namespace.
 func (ns *faultNamespace) varFor(id *ua.NodeID) *Variable {
-	if id == nil {
-		return nil
-	}
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	return ns.vars[id.StringID()]
