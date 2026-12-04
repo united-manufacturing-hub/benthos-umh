@@ -23,12 +23,12 @@ import (
 )
 
 // Pins the originator serial number non-zero through the whole Forward
-// Open the input sends, over a real socket, one per process, and pins the
+// Open the input sends, over a real socket, one per client, and pins the
 // rest of the request as it was: rebuilding the client through gologix's
 // NewClient would reach a real serial, and silently change the connection
 // path and the endpoint too.
 var _ = Describe("the originator serial number the input presents", func() {
-	It("is a real one in the Forward Open, and the request is otherwise what it was", func(ctx SpecContext) {
+	It("is a real one per input in the Forward Open, and the request is otherwise what it was", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 
 		// a path other than gologix's default 1,0, so the connection path
@@ -41,8 +41,8 @@ var _ = Describe("the originator serial number the input presents", func() {
 		Expect(input.Connect(ctx)).To(Succeed())
 		firstConn := newestConn(srv, 1)
 
-		// a second input in the same process, on the default path: the
-		// serial is one per process, so both present the same one
+		// a second input in the same process, on the default path: each
+		// client draws its own serial, so the two triads cannot collide
 		second := inputFor(controllerAt(srv.Host(), srv.Port()))
 		Expect(second.Connect(ctx)).To(Succeed())
 		secondConn := newestConn(srv, 2)
@@ -58,8 +58,8 @@ var _ = Describe("the originator serial number the input presents", func() {
 			Expect(c.RegisterRequestHandle()).To(BeZero(),
 				"connection %d: RegisterSession carried session handle %d", i+1, c.RegisterRequestHandle())
 		}
-		Expect(firstConn.LastForwardOpenOriginatorSerial()).To(Equal(secondConn.LastForwardOpenOriginatorSerial()),
-			"two inputs in one process presented different originator serial numbers")
+		Expect(firstConn.LastForwardOpenOriginatorSerial()).NotTo(Equal(secondConn.LastForwardOpenOriginatorSerial()),
+			"two inputs in one process presented the same originator serial number")
 
 		// the connection path bytes are what gologix serializes for the
 		// configured path and the Message Router, the same route the client
