@@ -189,8 +189,20 @@ var _ = Describe("EthernetIP config parsing", func() {
 			Expect(warnings).NotTo(BeEmpty(), "using an escape hatch must be told, not silent")
 			Expect(warnings).To(ContainElement(ContainSubstring("allowOddLengthPath")),
 				"the warning must name the setting")
-			Expect(warnings).To(ContainElement(ContainSubstring("false")),
+			Expect(warnings).To(ContainElement(ContainSubstring(`"1,0,1"`)),
+				"the warning must name the odd path")
+			Expect(warnings).To(ContainElement(ContainSubstring("Set allowOddLengthPath back to false to restore the check.")),
 				"the warning must say how to switch the hatch back")
+		})
+
+		It("starts an even path with the hatch set and says nothing, because nothing odd is sent", func() {
+			log, records := capturedLogger()
+			confYAML := "endpoint: 127.0.0.1\npath: \"1,0\"\nallowOddLengthPath: true\npollRate: 1000" + oneTagYAML
+
+			eipInput, err := parseEthernetIPConfig(confYAML, log)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00}))
+			Expect(records.messages(slog.LevelWarn)).To(BeEmpty())
 		})
 
 		It("says nothing when the hatch is not set", func() {
