@@ -93,7 +93,7 @@ identity:
 ### MQTT Section
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mqtt.urls` | `[]string` | **required** | List of MQTT broker URLs |
+| `mqtt.urls` | `[]string` | `["tcp://localhost:1883"]` | List of MQTT broker URLs |
 | `mqtt.client_id` | `string` | `"benthos-sparkplug-output"` | MQTT client identifier |
 | `mqtt.credentials.username` | `string` | `""` | MQTT username |
 | `mqtt.credentials.password` | `string` | `""` | MQTT password |
@@ -106,8 +106,8 @@ identity:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `identity.group_id` | `string` | **required** | Sparkplug B Group ID |
-| `identity.edge_node_id` | `string` | **required** | Static Edge Node ID for Sparkplug B compliance (must be consistent throughout session) |
-| `identity.device_id` | `string` | `""` | Device ID (empty for node-level messages, auto-generated from message metadata if not specified) |
+| `identity.edge_node_id` | `string` | **required** | Edge Node ID. An empty value is a configuration error |
+| `identity.device_id` | `string` | `""` | Fixed device ID for every message. When empty, a message with `location_path` metadata goes to the device named after its location path. A message without it is published as node-level data (NDATA) only if it carries configured metrics; otherwise it publishes nothing |
 
 ### Advanced Configuration (Optional)
 
@@ -124,18 +124,15 @@ Each metric in the `metrics` array supports:
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | **name** | `string` | **yes** | Human-readable metric name |
-| **alias** | `uint64` | **yes** | Unique numeric alias (1-65535) |
-| **type** | `string` | **yes** | Sparkplug B data type |
-| **value_from** | `string` | **yes** | JSON field name containing the value |
-| **units** | `string` | no | Engineering units (e.g., "°C", "bar") |
-| **is_historical** | `bool` | no | Whether this is historical data |
-| **metadata** | `object` | no | Additional key-value metadata |
+| **alias** | `uint64` | **yes** | Numeric alias. The output checks neither its range nor its uniqueness. Choose a unique value above 1: the output uses 0 for `bdSeq` and 1 for `Node Control/Rebirth` |
+| **type** | `string` | no, default `double` | Sparkplug B data type |
+| **value_from** | `string` | no, default `value` | JSON field name containing the value |
 
-### Behaviour Section
+### Behavior Section
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `behaviour.auto_extract_tag_name` | `bool` | `true` | Whether to automatically extract tag_name from message metadata |
-| `behaviour.retain_last_values` | `bool` | `true` | Whether to retain last known values for BIRTH messages after reconnection |
+| `behavior.auto_extract_tag_name` | `bool` | `true` | Whether to automatically extract tag_name from message metadata |
+| `behavior.retain_last_values` | `bool` | `true` | Whether every NBIRTH and DBIRTH carries the last value of each configured metric. When `false`, configured metrics in a birth carry the null flag. Other metrics are not affected |
 
 
 
@@ -145,10 +142,11 @@ Each metric in the `metrics` array supports:
 
 As a Sparkplug B Edge Node, this plugin handles the complete session lifecycle:
 
-1. **Connection**: Publishes NBIRTH with all configured metrics and bdSeq
+1. **Connection**: Publishes NBIRTH with all configured metrics and bdSeq. With `identity.device_id` set, it publishes a DBIRTH instead
 2. **Device Discovery**: Publishes DBIRTH when new devices (location_paths) appear
 3. **Data Flow**: Publishes DDATA with efficient alias-based encoding
-4. **Disconnection**: NDEATH published automatically via MQTT Last Will Testament
+4. **Disconnection**: On a clean shutdown, the output publishes the NDEATH itself. When the connection is lost, the broker publishes the NDEATH that the output registered as its MQTT Will. With `identity.device_id` set, both are a DDEATH instead
+5. **Reconnection**: After a reconnect, the output publishes a new NBIRTH but no new DBIRTH for devices it has seen before (see [Sparkplug B compatibility](#sparkplug-b-compatibility))
 
 ### Rebirth Command Handling
 
@@ -159,10 +157,11 @@ spBv1.0/<group_id>/NCMD/<edge_node_id>
 ```
 
 **When a rebirth is requested:**
-1. bdSeq increments by +1
+1. bdSeq increments by +1. The NDEATH registered as the MQTT Will keeps the old value
 2. Republishes NBIRTH with all node-level metrics
 3. Republishes DBIRTH for all known devices
-4. Resumes normal DDATA publishing
+
+DDATA publishing continues while the output answers the request, so a host can receive DDATA between its request and the new DBIRTH.
 
 **Why This Matters:**
 - Hosts can request fresh BIRTH certificates after restart
@@ -184,10 +183,13 @@ This output plugin requires input data to be in **UMH-Core format**:
 - ✅ `uns` input plugin (already in UMH-Core format)
 - ✅ Any input + `tag_processor` (converts to UMH-Core format)
 
-**Required Message Metadata:**
+**Message Metadata:**
+
+A message for a metric that is not in the `metrics` configuration needs `location_path` and `tag_name`; without them it publishes nothing. A message that carries configured metrics needs neither.
+
 - `location_path`: Hierarchical location (e.g., "enterprise.factory.line1.station1")
 - `tag_name`: Metric name (e.g., "temperature", "pressure")
-- `data_contract`: Data contract identifier (e.g., "_sparkplug")
+- `data_contract`: Optional data contract identifier (e.g., "_sparkplug"). When it is missing or empty, the output uses `_historian`. For a metric that is not configured, use a value with a leading `_`: when no part of the resulting UMH topic starts with `_`, the output publishes nothing for the message
 - `virtual_path`: Optional sub-path within device (e.g., "sensors.ambient")
 
 ## Stateless Architecture Limitations
@@ -198,8 +200,9 @@ The Sparkplug B output plugin sets **bdSeq** (Birth-Death Sequence) as follows:
 
 **Within Component Lifetime**:
 - bdSeq starts at 0 for the first MQTT session
-- bdSeq increments by +1 for each subsequent MQTT reconnection session
-- Example: Session 1: bdSeq=0 → Session 2: bdSeq=1 → Session 3: bdSeq=2
+- bdSeq stays the same when the output reconnects
+- bdSeq increments by +1 for each rebirth request
+- Example: Start: bdSeq=0 → reconnect: bdSeq=0 → rebirth request: bdSeq=1
 
 **Across Component Restarts** (⚠️ Stateless Limitation):
 - bdSeq resets to 0 when the Benthos component is restarted
@@ -210,9 +213,9 @@ The Sparkplug B output plugin sets **bdSeq** (Birth-Death Sequence) as follows:
 
 **Expected Behavior:**
 ```
-Component Start 1: bdSeq=0 → reconnect → bdSeq=1 → reconnect → bdSeq=2
+Component Start 1: bdSeq=0 → reconnect → bdSeq=0 → rebirth request → bdSeq=1
 Component Restart: bdSeq=0 (resets)
-Component Start 2: bdSeq=0 → reconnect → bdSeq=1 → reconnect → bdSeq=2
+Component Start 2: bdSeq=0 → reconnect → bdSeq=0 → rebirth request → bdSeq=1
 ```
 
 **Impact:**
@@ -223,6 +226,7 @@ Component Start 2: bdSeq=0 → reconnect → bdSeq=1 → reconnect → bdSeq=2
 ### Recommendation
 
 This stateless behavior is acceptable for the majority of Sparkplug B use cases. Many industrial Edge Node implementations also reset bdSeq on restart. If your specific use case requires persistent bdSeq across component restarts, consider using a dedicated Sparkplug B implementation with persistent storage capabilities.
+
 ## Sparkplug B compatibility
 
 The output follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behaviour that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
