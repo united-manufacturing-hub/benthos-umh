@@ -21,11 +21,11 @@ import (
 	"io"
 	"net"
 	"slices"
-	"strings"
 	"sync"
-	"testing"
 
 	"github.com/danomagnum/gologix"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
 // A raw target this file scripts, for the replies faulteip cannot produce:
@@ -33,7 +33,7 @@ import (
 // reply with the wrong sender context, an encapsulation-status refusal, a
 // RegisterSession reply no honest target sends, and the replies that stop
 // one byte short of a length guard. It answers RegisterSession honestly
-// unless the test scripts it, and hands every SendRRData to the test's
+// unless the spec scripts it, and hands every SendRRData to the spec's
 // handler, which returns the exact reply bytes. The assertions this file
 // makes are on what the client does with bytes built for it, the pattern
 // faulteip's own refusal tests give: a parser may only be trusted against
@@ -73,17 +73,16 @@ type fakeTarget struct {
 	requests int
 }
 
-func newFakeTarget(t *testing.T) *fakeTarget {
-	t.Helper()
+// newFakeTarget starts a scripted target that stops when the spec ends.
+func newFakeTarget() *fakeTarget {
+	GinkgoHelper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("could not set the test up: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred(), "could not set the test up")
 
 	target := &fakeTarget{ln: ln}
 	go target.serve()
-	t.Cleanup(func() { _ = ln.Close() })
+	DeferCleanup(func() { _ = ln.Close() })
 
 	return target
 }
@@ -244,647 +243,474 @@ func rrReply(cip []byte) []byte {
 	return append(out, cip...)
 }
 
-// fakeClient returns a client connected to the scripted target.
-func fakeClient(t *testing.T, target *fakeTarget) *Client {
-	t.Helper()
+// fakeClient returns a client connected to the scripted target,
+// disconnected when the spec ends.
+func fakeClient(target *fakeTarget) *Client {
+	GinkgoHelper()
 
 	path, err := gologix.ParsePath("1,0")
-	if err != nil {
-		t.Fatalf("could not set the test up: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred(), "could not set the test up")
 	client := NewClient(gologix.Controller{
 		IpAddress: target.Host(),
 		Port:      target.Port(),
 		Path:      path,
 	}, testTimeout)
-	if err := client.Connect(); err != nil {
-		t.Fatalf("could not set the test up: Connect: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Disconnect() })
+	Expect(client.Connect()).To(Succeed(), "could not set the test up")
+	DeferCleanup(func() { _ = client.Disconnect() })
 
 	return client
 }
 
-// TestAPartialTransferIsNeverAValue pins that a reply with general status
-// 0x06 carries data and is never a value. An over-budget Read Tag comes
-// back as an error whose status carries the bytes that fit, the
-// destination is not written, the session survives — the target answered —
-// and the request is sent exactly once: a retry of an over-budget read
-// returns the same partial reply.
-func TestAPartialTransferIsNeverAValue(t *testing.T) {
-	target := newFakeTarget(t)
-	// the reply to a Read Tag of two DINTs that fits one: the type word,
-	// then the one element that fit
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0xCC, 0x00, 0x06, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
-	})
-	client := fakeClient(t, target)
-
-	arr := []int32{-1, -1}
-	err := client.Read("arr", arr)
-	if err == nil {
-		t.Fatal("a partial transfer was handed over as a value")
-	}
-	if arr[0] != -1 || arr[1] != -1 {
-		t.Errorf("the partial transfer wrote %v into the destination, want it untouched", arr)
-	}
-
-	status, ok := statusOf(err)
-	if !ok {
-		t.Fatalf("statusOf found no status in %q", err)
-	}
-	if status.general != 0x06 {
-		t.Errorf("general status = 0x%02X, want 0x06", status.general)
-	}
-	// the type word is the reply's framing, not the data: the bytes that
-	// fit are what the status carries
-	want := []byte{0x39, 0x30, 0x00, 0x00}
-	if !strings.Contains(err.Error(), fmt.Sprintf("% X", want)) {
-		t.Errorf("the error %q does not show the partial data % X", err, want)
-	}
-	if !slices.Equal(status.data, want) {
-		t.Errorf("data = % X, want the bytes that fit 39 30 00 00", status.data)
-	}
-	if !strings.Contains(err.Error(), "partial data") {
-		t.Errorf("the error %q does not name its partial data", err)
-	}
-	if !strings.Contains(err.Error(), "arr") {
-		t.Errorf("the error %q does not name the tag", err)
-	}
-
-	if !client.Connected() {
-		t.Error("a partial transfer dropped the session")
-	}
-	if n := target.sendRRRequests(); n != 1 {
-		t.Errorf("the client sent %d requests, want 1: an over-budget read is never retried", n)
+// answerAlways returns a handler that answers every SendRRData with cip.
+func answerAlways(cip []byte) func(rawHeader, []byte) fakeReply {
+	return func(_ rawHeader, _ []byte) fakeReply {
+		return fakeReply{cip: cip}
 	}
 }
 
-// TestARoutingErrorCarriesTheRemainingPathSize pins Volume 1 Tables
-// 3-5.24 and 3-5.25: a routing error (here 0x01 with additional status
-// 0x0311, an invalid port in the route path) carries one more byte, the
-// Remaining Path Size, which is exposed as such and never as partial data.
-// It is classified by its status, whichever reply service code carries it,
-// and the session survives: the router answered.
-func TestARoutingErrorCarriesTheRemainingPathSize(t *testing.T) {
-	for _, service := range []byte{0xD2, 0xCC} {
-		t.Run(fmt.Sprintf("reply service 0x%02X", service), func(t *testing.T) {
-			target := newFakeTarget(t)
-			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-				return fakeReply{cip: []byte{service, 0x00, 0x01, 0x01, 0x11, 0x03, 0x02}}
-			})
-			client := fakeClient(t, target)
+var _ = Describe("Client against scripted replies", func() {
+	// Pins that a reply with general status 0x06 carries data and is never
+	// a value. An over-budget Read Tag comes back as an error whose status
+	// carries the bytes that fit, the destination is not written, the
+	// session survives — the target answered — and the request is sent
+	// exactly once: a retry of an over-budget read returns the same partial
+	// reply.
+	It("never hands a partial transfer over as a value", func() {
+		target := newFakeTarget()
+		// the reply to a Read Tag of two DINTs that fits one: the type
+		// word, then the one element that fit
+		target.setHandler(answerAlways([]byte{0xCC, 0x00, 0x06, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
+		client := fakeClient(target)
+
+		arr := []int32{-1, -1}
+		err := client.Read("arr", arr)
+		Expect(err).To(HaveOccurred(), "a partial transfer was handed over as a value")
+		Expect(arr).To(Equal([]int32{-1, -1}), "the partial transfer wrote into the destination, want it untouched")
+
+		status, ok := statusOf(err)
+		Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
+		Expect(status.general).To(Equal(byte(0x06)))
+		// the type word is the reply's framing, not the data: the bytes
+		// that fit are what the status carries
+		want := []byte{0x39, 0x30, 0x00, 0x00}
+		Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("% X", want)), "the error does not show the partial data")
+		Expect(status.data).To(equalBytes(want), "want the bytes that fit 39 30 00 00")
+		Expect(err.Error()).To(ContainSubstring("partial data"), "the error does not name its partial data")
+		Expect(err.Error()).To(ContainSubstring("arr"), "the error does not name the tag")
+
+		Expect(client.Connected()).To(BeTrue(), "a partial transfer dropped the session")
+		Expect(target.sendRRRequests()).To(Equal(1), "an over-budget read is never retried")
+	})
+
+	// Pins Volume 1 Tables 3-5.24 and 3-5.25: a routing error (here 0x01
+	// with additional status 0x0311, an invalid port in the route path)
+	// carries one more byte, the Remaining Path Size, which is exposed as
+	// such and never as partial data. It is classified by its status,
+	// whichever reply service code carries it, and the session survives:
+	// the router answered.
+	DescribeTable("a routing error carries the Remaining Path Size",
+		func(service byte) {
+			target := newFakeTarget()
+			target.setHandler(answerAlways([]byte{service, 0x00, 0x01, 0x01, 0x11, 0x03, 0x02}))
+			client := fakeClient(target)
 
 			var v int32
 			err := client.Read("dint", &v)
-			if err == nil {
-				t.Fatal("a routing error was handed over as a value")
-			}
-			if v != 0 {
-				t.Errorf("the routing error wrote %d into the destination, want it untouched", v)
-			}
+			Expect(err).To(HaveOccurred(), "a routing error was handed over as a value")
+			Expect(v).To(BeZero(), "the routing error wrote into the destination, want it untouched")
 
 			status, ok := statusOf(err)
-			if !ok {
-				t.Fatalf("statusOf found no status in %q", err)
-			}
-			if status.general != 0x01 || !slices.Equal(status.additional, []uint16{0x0311}) {
-				t.Errorf("status 0x%02X %04X, want 0x01 0311", status.general, status.additional)
-			}
-			if !status.routing || status.remainingPath != 2 {
-				t.Errorf("routing %v, remaining path %d, want a routing error with 2 words left", status.routing, status.remainingPath)
-			}
-			if len(status.data) != 0 {
-				t.Errorf("the remaining path size rode as partial data % X", status.data)
-			}
-			if !strings.Contains(err.Error(), "2 words of the route path") || strings.Contains(err.Error(), "partial data") {
-				t.Errorf("the error %q does not name the remaining path size, or names partial data", err)
-			}
-			if !client.Connected() {
-				t.Error("a routing error dropped the session")
-			}
-		})
-	}
-}
+			Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
+			Expect(status.general).To(Equal(byte(0x01)))
+			Expect(status.additional).To(Equal([]uint16{0x0311}))
+			Expect(status.routing).To(BeTrue(), "want a routing error")
+			Expect(status.remainingPath).To(Equal(byte(2)), "want 2 words of the route path left")
+			Expect(status.data).To(BeEmpty(), "the remaining path size rode as partial data")
+			Expect(err.Error()).To(ContainSubstring("2 words of the route path"),
+				"the error does not name the remaining path size")
+			Expect(err.Error()).NotTo(ContainSubstring("partial data"), "the error names partial data")
+			Expect(client.Connected()).To(BeTrue(), "a routing error dropped the session")
+		},
+		Entry("reply service 0xD2", byte(0xD2)),
+		Entry("reply service 0xCC", byte(0xCC)),
+	)
 
-// TestAStatusOutsideTheRoutingTableIsTheTargetsOwn pins the other side of
-// the classification: a 0xD2 reply whose status is not in Table 3-5.25 is
-// an ordinary refusal, and a routing status that carries no Remaining Path
-// Size byte is the target's own, not a router's.
-func TestAStatusOutsideTheRoutingTableIsTheTargetsOwn(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		cip  []byte
-	}{
-		{"service not supported on 0xD2", []byte{0xD2, 0x00, 0x08, 0x00}},
-		{"a routing status with no remaining path byte", []byte{0xD2, 0x00, 0x01, 0x01, 0x11, 0x03}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			target := newFakeTarget(t)
-			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-				return fakeReply{cip: tt.cip}
-			})
-			client := fakeClient(t, target)
+	// Pins the other side of the classification: a 0xD2 reply whose status
+	// is not in Table 3-5.25 is an ordinary refusal, and a routing status
+	// that carries no Remaining Path Size byte is the target's own, not a
+	// router's.
+	DescribeTable("a status outside the routing table is the target's own",
+		func(cip []byte) {
+			target := newFakeTarget()
+			target.setHandler(answerAlways(cip))
+			client := fakeClient(target)
 
 			var v int32
 			status, ok := statusOf(client.Read("dint", &v))
-			if !ok {
-				t.Fatal("the refusal carried no status")
-			}
-			if status.routing {
-				t.Error("an ordinary refusal was classified as a routing error")
-			}
-			if !client.Connected() {
-				t.Error("a refusal dropped the session")
-			}
-		})
-	}
-}
-
-// TestAnIllegalReplyServiceIsRejected pins the other side of accepting both
-// legal codes: a reply service that is neither the embedded service with
-// the reply bit nor 0xD2 is an error, not a success, and the session is
-// dropped, because a reply that is not shaped like an answer leaves the
-// stream untrustworthy.
-func TestAnIllegalReplyServiceIsRejected(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0x99, 0x00, 0x00, 0x00}}
-	})
-	client := fakeClient(t, target)
-
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("a reply with an illegal service byte was accepted")
-	}
-	if !strings.Contains(err.Error(), "0x99") {
-		t.Errorf("the error %q does not name the illegal service", err)
-	}
-	if v != 0 {
-		t.Errorf("the illegal reply wrote %d into the destination, want it untouched", v)
-	}
-	if client.Connected() {
-		t.Error("a reply the client cannot trust left the session up")
-	}
-}
-
-// TestAReplyWithTheWrongSenderContextIsNotTheAnswer pins the reply
-// matching: a reply that does not carry
-// the waiting request's sender context is not its answer, the stale value
-// is not consumed, and the session is dropped, so the next read cannot
-// take this reply for its own and publish a value under the wrong tag.
-func TestAReplyWithTheWrongSenderContextIsNotTheAnswer(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		// a reply to something else: a success for a different value,
-		// carrying a context that is not this request's
-		wrongContext := uint64(0xBADBADBADBADBAD0)
-
-		return fakeReply{
-			cip:     []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0xE5, 0x32, 0x00, 0x00},
-			context: &wrongContext,
-		}
-	})
-	client := fakeClient(t, target)
-
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("a reply with the wrong sender context was taken as the answer")
-	}
-	if v != 0 {
-		t.Errorf("the stale reply wrote %d into the destination, want it untouched", v)
-	}
-	if !strings.Contains(err.Error(), "sender context") {
-		t.Errorf("the error %q does not name the mismatch", err)
-	}
-	if client.Connected() {
-		t.Error("a desynchronized reply left the session up, so the next read would consume it")
-	}
-}
-
-// TestAReplyWhoseContextDiffersOnlyInAHighByteIsNotTheAnswer pins the
-// context match at full width: a reply whose context differs from the
-// request's only in a high byte is not the request's answer either, so the
-// match cannot degrade to a compare of the low byte alone.
-func TestAReplyWhoseContextDiffersOnlyInAHighByteIsNotTheAnswer(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(hdr rawHeader, _ []byte) fakeReply {
-		// the request's own context with its highest byte flipped: equal in
-		// every low byte, so a compare that looked no further than the low
-		// byte would take this reply for the answer
-		wrongContext := hdr.Context ^ 0xFF00000000000000
-
-		return fakeReply{
-			cip:     []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0xE5, 0x32, 0x00, 0x00},
-			context: &wrongContext,
-		}
-	})
-	client := fakeClient(t, target)
-
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("a reply whose context differs only in a high byte was taken as the answer")
-	}
-	if v != 0 {
-		t.Errorf("the stale reply wrote %d into the destination, want it untouched", v)
-	}
-	if !strings.Contains(err.Error(), "sender context") {
-		t.Errorf("the error %q does not name the mismatch", err)
-	}
-	if client.Connected() {
-		t.Error("a reply that is not the answer left the session up, so the next read would consume it")
-	}
-}
-
-// TestARegisterSessionReplyWithTheWrongSenderContextIsNotTheAnswer pins
-// the reply matching on Connect's own request: a RegisterSession reply is
-// the request's only if it carries the request's sender context, and the
-// handle a mismatched reply carries is never used, so the attempt fails
-// and closes the socket it opened. Connect's RegisterSession is the
-// client's first request, so its sender context is 1; the reply's context
-// differs from it only in the highest byte, so a match that looked no
-// further than a low byte would take the reply for the answer.
-func TestARegisterSessionReplyWithTheWrongSenderContextIsNotTheAnswer(t *testing.T) {
-	target := newFakeTarget(t)
-	wrongContext := uint64(0x0100000000000001)
-	target.setRegisterScript(registerScript{context: &wrongContext})
-	client := NewClient(gologix.Controller{
-		IpAddress: target.Host(),
-		Port:      target.Port(),
-	}, testTimeout)
-
-	err := client.Connect()
-	if err == nil {
-		t.Fatal("a RegisterSession reply with the wrong sender context was taken as the answer")
-	}
-	if !strings.Contains(err.Error(), "sender context") {
-		t.Errorf("the error %q does not name the mismatch", err)
-	}
-	if client.Connected() {
-		t.Error("a mismatched RegisterSession reply left the client connected")
-	}
-}
-
-// TestARegisterSessionReplyOneByteShortOfTheProtocolVersionIsRefused pins
-// the protocol-version guard at its boundary: Volume 2 §2-4.4.3 says "The
-// Protocol Version field shall equal the requested version if the
-// originator was successfully registered", and a reply that stops one
-// byte short of the field carries no version to compare, so the session
-// is never registered. The fixture sits exactly one byte short, so a
-// guard relaxed by one byte reads past the reply and takes the test down
-// instead of refusing with the same message.
-func TestARegisterSessionReplyOneByteShortOfTheProtocolVersionIsRefused(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setRegisterScript(registerScript{body: []byte{0x01}})
-	client := NewClient(gologix.Controller{
-		IpAddress: target.Host(),
-		Port:      target.Port(),
-	}, testTimeout)
-
-	err := client.Connect()
-	if err == nil || !strings.Contains(err.Error(), "protocol version") {
-		t.Fatalf("Connect against a one-byte RegisterSession body returned %v, want the protocol-version error", err)
-	}
-	if client.Connected() {
-		t.Error("a RegisterSession reply with no protocol version left the client connected")
-	}
-}
-
-// TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort pins the length
-// guards of the client's reply parses at their boundary: the type word a
-// Read Tag reply frames its value in, the structure header a *any reads,
-// the size a string announces. Each fixture carries exactly one byte less
-// than its guard requires, so a guard relaxed by one byte reads past the
-// reply and takes the test down instead of refusing with the same
-// message.
-func TestTheLengthGuardsRefuseAReplyThatStopsOneByteShort(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		// cip is the CIP part of the reply, one byte shorter than the
-		// guard named by the case allows.
-		cip  []byte
-		want string
-		// call is the read whose parse holds the guard.
-		call func(*Client) error
-	}{
-		{
-			name: "a reply one byte short of the type word",
-			// the type word is two bytes; the reply carries one
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4},
-			want: "carries no type word",
-			call: func(c *Client) error {
-				var v int32
-				return c.Read("dint", &v)
-			},
+			Expect(ok).To(BeTrue(), "the refusal carried no status")
+			Expect(status.routing).To(BeFalse(), "an ordinary refusal was classified as a routing error")
+			Expect(client.Connected()).To(BeTrue(), "a refusal dropped the session")
 		},
-		{
-			name: "a reply one byte short of the structure header",
-			// the two-byte structure header behind the type word; the
-			// reply carries one byte of it
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
-			want: "no structure header",
-			call: func(c *Client) error {
-				var v any
-				return c.Read("udt", &v)
-			},
-		},
-		{
-			name: "a string that announces one more byte than it carries",
-			// the string announces six bytes and carries five
-			cip: slices.Concat(
-				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x00, 0x00},
-				binary.LittleEndian.AppendUint32(nil, 6),
-				[]byte("Hello"),
-			),
-			want: "announces 6 bytes and the reply carries 5",
-			call: func(c *Client) error {
-				var s string
-				return c.Read("str", &s)
-			},
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			target := newFakeTarget(t)
+		Entry("service not supported on 0xD2", []byte{0xD2, 0x00, 0x08, 0x00}),
+		Entry("a routing status with no remaining path byte", []byte{0xD2, 0x00, 0x01, 0x01, 0x11, 0x03}),
+	)
+
+	// Pins the other side of accepting both legal codes: a reply service
+	// that is neither the embedded service with the reply bit nor 0xD2 is
+	// an error, not a success, and the session is dropped, because a reply
+	// that is not shaped like an answer leaves the stream untrustworthy.
+	It("rejects an illegal reply service and drops the session", func() {
+		target := newFakeTarget()
+		target.setHandler(answerAlways([]byte{0x99, 0x00, 0x00, 0x00}))
+		client := fakeClient(target)
+
+		var v int32
+		err := client.Read("dint", &v)
+		Expect(err).To(MatchError(ContainSubstring("0x99")),
+			"a reply with an illegal service byte was accepted, or the error does not name the service")
+		Expect(v).To(BeZero(), "the illegal reply wrote into the destination, want it untouched")
+		Expect(client.Connected()).To(BeFalse(), "a reply the client cannot trust left the session up")
+	})
+
+	Describe("sender context matching", func() {
+		// Pins the reply matching: a reply that does not carry the waiting
+		// request's sender context is not its answer, the stale value is
+		// not consumed, and the session is dropped, so the next read cannot
+		// take this reply for its own and publish a value under the wrong
+		// tag.
+		It("does not take a reply with the wrong sender context for the answer", func() {
+			target := newFakeTarget()
 			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-				return fakeReply{cip: tt.cip}
+				// a reply to something else: a success for a different
+				// value, carrying a context that is not this request's
+				wrongContext := uint64(0xBADBADBADBADBAD0)
+
+				return fakeReply{
+					cip:     []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0xE5, 0x32, 0x00, 0x00},
+					context: &wrongContext,
+				}
 			})
-			client := fakeClient(t, target)
+			client := fakeClient(target)
 
-			if err := tt.call(client); err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("the read returned %v, want an error naming %q", err, tt.want)
-			}
+			var v int32
+			err := client.Read("dint", &v)
+			Expect(err).To(MatchError(ContainSubstring("sender context")),
+				"a reply with the wrong sender context was taken as the answer, or the error does not name the mismatch")
+			Expect(v).To(BeZero(), "the stale reply wrote into the destination, want it untouched")
+			Expect(client.Connected()).To(BeFalse(),
+				"a desynchronized reply left the session up, so the next read would consume it")
 		})
-	}
-}
 
-// TestAnUnreadableReplyBodyDropsTheSession pins the one rule for a reply
-// that was framed and matched to its request but whose body cannot be
-// decoded: the read fails and the session is dropped, because the answer
-// the request waits for may still be behind it.
-func TestAnUnreadableReplyBodyDropsTheSession(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		cip  []byte
-		want string
-		call func(*Client) error
-	}{
-		{
-			name: "no type word",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00},
-			want: "no type word",
-			call: func(c *Client) error { var v int32; return c.Read("dint", &v) },
+		// Pins the context match at full width: a reply whose context
+		// differs from the request's only in a high byte is not the
+		// request's answer either, so the match cannot degrade to a compare
+		// of the low byte alone.
+		It("does not take a reply whose context differs only in a high byte for the answer", func() {
+			target := newFakeTarget()
+			target.setHandler(func(hdr rawHeader, _ []byte) fakeReply {
+				// the request's own context with its highest byte flipped:
+				// equal in every low byte, so a compare that looked no
+				// further than the low byte would take this reply for the
+				// answer
+				wrongContext := hdr.Context ^ 0xFF00000000000000
+
+				return fakeReply{
+					cip:     []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0xE5, 0x32, 0x00, 0x00},
+					context: &wrongContext,
+				}
+			})
+			client := fakeClient(target)
+
+			var v int32
+			err := client.Read("dint", &v)
+			Expect(err).To(MatchError(ContainSubstring("sender context")),
+				"a reply whose context differs only in a high byte was taken as the answer, or the error does not name the mismatch")
+			Expect(v).To(BeZero(), "the stale reply wrote into the destination, want it untouched")
+			Expect(client.Connected()).To(BeFalse(),
+				"a reply that is not the answer left the session up, so the next read would consume it")
+		})
+
+		// Pins the reply matching on Connect's own request: a
+		// RegisterSession reply is the request's only if it carries the
+		// request's sender context, and the handle a mismatched reply
+		// carries is never used, so the attempt fails and closes the socket
+		// it opened. Connect's RegisterSession is the client's first
+		// request, so its sender context is 1; the reply's context differs
+		// from it only in the highest byte, so a match that looked no
+		// further than a low byte would take the reply for the answer.
+		It("does not take a RegisterSession reply with the wrong sender context for the answer", func() {
+			target := newFakeTarget()
+			wrongContext := uint64(0x0100000000000001)
+			target.setRegisterScript(registerScript{context: &wrongContext})
+			client := NewClient(gologix.Controller{
+				IpAddress: target.Host(),
+				Port:      target.Port(),
+			}, testTimeout)
+
+			Expect(client.Connect()).To(MatchError(ContainSubstring("sender context")),
+				"a RegisterSession reply with the wrong sender context was taken as the answer, or the error does not name the mismatch")
+			Expect(client.Connected()).To(BeFalse(), "a mismatched RegisterSession reply left the client connected")
+		})
+	})
+
+	Describe("length guards", func() {
+		// Pins the protocol-version guard at its boundary: Volume 2
+		// §2-4.4.3 says "The Protocol Version field shall equal the
+		// requested version if the originator was successfully registered",
+		// and a reply that stops one byte short of the field carries no
+		// version to compare, so the session is never registered. The
+		// fixture sits exactly one byte short, so a guard relaxed by one
+		// byte reads past the reply and takes the spec down instead of
+		// refusing with the same message.
+		It("refuse a RegisterSession reply one byte short of the protocol version", func() {
+			target := newFakeTarget()
+			target.setRegisterScript(registerScript{body: []byte{0x01}})
+			client := NewClient(gologix.Controller{
+				IpAddress: target.Host(),
+				Port:      target.Port(),
+			}, testTimeout)
+
+			Expect(client.Connect()).To(MatchError(ContainSubstring("protocol version")),
+				"Connect against a one-byte RegisterSession body did not return the protocol-version error")
+			Expect(client.Connected()).To(BeFalse(),
+				"a RegisterSession reply with no protocol version left the client connected")
+		})
+
+		// Pins the length guards of the client's reply parses at their
+		// boundary: the type word a Read Tag reply frames its value in, the
+		// structure header a *any reads, the size a string announces. Each
+		// fixture carries exactly one byte less than its guard requires, so
+		// a guard relaxed by one byte reads past the reply and takes the
+		// spec down instead of refusing with the same message.
+		DescribeTable("refuse a reply that stops one byte short",
+			// cip is the CIP part of the reply, one byte shorter than the
+			// guard named by the entry allows; call is the read whose parse
+			// holds the guard.
+			func(cip []byte, want string, call func(*Client) error) {
+				target := newFakeTarget()
+				target.setHandler(answerAlways(cip))
+				client := fakeClient(target)
+
+				Expect(call(client)).To(MatchError(ContainSubstring(want)))
+			},
+			Entry("a reply one byte short of the type word",
+				// the type word is two bytes; the reply carries one
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4},
+				"carries no type word",
+				func(c *Client) error {
+					var v int32
+					return c.Read("dint", &v)
+				}),
+			Entry("a reply one byte short of the structure header",
+				// the two-byte structure header behind the type word; the
+				// reply carries one byte of it
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
+				"no structure header",
+				func(c *Client) error {
+					var v any
+					return c.Read("udt", &v)
+				}),
+			Entry("a string that announces one more byte than it carries",
+				// the string announces six bytes and carries five
+				slices.Concat(
+					[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x00, 0x00},
+					binary.LittleEndian.AppendUint32(nil, 6),
+					[]byte("Hello"),
+				),
+				"announces 6 bytes and the reply carries 5",
+				func(c *Client) error {
+					var s string
+					return c.Read("str", &s)
+				}),
+		)
+	})
+
+	// Pins the one rule for a reply that was framed and matched to its
+	// request but whose body cannot be decoded: the read fails and the
+	// session is dropped, because the answer the request waits for may
+	// still be behind it.
+	DescribeTable("an unreadable reply body drops the session",
+		func(cip []byte, want string, call func(*Client) error) {
+			target := newFakeTarget()
+			target.setHandler(answerAlways(cip))
+			client := fakeClient(target)
+
+			err := call(client)
+			Expect(err).To(MatchError(ContainSubstring(want)))
+			Expect(err.Error()).To(ContainSubstring("reconnecting"), "the error does not say what happens next")
+			Expect(client.Connected()).To(BeFalse(), "an unreadable reply left the session up")
 		},
-		{
-			name: "a struct reply short of its header",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
-			want: "no structure header",
-			call: func(c *Client) error { var v any; return c.Read("udt", &v) },
-		},
-		{
-			name: "a DINT cut short",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00},
-			want: "ends inside its",
-			call: func(c *Client) error { var v int32; return c.Read("dint", &v) },
-		},
-		{
-			name: "an array cut short",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02},
-			want: "element 1",
-			call: func(c *Client) error { return c.Read("arr", make([]int32, 2)) },
-		},
-		{
-			name: "a string cut short of its header",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x05},
-			want: "string 0",
-			call: func(c *Client) error { var s string; return c.Read("str", &s) },
-		},
-		{
-			name: "a string cut short of its bytes",
-			cip: slices.Concat(
+		Entry("no type word",
+			[]byte{0xCC, 0x00, 0x00, 0x00},
+			"no type word",
+			func(c *Client) error { var v int32; return c.Read("dint", &v) }),
+		Entry("a struct reply short of its header",
+			[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x42},
+			"no structure header",
+			func(c *Client) error { var v any; return c.Read("udt", &v) }),
+		Entry("a DINT cut short",
+			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00},
+			"ends inside its",
+			func(c *Client) error { var v int32; return c.Read("dint", &v) }),
+		Entry("an array cut short",
+			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02},
+			"element 1",
+			func(c *Client) error { return c.Read("arr", make([]int32, 2)) }),
+		Entry("a string cut short of its header",
+			[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x05},
+			"string 0",
+			func(c *Client) error { var s string; return c.Read("str", &s) }),
+		Entry("a string cut short of its bytes",
+			slices.Concat(
 				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
 				binary.LittleEndian.AppendUint32(nil, 6),
 				[]byte("Hello"),
 			),
-			want: "announces 6 bytes",
-			call: func(c *Client) error { var s string; return c.Read("str", &s) },
+			"announces 6 bytes",
+			func(c *Client) error { var s string; return c.Read("str", &s) }),
+		Entry("the value of a bit access cut short",
+			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
+			"ends inside its",
+			func(c *Client) error { var b bool; return c.Read("dint.5", &b) }),
+	)
+
+	// Pins that the reply's type word, not the configured type, decides
+	// how the value is parsed: a DINT reply to a struct or string read is a
+	// type mismatch, not a struct's bytes, and the session survives,
+	// because the reply was readable.
+	DescribeTable("a reply of another type is a mismatch that keeps the session",
+		func(call func(*Client) error) {
+			target := newFakeTarget()
+			target.setHandler(answerAlways([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
+			client := fakeClient(target)
+
+			Expect(call(client)).To(MatchError(ContainSubstring("the tag holds CIP type")),
+				"the read did not return the type-mismatch error")
+			Expect(client.Connected()).To(BeTrue(), "a readable reply of another type dropped the session")
 		},
-		{
-			name: "the value of a bit access cut short",
-			cip:  []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
-			want: "ends inside its",
-			call: func(c *Client) error { var b bool; return c.Read("dint.5", &b) },
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			target := newFakeTarget(t)
-			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-				return fakeReply{cip: tt.cip}
-			})
-			client := fakeClient(t, target)
+		Entry("a struct read", func(c *Client) error { var v any; return c.Read("udt", &v) }),
+		Entry("a string read", func(c *Client) error { var s string; return c.Read("str", &s) }),
+	)
 
-			err := tt.call(client)
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("the read returned %v, want an error naming %q", err, tt.want)
+	// Pins the empty STRING at the end of a reply: the length 0 and no
+	// bytes after it read as "", not as an error.
+	It("reads an empty string as empty", func() {
+		target := newFakeTarget()
+		target.setHandler(answerAlways([]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x00, 0x00, 0x00, 0x00}))
+		client := fakeClient(target)
+
+		s := "untouched"
+		Expect(client.Read("str", &s)).To(Succeed(), "Read of an empty string")
+		Expect(s).To(BeEmpty())
+		Expect(client.Connected()).To(BeTrue(), "an empty string dropped the session")
+	})
+
+	// Pins Volume 1 §3-5.5.4 and Table 3-5.23: a successful reply may carry
+	// 0xD2 with the embedded service's data, which is parsed exactly like
+	// the embedded service's own reply, for a Read Tag and a Get Attribute
+	// Single.
+	It("accepts a successful reply that carries the Unconnected Send's service code", func() {
+		target := newFakeTarget()
+		target.setHandler(func(_ rawHeader, body []byte) fakeReply {
+			// the embedded service sits behind the SendRRData items (16
+			// bytes) and the Unconnected Send's head (10 bytes)
+			if body[16+10] == 0x0E {
+				return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE}}
 			}
-			if !strings.Contains(err.Error(), "reconnecting") {
-				t.Errorf("the error %q does not say what happens next", err)
-			}
-			if client.Connected() {
-				t.Error("an unreadable reply left the session up")
-			}
+
+			return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
 		})
-	}
-}
+		client := fakeClient(target)
 
-// TestAReplyOfAnotherTypeIsAMismatchThatKeepsTheSession pins that the
-// reply's type word, not the configured type, decides how the value is
-// parsed: a DINT reply to a struct or string read is a type mismatch, not
-// a struct's bytes, and the session survives, because the reply was
-// readable.
-func TestAReplyOfAnotherTypeIsAMismatchThatKeepsTheSession(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		call func(*Client) error
-	}{
-		{"a struct read", func(c *Client) error { var v any; return c.Read("udt", &v) }},
-		{"a string read", func(c *Client) error { var s string; return c.Read("str", &s) }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			target := newFakeTarget(t)
+		var v int32
+		Expect(client.Read("dint", &v)).To(Succeed())
+		Expect(v).To(Equal(int32(12345)))
+
+		item, err := client.GetAttrSingle(gologix.CIPClass(1), gologix.CIPInstance(1), gologix.CIPAttribute(6))
+		Expect(err).NotTo(HaveOccurred())
+		serial, err := item.Uint32()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(serial).To(Equal(uint32(0xDEADBEEF)))
+		Expect(client.Connected()).To(BeTrue(), "a successful 0xD2 reply dropped the session")
+	})
+
+	Describe("encapsulation status", func() {
+		// Pins the one encapsulation status that means the session itself
+		// is gone: 0x0064, an originator used an invalid session handle.
+		// Every later request would fail the same way, so the session is
+		// dropped and the input's connect loop registers a new one.
+		It("drops the session on an invalid session handle", func() {
+			target := newFakeTarget()
 			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-				return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
+				return fakeReply{encapStatus: 0x0064}
 			})
-			client := fakeClient(t, target)
+			client := fakeClient(target)
 
-			err := tt.call(client)
-			if err == nil || !strings.Contains(err.Error(), "the tag holds CIP type") {
-				t.Fatalf("the read returned %v, want the type-mismatch error", err)
-			}
-			if !client.Connected() {
-				t.Error("a readable reply of another type dropped the session")
-			}
+			var v int32
+			Expect(client.Read("dint", &v)).To(MatchError(ContainSubstring("invalid session handle")),
+				"an invalid-session reply was taken as an answer, or the error does not name the invalid session")
+			Expect(client.Connected()).To(BeFalse(), "an invalid session left the client connected")
 		})
-	}
-}
 
-// TestAnEmptyStringReadsAsEmpty pins the empty STRING at the end of a
-// reply: the length 0 and no bytes after it read as "", not as an error.
-func TestAnEmptyStringReadsAsEmpty(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x00, 0x00, 0x00, 0x00}}
+		// Pins the encapsulation refusals that are about the request, not
+		// the session: the target answered, so the session is up and only
+		// the request failed.
+		It("keeps the session on any other status", func() {
+			target := newFakeTarget()
+			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
+				return fakeReply{encapStatus: 0x0001}
+			})
+			client := fakeClient(target)
+
+			var v int32
+			Expect(client.Read("dint", &v)).To(MatchError(ContainSubstring("0x0001")),
+				"an encapsulation refusal was taken as an answer, or the error does not name the status")
+			Expect(client.Connected()).To(BeTrue(), "an encapsulation refusal about one request dropped the session")
+		})
 	})
-	client := fakeClient(t, target)
 
-	s := "untouched"
-	if err := client.Read("str", &s); err != nil {
-		t.Fatalf("Read of an empty string: %v", err)
-	}
-	if s != "" {
-		t.Errorf("Read got %q, want the empty string", s)
-	}
-	if !client.Connected() {
-		t.Error("an empty string dropped the session")
-	}
-}
+	Describe("the route path", func() {
+		// Pins the route on the wire: an IP address segment gologix's
+		// ParsePath leaves odd is sent padded, behind a Route_Path_Size
+		// that counts every word of it.
+		It("goes out padded", func() {
+			target := newFakeTarget()
+			requests := make(chan []byte, 1)
+			target.setHandler(func(_ rawHeader, body []byte) fakeReply {
+				requests <- slices.Clone(body)
 
-// TestASuccessfulReplyMayCarryTheUnconnectedSendsServiceCode pins Volume 1
-// §3-5.5.4 and Table 3-5.23: a successful reply may carry 0xD2 with the
-// embedded service's data, which is parsed exactly like the embedded
-// service's own reply, for a Read Tag and a Get Attribute Single.
-func TestASuccessfulReplyMayCarryTheUnconnectedSendsServiceCode(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, body []byte) fakeReply {
-		// the embedded service sits behind the SendRRData items (16 bytes)
-		// and the Unconnected Send's head (10 bytes)
-		if body[16+10] == 0x0E {
-			return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE}}
-		}
+				return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00}}
+			})
+			path, err := gologix.ParsePath("2,10.0.0.12")
+			Expect(err).NotTo(HaveOccurred(), "could not set the test up")
+			client := NewClient(gologix.Controller{IpAddress: target.Host(), Port: target.Port(), Path: path}, testTimeout)
+			Expect(client.Connect()).To(Succeed())
+			DeferCleanup(func() { _ = client.Disconnect() })
 
-		return fakeReply{cip: []byte{0xD2, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}}
+			var v int32
+			Expect(client.Read("dint", &v)).To(Succeed())
+
+			var request []byte
+			Expect(requests).To(Receive(&request))
+			route := slices.Concat([]byte{0x06, 0x00}, []byte{0x12, 0x09}, []byte("10.0.0.12"), []byte{0x00})
+			Expect(bytes.HasSuffix(request, route)).To(BeTrue(),
+				"the request ends % X, want the route size, Reserved and the padded route % X", request, route)
+		})
+
+		// Pins the route check: a path that cannot be read as port segments
+		// fails Connect, naming the path setting, before anything is
+		// dialed.
+		It("that is not port segments fails Connect", func() {
+			target := newFakeTarget()
+			client := NewClient(gologix.Controller{
+				IpAddress: target.Host(),
+				Port:      target.Port(),
+				Path:      bytes.NewBuffer([]byte{0x20, 0x06}),
+			}, testTimeout)
+
+			Expect(client.Connect()).To(MatchError(ContainSubstring("path setting")),
+				"Connect did not return the route path error")
+			Expect(client.Connected()).To(BeFalse(), "a bad route path left the client connected")
+		})
 	})
-	client := fakeClient(t, target)
-
-	var v int32
-	if err := client.Read("dint", &v); err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-	if v != 12345 {
-		t.Errorf("Read got %d, want 12345", v)
-	}
-
-	item, err := client.GetAttrSingle(gologix.CIPClass(1), gologix.CIPInstance(1), gologix.CIPAttribute(6))
-	if err != nil {
-		t.Fatalf("GetAttrSingle: %v", err)
-	}
-	if serial, err := item.Uint32(); err != nil || serial != 0xDEADBEEF {
-		t.Errorf("GetAttrSingle got 0x%08X, %v, want 0xDEADBEEF", serial, err)
-	}
-	if !client.Connected() {
-		t.Error("a successful 0xD2 reply dropped the session")
-	}
-}
-
-// TestAnInvalidSessionReplyDropsTheSession pins the one encapsulation
-// status that means the session itself is gone: 0x0064, an originator used
-// an invalid session handle. Every later request would fail the same way,
-// so the session is dropped and the input's connect loop registers a new
-// one.
-func TestAnInvalidSessionReplyDropsTheSession(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{encapStatus: 0x0064}
-	})
-	client := fakeClient(t, target)
-
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("an invalid-session reply was taken as an answer")
-	}
-	if !strings.Contains(err.Error(), "invalid session handle") {
-		t.Errorf("the error %q does not name the invalid session", err)
-	}
-	if client.Connected() {
-		t.Error("an invalid session left the client connected")
-	}
-}
-
-// TestAnotherEncapsulationStatusIsAnErrorThatKeepsTheSession pins the
-// encapsulation refusals that are about the request, not the session: the
-// target answered, so the session is up and only the request failed.
-func TestAnotherEncapsulationStatusIsAnErrorThatKeepsTheSession(t *testing.T) {
-	target := newFakeTarget(t)
-	target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
-		return fakeReply{encapStatus: 0x0001}
-	})
-	client := fakeClient(t, target)
-
-	var v int32
-	err := client.Read("dint", &v)
-	if err == nil {
-		t.Fatal("an encapsulation refusal was taken as an answer")
-	}
-	if !strings.Contains(err.Error(), "0x0001") {
-		t.Errorf("the error %q does not name the encapsulation status", err)
-	}
-	if !client.Connected() {
-		t.Error("an encapsulation refusal about one request dropped the session")
-	}
-}
-
-// TestTheRoutePathGoesOutPadded pins the route on the wire: an IP address
-// segment gologix's ParsePath leaves odd is sent padded, behind a
-// Route_Path_Size that counts every word of it.
-func TestTheRoutePathGoesOutPadded(t *testing.T) {
-	target := newFakeTarget(t)
-	requests := make(chan []byte, 1)
-	target.setHandler(func(_ rawHeader, body []byte) fakeReply {
-		requests <- slices.Clone(body)
-
-		return fakeReply{cip: []byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00}}
-	})
-	path, err := gologix.ParsePath("2,10.0.0.12")
-	if err != nil {
-		t.Fatalf("could not set the test up: %v", err)
-	}
-	client := NewClient(gologix.Controller{IpAddress: target.Host(), Port: target.Port(), Path: path}, testTimeout)
-	if err := client.Connect(); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Disconnect() })
-
-	var v int32
-	if err := client.Read("dint", &v); err != nil {
-		t.Fatalf("Read: %v", err)
-	}
-
-	request := <-requests
-	route := slices.Concat([]byte{0x06, 0x00}, []byte{0x12, 0x09}, []byte("10.0.0.12"), []byte{0x00})
-	if !slices.Equal(request[len(request)-len(route):], route) {
-		t.Errorf("the request ends % X, want the route size, Reserved and the padded route % X", request, route)
-	}
-}
-
-// TestConnectRefusesARoutePathThatIsNotPortSegments pins the route check:
-// a path that cannot be read as port segments fails Connect, naming the
-// path setting, before anything is dialed.
-func TestConnectRefusesARoutePathThatIsNotPortSegments(t *testing.T) {
-	target := newFakeTarget(t)
-	client := NewClient(gologix.Controller{
-		IpAddress: target.Host(),
-		Port:      target.Port(),
-		Path:      bytes.NewBuffer([]byte{0x20, 0x06}),
-	}, testTimeout)
-
-	err := client.Connect()
-	if err == nil || !strings.Contains(err.Error(), "path setting") {
-		t.Fatalf("Connect returned %v, want the route path error", err)
-	}
-	if client.Connected() {
-		t.Error("a bad route path left the client connected")
-	}
-}
+})
