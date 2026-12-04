@@ -45,7 +45,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		type testCase struct {
 			address            string
 			inputBytesHex      string
-			expectedConversion interface{}
+			expectedConversion any
 		}
 
 		It("correctly parses addresses and converts input bytes", func() {
