@@ -1,3 +1,3 @@
 kind: fixes
-body: 'EtherNet/IP input (ethernetip): a controller could refuse every connection attempt from the input for no visible reason, because the Forward Open that opens the CIP connection presented originator serial number 0, which a controller can treat as part of an invalid connection request. The input now presents a real originator serial number, one per process. The vendor id, the connection path and the RegisterSession the input sends are unchanged. (ENG-8528, part of ENG-8463)'
+body: 'EtherNet/IP input (ethernetip) now sends a real originator serial number when it opens a connection, instead of 0. Some controllers refuse a connection request that carries 0. (ENG-8528)'
 time: 2026-12-04T10:45:00.000000000Z

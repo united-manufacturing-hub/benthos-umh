@@ -49,13 +49,20 @@ const (
 // Unconnected Send the same way.
 const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
 
-// originatorSerialNumber is the originator serial number this process
-// presents in the connection triad of every Forward Open it sends (ENG-8528):
-// with the connection serial number and the vendor id it identifies the
-// connection's originator, and a controller can treat a zero one as part of
-// an invalid connection request. It is one per process: every input this
-// process runs presents the same originator.
-var originatorSerialNumber = rand.Uint32()
+// newOriginatorSerial returns the originator serial number a client presents
+// in every Forward Open, which with the vendor id and the connection serial
+// number forms the connection triad. It is drawn per client because a target
+// refuses a Forward Open whose triad matches an open connection (CIP Vol 1
+// §3-5.5.2), and gologix seeds the connection serial from the clock, so two
+// inputs sharing a serial and connecting in the same millisecond collide. It
+// is never zero: some controllers have been seen to refuse a zero one.
+func newOriginatorSerial() uint32 {
+	for {
+		if serial := rand.Uint32(); serial != 0 {
+			return serial
+		}
+	}
+}
 
 type EIPInput struct {
 	// IP address of the EIP plc
@@ -393,7 +400,7 @@ func (g *EIPInput) newCIPClient() CIPReader {
 	return gologixClient{&gologix.Client{
 		Controller:         *g.Controller,
 		VendorId:           vendorIdDefault,
-		SerialNumber:       originatorSerialNumber,
+		SerialNumber:       newOriginatorSerial(),
 		ConnectionSize:     connSizeLargeDefault,
 		AutoConnect:        false,
 		KeepAliveAutoStart: false,
