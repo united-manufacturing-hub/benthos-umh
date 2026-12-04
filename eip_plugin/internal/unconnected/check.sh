@@ -30,11 +30,11 @@ cd "$dir"
 # BUDGET is the exported surface of this package: exported functions and
 # methods on exported types, types, and top-level variables and constants,
 # in every file Go builds into the package, which is every file but the
-# *_test.go ones. The unconnected transport landed with 15: the Client and
-# its five CIPReader methods, NewClient, the ReplyStatus type and its four
-# read methods, the StatusError type and its Error method, and StatusOf,
-# the one helper the status is read through.
-BUDGET=15
+# *_test.go ones. The package carries 14: the Client and its five CIPReader
+# methods, NewClient, the ReplyStatus type and its three read methods, the
+# StatusError type and its Error method, and StatusOf, the one helper the
+# status is read through.
+BUDGET=14
 
 echo "check.sh: gofmt"
 unformatted=$(gofmt -l .)

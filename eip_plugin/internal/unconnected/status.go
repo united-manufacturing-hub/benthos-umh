@@ -23,8 +23,8 @@ import (
 )
 
 // ReplyStatus is the status a CIP reply carries: its general status, every
-// additional status word in wire order, the remaining path size a Forward
-// Open refusal reports, and the data a reply attached after its status.
+// additional status word in wire order, and the data a reply attached after
+// its status.
 //
 // It is deliberately not named CIPStatus: gologix, which this package
 // imports, already exports CIPStatus, a byte, and a second type of the same
@@ -39,13 +39,6 @@ type ReplyStatus struct {
 	// A Connection Manager that would not route a request names its reason
 	// here; the error's text shows the words.
 	additional []uint16
-	// remainingPathSize is the remaining path size of a Forward Open
-	// refusal: the count of connection path words the target did not
-	// process. Read replies never carry the field, and report it as
-	// absent. Nothing in this transport sets it; the connected transport's
-	// refusal surfacing will, through a constructor in the rung that adds
-	// it.
-	remainingPathSize *byte
 	// data is whatever the reply carried after its status. A partial
 	// transfer — general status 0x06 — carries the bytes that did fit.
 	data []byte
@@ -60,18 +53,6 @@ func (s ReplyStatus) GeneralStatus() byte {
 // wire order.
 func (s ReplyStatus) AdditionalStatus() []uint16 {
 	return s.additional
-}
-
-// RemainingPathSize returns the remaining path size the reply reported and
-// whether the reply carried one. A Forward Open refusal carries the count
-// of connection path words the target did not process; every reply this
-// transport parses carries none and reports it as absent.
-func (s ReplyStatus) RemainingPathSize() (byte, bool) {
-	if s.remainingPathSize == nil {
-		return 0, false
-	}
-
-	return *s.remainingPathSize, true
 }
 
 // ReplyData returns the data the reply carried after its status. Whether
@@ -123,10 +104,7 @@ func (e *StatusError) Error() string {
 	return b.String()
 }
 
-// newStatusError builds the error for a reply that carries a status. The
-// connected transport will wrap its Forward Open refusals in StatusError
-// too, with a remaining path size; the constructor for that is the rung
-// that needs it, not this one.
+// newStatusError builds the error for a reply that carries a status.
 func newStatusError(general byte, additional []uint16, data []byte, wrapper bool) *StatusError {
 	return &StatusError{status: ReplyStatus{
 		general:    general,
