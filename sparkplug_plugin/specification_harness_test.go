@@ -540,18 +540,31 @@ func (p *faultProxy) accept() {
 			_ = plugin.Close()
 			continue
 		}
-		p.mu.Lock()
-		connection := &proxiedConnection{
-			index:  len(p.connections) + 1,
-			plugin: plugin,
-			broker: broker,
-			closed: make(chan struct{}),
+		connection, added := p.addConnection(plugin, broker)
+		if !added {
+			connection.close()
+			continue
 		}
-		p.connections = append(p.connections, connection)
-		p.mu.Unlock()
 		go p.forwardFromPlugin(connection)
 		go p.forwardFromBroker(connection)
 	}
+}
+
+// addConnection checks refusing under the lock that appends, so shutdown cannot miss a connection accepted while it runs.
+func (p *faultProxy) addConnection(plugin net.Conn, broker net.Conn) (*proxiedConnection, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	connection := &proxiedConnection{
+		index:  len(p.connections) + 1,
+		plugin: plugin,
+		broker: broker,
+		closed: make(chan struct{}),
+	}
+	if p.refusing {
+		return connection, false
+	}
+	p.connections = append(p.connections, connection)
+	return connection, true
 }
 
 func (p *faultProxy) record(event proxyEvent) {

@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"strings"
@@ -110,7 +109,12 @@ func (w *inSessionWire) accept() {
 			inSessionReset(plugin)
 			continue
 		}
-		index := w.addConnection(plugin, upstream)
+		index, added := w.addConnection(plugin, upstream)
+		if !added {
+			inSessionReset(plugin)
+			_ = upstream.Close()
+			continue
+		}
 		go w.forwardFromPlugin(index, plugin, upstream)
 		go inSessionForwardToPlugin(plugin, upstream)
 	}
@@ -122,23 +126,27 @@ func (w *inSessionWire) isRefusing() bool {
 	return w.refusing
 }
 
-func (w *inSessionWire) addConnection(plugin net.Conn, upstream net.Conn) int {
+// addConnection checks refusing under the lock that appends, so shutdown cannot miss a connection accepted while it runs.
+func (w *inSessionWire) addConnection(plugin net.Conn, upstream net.Conn) (int, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.refusing {
+		return 0, false
+	}
 	w.connections = append(w.connections, plugin, upstream)
 	w.accepted++
-	return w.accepted
+	return w.accepted, true
 }
 
+// forwardFromPlugin closes upstream with FIN, because a reset right after the DISCONNECT can make Mosquitto publish the Will.
 func (w *inSessionWire) forwardFromPlugin(index int, plugin net.Conn, upstream net.Conn) {
-	defer inSessionReset(upstream)
+	defer upstream.Close()
 	defer inSessionReset(plugin)
 	for {
 		head, consumed, err := readPacketHead(plugin)
 		if err != nil {
 			return
 		}
-// forwardFromPlugin closes upstream with FIN, because a reset right after the DISCONNECT can make Mosquitto publish the Will.
 		packet, err := readPacketRest(plugin, head, consumed)
 		if err != nil {
 			return
@@ -150,15 +158,23 @@ func (w *inSessionWire) forwardFromPlugin(index int, plugin net.Conn, upstream n
 	}
 }
 
+// inSessionForwardToPlugin leaves upstream to forwardFromPlugin, which may still have to forward the DISCONNECT.
 func inSessionForwardToPlugin(plugin net.Conn, upstream net.Conn) {
-	defer inSessionReset(upstream)
 	defer inSessionReset(plugin)
-	_, _ = io.Copy(plugin, upstream)
+	buffer := make([]byte, 32*1024)
+	for {
+		read, err := upstream.Read(buffer)
+		if read > 0 {
+			_, _ = plugin.Write(buffer[:read])
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func (w *inSessionWire) record(index int, packet mqttPacket) {
 	w.mu.Lock()
-// inSessionForwardToPlugin leaves upstream to forwardFromPlugin, which may still have to forward the DISCONNECT.
 	defer w.mu.Unlock()
 	w.packets = append(w.packets, inSessionWirePacket{connection: index, at: time.Now(), packet: packet})
 }
@@ -479,6 +495,18 @@ func inSessionStringMetric(name string, value string) *sparkplugb.Payload_Metric
 	}
 }
 
+// inSessionSettledCounter waits until the counter keeps one value for 500 ms, because the input increments messages_dropped after messages_received.
+func inSessionSettledCounter(input *inputUnderTest, name string) float64 {
+	var settled float64
+	Eventually(func(g Gomega) {
+		before := input.counter(name)
+		time.Sleep(500 * time.Millisecond)
+		g.Expect(input.counter(name)).To(Equal(before), "%s changed within 500 ms", name)
+		settled = before
+	}, 30*time.Second).Should(Succeed())
+	return settled
+}
+
 func inSessionSendsRebirths(role string) bool {
 	return role != "secondary_passive"
 }
@@ -501,7 +529,7 @@ var _ = Describe("IN-SESS-05: the input buffers up to 1000 received messages", L
 			publishTo(edge, settings.nodeTopic("NBIRTH", "burst"), sparkplugPayload(0, longMetric("temperature", 1, uint64(index))))
 		}
 		Eventually(func() float64 { return input.counter("messages_received") }, 30*time.Second).Should(Equal(float64(burst + 1)))
-		dropped := input.counter("messages_dropped")
+		dropped := inSessionSettledCounter(input, "messages_dropped")
 		// the consumer holds "first"; the pipeline holds at most three more outside the buffer
 		Expect(dropped).To(BeNumerically(">=", burst-1003))
 		Expect(dropped).To(BeNumerically("<=", burst-1000))
@@ -838,6 +866,27 @@ var _ = Describe("IN-STATE-09: on a clean shutdown the primary host publishes OF
 	})
 })
 
+// read backoff of benthos v4.85.0 internal/component/input/async_reader.go, randomized by cenkalti/backoff v4.3.0
+const (
+	inSessionReadBackoffInitial       = 100 * time.Millisecond
+	inSessionReadBackoffMultiplier    = 1.5
+	inSessionReadBackoffMax           = time.Second
+	inSessionReadBackoffRandomization = 0.5
+	// time.After never fires early, so the margin covers only the float-to-Duration rounding
+	inSessionReadBackoffMargin = 5 * time.Millisecond
+)
+
+// inSessionMinimumReadBackoff sums the shortest randomized waits of the first count read backoffs.
+func inSessionMinimumReadBackoff(count int) time.Duration {
+	var total time.Duration
+	interval := inSessionReadBackoffInitial
+	for range count {
+		total += time.Duration(float64(interval) * (1 - inSessionReadBackoffRandomization))
+		interval = min(time.Duration(float64(interval)*inSessionReadBackoffMultiplier), inSessionReadBackoffMax)
+	}
+	return total
+}
+
 var _ = Describe("IN-STATE-10: the input does not process STATE messages of other hosts", Label(specificationLabel), func() {
 	for _, role := range inSessionRoles {
 		It("drops spBv1.0/STATE/<id> in the topic parser and never receives STATE/<id>, role "+role, func() {
@@ -865,6 +914,7 @@ var _ = Describe("IN-STATE-10: the input does not process STATE messages of othe
 
 	// not a requirement: an empty batch from ReadBatch makes Benthos wait its read backoff before the next read
 	It("delays the next message by the Benthos read backoff for each dropped STATE message", func() {
+		const stateMessages = 6
 		clearRetainedSparkplugMessages()
 		settings := newInputSettings("secondary_passive", "tcp://"+brokerAddress())
 		settings.groups = []string{"+"}
@@ -878,7 +928,7 @@ var _ = Describe("IN-STATE-10: the input does not process STATE messages of othe
 		withoutStateMessages := time.Since(started)
 
 		started = time.Now()
-		for range 6 {
+		for range stateMessages {
 			publishTo(other, "spBv1.0/STATE/"+uniqueName("otherhost"), []byte("ONLINE"))
 		}
 		publishTo(other, settings.nodeTopic("NBIRTH", "after"), sparkplugPayload(0, longMetric("temperature", 1, 20)))
@@ -886,8 +936,9 @@ var _ = Describe("IN-STATE-10: the input does not process STATE messages of othe
 		afterStateMessages := time.Since(started)
 
 		Expect(withoutStateMessages).To(BeNumerically("<", 500*time.Millisecond))
-		// six backoffs of at least half their nominal 100, 150, 225, 338, 506 and 759 ms
-		Expect(afterStateMessages).To(BeNumerically(">=", time.Second))
+		minimum := inSessionMinimumReadBackoff(stateMessages)
+		Expect(afterStateMessages).To(BeNumerically(">=", minimum-inSessionReadBackoffMargin),
+			"at least %d read backoffs of together %s", stateMessages, minimum)
 		AddReportEntry("NBIRTH latency without STATE messages", withoutStateMessages.String())
 		AddReportEntry("NBIRTH latency after six STATE messages", afterStateMessages.String())
 	})

@@ -95,23 +95,34 @@ func (r *outSessionRelay) accept() {
 			r.failSetup(err)
 			continue
 		}
-		r.mu.Lock()
-		connection := &proxiedConnection{
-			index:  len(r.connections) + 1,
-			plugin: plugin,
-			broker: broker,
-			closed: make(chan struct{}),
+		connection, added := r.addConnection(plugin, broker)
+		if !added {
+			connection.close()
+			continue
 		}
-		r.connections = append(r.connections, connection)
-		r.mu.Unlock()
 		go r.forwardFromPlugin(connection)
 		go r.forwardFromBroker(connection)
 	}
 }
 
-// failSetup fails the running spec as a fixture failure, so a broker that the
-// relay cannot reach is not read as a verdict on the plugin. After shutdown
-// the spec has ended and nothing is reported.
+// addConnection checks refusing under the lock that appends, so shutdown cannot miss a connection accepted while it runs.
+func (r *outSessionRelay) addConnection(plugin net.Conn, broker net.Conn) (*proxiedConnection, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	connection := &proxiedConnection{
+		index:  len(r.connections) + 1,
+		plugin: plugin,
+		broker: broker,
+		closed: make(chan struct{}),
+	}
+	if r.refusing {
+		return connection, false
+	}
+	r.connections = append(r.connections, connection)
+	return connection, true
+}
+
+// failSetup reports nothing after shutdown, when the spec has already ended.
 func (r *outSessionRelay) failSetup(dialError error) {
 	r.mu.Lock()
 	refusing := r.refusing

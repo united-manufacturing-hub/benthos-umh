@@ -91,9 +91,9 @@ var _ = Describe("OUT-SESS-01 note: a connect timeout with several brokers leave
 		Eventually(func() int { return brokerTakeovers(settings.clientID) }, 40*time.Second, 500*time.Millisecond).
 			Should(BeNumerically(">=", 2))
 		Expect(connectPackets(proxy, settings.clientID)).To(BeNumerically(">=", 3))
-		// the onConnect of a background client publishes through s.client, which
-		// already holds the newer client that is not connected yet
-		Expect(output.logs.text()).To(ContainSubstring("Failed to publish BIRTH message: failed to publish BIRTH message: not Connected"))
+		// a background client's onConnect publishes through s.client, which may already hold the newer, unconnected client
+		Eventually(output.logs.text, 30*time.Second, 200*time.Millisecond).
+			Should(ContainSubstring("Failed to publish BIRTH message: failed to publish BIRTH message: not Connected"))
 		AddReportEntry("NBIRTHs on the broker", len(watcher.onTopic(settings.topic("NBIRTH"))))
 		AddReportEntry("broker takeovers", brokerTakeovers(settings.clientID))
 		AddReportEntry("CONNECT packets with the client ID", connectPackets(proxy, settings.clientID))

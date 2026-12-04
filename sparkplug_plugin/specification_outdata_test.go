@@ -1421,12 +1421,9 @@ var _ = Describe("OUT-VAL-02: values the output cannot encode", Label(specificat
 
 var _ = Describe("OUT-VAL-03: timestamps are UTC milliseconds since the Unix epoch", Label(specificationLabel), func() {
 	It("sets payload and metric timestamps of births, DATA and the NDEATH within the wall-clock milliseconds of the publish", func() {
-		// the output runs in this process, so a timestamp built from local
-		// wall-clock fields would be 5.5 hours off; restored after the output stops
-		// assigning time.Local while the output's goroutines read it is a data race; the suite does not build with -race
-		previousLocal := time.Local
-		time.Local = time.FixedZone("UTC+05:30", 5*3600+30*60)
-		DeferCleanup(func() { time.Local = previousLocal })
+		// in UTC a timestamp built from local wall-clock fields would be correct, so the spec needs a non-UTC zone
+		_, localOffset := time.Now().Zone()
+		Expect(localOffset).NotTo(BeZero(), "could not set the test up: TZ must be a non-UTC zone, run through make test-sparkplug-specification")
 		settings := newOutputSettings("tcp://" + brokerAddress())
 		settings.topLevel = outdataMetricsYAML(outdataMetricConfig{"setpoint", 10, "int64", "value"})
 		watcher := outdataGroupObserver(settings)
