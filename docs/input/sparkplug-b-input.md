@@ -169,9 +169,9 @@ Here's how a Sparkplug B message maps to UMH-Core using the Modified Parris Meth
 | `role` | `string` | `"secondary_passive"` | Operating role for the Sparkplug B input plugin |
 
 **Available Roles:**
-- `"secondary_passive"` (default): Read-only consumer, no rebirth commands sent
+- `"secondary_passive"` (default): Consumer that sends no rebirth commands
 - `"secondary_active"`: Consumer that can request rebirths when needed
-- `"primary"`: Full Primary Host with STATE publishing and session management
+- `"primary"`: Primary Host that publishes STATE messages and can request rebirths
 
 ### Rebirth Configuration
 
@@ -275,9 +275,9 @@ The Sparkplug B input plugin offers three operating roles that automatically con
 
 | Role | Name | Description | Safe for Brownfield |
 |------|------|-------------|---------------------|
-| `secondary_passive` | Secondary Host (Muted) | Read-only consumer, no rebirth commands | ✅ Yes (Default) |
+| `secondary_passive` | Secondary Host (Muted) | Consumer that sends no rebirth commands | ✅ Yes (Default) |
 | `secondary_active` | Secondary Host (Unmuted) | Consumer that can request rebirths | ✅ Yes |
-| `primary` | Primary Host | Full host with STATE publishing | ⚠️ May conflict |
+| `primary` | Primary Host | Host that publishes STATE messages | ⚠️ May conflict |
 
 #### Role: `secondary_passive` (Default)
 
@@ -289,7 +289,7 @@ The Sparkplug B input plugin offers three operating roles that automatically con
 - Consumes Sparkplug B messages from the configured group (set `subscription.groups: ["+"]` to consume every group)
 
 **When to use:**
-- ✅ **Default choice** - Safest option for any deployment
+- ✅ **Default choice** - Sends no commands to edge nodes
 - ✅ **Brownfield deployments** - Sends no commands to existing edge nodes
 - ✅ **Multi-consumer environments** - Prevents rebirth storms
 - ✅ **Uncertain scenarios** - When you're not sure about the infrastructure
@@ -341,7 +341,6 @@ input:
 - Publishes STATE messages for Edge Node coordination. Their format follows neither Sparkplug 2.2 nor 3.0, so edge nodes of either version may not read them (see [Sparkplug B compatibility](#sparkplug-b-compatibility)). Prefer the secondary roles
 - Monitors sequence numbers and manages sessions
 - Single instance only (multiple Primary Hosts conflict)
-- Full control over Edge Node behavior
 
 **When to use:**
 - ✅ **Greenfield deployments** - UMH is your only Sparkplug B application
@@ -361,7 +360,7 @@ input:
 
 > For the `primary` role, `identity.edge_node_id` is the Sparkplug `host_id`. With the config above, the plugin publishes STATE messages on `spBv1.0/STATE/UMH_Primary`. The startup logs make this explicit: `Primary Host: using identity.edge_node_id='UMH_Primary' as Sparkplug host_id for STATE topic spBv1.0/STATE/UMH_Primary`. The field is named `edge_node_id` for consistency with the secondary roles, but in `primary` mode it identifies the host.
 
-**Technical behavior:** Full Primary Host with STATE publishing and session management.
+**Technical behavior:** Primary Host that publishes STATE messages and NCMD rebirth requests.
 
 #### Understanding Rebirth Storms
 
@@ -388,7 +387,7 @@ A cascading effect that occurs when multiple Secondary Hosts simultaneously requ
 - You have any existing Sparkplug B infrastructure
 - Multiple applications consume the same data
 - You're unsure about the deployment environment
-- You want the safest, most compatible option
+- You want an input that sends no commands to edge nodes
 
 **Consider `secondary_active` if:**
 - You're the only Sparkplug B consumer
@@ -450,7 +449,7 @@ spBv1.0/STATE/<host_id>
 ✅ **Can run multiple instances** - But be aware of potential rebirth storms
 
 **`primary` role**:
-⚠️ **Single instance only** - Publishes STATE messages for host arbitration
+⚠️ **Single instance only** - Publishes STATE messages for its `host_id`
 
 ### Metadata Enrichment
 
@@ -463,7 +462,7 @@ These are the main metadata fields that most users will need for processing Spar
 * `spb_message_type`: The Sparkplug message type (e.g., "NBIRTH", "NDATA", "NDEATH", "DBIRTH", "DDATA", "DDEATH")
 * `spb_group_id`: The Sparkplug Group ID of the source message
 * `spb_edge_node_id`: The Edge Node ID (equipment or gateway name)
-* `spb_device_id`: The Device ID. Node-level metrics with a value carry the Edge Node ID here. NDEATH events and node-level metrics without a value do not carry the field. With `include_edge_node_in_location: true`, a device metric whose UMH conversion fails carries `<edge_node>:<device>`
+* `spb_device_id`: The Device ID. Node-level metrics with a supported value carry the Edge Node ID here. NDEATH events and node-level metrics without a supported value do not carry the field. With `include_edge_node_in_location: true`, a device metric whose UMH conversion fails carries `<edge_node>:<device>`
 * `spb_device_key`: Combined device identifier in format "group_id/edge_node_id" or "group_id/edge_node_id/device_id"
 * `spb_topic`: The original MQTT topic the message was received from
 * `spb_metric_name`: The Sparkplug metric name (either from name field or alias_X format)
@@ -565,7 +564,7 @@ The input emits a `device_offline` event for every NDEATH, also for a late NDEAT
 
 ## Sparkplug B compatibility
 
-The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behaviour that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behavior that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
 
 The `primary` role is the least compatible: its STATE topic follows 3.0 and its payload follows 2.2, so edge nodes of neither version read it correctly. Use one of the secondary roles unless every edge node on the broker has been tested with it.
 

@@ -17,7 +17,7 @@ This output plugin **always operates as an Edge Node** because:
 
 The complementary [Sparkplug B Input plugin](../input/sparkplug-b-input.md) handles the Host role for consuming Sparkplug B data.
 
-**UMH-Core Format Requirement**: This output plugin only accepts data in the UMH-Core format (`{"value": X, "timestamp_ms": Y}`). When using the `uns` input plugin, data is already in the correct format. For other input sources, use the `tag_processor` to convert data to UMH-Core format before this output plugin.
+**UMH-Core Format Requirement**: For metrics that are not in the `metrics` configuration, this output plugin only accepts data in the UMH-Core format (`{"value": X, "timestamp_ms": Y}`). Configured metrics read their value from any top-level field through `value_from`. When using the `uns` input plugin, data is already in the correct format. For other input sources, use the `tag_processor` to convert data to UMH-Core format before this output plugin.
 
 **For Sparkplug B Architecture Overview**: See the [Sparkplug B Input plugin documentation](../input/sparkplug-b-input.md) for a comprehensive explanation of:
 - UMH's Modified Parris Method and how it differs from industry standards
@@ -185,7 +185,7 @@ This output plugin requires input data to be in **UMH-Core format**:
 
 **Message Metadata:**
 
-A message for a metric that is not in the `metrics` configuration needs `location_path` and `tag_name`; without them it publishes nothing. A message that carries configured metrics needs neither.
+A message for a metric that is not in the `metrics` configuration needs `location_path`, `tag_name` and `behavior.auto_extract_tag_name: true`; without them it publishes nothing. A message that carries configured metrics needs neither.
 
 - `location_path`: Hierarchical location (e.g., "enterprise.factory.line1.station1")
 - `tag_name`: Metric name (e.g., "temperature", "pressure")
@@ -229,7 +229,7 @@ This stateless behavior is acceptable for the majority of Sparkplug B use cases.
 
 ## Sparkplug B compatibility
 
-The output follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behaviour that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+The output follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behavior that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
 
 ### Deliberate differences
 
