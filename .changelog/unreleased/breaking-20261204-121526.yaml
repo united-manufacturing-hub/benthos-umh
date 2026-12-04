@@ -1,0 +1,3 @@
+kind: breaking
+body: 'EtherNet/IP input (ethernetip): a path whose byte length is odd, such as `1,0,1`, is now refused at startup, and an upgrade can stop an input that runs today. A tolerant controller reads only the declared path size and ignores the stray trailing byte, so such a path could connect by luck before the input checked it. If the input refuses a path that worked before, first check it for a missing slot number — the ordinary case is a port followed by a slot, e.g. `1,0`. To keep the odd path, set `allowOddLengthPath: true`: the input sends the path as-is and warns at startup while it is set, because the request declares a path size that disagrees with its bytes, which a strict controller refuses. (ENG-8521)'
+time: 2026-12-04T12:15:26.000000+00:00

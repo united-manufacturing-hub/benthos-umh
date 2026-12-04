@@ -16,6 +16,7 @@ package eip_plugin_test
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"strconv"
 	"unsafe"
@@ -88,6 +89,37 @@ tags:
 // The spec above carries the old, permanently skipped ParseYAML harness.
 // Everything below is the live way to test config parsing: ParseYAML, then
 // NewEthernetIPInput, then the exported test hook to reach the input.
+
+// oneTagYAML is the smallest data block that parses: the specs around the
+// path field exercise only the path, so nothing else may distract.
+const oneTagYAML = `
+tags:
+  - name: bool
+    type: bool
+`
+
+// parseEthernetIPConfig runs a config the way a user's benthos.yaml reaches
+// the input: ParseYAML, then the constructor. A non-nil log lets a spec read
+// what the input said at startup.
+func parseEthernetIPConfig(confYAML string, log *service.Logger) (*EIPInput, error) {
+	env := service.NewEnvironment()
+	parsedConf, err := EthernetIPConfigSpec.ParseYAML(confYAML, env)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := []service.MockResourcesOptFn{}
+	if log != nil {
+		opts = append(opts, service.MockResourcesOptUseLogger(log))
+	}
+	mgr := service.MockResources(opts...)
+	input, err := NewEthernetIPInput(parsedConf, mgr)
+	if err != nil {
+		return nil, err
+	}
+	return GetUnderlyingEIPInputForTest(input), nil
+}
+
 var _ = Describe("EthernetIP config parsing", func() {
 	type pathRow struct {
 		path         string
@@ -95,35 +127,19 @@ var _ = Describe("EthernetIP config parsing", func() {
 		mustRefuse   bool
 	}
 
-	const oneTagYAML = `
-tags:
-  - name: bool
-    type: bool
-`
-
-	parse := func(path string) (*EIPInput, error) {
-		confYAML := "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) + "\npollRate: 1000" + oneTagYAML
-		env := service.NewEnvironment()
-		parsedConf, err := EthernetIPConfigSpec.ParseYAML(confYAML, env)
-		if err != nil {
-			return nil, err
-		}
-
-		mgr := service.MockResources()
-		input, err := NewEthernetIPInput(parsedConf, mgr)
-		if err != nil {
-			return nil, err
-		}
-		return GetUnderlyingEIPInputForTest(input), nil
+	pathConf := func(path string) string {
+		return "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) + "\npollRate: 1000" + oneTagYAML
 	}
 
 	DescribeTable("the path field",
 		func(row pathRow) {
-			eipInput, err := parse(row.path)
+			eipInput, err := parseEthernetIPConfig(pathConf(row.path), nil)
 			if row.mustRefuse {
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring(strconv.Quote(row.path)),
 					"the error must name the offending value")
+				Expect(err.Error()).To(ContainSubstring("allowOddLengthPath"),
+					"the refusal must name the escape hatch, or the user is stuck")
 				return
 			}
 			Expect(err).NotTo(HaveOccurred())
@@ -152,6 +168,39 @@ tags:
 			mustRefuse: true,
 		}),
 	)
+
+	Describe("the allowOddLengthPath escape hatch", func() {
+		// capturedLogger returns a logger the spec can read, so it can see
+		// the startup warning the escape hatch owes the user.
+		capturedLogger := func() (*service.Logger, *logRecords) {
+			records := &logRecords{}
+			return service.NewLoggerFromSlog(slog.New(records)), records
+		}
+
+		It("lets the same odd-byte config through and warns that the guard is off", func() {
+			log, records := capturedLogger()
+			confYAML := "endpoint: 127.0.0.1\npath: \"1,0,1\"\nallowOddLengthPath: true\npollRate: 1000" + oneTagYAML
+
+			eipInput, err := parseEthernetIPConfig(confYAML, log)
+			Expect(err).NotTo(HaveOccurred(), "the escape hatch must let the config start")
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00, 0x01}))
+
+			warnings := records.messages(slog.LevelWarn)
+			Expect(warnings).NotTo(BeEmpty(), "using an escape hatch must be told, not silent")
+			Expect(warnings).To(ContainElement(ContainSubstring("allowOddLengthPath")),
+				"the warning must name the setting")
+			Expect(warnings).To(ContainElement(ContainSubstring("false")),
+				"the warning must say how to switch the hatch back")
+		})
+
+		It("says nothing when the hatch is not set", func() {
+			log, records := capturedLogger()
+			eipInput, err := parseEthernetIPConfig(pathConf("1,0"), log)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00}))
+			Expect(records.messages(slog.LevelWarn)).To(BeEmpty())
+		})
+	})
 })
 
 var _ = Describe("EIP plugin with mock CIP", func() {
