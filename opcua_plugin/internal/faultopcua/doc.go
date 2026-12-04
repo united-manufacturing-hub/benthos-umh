@@ -49,7 +49,7 @@
 // that returns nil, answer the way an honest server would, so Behavior{} is an
 // honest node and a hook that misbehaves only sometimes returns nil the rest of
 // the time. The hook is where the policy lives: a status with [Status], another
-// value with [Value], a sleep, a block on [Server.Done], a [Conn.Cut].
+// value with [Reading], a sleep, a block on [Server.Done], a [Conn.Cut].
 //
 // # Example
 //

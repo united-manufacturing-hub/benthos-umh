@@ -144,7 +144,7 @@ func New(t TB) *Server {
 // gopcua v0.9.1 stores the value as a closure it calls on the first read
 // (server/node.go:125-127), so the panic arrives on the service loop or on a
 // monitored-item goroutine, where nothing recovers it and it takes the test
-// binary with it. The same mistake inside a hook, through [Value], is caught
+// binary with it. The same mistake inside a hook, through [Reading], is caught
 // and fails the spec by name.
 func (s *Server) AddVariable(name string, value any) *Variable {
 	s.t.Helper()

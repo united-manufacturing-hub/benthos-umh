@@ -148,14 +148,14 @@ var _ = Describe("what the server refuses to let a spec do", func() {
 
 	// A hook is test code running on one of the server's goroutines, where
 	// an unrecovered panic takes the whole binary with it and the spec that
-	// caused it is never named. Value panics on a type OPC UA has no
+	// caused it is never named. Reading panics on a type OPC UA has no
 	// variant for, which is the way into this that costs nothing to write.
 	It("fails the spec when a hook panics, and keeps serving", func() {
 		fake := newFakeTB()
 		srv := faultopcua.New(fake)
 		v := srv.AddVariable("Setpoint", int32(7))
 		srv.Behave(v, faultopcua.Behavior{
-			Read: func(_ *faultopcua.Conn) *ua.DataValue { return faultopcua.Value(uint(7)) },
+			Read: func(_ *faultopcua.Conn) *ua.DataValue { return faultopcua.Reading(uint(7)) },
 		})
 		Expect(srv.Start(context.Background())).To(Succeed())
 		client := connectClient(srv)

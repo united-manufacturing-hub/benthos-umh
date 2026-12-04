@@ -88,7 +88,7 @@ var _ = Describe("a node that misbehaves", func() {
 				case <-flip:
 					return nil // the real value
 				default:
-					return faultopcua.Value(false)
+					return faultopcua.Reading(false)
 				}
 			},
 		})

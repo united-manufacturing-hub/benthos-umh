@@ -34,7 +34,7 @@ type Behavior struct {
 	// Read answers a read of the node's value. A nil result answers with
 	// the value the node really holds, so a Read that misbehaves only
 	// sometimes returns nil the rest of the time. Build the result with
-	// [Status] or [Value].
+	// [Status] or [Reading].
 	Read func(c *Conn) *ua.DataValue
 
 	// Write answers a write of the node's value. handled true answers the
@@ -85,7 +85,7 @@ func Status(code ua.StatusCode) *ua.DataValue {
 	}
 }
 
-// Value is a read answer carrying v, which is how a machine answers with a
+// Reading is a read answer carrying v, which is how a machine answers with a
 // value other than the one it holds. It panics on a type OPC UA has no
 // variant for, and a hook's panic fails the test.
-func Value(v any) *ua.DataValue { return server.DataValueFromValue(v) }
+func Reading(v any) *ua.DataValue { return server.DataValueFromValue(v) }
