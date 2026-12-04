@@ -1,8 +1,18 @@
 diff --git a/internal/impl/kafka/input_redpanda.go b/internal/impl/kafka/input_redpanda.go
-index 786cf22..89ac66b 100644
+index 786cf22..9178830 100644
 --- a/internal/impl/kafka/input_redpanda.go
 +++ b/internal/impl/kafka/input_redpanda.go
-@@ -164,72 +164,80 @@ To change strategies on a running group, first roll out a list with the old stra
+@@ -11,6 +11,9 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// Modified by UMH Systems GmbH in 2026: exports the input's constructor and
++// config fields.
+ 
+ package kafka
+ 
+@@ -164,72 +167,80 @@ To change strategies on a running group, first roll out a list with the old stra
  	)
  }
  
@@ -141,11 +151,11 @@ index 786cf22..89ac66b 100644
  func redpandaPartitionAssignmentFromConfig(conf *service.ParsedConfig) ([]kgo.GroupBalancer, error) {
 diff --git a/public/components/kafka/redpandaforward/redpandaforward.go b/public/components/kafka/redpandaforward/redpandaforward.go
 new file mode 100644
-index 0000000..2b49fed
+index 0000000..10eb7ce
 --- /dev/null
 +++ b/public/components/kafka/redpandaforward/redpandaforward.go
 @@ -0,0 +1,35 @@
-+// Copyright 2025 Redpanda Data, Inc.
++// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
 +// you may not use this file except in compliance with the License.
@@ -174,9 +184,90 @@ index 0000000..2b49fed
 +	return append(kafka.RedpandaInputConfigFields(), kafka.FranzReaderOrderedKeyPatternField())
 +}
 +
-+// NewRedpandaInput builds a redpanda input with connect's own constructor.
-+// A caller that sets key_pattern must drop the empty placeholder messages it
-+// produces.
++// NewRedpandaInput builds a redpanda input with connect's own constructor,
++// from a config parsed with a spec of ConfigFields. Records that key_pattern
++// drops are never delivered; their offsets are still committed.
 +func NewRedpandaInput(conf *service.ParsedConfig, res *service.Resources) (service.BatchInput, error) {
 +	return kafka.NewRedpandaInputFromConfig(conf, res)
++}
+diff --git a/public/components/kafka/redpandaforward/redpandaforward_test.go b/public/components/kafka/redpandaforward/redpandaforward_test.go
+new file mode 100644
+index 0000000..736f23c
+--- /dev/null
++++ b/public/components/kafka/redpandaforward/redpandaforward_test.go
+@@ -0,0 +1,75 @@
++// Copyright 2026 UMH Systems GmbH
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package redpandaforward_test
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/redpanda-data/benthos/v4/public/service"
++
++	"github.com/redpanda-data/connect/v4/public/components/kafka/redpandaforward"
++)
++
++const baseConfig = `
++seed_brokers: [ "localhost:9092" ]
++topics: [ "foo" ]
++consumer_group: cg
++`
++
++func parse(t *testing.T, yaml string) *service.ParsedConfig {
++	t.Helper()
++	conf, err := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).ParseYAML(yaml, nil)
++	require.NoError(t, err)
++	return conf
++}
++
++func TestUMHPatchRedpandaForwardConfigFields(t *testing.T) {
++	conf := parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`)
++
++	keyPattern, err := conf.FieldString("key_pattern")
++	require.NoError(t, err)
++	assert.Equal(t, `^umh\.v1\.`, keyPattern)
++
++	topics, err := conf.FieldStringList("topics")
++	require.NoError(t, err)
++	assert.Equal(t, []string{"foo"}, topics)
++}
++
++func TestUMHPatchRedpandaForwardNewRedpandaInput(t *testing.T) {
++	t.Run("builds without connecting", func(t *testing.T) {
++		in, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`), service.MockResources())
++		require.NoError(t, err)
++		require.NotNil(t, in)
++		require.NoError(t, in.Close(context.Background()))
++	})
++
++	t.Run("passes key_pattern to the reader", func(t *testing.T) {
++		_, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '('`), service.MockResources())
++		require.ErrorContains(t, err, "key_pattern")
++	})
++
++	t.Run("refuses key_pattern with unordered processing", func(t *testing.T) {
++		_, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`
++key_pattern: '^umh\.v1\.'
++unordered_processing:
++  enabled: true
++`), service.MockResources())
++		require.ErrorContains(t, err, "key_pattern cannot be combined with unordered_processing.enabled")
++	})
 +}
