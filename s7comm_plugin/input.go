@@ -215,14 +215,21 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 			batchToRead[i] = item.item
 		}
 
-		// Read the batch. A refused item is reported in its Err, which is not
-		// looked at: the value is then converted from the zeroed buffer.
+		// Read the batch
 		s.log.Debugf("Reading batch %d...", i+1)
 		if err := s.client.ReadItems(ctx, batchToRead); err != nil {
 			// Try to reconnect and skip this gather cycle to avoid hammering
 			// the network if the server is down or under load.
 			s.log.Errorf("Failed to read batch %d: %v", i+1, err)
 			return nil, nil, service.ErrNotConnected
+		}
+
+		// An item the PLC refused has no value. Failing the cycle keeps a made-up
+		// zero from reaching the user, and it is no lost connection, so no reconnect.
+		for index, item := range batchToRead {
+			if item.Err != nil {
+				return nil, nil, fmt.Errorf("the PLC refused %s: %w", b[index].address, item.Err)
+			}
 		}
 
 		// Read the data from the batch and decode it with the decoder of its type

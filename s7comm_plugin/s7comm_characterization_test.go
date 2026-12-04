@@ -44,10 +44,11 @@ import (
 type readRecorder struct {
 	gos7.Client // a nil client: any call the test does not expect panics
 
-	calls   [][]gos7.S7DataItem
-	values  [][]byte
-	failOn  int // 1-based request number that fails, 0 for none
-	perItem string
+	calls       [][]gos7.S7DataItem
+	values      [][]byte
+	failOn      int // 1-based request number that fails, 0 for none
+	perItem     string
+	perItemCall int // 1-based request in which the first item is refused, 0 for the first
 }
 
 func (r *readRecorder) AGReadMulti(items []gos7.S7DataItem, count int) error {
@@ -65,15 +66,24 @@ func (r *readRecorder) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	}
 	for index := range items {
 		if len(r.values) > 0 {
-			copy(items[index].Data, r.values[0])
+			// gos7 copies the bytes the request asked for: Amount elements of the word length.
+			asked := items[index].Amount * wordLengthBytes[items[index].WordLen]
+			value := r.values[0]
+			if len(value) > asked {
+				value = value[:asked]
+			}
+			copy(items[index].Data, value)
 			r.values = r.values[1:]
 		}
 	}
-	if r.perItem != "" && len(items) > 0 {
+	if r.perItem != "" && len(items) > 0 && (r.perItemCall == 0 || r.perItemCall == len(r.calls)) {
 		items[0].Error = r.perItem
 	}
 	return nil
 }
+
+// wordLengthBytes is how many bytes one element of an S7 word length holds.
+var wordLengthBytes = map[int]int{0x01: 1, 0x02: 1, 0x03: 1, 0x04: 2, 0x05: 2, 0x06: 4, 0x07: 4, 0x08: 4, 0x0F: 8}
 
 func mustHex(text string) []byte {
 	decoded, err := hex.DecodeString(text)
@@ -130,7 +140,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Entry("double int", "DB3.DI8", parsedItem{0x84, 0x07, 3, 8, 1, 0, 4}),
 		Entry("real", "DB1.R8", parsedItem{0x84, 0x08, 1, 8, 1, 0, 4}),
 		Entry("date and time", "DB1.DT0", parsedItem{0x84, 0x0F, 1, 0, 1, 0, 8}),
-		Entry("string of 30 characters", "DB4.S20.30", parsedItem{0x84, 0x03, 4, 20, 30, 0, 32}),
+		Entry("string of 30 characters", "DB4.S20.30", parsedItem{0x84, 0x03, 4, 20, 32, 0, 32}),
 		Entry("merker", "MK.W6", parsedItem{0x83, 0x04, 0, 6, 1, 0, 2}),
 		Entry("process input", "PE.X0.1", parsedItem{0x81, 0x01, 0, 0, 1, 1, 1}),
 		Entry("process output", "PA.B2", parsedItem{0x82, 0x02, 0, 2, 1, 0, 1}),
@@ -311,18 +321,27 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 			Expect([]int{float.Area, float.WordLen, float.DBNumber, float.Start, float.Bit, float.Amount}).To(Equal([]int{0x84, 0x08, 1, 12, 0, 1}))
 		})
 
-		// Pinned as it is today: the request asks for the declared length, and the
-		// buffer holds the two header bytes more. A full string therefore loses its
-		// last two characters. A fix changes the request and gets its own change.
-		It("asks for the declared string length and not for the two header bytes more (current behavior)", func() {
+		It("asks for the declared string length and for its two header bytes", func() {
 			input := newCharacterizedInput([]string{"DB1.S0.10"}, recorder)
 
 			_, _, err := input.ReadBatch(context.Background())
 			Expect(err).NotTo(HaveOccurred())
 
 			item := recorder.calls[0][0]
-			Expect(item.Amount).To(Equal(10))
+			Expect(item.Amount).To(Equal(12))
 			Expect(item.Data).To(HaveLen(12))
+		})
+
+		It("returns every character of a string that fills its declared length", func() {
+			recorder.values = [][]byte{mustHex("0a0a" + hex.EncodeToString([]byte("abcdefghij")))}
+			input := newCharacterizedInput([]string{"DB1.S0.10"}, recorder)
+
+			messages, _, err := input.ReadBatch(context.Background())
+
+			Expect(err).NotTo(HaveOccurred())
+			payload, err := messages[0].AsBytes()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(payload)).To(Equal("abcdefghij"))
 		})
 
 		It("returns ErrNotConnected and no messages when a request fails", func() {
@@ -340,20 +359,28 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 			Expect(ack).To(BeNil())
 		})
 
-		// Pinned as it is today: gos7 reports a refused item in the item and not
-		// as an error, the input does not look at it, and the value is read from
-		// the bytes that stayed zero. A fix gets its own change.
-		It("ignores the error a PLC reports for one item (current behavior)", func() {
+		It("fails the read and names the address when the PLC refuses an item", func() {
 			recorder.perItem = "Item not available"
 			input := newCharacterizedInput([]string{"DB99.W0"}, recorder)
 
+			messages, ack, err := input.ReadBatch(context.Background())
+
+			Expect(err).To(MatchError(And(ContainSubstring("DB99.W0"), ContainSubstring("Item not available"))))
+			Expect(err).NotTo(MatchError(service.ErrNotConnected), "a refused item is no lost connection, a reconnect would not help")
+			Expect(messages).To(BeNil())
+			Expect(ack).To(BeNil())
+		})
+
+		It("emits no message of a cycle in which one item was refused", func() {
+			recorder.perItem = "Item not available"
+			recorder.perItemCall = 2
+			input := newCharacterizedInput(byteAddresses(30), recorder)
+
 			messages, _, err := input.ReadBatch(context.Background())
 
-			Expect(err).NotTo(HaveOccurred())
-			Expect(messages).To(HaveLen(1))
-			payload, err := messages[0].AsBytes()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(string(payload)).To(Equal("0"))
+			Expect(err).To(HaveOccurred())
+			Expect(messages).To(BeNil())
+			Expect(len(recorder.calls)).To(BeNumerically(">=", 2), "the refusal was in a later request")
 		})
 
 		It("fails when there is no client yet", func() {
@@ -585,7 +612,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 		},
 		Entry("the highest bit", "DB1.X0.7", parsedEdge{0x01, 7, 1, 1}),
 		Entry("the lowest bit", "DB1.X0.0", parsedEdge{0x01, 0, 1, 1}),
-		Entry("a string of one character", "DB1.S0.1", parsedEdge{0x03, 0, 1, 3}),
+		Entry("a string of one character", "DB1.S0.1", parsedEdge{0x03, 0, 3, 3}),
 	)
 
 	DescribeTable("the bytes of a string read, at the edges",

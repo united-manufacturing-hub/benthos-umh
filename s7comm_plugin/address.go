@@ -228,10 +228,10 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 	case typeDateTime: // 8-byte
 		buflen = 8
 	case typeString:
-		amount = extra
-		// Extra bytes as the first byte is the max-length of the string and
-		// the second byte is the actual length of the string.
+		// The first byte of a string is its declared length and the second its
+		// actual length, so the request asks for two bytes more than the text.
 		buflen = extra + 2
+		amount = buflen
 	default:
 		return nil, nil, errors.New("invalid data type")
 	}

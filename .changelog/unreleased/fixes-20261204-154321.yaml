@@ -1,0 +1,3 @@
+kind: fixes
+body: 'S7 input (s7comm): an address the PLC refuses, for example in a data block that does not exist, no longer reads as 0. The read now fails with the address and the PLC''s reason in the log, and no message is sent for that read until the address is fixed. (ENG-8605)'
+time: 2026-12-04T15:43:21.03972+01:00
