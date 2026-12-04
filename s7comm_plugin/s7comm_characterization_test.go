@@ -162,7 +162,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		func(address, bytesHex string, want any) {
 			parsed, err := s7comm_plugin.ParseAddresses([]string{address})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(parsed[0].ConverterFunc(mustHex(bytesHex))).To(Equal(want))
+			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want))
 		},
 		Entry("bit set", "DB1.X0.0", "01", true),
 		Entry("bit clear", "DB1.X0.0", "00", false),
@@ -184,7 +184,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		func(bytesHex string, want time.Time) {
 			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.DT0"})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(parsed[0].ConverterFunc(mustHex(bytesHex))).To(Equal(want.UnixNano()))
+			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want.UnixNano()))
 		},
 		Entry("a usual time", "2401151030451230", time.Date(2024, 1, 15, 10, 30, 45, 123*int(time.Millisecond), time.UTC)),
 		Entry("the low nibble of the last byte is not used", "2401151030451239", time.Date(2024, 1, 15, 10, 30, 45, 123*int(time.Millisecond), time.UTC)),
@@ -216,7 +216,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 				}
 				parsed, err := s7comm_plugin.ParseAddresses([]string{address})
 				Expect(err).NotTo(HaveOccurred(), "type %s", token)
-				Expect(func() { parsed[0].ConverterFunc(parsed[0].Item.Data) }).NotTo(Panic(), "type %s", token)
+				Expect(func() { parsed[0].Decode(parsed[0].Item.Data) }).NotTo(Panic(), "type %s", token)
 			}
 		})
 
@@ -589,7 +589,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 		func(bytesHex string, want string) {
 			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.S0.10"})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(parsed[0].ConverterFunc(mustHex(bytesHex))).To(Equal(want))
+			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want))
 		},
 		Entry("only the two header bytes", "0a00", ""),
 		Entry("one character", "0a0141", "A"),

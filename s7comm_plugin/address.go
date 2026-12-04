@@ -50,13 +50,14 @@ var (
 	}
 )
 
-type S7DataItemWithAddressAndConverter struct {
-	Address       string
-	ConverterFunc converterFunc
-	Item          Item
+type readItem struct {
+	Address string
+	Decode  decoderFunc
+	Item    Item
 }
 
-type converterFunc func([]byte) any
+// decoderFunc turns the bytes read for an address into a value.
+type decoderFunc func([]byte) any
 
 // deprecatedAddressWarning returns a warning if the address uses the old format.
 // NOTE: when migrating configs the metadata address will change as well, keep that
@@ -80,19 +81,19 @@ func deprecatedAddressWarning(address string) string {
 		address, suggestion, groups[groupArea])
 }
 
-func ParseAddresses(addresses []string) ([]S7DataItemWithAddressAndConverter, error) {
-	parsedAddresses := make([]S7DataItemWithAddressAndConverter, 0, len(addresses))
+func ParseAddresses(addresses []string) ([]readItem, error) {
+	parsedAddresses := make([]readItem, 0, len(addresses))
 
 	for _, address := range addresses {
-		item, converter, err := handleFieldAddress(address)
+		item, decode, err := handleFieldAddress(address)
 		if err != nil {
 			return nil, fmt.Errorf("address %q: %w", address, err)
 		}
 
-		parsedAddresses = append(parsedAddresses, S7DataItemWithAddressAndConverter{
-			Address:       address,
-			ConverterFunc: converter,
-			Item:          *item,
+		parsedAddresses = append(parsedAddresses, readItem{
+			Address: address,
+			Decode:  decode,
+			Item:    *item,
 		})
 	}
 
@@ -111,7 +112,7 @@ func ParseAddresses(addresses []string) ([]S7DataItemWithAddressAndConverter, er
 	return parsedAddresses, nil
 }
 
-func handleFieldAddress(address string) (*Item, converterFunc, error) {
+func handleFieldAddress(address string) (*Item, decoderFunc, error) {
 	// Parse the address into the different parts
 	if !regexAddr.MatchString(address) {
 		return nil, nil, fmt.Errorf("invalid address %q", address)
@@ -137,14 +138,14 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 	if _, found := groups[groupStart]; !found {
 		return nil, nil, errors.New("start address is missing from address")
 	}
-	dtype := typeToken(groups[groupType])
+	token := typeToken(groups[groupType])
 
 	// Lookup the item values from names and check the params
 	areaCode, found := areaCodes[areaToken(groups[groupArea])]
 	if !found {
 		return nil, nil, errors.New("invalid area")
 	}
-	wordlen, found := typeCodes[dtype]
+	wordlen, found := typeCodes[token]
 	if !found {
 		return nil, nil, errors.New("unknown data type")
 	}
@@ -172,7 +173,7 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 
 	// Check the amount parameter if any
 	var extra, bit int
-	switch dtype {
+	switch token {
 	case typeString:
 		// We require an extra parameter
 		x := groups[groupExtra]
@@ -211,7 +212,7 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 	// Get the required buffer size
 	amount := 1
 	var buflen int
-	switch dtype {
+	switch token {
 	case typeBit, typeByte, typeChar: // 8-bit types
 		buflen = 1
 	case typeWord, typeInt: // 16-bit types
@@ -240,8 +241,8 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 		Data:       make([]byte, buflen),
 	}
 
-	// Determine the type converter function
-	f := determineConversion(dtype)
+	// Determine the type decode function
+	f := decoderFor(token)
 	return item, f, nil
 }
 

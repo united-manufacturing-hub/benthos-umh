@@ -33,9 +33,9 @@ const (
 )
 
 // BuildBatches splits S7 addresses into batches that respect protocol limits.
-func BuildBatches(items []S7DataItemWithAddressAndConverter, pduSize int) ([][]S7DataItemWithAddressAndConverter, error) {
-	var batches [][]S7DataItemWithAddressAndConverter
-	var batch []S7DataItemWithAddressAndConverter
+func BuildBatches(items []readItem, pduSize int) ([][]readItem, error) {
+	var batches [][]readItem
+	var batch []readItem
 
 	reqBytes := reqHeaderSize
 	respBytes := respHeaderSize

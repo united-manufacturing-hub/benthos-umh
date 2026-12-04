@@ -35,8 +35,8 @@ type S7CommInput struct {
 	Timeout          time.Duration
 	Client           Client
 	Log              *service.Logger
-	ParsedAddresses  []S7DataItemWithAddressAndConverter   // All parsed addresses (before batching)
-	Batches          [][]S7DataItemWithAddressAndConverter // Batches calculated after connect with actual PDU
+	ParsedAddresses  []readItem   // All parsed addresses (before batching)
+	Batches          [][]readItem // Batches calculated after connect with actual PDU
 	DisableCPUInfo   bool
 
 	// newClient opens the connection. It is the gos7 adapter unless a test sets another.
@@ -227,10 +227,10 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 			return nil, nil, service.ErrNotConnected
 		}
 
-		// Read the data from the batch and convert it using the converter function
+		// Read the data from the batch and decode it with the decoder of its type
 		for _, item := range b {
-			// Execute the converter function to get the converted data
-			convertedData := item.ConverterFunc(item.Item.Data)
+			// Run the decoder to get the value
+			convertedData := item.Decode(item.Item.Data)
 
 			// Convert any type of convertedData to a string.
 			// The fmt.Sprintf function is used here for its ability to handle various types gracefully.
