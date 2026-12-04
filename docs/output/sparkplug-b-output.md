@@ -223,3 +223,61 @@ Component Start 2: bdSeq=0 → reconnect → bdSeq=1 → reconnect → bdSeq=2
 ### Recommendation
 
 This stateless behavior is acceptable for the majority of Sparkplug B use cases. Many industrial Edge Node implementations also reset bdSeq on restart. If your specific use case requires persistent bdSeq across component restarts, consider using a dedicated Sparkplug B implementation with persistent storage capabilities.
+## Sparkplug B compatibility
+
+The output follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behaviour that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+
+### Deliberate differences
+
+| ID | What the output does | What Sparkplug expects | Reason |
+|----|----------------------|------------------------|--------|
+| OUT-STATE-02 | Never reads the primary host's STATE, also with several brokers | Edge nodes subscribe to the primary host's STATE and move to a broker where it is online (2.2 required, 3.0 SHOULD) | The output does not depend on one primary host, so UMH can run next to another primary host such as Ignition |
+| OUT-BIRTH-12 | Publishes NBIRTH and DBIRTH with the QoS from `mqtt.qos` and the retain flag set | Births use QoS 0 and are not retained (3.0 MUST) | Retained births give a host that connects later the current state |
+| OUT-DATA-06 | Publishes NDATA and DDATA with the QoS from `mqtt.qos`, default 1 | Data messages use QoS 0 (3.0 MUST) | QoS 1 delivers each value at least once. `mqtt.qos` also sets the QoS of the NDEATH Will, which 3.0 fixes at 1 |
+| OUT-DATA-05 | Publishes every pipeline message, also when the value did not change | Publish a metric only when its value changes (3.0 SHOULD) | The pipeline decides what is sent. The downsampler with deadband threshold 0 drops unchanged values |
+| OUT-DATA-08 | Publishes each pipeline message as its own DATA message | Several values are combined into one DATA message (3.0 SHOULD) | One UMH message becomes one DATA message, so no value waits for others |
+| OUT-SESS-05 | Starts bdSeq at 0 again after a process restart | bdSeq increases with every connect (2.2 SHOULD, 3.0 MUST) | The output keeps no state across restarts (see [Stateless Architecture Limitations](#stateless-architecture-limitations)) |
+| OUT-ID-03 | Separates folders in metric names with `:`, for example `motor:diagnostics:temperature` | Folders are separated by `/` (2.2 and 3.0 SHOULD) | UMH's Modified Parris Method (see the [input docs](../input/sparkplug-b-input.md#umhs-modified-parris-method)) |
+
+### Known limitations
+
+| ID | What the output does | What Sparkplug expects | What you notice |
+|----|----------------------|------------------------|-----------------|
+| OUT-BIRTH-10 | After a reconnect, publishes the NBIRTH and then DDATA for devices it has seen before, without a new DBIRTH | After every NBIRTH, each device publishes a DBIRTH before its data (2.2 required, 3.0 MUST) | Hosts cannot decode the DDATA, because its aliases were defined in the previous connection. They drop the data or send rebirth requests |
+| OUT-ALIAS-01 | Without configured metrics, gives the first metric alias 1, the alias of `Node Control/Rebirth` | Each alias is unique within one edge node (2.2 and 3.0 MUST) | Hosts map alias 1 to two metrics |
+| OUT-ALIAS-02 | Gives the same alias to metrics with the same name on two devices | Each alias is unique within one edge node (2.2 and 3.0 MUST) | Hosts that key aliases per edge node assign one device's values to the other |
+| OUT-VAL-02 | Publishes a value it cannot encode with neither a value nor the null flag, in births and in data messages. This covers every value of a UInt8 to UInt64 metric, negative values of Int8 to Int64 metrics, a text for a numeric metric, and a decimal for a metric first seen as an integer. A String metric without any value appears in a birth as the text `<nil>` | Every metric carries a value or the null flag (2.2 and 3.0 MUST) | Hosts show the metric without a value, and the value is lost |
+| OUT-SESS-11 | Uses the client ID `benthos-sparkplug-output` when `mqtt.client_id` is not set | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | Two outputs with the default on one broker disconnect each other again and again. Set `mqtt.client_id` |
+| OUT-SESS-07 | Increases bdSeq in the NBIRTH after a rebirth request, while the registered NDEATH Will keeps the old value | The NBIRTH and the NDEATH of one connection carry the same bdSeq (2.2 SHOULD, 3.0 MUST) | When the connection is lost later, hosts that compare bdSeq treat the NDEATH as one from an earlier session and keep the node online |
+| OUT-SESS-06 | Keeps the same bdSeq after a reconnect | bdSeq increases with every MQTT connect (2.2 SHOULD, 3.0 MUST) | Hosts cannot tell an NDEATH of the old connection from one of the new |
+| OUT-BIRTH-03 | Continues the seq counter in the NBIRTH that answers a rebirth request | Every NBIRTH has seq 0 (2.2 and 3.0 MUST) | Hosts that check the NBIRTH seq see a wrong value |
+| OUT-CMD-02 | Subscribes to its NCMD topic after it published the NBIRTH | Subscribe to commands before the NBIRTH (3.0 MUST) | A rebirth request sent right after the NBIRTH can be lost |
+| OUT-DEATH-04 | Never publishes a DDEATH unless `identity.device_id` is set | The edge node publishes a DDEATH when a device stops (2.2 required, 3.0 MUST) | A device whose data stopped keeps its last values as current in every host. The NDEATH still marks the whole node offline when the output stops |
+| OUT-BIRTH-02 | With `identity.device_id` set, publishes a DBIRTH and never an NBIRTH | The NBIRTH comes first (2.2 and 3.0 MUST) | The device belongs to a node that hosts never saw born |
+| OUT-SESS-03 | With `identity.device_id` set, registers a DDEATH as the MQTT Will | The Will is the NDEATH (2.2 definition, 3.0 MUST) | When the connection drops, hosts do not see the node go offline |
+| OUT-DEATH-06 | With `identity.device_id` set, publishes a DDEATH and no NDEATH on a clean shutdown | An NDEATH is published before the disconnect (3.0 MUST) | Hosts do not see the node go offline |
+| OUT-BIRTH-13 | With configured metrics and `behavior.retain_last_values: true`, puts into a birth the last value it tried to publish under that metric name, from any device, also when that publish failed | A birth carries the current value of each metric (2.2 and 3.0 MUST) | A DBIRTH can show another device's value |
+| OUT-ALIAS-03 | Does not check configured aliases for duplicates, and repeats configured metrics in the NBIRTH and every DBIRTH | Each alias is unique within one edge node (2.2 and 3.0 MUST) | Duplicate aliases reach every host. Give each configured metric a unique alias |
+| OUT-ID-02 | Accepts `+`, `/` and `#` in group, edge node and device IDs, also in a device ID derived from `location_path` | IDs do not contain these characters (2.2 definition, 3.0 MUST NOT) | Topics turn into wildcards or gain extra levels |
+| OUT-SESS-01 | With several broker URLs, starts a second MQTT client with the same client ID after a connect timeout, while the first keeps connecting | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | The two clients disconnect each other |
+| OUT-BIRTH-01 | After a reconnect, can publish a message that was being written when the connection dropped before the NBIRTH | The NBIRTH is the first message of a connection (2.2 and 3.0 MUST) | Hosts receive data before the birth that defines it. Only in a race after a reconnect |
+| OUT-BIRTH-09 | When a DBIRTH publish fails, the retry of the same message publishes DDATA with an alias no DBIRTH defined | A DBIRTH lists every metric the device will publish (2.2 and 3.0 MUST) | Hosts cannot decode the new alias. Only after a failed publish |
+| OUT-CMD-04 | After a failed DATA publish, leaves out of the rebirth DBIRTH the device's metrics that have no last value | A DBIRTH lists every metric the device will publish (2.2 and 3.0 MUST) | Later DDATA carries an alias the rebirth did not define. Only after a failed publish |
+| OUT-DATA-01 | Uses up a seq number for a message whose publish fails | seq is one more than in the previous message sent (2.2 and 3.0 MUST) | Hosts see a gap and may send a rebirth request. Only after a failed publish |
+| OUT-DEATH-03 | Puts seq 0 into the NDEATH | 2.2: every message carries a seq (MUST). 3.0: the NDEATH has no seq (MUST NOT) | Strict 3.0 hosts flag it |
+| OUT-BIRTH-11 | Publishes the DBIRTH of a device that appears mid-session after DDATA of other devices | All DBIRTHs come before any data message (3.0 MUST, literal reading) | Only strict 3.0 hosts notice. UMH devices come from location paths that appear at runtime |
+| OUT-ID-06 | Allows a metric name that is also the folder of another, for example `motor` and `motor:temperature` | A folder stays a folder (2.2 and 3.0 SHOULD) | Hosts that build a folder tree cannot show both |
+| OUT-ID-04 | Allows names that differ only in upper and lower case | Names do not differ only in case (3.0 SHOULD NOT) | Hosts that ignore case merge the two |
+| OUT-DATA-03 | Includes the datatype of each metric in data messages | Data messages leave the datatype out (3.0 SHOULD NOT) | Nothing in practice |
+
+### Sparkplug 3.0 rules not implemented
+
+| ID | What the output does | What Sparkplug 3.0 expects | What you notice |
+|----|----------------------|----------------------------|-----------------|
+| OUT-CMD-05 | Continues publishing data while it answers a rebirth request | Data stops until the new births are out (MUST) | A host receives DDATA between its request and the DBIRTH |
+| OUT-SESS-04 | Registers the NDEATH Will with the QoS from `mqtt.qos` and the retain flag set | QoS 1, not retained (MUST; 2.2 has no rule) | The broker keeps the NDEATH, and hosts that subscribe later receive it while the node runs |
+| OUT-SESS-08 | Sends bdSeq as UInt64 | bdSeq is Int64 (MUST; 2.2 examples use UInt64) | Strict 3.0 hosts and the 3.0 test kit flag it |
+| OUT-SESS-10 | Lets bdSeq grow past 255 | bdSeq runs from 0 to 255 and starts at 0 again (MUST) | After 256 rebirth requests in one process, strict 3.0 hosts flag it |
+| OUT-SESS-09 | Accepts `mqtt.clean_session: false` | Clean session is always true (MUST) | The broker keeps old subscriptions and queued messages across reconnects |
+| OUT-BIRTH-05 | Gives `Node Control/Rebirth` alias 1 | That metric has no alias (MUST NOT) | Strict 3.0 hosts and the 3.0 test kit flag it |
+| OUT-BIRTH-06 | Sends bdSeq and `Node Control/Rebirth` in the NBIRTH without a timestamp | Every metric in a birth has a timestamp (MUST) | Strict 3.0 hosts and the 3.0 test kit flag it |

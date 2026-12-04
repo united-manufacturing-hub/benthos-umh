@@ -573,3 +573,53 @@ The Sparkplug B input plugin processes **bdSeq** values from incoming Edge Node 
 **Recommendation:**
 The input plugin handles both persistent and stateless Edge Node bdSeq patterns correctly. No special configuration is needed - the plugin automatically adapts to different Edge Node implementations and their bdSeq behaviors.
 
+
+## Sparkplug B compatibility
+
+The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behaviour that differs from either version. The ID in each row refers to the plugin's specification, `sparkplug_plugin/SPECIFICATION.md` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+
+The `primary` role is the least compatible: its STATE topic follows 3.0 and its payload follows 2.2, so edge nodes of neither version read it correctly. Use one of the secondary roles unless every edge node on the broker has been tested with it.
+
+### Deliberate differences
+
+| ID | What the input does | What Sparkplug expects | Reason |
+|----|---------------------|------------------------|--------|
+| IN-CMD-04 | The role `secondary_active` sends rebirth requests | Only the primary host commands edge nodes (3.0 SHOULD; other 3.0 sections allow any host) | UMH can request rebirths next to another primary host such as Ignition |
+| IN-DEATH-04 | After an NDEATH or DDEATH, emits a `device_offline` event but marks no metric stale | The host marks the metrics stale (2.2 SHOULD, 3.0 MUST) | The UNS payload holds only `value` and `timestamp_ms`, so it has no field for a stale mark. The event carries the offline state |
+| IN-DATA-05 | Emits historical values like current values, with the metadata `spb_is_historical` | A historical value is not treated as current (2.2 and 3.0 SHOULD NOT) | The flag reaches the pipeline, which decides |
+
+### Known limitations
+
+| ID | What the input does | What Sparkplug expects | What you notice |
+|----|---------------------|------------------------|-----------------|
+| IN-SESS-06 | Uses the client ID `benthos-sparkplug-input` when `mqtt.client_id` is not set | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | Two inputs with the default on one broker disconnect each other again and again. Set `mqtt.client_id` |
+| IN-DEATH-03 | Emits a `device_offline` event also for a late NDEATH of an earlier session and for a duplicate NDEATH | The host matches an NDEATH to its NBIRTH by bdSeq and ignores the others (3.0 MUST) | A running node shows as offline. The log says "Ignoring stale NDEATH", but the event is emitted |
+| IN-STATE-04 | In every role, also the default `secondary_passive`, registers a retained `OFFLINE` Will on `spBv1.0/STATE/<identity.edge_node_id>` | 2.2: only the primary host publishes STATE (definition). 3.0: every host publishes its own STATE (MUST) | If a secondary input uses the ID of a primary host, its lost connection marks that primary host offline for every edge node |
+| IN-STATE-01 | In the role `primary`, publishes STATE on `spBv1.0/STATE/<host_id>` | 2.2: `STATE/<host_id>` (definition). 3.0: `spBv1.0/STATE/<host_id>` (MUST) | 2.2 edge nodes never see the host. 3.0 edge nodes see the topic but cannot read the payload |
+| IN-STATE-06 | In the role `primary`, publishes the text `ONLINE` | 2.2: the text `ONLINE`. 3.0: JSON with `online` and `timestamp` (MUST) | 3.0 edge nodes read the host as offline |
+| IN-STATE-02 | Registers the text `OFFLINE` as the STATE Will | 2.2: the text `OFFLINE`. 3.0: JSON with `online: false` (MUST) | 3.0 edge nodes cannot read it |
+| IN-STATE-07 | In the role `primary`, publishes `ONLINE` without the retain flag | `ONLINE` is retained (2.2 definition, 3.0 MUST) | An edge node that connects later finds no `ONLINE`. After an unclean stop it finds the retained `OFFLINE` and treats the running host as offline |
+| IN-STATE-09 | In the role `primary`, publishes `OFFLINE` as text and not retained on a clean shutdown | JSON, QoS 1, retained (3.0 MUST; 2.2 has no rule) | 3.0 edge nodes cannot read it |
+| IN-STATE-12 | In the role `primary`, publishes no `ONLINE` on a connection where a subscription reported an error | The primary host publishes `ONLINE` on every connect, as its first message (2.2 and 3.0 MUST) | Edge nodes that wait for the primary host see it offline while it runs |
+| IN-STATE-05 | In the role `primary`, can publish a rebirth request before `ONLINE` after a connect | `ONLINE` is the first message (2.2 and 3.0 MUST) | Edge nodes get a command from a host that still looks offline |
+| IN-STATE-03 | Registers the STATE Will with the QoS from `mqtt.qos` | The STATE Will uses QoS 1 (2.2 definition, 3.0 MUST) | Only with `mqtt.qos` 0 or 2 |
+| IN-STATE-11 | Checks `identity.edge_node_id` only for being non-empty, and only in the role `primary` | The host ID contains no MQTT special characters (2.2 definition) | With `+` or `#`, the broker rejects the connection in every role |
+| IN-SEQ-03 | Does not count a DDEATH in its seq tracking, so the next message after it looks like a gap | The host checks the seq order of birth and data messages (3.0 required), and a DDEATH carries the next seq (3.0 MUST) | The roles `secondary_active` and `primary` send a needless rebirth request after every DDEATH |
+| IN-SESS-03 | When one subscription fails, for example for the group `#`, leaves the groups listed after it unsubscribed until the next connect | The host subscribes to the namespace right after connecting (3.0 MUST) | The data of those groups is missing. Only after a failed subscription |
+| IN-SESS-01 | With several broker URLs, starts a second MQTT client with the same client ID after a connect timeout | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | The two clients disconnect each other |
+| IN-DEATH-05 | Uses the time it processed a DDEATH as the event time | 2.2: the receive time (SHOULD). 3.0: the timestamp in the DDEATH payload (MUST) | Historians store the processing time instead of the device's offline time |
+| IN-DATA-02 | Never stores or resolves alias 0 | Any number is a valid alias (2.2 and 3.0 definition) | Metrics with alias 0 arrive as `alias_0` without their name. Only edge nodes that use alias 0 are affected |
+| IN-DATA-06 | Drops the `is_transient` flag of a metric | Transient metrics are not stored in a historian (2.2 and 3.0 SHOULD NOT) | Historians store values the edge node marked as transient |
+| IN-CMD-02 | Includes the datatype of the rebirth metric in the request | Commands leave the datatype out (3.0 SHOULD NOT) | Nothing in practice |
+
+### Sparkplug 3.0 rules not implemented
+
+| ID | What the input does | What Sparkplug 3.0 expects | What you notice |
+|----|---------------------|----------------------------|-----------------|
+| IN-SESS-04 | Emits nothing when it loses the connection to the broker | The host marks all metrics stale (MUST; 2.2 describes it) | Consumers keep treating the last values as current |
+| IN-DEATH-02 | Emits one event for an NDEATH, none for the node's devices | The host marks every device of the node offline (MUST) | Consumers that track devices keep them online |
+| IN-STATE-08 | Does not subscribe to its own STATE topic in any role | The host subscribes to its own STATE and publishes `ONLINE` again if another client overwrote it (MUST) | After such an overwrite, edge nodes see the host offline |
+| IN-SEQ-02 | In the active roles, sends a rebirth request at once on a seq gap | The host waits for a reorder timeout first (SHOULD) | With clustered brokers, which can deliver out of order, the input sends needless rebirth requests |
+| IN-SEQ-01 | Does not check the seq of NBIRTH and DBIRTH | The host checks the seq of births too (required) | A lost message right before a birth goes unnoticed |
+| IN-CMD-03 | Sends rebirth requests with the QoS from `mqtt.qos`, default 1 | Commands use QoS 0 (MUST) | Strict 3.0 edge nodes and the 3.0 test kit flag it |
+| IN-SESS-02 | Accepts `mqtt.clean_session: false` | Clean session is always true (MUST) | The broker keeps old subscriptions and queued messages across reconnects |
