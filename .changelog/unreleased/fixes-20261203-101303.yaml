@@ -1,3 +1,3 @@
 kind: fixes
-body: 'EtherNet/IP input (ethernetip): the empty path is accepted as a zero-length route path, so a device that needs no routing, such as a Micro820, can be configured. The path field also gained a description that names the port and the chassis slot, with examples. (ENG-8521)'
+body: 'EtherNet/IP input (ethernetip): an empty path (`path: ""`) was refused at startup, so a device that needs no routing, such as a Micro820, could not be configured. A path written with spaces, such as `1, 0`, was refused too. Both are now accepted, and a path the input refuses names the element that is wrong. (ENG-8521)'
 time: 2026-12-03T10:13:03.000000+00:00
