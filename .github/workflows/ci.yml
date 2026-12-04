@@ -16,9 +16,11 @@
 name: CI
 
 on:
+  # No branches filter: a stacked pull request bases on the pull request below
+  # it, not on staging, so the filter would silence CI for every PR in a stack.
   pull_request:
-    branches: [staging]
   merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read

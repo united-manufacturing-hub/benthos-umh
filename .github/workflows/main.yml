@@ -17,9 +17,12 @@ name: main
 
 on:
   push:
+    # Staging only: this is the staging image and must not widen.
     branches: [staging]
+  # No branches filter: a stacked pull request bases on the pull request below
+  # it, not on staging, and still needs its sha- image and PR comment.
   pull_request:
-    branches: [staging]
+  workflow_dispatch:
 
 jobs:
   build-docker:
