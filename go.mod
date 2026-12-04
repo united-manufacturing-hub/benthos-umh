@@ -538,4 +538,4 @@ require (
 // Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 
-replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.1
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
