@@ -35,9 +35,9 @@ func (c *Client) Read(tag string, data any) error {
 	switch data := data.(type) {
 	case *bool:
 		return readInto(c, tag, data)
-	case *byte:
+	case *byte: // *uint8 is *byte
 		return readInto(c, tag, data)
-	case *int8: // *uint8 matches *byte above: Go spells uint8 and byte the same type, not int8
+	case *int8:
 		return readInto(c, tag, data)
 	case *int16:
 		return readInto(c, tag, data)
@@ -78,9 +78,6 @@ func (c *Client) Read(tag string, data any) error {
 		values, err := c.readTag(tag, gologix.CIPTypeUDINT, uint16(words))
 		if err != nil {
 			return err
-		}
-		if len(values) != words {
-			return fmt.Errorf("reading tag %q: the reply carries %d words, not the %d requested", tag, len(values), words)
 		}
 		for w, value := range values {
 			word, ok := value.(uint32)
@@ -282,9 +279,6 @@ func readSlice[T gologix.GoLogixTypes](c *Client, tag string, data []T) error {
 	values, err := c.readTag(tag, ct, uint16(len(data)))
 	if err != nil {
 		return err
-	}
-	if len(values) != len(data) {
-		return fmt.Errorf("reading tag %q: the reply carries %d elements, not the %d requested", tag, len(values), len(data))
 	}
 	for i := range data {
 		value, ok := values[i].(T)

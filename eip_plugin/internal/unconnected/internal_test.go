@@ -107,7 +107,8 @@ var _ = Describe("the wire format", func() {
 	// Pins the Padded EPATH of the route path (Volume 1 Table 3-5.22,
 	// §C-1.4.1): gologix's ParsePath writes an IP address port segment
 	// without its pad, and paddedRoute inserts the pad after that segment,
-	// wherever it sits, so the route is whole words.
+	// wherever it sits, so the route is whole words. A route that carries
+	// the pad already keeps it, and gets no second one.
 	Describe("paddedRoute", func() {
 		DescribeTable("pads every extended port segment",
 			func(path string, want []byte) {
@@ -140,6 +141,39 @@ var _ = Describe("the wire format", func() {
 			// an even link address carries no pad
 			Entry("2,10.0.0.1", "2,10.0.0.1",
 				slices.Concat([]byte{0x12, 0x08}, []byte("10.0.0.1"))),
+		)
+
+		// The eip input's buildCIPPath turns each decimal element of the
+		// path into one byte, so a user routing through an IP address types
+		// the segment as the spec writes it (Table C-1.2), pad included.
+		// buildCIPPath lives in the eip_plugin package, which imports this
+		// one, so each entry spells out the bytes it writes.
+		DescribeTable("keeps the pad of a route that carries it",
+			func(route []byte, want []byte) {
+				got, err := paddedRoute(route)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got).To(equalBytes(want))
+
+				frame := buildUnconnectedSend([]byte{0x4C, 0x00}, got)
+				Expect(int(frame[12])*2).To(Equal(len(want)), "the frame announces the wrong word count for the route")
+			},
+			Entry(`the bytes buildCIPPath writes for "18,13,49,57,50,46,49,54,56,46,49,46,49,48,48,0,1,0"`,
+				slices.Concat([]byte{0x12, 0x0D}, []byte("192.168.1.100"), []byte{0x00, 0x01, 0x00}),
+				slices.Concat([]byte{0x12, 0x0D}, []byte("192.168.1.100"), []byte{0x00, 0x01, 0x00})),
+			Entry(`the bytes buildCIPPath writes for "18,13,49,57,50,46,49,54,56,46,49,46,49,48,48,0"`,
+				slices.Concat([]byte{0x12, 0x0D}, []byte("192.168.1.100"), []byte{0x00}),
+				slices.Concat([]byte{0x12, 0x0D}, []byte("192.168.1.100"), []byte{0x00})),
+			Entry(`the bytes buildCIPPath writes for "1,0,18,11,…,0,1,0", a padded segment in the middle`,
+				slices.Concat([]byte{0x01, 0x00, 0x12, 0x0B}, []byte("192.168.2.1"), []byte{0x00, 0x01, 0x00}),
+				slices.Concat([]byte{0x01, 0x00, 0x12, 0x0B}, []byte("192.168.2.1"), []byte{0x00, 0x01, 0x00})),
+			// Table C-1.2's own example: port 5, a 15-byte IP address, the pad
+			Entry("Table C-1.2's padded TCP port 5 segment",
+				slices.Concat([]byte{0x15, 0x0F}, []byte("130.151.137.105"), []byte{0x00}),
+				slices.Concat([]byte{0x15, 0x0F}, []byte("130.151.137.105"), []byte{0x00})),
+			// the same segment without its pad, followed by 1,0
+			Entry("Table C-1.2's TCP port 5 segment without its pad",
+				slices.Concat([]byte{0x15, 0x0F}, []byte("130.151.137.105"), []byte{0x01, 0x00}),
+				slices.Concat([]byte{0x15, 0x0F}, []byte("130.151.137.105"), []byte{0x00, 0x01, 0x00})),
 		)
 
 		// a last segment cut short goes out unchanged, as the connected
@@ -201,6 +235,23 @@ var _ = Describe("the wire format", func() {
 		Entry("0x04 with additional status is the target's", cipReply{general: 0x04, additional: []uint16{0x0000}}, true, false, byte(0), nil),
 		Entry("0x01 0x0100 is no routing error", cipReply{general: 0x01, additional: []uint16{0x0100}, data: []byte{0x02}}, false, false, byte(0), []byte{0x02}),
 		Entry("a partial transfer keeps its data", cipReply{general: 0x06, data: []byte{0xC4, 0x00, 0x39, 0x30}}, true, false, byte(0), []byte{0x39, 0x30}),
+	)
+
+	// Pins the advice a refused request's error gives, by the general
+	// status's meaning in Volume 1 Table B-1.1. A status with no advice
+	// still names itself.
+	DescribeTable("statusError advises by general status",
+		func(e *statusError, want string) {
+			Expect(e.Error()).To(ContainSubstring(want))
+			Expect(e.Error()).To(ContainSubstring(fmt.Sprintf("general status 0x%02X", e.general)))
+		},
+		Entry("0x01 0x0100, a connection failure", &statusError{general: 0x01, additional: []uint16{0x0100}}, "check the path setting"),
+		Entry("0x04, a path segment error at the target", &statusError{general: 0x04, additional: []uint16{0x0000}}, "check the tag name or the attribute"),
+		Entry("0x05, a path destination unknown", &statusError{general: 0x05}, "check that it exists on the controller"),
+		Entry("0x08, a service not supported", &statusError{general: 0x08}, "the device does not support this read"),
+		Entry("0x0F, with no advice", &statusError{general: 0x0F}, "the controller refused the request ["),
+		Entry("a routing error", &statusError{general: 0x01, routing: true, remainingPath: 2}, "2 words of the route path still to go; check the path setting"),
+		Entry("a partial transfer", &statusError{general: 0x06}, "lower its length setting"),
 	)
 
 	// Pins the SendRRData wrapper: the interface handle, the timeout of 0

@@ -17,7 +17,6 @@ package unconnected
 import (
 	"errors"
 	"net"
-	"strconv"
 	"time"
 
 	"github.com/danomagnum/gologix"
@@ -173,8 +172,11 @@ var _ = Describe("Client", func() {
 			refuse := srv.RefuseRegisterSession()
 			client := newTestClient(srv)
 
-			Expect(client.Connect()).To(MatchError(ContainSubstring("0x0069")),
+			err := client.Connect()
+			Expect(err).To(MatchError(ContainSubstring("0x0069")),
 				"Connect against a refused session did not return the encapsulation status 0x0069")
+			Expect(err).To(MatchError(ContainSubstring("check that it is an EtherNet/IP device")),
+				"the error does not say what to check")
 			Expect(refuse.Count()).To(Equal(1), "the target never refused the session, so this spec proved nothing")
 			Expect(client.Connected()).To(BeFalse(), "a refused RegisterSession left the client connected")
 
@@ -224,20 +226,6 @@ var _ = Describe("Client", func() {
 			Expect(client.Disconnect()).NotTo(Succeed(),
 				"Disconnect after a failed dial succeeded, want the already-disconnected error")
 		})
-
-		// Pins that the client dials the port the controller names, not only
-		// the default one: faulteip listens on a free port.
-		It("connects at the configured port", func() {
-			srv := faulteip.New(GinkgoT())
-			client := NewClient(gologix.Controller{
-				IpAddress: srv.Host(),
-				Port:      srv.Port(),
-			}, testTimeout)
-
-			Expect(client.Connect()).To(Succeed(), "Connect at %s", strconv.Itoa(int(srv.Port())))
-			Expect(onlyConn(srv).Handle()).NotTo(BeZero(),
-				"the session was never registered, so this spec proved nothing")
-		})
 	})
 
 	Describe("Disconnect", func() {
@@ -275,9 +263,9 @@ var _ = Describe("Client", func() {
 	})
 
 	Describe("reading while not connected", func() {
-		// Pins the seam: a read on a client with no session is an error,
-		// never an implicit connect, so the input's reconnect stays in
-		// charge of connecting.
+		// Pins the client behind the input's `CIPReader` interface: a read
+		// on a client with no session is an error, never an implicit
+		// connect, so the input's reconnect stays in charge of connecting.
 		It("is an error and never connects on its own", func() {
 			srv := faulteip.New(GinkgoT())
 			client := newTestClient(srv)

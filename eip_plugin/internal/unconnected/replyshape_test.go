@@ -78,6 +78,7 @@ type fakeTarget struct {
 	handler  func(hdr rawHeader, body []byte) fakeReply
 	register registerScript
 	requests int
+	accepts  int
 }
 
 // newFakeTarget starts a scripted target that stops when the spec ends.
@@ -130,12 +131,23 @@ func (f *fakeTarget) sendRRRequests() int {
 	return f.requests
 }
 
+// acceptedConns returns how many TCP connections the target has accepted.
+func (f *fakeTarget) acceptedConns() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.accepts
+}
+
 func (f *fakeTarget) serve() {
 	for {
 		conn, err := f.ln.Accept()
 		if err != nil {
 			return
 		}
+		f.mu.Lock()
+		f.accepts++
+		f.mu.Unlock()
 		f.serveConn(conn)
 	}
 }
@@ -483,7 +495,10 @@ var _ = Describe("Client against scripted replies", func() {
 					Port:      target.Port(),
 				}, testTimeout)
 
-				Expect(client.Connect()).To(MatchError(ContainSubstring(want)))
+				err := client.Connect()
+				Expect(err).To(MatchError(ContainSubstring(want)))
+				Expect(err).To(MatchError(ContainSubstring("check that it is an EtherNet/IP device")),
+					"the error does not say what to check")
 				Expect(client.Connected()).To(BeFalse(),
 					"a RegisterSession reply that is not Table 2-4.8's left the client connected")
 			},
@@ -510,9 +525,9 @@ var _ = Describe("Client against scripted replies", func() {
 		})
 
 		// Pins the length guards of the client's reply parses at their
-		// boundary: the type word a Read Tag reply frames its value in and
-		// the size a string announces; the structure header's guard is in
-		// the table below. Each fixture carries exactly one byte less than
+		// boundary: the type word a Read Tag reply frames its value in; the
+		// guards of the structure header and of the size a string announces
+		// are in the table below. Each fixture carries exactly one byte less than
 		// its guard requires, so a guard relaxed by one byte reads past the
 		// reply and takes the spec down instead of refusing with the same
 		// message.
@@ -534,18 +549,6 @@ var _ = Describe("Client against scripted replies", func() {
 				func(c *Client) error {
 					var v int32
 					return c.Read("dint", &v)
-				}),
-			Entry("a string that announces one more byte than it carries",
-				// the string announces six bytes and carries five
-				slices.Concat(
-					[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x0F, 0x00, 0x00},
-					binary.LittleEndian.AppendUint32(nil, 6),
-					[]byte("Hello"),
-				),
-				"announces 6 bytes and the reply carries 5",
-				func(c *Client) error {
-					var s string
-					return c.Read("str", &s)
 				}),
 		)
 	})
@@ -592,13 +595,15 @@ var _ = Describe("Client against scripted replies", func() {
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x05},
 			"string 0",
 			func(c *Client) error { var s string; return c.Read("str", &s) }),
-		Entry("a string cut short of its bytes",
+		// one byte short of what the string announces, so a guard
+		// relaxed by one byte reads past the reply
+		Entry("a string that announces one more byte than it carries",
 			slices.Concat(
 				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
 				binary.LittleEndian.AppendUint32(nil, 6),
 				[]byte("Hello"),
 			),
-			"announces 6 bytes",
+			"announces 6 bytes and the reply carries 5",
 			func(c *Client) error { var s string; return c.Read("str", &s) }),
 		Entry("the value of a bit access cut short",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
@@ -721,8 +726,11 @@ var _ = Describe("Client against scripted replies", func() {
 			client := fakeClient(target)
 
 			var v int32
-			Expect(client.Read("dint", &v)).To(MatchError(ContainSubstring("0x0001")),
+			err := client.Read("dint", &v)
+			Expect(err).To(MatchError(ContainSubstring("0x0001")),
 				"an encapsulation refusal was taken as an answer, or the error does not name the status")
+			Expect(err).To(MatchError(ContainSubstring("check that it is an EtherNet/IP device")),
+				"the error does not say what to check")
 			Expect(client.Connected()).To(BeTrue(), "an encapsulation refusal about one request dropped the session")
 		})
 
@@ -845,6 +853,7 @@ var _ = Describe("Client against scripted replies", func() {
 				Expect(client.Connect()).To(MatchError(ContainSubstring("check the path setting")),
 					"Connect did not return the route path error")
 				Expect(client.Connected()).To(BeFalse(), "a bad route path left the client connected")
+				Expect(target.acceptedConns()).To(BeZero(), "Connect dialed the target before it checked the route path")
 			},
 			Entry("a logical segment", []byte{0x20, 0x06}),
 			Entry("port 0", []byte{0x00, 0x00}),

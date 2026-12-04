@@ -166,18 +166,18 @@ func (c *Client) registerSession(conn net.Conn, timeout time.Duration) (uint32, 
 	// §2-3.6 and Table 2-4.8: the reply carries the request's sender
 	// context, so a reply that does not is not this request's answer
 	if replyHdr.Context != context {
-		return 0, fmt.Errorf("the controller at %s answered a different session registration (sender context 0x%016X, want 0x%016X)",
+		return 0, fmt.Errorf("the controller at %s answered a different session registration; check that it is an EtherNet/IP device (sender context 0x%016X, want 0x%016X)",
 			c.endpoint(), replyHdr.Context, context)
 	}
 	// §2-4.4.3: the Session Handle "shall be valid only if the Status
 	// field is zero (0)"
 	if replyHdr.Status != 0 {
-		return 0, fmt.Errorf("the controller at %s refused the session registration (encapsulation status 0x%04X)", c.endpoint(), replyHdr.Status)
+		return 0, fmt.Errorf("the controller at %s refused the session registration; check that it is an EtherNet/IP device (encapsulation status 0x%04X)", c.endpoint(), replyHdr.Status)
 	}
 	// a policy of this client, not a rule of the spec: every later request
 	// would carry handle 0, which reads as no session at all
 	if replyHdr.SessionHandle == 0 {
-		return 0, fmt.Errorf("the controller at %s registered the session with handle 0, which this client does not use", c.endpoint())
+		return 0, fmt.Errorf("the controller at %s registered the session with handle 0, which this client does not use; check that it is an EtherNet/IP device", c.endpoint())
 	}
 	// §2-3.7: the receiver "shall discard encapsulated packets with a
 	// non-zero option field"
@@ -192,12 +192,12 @@ func (c *Client) registerSession(conn net.Conn, timeout time.Duration) (uint32, 
 	// §2-4.4.3: "The Protocol Version field shall equal the requested
 	// version if the originator was successfully registered."
 	if version := binary.LittleEndian.Uint16(replyBody); version != 1 {
-		return 0, fmt.Errorf("the controller at %s did not confirm encapsulation protocol version 1 (protocol version %d)", c.endpoint(), version)
+		return 0, fmt.Errorf("the controller at %s did not confirm encapsulation protocol version 1; check that it is an EtherNet/IP device (protocol version %d)", c.endpoint(), version)
 	}
 	// §2-4.4.3: the Options field returns the originator's value, which
 	// "shall be zero"
 	if options := binary.LittleEndian.Uint16(replyBody[2:]); options != 0 {
-		return 0, fmt.Errorf("the controller at %s registered the session with session options 0x%04X, not the 0 this client asked for", c.endpoint(), options)
+		return 0, fmt.Errorf("the controller at %s registered the session with session options 0x%04X, not the 0 this client asked for; check that it is an EtherNet/IP device", c.endpoint(), options)
 	}
 
 	return replyHdr.SessionHandle, nil
@@ -243,7 +243,7 @@ func (c *Client) exchangeLocked(embedded []byte) ([]byte, error) {
 	// Volume 2 §2-3.1: "a CIP UCMM message is still limited to 504 bytes
 	// even when encapsulated"
 	if len(cip) > ucmmMaxSize {
-		return nil, fmt.Errorf("the request is %d bytes, and an unconnected message carries at most %d; shorten the tag name or the path setting; the connection stays up", len(cip), ucmmMaxSize)
+		return nil, fmt.Errorf("the request is %d bytes, and an unconnected message carries at most %d; shorten the tag name or the path setting", len(cip), ucmmMaxSize)
 	}
 	body := buildSendRRData(cip)
 
@@ -285,7 +285,7 @@ func (c *Client) exchangeLocked(embedded []byte) ([]byte, error) {
 		return nil, c.dropLocked(fmt.Errorf("the controller at %s no longer knows this session; reconnecting (encapsulation status 0x0064, invalid session handle)", c.endpoint()))
 	}
 	if replyHdr.Status != 0 {
-		return nil, fmt.Errorf("the controller at %s refused the request; the connection stays up (encapsulation status 0x%04X)", c.endpoint(), replyHdr.Status)
+		return nil, fmt.Errorf("the controller at %s refused the request; check that it is an EtherNet/IP device that accepts unconnected messages (encapsulation status 0x%04X)", c.endpoint(), replyHdr.Status)
 	}
 
 	return replyBody, nil
