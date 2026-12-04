@@ -99,6 +99,7 @@ linters:
     misspell:
       ignore-rules:
         - cancelled
+        - mosquitto
       locale: US
     nolintlint:
       require-specific: true
