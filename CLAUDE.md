@@ -35,7 +35,7 @@ make changelog   # installs changie into .tools/ on first use, prompts for kind 
 ./.tools/changie new --kind fixes --body "OPC UA browse no longer stalls on large address spaces (ENG-1234)"
 ```
 
-- Kinds: `breaking`, `new`, `improvements`, `fixes`. `new`, `improvements` and `fixes` match umh-core's kinds, so the release workflow can copy those fragments into umh-core unchanged; umh-core has no `breaking` yet, so the version-bump PR rewords that fragment under its nearest section. File a breaking change under `breaking` and say in the entry what the user must do.
+- Kinds: `new`, `improvements`, `fixes`. They match umh-core's kinds, so the release workflow can copy the fragments into umh-core. File a breaking change under `improvements` and say in the entry what breaks.
 - End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. The release workflow removes it when it copies the entry into umh-core.
 - Describe the user-visible change in product language. No "Added"/"Fixed" lead-ins.
 - At release time, the release PR runs `make release-changelog VERSION=vX.Y.Z`, which batches the fragments into `.changelog/<version>.md`, moves them to `.changelog/<version>/` and regenerates `CHANGELOG.md`.

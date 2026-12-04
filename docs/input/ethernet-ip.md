@@ -54,8 +54,8 @@ The following options can be specified in the `benthos.yaml` configuration file:
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
-    path: '1,0' # optional (default: '1,0') CIP route path: port, chassis slot — must be an even number of bytes
-    allowOddLengthPath: false # optional (default: false) escape hatch: send an odd-length path anyway; the input warns at startup while this is set
+    path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; must have an even number of bytes
+    allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     listAllTags: false | true # (currently not supported)
     useMultiRead: false | true # (currently not supported)
@@ -85,11 +85,20 @@ input:
 
 **Path**
 
-The `path` is the CIP route path to the device, given as comma-separated bytes: the first number is the port (1 is the backplane), the second is the chassis slot. `1,0` routes to backplane port 1, slot 0; `1,3` to slot 3; `2,1,1,0` routes through a bridge module. Set `path: ''` for a device that needs no route path, such as a Micro820.
+The `path` is the CIP route path from the device at `endpoint` to the controller. It is a list of numbers from 0 to 255, separated by commas; spaces around the commas are allowed. The numbers come in pairs: a port, then the link address on that port. On the backplane (port 1) the link address is the chassis slot.
 
-A path must be an even number of bytes, because the connection request declares the path size as bytes ÷ 2. A path with an odd number of bytes, such as `1,0,1`, is refused at startup, and the error names the path and the setting that lets it through.
+* `1,0`: the backplane, slot 0. This is the default.
+* `1,3`: the backplane, slot 3.
+* `1,2,2,5,1,0`: the backplane to the bridge module in slot 2, out of its port 2 to node 5, then that chassis's backplane to slot 0.
+* `''`: no route, for a device that needs no routing, such as a Micro820.
 
-`allowOddLengthPath` is the escape hatch for that refusal:
+An Ethernet hop, whose link address is an IP address, cannot be written in this syntax.
+
+The input refuses a path with an odd number of bytes, such as `1,0,1`, at startup. If it refuses your path, first check the path for a missing slot number.
+
+The connection request counts the size of the path in 16-bit words. Right after the path, the input adds the address of the controller's Message Router, which answers the reads. An odd path shifts that address by one byte, so a controller that follows CIP misreads the route. An odd path can only have worked with a device that ignores the path.
+
+If an odd path worked with your device, set `allowOddLengthPath: true`. The input then starts with the odd path and warns at startup while the setting is on and the path is odd. Set it back to `false` to restore the check.
 
 ```yaml
 input:
@@ -101,8 +110,6 @@ input:
       - name: "tagName"
         type: "bool"
 ```
-
-A tolerant controller reads only the declared path size and ignores a stray trailing byte, so an odd path may have connected before the input checked it. While `allowOddLengthPath` is set, the input sends the path as-is and warns at startup that the guard is off; a strict controller can refuse the request. Switch `allowOddLengthPath` back to `false` to restore the guard.
 
 **Attributes**
 
