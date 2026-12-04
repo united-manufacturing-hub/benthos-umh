@@ -22,13 +22,12 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// Pins the originator serial number non-zero through the whole Forward
-// Open the input sends, over a real socket, one per client, and pins the
-// rest of the request as it was: rebuilding the client through gologix's
-// NewClient would reach a real serial, and silently change the connection
-// path and the endpoint too.
+// Pins the originator serial number of the Forward Open the input sends,
+// over a real socket: non-zero, and different for each input. It also pins
+// the vendor id, the RegisterSession handle and the configured connection
+// path, which building the client through gologix's NewClient would change.
 var _ = Describe("the originator serial number the input presents", func() {
-	It("is a real one per input in the Forward Open, and the request is otherwise what it was", func(ctx SpecContext) {
+	It("is non-zero and different for each input, and the path is the configured one", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 
 		// a path other than gologix's default 1,0, so the connection path
@@ -62,8 +61,7 @@ var _ = Describe("the originator serial number the input presents", func() {
 			"two inputs in one process presented the same originator serial number")
 
 		// the connection path bytes are what gologix serializes for the
-		// configured path and the Message Router, the same route the client
-		// asked along before the serial was set
+		// configured path and the Message Router
 		want, err := gologix.Serialize(path, gologix.CipObject_MessageRouter, gologix.CIPInstance(1))
 		Expect(err).NotTo(HaveOccurred(), "could not set the spec up: Serialize failed")
 		Expect(firstConn.LastForwardOpenPath()).To(Equal(want.Bytes()),
