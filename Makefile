@@ -87,6 +87,15 @@ patch-connect:
 	echo "patched $(CONNECT_PKG) -> ./$(CONNECT_VENDOR); committed go.mod untouched." && \
 	echo "build/test patched with: GOFLAGS=\"$(PATCHED_GOFLAGS)\""
 
+# Runs the tests connect-key-filter.patch adds, against the patched copy.
+# recordsToBatch is shared by connect's own redpanda and kafka_franz inputs,
+# so these also pin that the patch leaves them unchanged without key_pattern.
+.PHONY: test-connect-patches
+test-connect-patches: patch-connect
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 \
+		-run 'TestRecordsToBatch|TestNewFranzReaderOrderedKeyPattern' \
+		$(CONNECT_PKG)/internal/impl/kafka
+
 .PHONY: unpatch-connect
 unpatch-connect:
 	@rm -f $(PATCHED_MODFILE) $(PATCHED_SUMFILE) && \

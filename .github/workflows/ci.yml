@@ -208,6 +208,15 @@ jobs:
         run: make build
       - name: Start the binary
         run: tmp/bin/benthos --version
+      # make build has just applied the connect patches; this runs the tests
+      # they carry against the patched copy.
+      - name: Test the connect patches
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        run: make test-connect-patches
 
   test-opcua:
     needs: [detect-changes, lint]
@@ -323,8 +332,6 @@ jobs:
       needs.lint.result == 'success' &&
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.uns == 'true' ||
-       needs.detect-changes.outputs.connect_patches == 'true' ||
-       needs.detect-changes.outputs.makefile == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
        needs.detect-changes.outputs.pkg == 'true')

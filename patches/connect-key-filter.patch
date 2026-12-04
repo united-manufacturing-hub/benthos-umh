@@ -124,3 +124,170 @@ index 263a478..d5a3237 100644
  				if len(batch.b) == 0 {
  					return
  				}
+diff --git a/internal/impl/kafka/franz_reader_ordered_key_filter_test.go b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
+new file mode 100644
+index 0000000..772e538
+--- /dev/null
++++ b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
+@@ -0,0 +1,161 @@
++// Copyright 2026 Redpanda Data, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package kafka
++
++import (
++	"regexp"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/twmb/franz-go/pkg/kgo"
++
++	"github.com/redpanda-data/benthos/v4/public/service"
++)
++
++func keyFilterTestRecords(keys ...string) []*kgo.Record {
++	records := make([]*kgo.Record, len(keys))
++	for i, k := range keys {
++		records[i] = &kgo.Record{
++			Topic:     "t",
++			Partition: 0,
++			Offset:    int64(i),
++			Key:       []byte(k),
++			Value:     []byte("value-" + k),
++		}
++	}
++	return records
++}
++
++func batchOffsets(b batchWithRecords) []int64 {
++	offsets := make([]int64, len(b.b))
++	for i, m := range b.b {
++		offsets[i] = m.r.Offset
++	}
++	return offsets
++}
++
++func TestRecordsToBatchNoKeyFilter(t *testing.T) {
++	records := keyFilterTestRecords("a", "bb", "ccc")
++
++	batch := recordsToBatch(records, nil, nil, nil)
++
++	require.Len(t, batch.b, 3)
++	assert.Equal(t, []int64{0, 1, 2}, batchOffsets(batch))
++	assert.Equal(t, uint64(len("a")+len("value-a")+len("bb")+len("value-bb")+len("ccc")+len("value-ccc")), batch.size)
++
++	for i, k := range []string{"a", "bb", "ccc"} {
++		m := batch.b[i]
++		assert.Equal(t, uint64(len(k)+len("value-"+k)), m.size)
++
++		b, err := m.m.AsBytes()
++		require.NoError(t, err)
++		assert.Equal(t, "value-"+k, string(b))
++
++		key, ok := m.m.MetaGetMut("kafka_key")
++		require.True(t, ok)
++		assert.Equal(t, []byte(k), key)
++
++		assert.Nil(t, m.r.Key, "record contents are discarded after conversion")
++		assert.Nil(t, m.r.Value, "record contents are discarded after conversion")
++	}
++}
++
++func TestRecordsToBatchKeyFilter(t *testing.T) {
++	keyOmitted := service.MockResources().Metrics().NewCounter("key_omitted_records")
++	filter := regexp.MustCompile(`^keep`)
++
++	t.Run("drops unmatched records and keeps matched ones", func(t *testing.T) {
++		records := keyFilterTestRecords("keep-0", "drop-1", "keep-2")
++
++		batch := recordsToBatch(records, nil, filter, keyOmitted)
++
++		assert.Equal(t, []int64{0, 2}, batchOffsets(batch))
++		assert.Equal(t, uint64(len("keep-0")+len("value-keep-0")+len("keep-2")+len("value-keep-2")), batch.size)
++		assert.Nil(t, records[1].Key, "dropped record contents are discarded")
++		assert.Nil(t, records[1].Value, "dropped record contents are discarded")
++	})
++
++	t.Run("keeps an unmatched last record as an empty placeholder", func(t *testing.T) {
++		records := keyFilterTestRecords("keep-0", "drop-1", "drop-2")
++
++		batch := recordsToBatch(records, nil, filter, keyOmitted)
++
++		require.Equal(t, []int64{0, 2}, batchOffsets(batch))
++
++		placeholder := batch.b[1]
++		b, err := placeholder.m.AsBytes()
++		require.NoError(t, err)
++		assert.Empty(t, b)
++		_, hasKey := placeholder.m.MetaGetMut("kafka_key")
++		assert.False(t, hasKey, "placeholder carries no metadata")
++	})
++
++	t.Run("an all-unmatched fetch still yields one placeholder", func(t *testing.T) {
++		records := keyFilterTestRecords("drop-0", "drop-1", "drop-2")
++
++		batch := recordsToBatch(records, nil, filter, keyOmitted)
++
++		assert.Equal(t, []int64{2}, batchOffsets(batch), "the last offset is kept so the fetch commits")
++	})
++
++	t.Run("an empty fetch yields an empty batch", func(t *testing.T) {
++		batch := recordsToBatch(nil, nil, filter, keyOmitted)
++
++		assert.Empty(t, batch.b)
++		assert.Zero(t, batch.size)
++	})
++}
++
++func TestNewFranzReaderOrderedKeyPattern(t *testing.T) {
++	spec := service.NewConfigSpec().
++		Fields(FranzConnectionFields()...).
++		Fields(FranzConsumerFields()...).
++		Fields(FranzReaderOrderedConfigFields()...).
++		Field(FranzReaderOrderedKeyPatternField())
++
++	newReader := func(t *testing.T, yaml string) (*FranzReaderOrdered, error) {
++		t.Helper()
++		conf, err := spec.ParseYAML(yaml, nil)
++		require.NoError(t, err)
++		return NewFranzReaderOrderedFromConfig(conf, service.MockResources(), nil)
++	}
++
++	const base = `
++seed_brokers: [ "localhost:9092" ]
++topics: [ "foo" ]
++consumer_group: cg
++`
++
++	t.Run("unset leaves the filter off", func(t *testing.T) {
++		rdr, err := newReader(t, base)
++		require.NoError(t, err)
++		assert.Nil(t, rdr.keyFilter)
++		assert.Nil(t, rdr.keyOmitted)
++	})
++
++	t.Run("set compiles the filter", func(t *testing.T) {
++		rdr, err := newReader(t, base+`key_pattern: '^umh\.v1\.'`)
++		require.NoError(t, err)
++		require.NotNil(t, rdr.keyFilter)
++		assert.True(t, rdr.keyFilter.MatchString("umh.v1.acme"))
++		assert.NotNil(t, rdr.keyOmitted)
++	})
++
++	t.Run("an invalid pattern is a config error", func(t *testing.T) {
++		_, err := newReader(t, base+`key_pattern: '('`)
++		require.ErrorContains(t, err, "key_pattern")
++	})
++}

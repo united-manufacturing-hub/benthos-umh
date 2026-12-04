@@ -1,8 +1,8 @@
 diff --git a/internal/impl/kafka/input_redpanda.go b/internal/impl/kafka/input_redpanda.go
-index 786cf22..12a4a81 100644
+index 786cf22..89ac66b 100644
 --- a/internal/impl/kafka/input_redpanda.go
 +++ b/internal/impl/kafka/input_redpanda.go
-@@ -164,9 +164,17 @@ To change strategies on a running group, first roll out a list with the old stra
+@@ -164,72 +164,80 @@ To change strategies on a running group, first roll out a list with the old stra
  	)
  }
  
@@ -14,19 +14,128 @@ index 786cf22..12a4a81 100644
  func init() {
 -	service.MustRegisterBatchInput("redpanda", redpandaInputConfig(),
 -		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+-			connDetails, err := FranzConnectionDetailsFromConfig(conf, mgr.Logger())
+-			if err != nil {
+-				return nil, err
+-			}
 +	service.MustRegisterBatchInput("redpanda", redpandaInputConfig(), NewRedpandaInputFromConfig)
 +}
-+
-+// NewRedpandaInputFromConfig builds the redpanda input; init registers it.
-+var NewRedpandaInputFromConfig = func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
- 			connDetails, err := FranzConnectionDetailsFromConfig(conf, mgr.Logger())
- 			if err != nil {
- 				return nil, err
-@@ -229,7 +237,6 @@ func init() {
- 			}
  
- 			return rdr, nil
+-			consumerOpts, err := FranzConsumerOptsFromConfig(conf)
+-			if err != nil {
+-				return nil, err
+-			}
++// NewRedpandaInputFromConfig builds the redpanda input. init registers it
++// under the name redpanda.
++func NewRedpandaInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
++	connDetails, err := FranzConnectionDetailsFromConfig(conf, mgr.Logger())
++	if err != nil {
++		return nil, err
++	}
+ 
+-			balancers, err := redpandaPartitionAssignmentFromConfig(conf)
+-			if err != nil {
+-				return nil, err
+-			}
+-			consumerOpts = append(consumerOpts, kgo.Balancers(balancers...))
+-
+-			var rdr service.BatchInput
+-			if connDetails.IsConfigured() {
+-				// We're using a custom connection from config.
+-				clientOpts := append(connDetails.FranzOpts(), consumerOpts...)
+-				if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() ([]kgo.Opt, error) {
+-					return clientOpts, nil
+-				}); err != nil {
+-					return nil, err
+-				}
+-			} else {
+-				mgr.Logger().Info("Connection fields omitted, falling back to common redpanda config.")
+-
+-				// We're using a common redpanda block to determine the connection.
+-				if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() (clientOpts []kgo.Opt, err error) {
+-					// Make multiple attempts here just to allow the redpanda logger
+-					// to initialise in the background. Otherwise we get an annoying
+-					// log.
+-					for range 20 {
+-						if err = FranzSharedClientUse(SharedGlobalRedpandaClientKey, mgr, func(details *FranzSharedClientInfo) error {
+-							clientOpts = append(clientOpts, details.ConnDetails.FranzOpts()...)
+-							return nil
+-						}); err == nil {
+-							clientOpts = append(clientOpts, consumerOpts...)
+-							return
+-						}
+-						time.Sleep(time.Millisecond * 100)
+-					}
++	consumerOpts, err := FranzConsumerOptsFromConfig(conf)
++	if err != nil {
++		return nil, err
++	}
++
++	balancers, err := redpandaPartitionAssignmentFromConfig(conf)
++	if err != nil {
++		return nil, err
++	}
++	consumerOpts = append(consumerOpts, kgo.Balancers(balancers...))
++
++	var rdr service.BatchInput
++	if connDetails.IsConfigured() {
++		// We're using a custom connection from config.
++		clientOpts := append(connDetails.FranzOpts(), consumerOpts...)
++		if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() ([]kgo.Opt, error) {
++			return clientOpts, nil
++		}); err != nil {
++			return nil, err
++		}
++	} else {
++		mgr.Logger().Info("Connection fields omitted, falling back to common redpanda config.")
++
++		// We're using a common redpanda block to determine the connection.
++		if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() (clientOpts []kgo.Opt, err error) {
++			// Make multiple attempts here just to allow the redpanda logger
++			// to initialise in the background. Otherwise we get an annoying
++			// log.
++			for range 20 {
++				if err = FranzSharedClientUse(SharedGlobalRedpandaClientKey, mgr, func(details *FranzSharedClientInfo) error {
++					clientOpts = append(clientOpts, details.ConnDetails.FranzOpts()...)
++					return nil
++				}); err == nil {
++					clientOpts = append(clientOpts, consumerOpts...)
+ 					return
+-				}); err != nil {
+-					return nil, err
+ 				}
++				time.Sleep(time.Millisecond * 100)
+ 			}
++			return
++		}); err != nil {
++			return nil, err
++		}
++	}
+ 
+-			if rdr, err = service.AutoRetryNacksBatchedToggled(conf, rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = service.AutoRetryNacksBatchedToggled(conf, rdr); err != nil {
++		return nil, err
++	}
+ 
+-			if rdr, err = service.ForceTimelyNacksBatched(conf, rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = service.ForceTimelyNacksBatched(conf, rdr); err != nil {
++		return nil, err
++	}
+ 
+-			if rdr, err = conf.WrapBatchInputExtractTracingSpanMapping("redpanda", rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = conf.WrapBatchInputExtractTracingSpanMapping("redpanda", rdr); err != nil {
++		return nil, err
++	}
+ 
+-			return rdr, nil
 -		})
++	return rdr, nil
  }
  
  func redpandaPartitionAssignmentFromConfig(conf *service.ParsedConfig) ([]kgo.GroupBalancer, error) {
