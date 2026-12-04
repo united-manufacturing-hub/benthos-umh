@@ -278,11 +278,10 @@ type Conn struct {
 	cipOpened         atomic.Int32
 	forwardCloses     atomic.Int32
 
-	// the connection triad of the last Forward Open request, whichever
-	// variant, answered honestly or by a fault
-	lastTriadSerial     atomic.Uint32
-	lastTriadVendor     atomic.Uint32
-	lastTriadOriginator atomic.Uint32
+	// the triad of the last Forward Open request, whichever variant,
+	// answered honestly or by a fault; one pointer, so a reader never sees
+	// fields of two requests
+	lastTriad atomic.Pointer[forwardOpenTriad]
 
 	dropped        atomic.Bool
 	closedByClient chan struct{}
@@ -373,26 +372,20 @@ func (c *Conn) ForwardCloses() int {
 	return int(c.forwardCloses.Load())
 }
 
-// LastForwardOpenConnectionSerial returns the connection serial number of
-// the last Forward Open request this connection carried, whichever variant,
-// answered honestly or by a fault, or 0 when it carried none. A controller
-// echoes it in its reply, and gologix generates it, so this is the witness a
-// test of the echo reads when the client, not the test, chose the triad.
-func (c *Conn) LastForwardOpenConnectionSerial() uint16 {
-	return uint16(c.lastTriadSerial.Load())
-}
+// LastForwardOpenTriad returns the connection triad of the last Forward Open
+// request this connection carried, whichever variant, answered honestly or by
+// a fault: its connection serial number, originator vendor id and originator
+// serial number, or zeros when it carried none. A controller echoes the triad
+// in its reply, and gologix generates it, so this is the witness a test of the
+// echo reads when the client, not the test, chose the triad. The three values
+// always come from the same request.
+func (c *Conn) LastForwardOpenTriad() (uint16, uint16, uint32) {
+	t := c.lastTriad.Load()
+	if t == nil {
+		return 0, 0, 0
+	}
 
-// LastForwardOpenVendorID returns the originator vendor id of the last
-// Forward Open request this connection carried, or 0 when it carried none.
-func (c *Conn) LastForwardOpenVendorID() uint16 {
-	return uint16(c.lastTriadVendor.Load())
-}
-
-// LastForwardOpenOriginatorSerial returns the originator serial number of
-// the last Forward Open request this connection carried, or 0 when it carried
-// none.
-func (c *Conn) LastForwardOpenOriginatorSerial() uint32 {
-	return c.lastTriadOriginator.Load()
+	return t.serial, t.vendor, t.originator
 }
 
 // Dropped reports whether a drop fault closed this connection's socket.
