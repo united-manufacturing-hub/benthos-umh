@@ -21,6 +21,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
@@ -31,9 +32,8 @@ import (
 // GinkgoT() both satisfy it.
 //
 // The server calls Fatalf on the caller's goroutine when it cannot be built
-// or a fault cannot be armed, and expects Fatalf not to return. It calls
-// Errorf from its own goroutines when a fault has recorded a firing it did
-// not perform.
+// or a node cannot be given a Behavior, and expects Fatalf not to return. It
+// calls Errorf from its own goroutines when a hook panicked or cut nothing.
 type TB interface {
 	Helper()
 	Cleanup(func())
@@ -41,7 +41,7 @@ type TB interface {
 	Fatalf(format string, args ...any)
 }
 
-// Server is a running OPC UA server with a programmable set of faults.
+// Server is a running OPC UA server whose nodes answer through hooks.
 type Server struct {
 	t     TB
 	srv   *server.Server
@@ -50,13 +50,15 @@ type Server struct {
 	host  string
 	port  int // where the OPC UA server listens, behind the proxy
 
-	// mu serializes Start and Close and guards the fields below. gopcua's
-	// Start publishes its listener without a lock and its Close reads it,
-	// so a Close during Start could leave the listener open.
+	// mu serializes Start and Close and guards the fields below. In gopcua
+	// v0.9.1, Start publishes its listener without a lock and Close reads
+	// it, so a Close during Start could leave the listener open. Still
+	// there in v0.9.4; ENG-8555.
 	mu sync.Mutex
 
 	// cancel ends the context gopcua's accept and service loops run under.
-	// gopcua's Close does not end the service loop, so Close calls cancel.
+	// gopcua v0.9.1's Close does not end the service loop, so Close calls
+	// cancel. Still there in v0.9.4; ENG-8552.
 	cancel context.CancelFunc
 
 	// stopOnDone unregisters the Close that Start arranges for when its
@@ -71,9 +73,9 @@ type Server struct {
 	closed bool
 }
 
-// New builds a server with no faults armed, which is the honest control a
-// fault test runs beside. New fails the test if the server cannot be built,
-// and registers Close with t.Cleanup.
+// New builds a server whose nodes all answer honestly, which is the control a
+// misbehaviour test runs beside. New fails the test if the server cannot be
+// built, and registers Close with t.Cleanup.
 //
 // The server's port is chosen here rather than on Start, so several servers
 // can run at once. The proxy in front of the server listens from New on, so
@@ -92,12 +94,11 @@ func New(t TB) *Server {
 		server.EnableAuthMode(ua.UserTokenTypeAnonymous),
 	)
 	s.ns = &faultNamespace{
-		NodeNameSpace:  server.NewNodeNameSpace(s.srv, innerNamespaceName),
-		t:              t,
-		faults:         map[string]*Fault{},
-		vars:           map[string]*Variable{},
-		writingThrough: map[string]int{},
-		closed:         make(chan struct{}),
+		NodeNameSpace: server.NewNodeNameSpace(s.srv, innerNamespaceName),
+		t:             t,
+		behaviors:     map[string]Behavior{},
+		vars:          map[string]*Variable{},
+		closed:        make(chan struct{}),
 	}
 
 	// The server must dispatch to the wrapper, not to the NodeNameSpace
@@ -116,8 +117,8 @@ func New(t TB) *Server {
 	s.srv.RegisterHandler(idGetEndpointsRequest, s.getEndpoints)
 	s.srv.RegisterHandler(idFindServersRequest, s.findServers)
 
-	// Every client connects through the proxy, so a session drop is a real
-	// socket close.
+	// Every client connects through the proxy, so a Cut is a real socket
+	// close.
 	px, err := newProxy(net.JoinHostPort(s.host, strconv.Itoa(s.port)))
 	if err != nil {
 		t.Fatalf("faultopcua: proxy: %v", err)
@@ -130,15 +131,69 @@ func New(t TB) *Server {
 }
 
 // AddVariable gives the server a readable and writable node holding value, and
-// returns the handle every fault is armed against.
+// returns the handle a Behavior is given against.
+//
+// A name is used once. gopcua replaces the map entry for a repeated node ID
+// and leaves the first node in its list, carrying its own
+// todo(fs): this is wrong (server/namespace_node.go, v0.9.1 and v0.9.4), so
+// two handles would alias
+// one node and the first handle's counter would stay at zero while its Value
+// still answered. The second call fails the test and answers with the first
+// handle.
+//
+// value must be a type OPC UA has a variant for, and this is the one place
+// in the package where getting that wrong is fatal rather than reported.
+// gopcua stores the value as a closure it calls on the first read
+// (server/node.go:125-127, the same in v0.9.1 and v0.9.4), so the panic
+// arrives on the service loop or on a
+// monitored-item goroutine, where nothing recovers it and it takes the test
+// binary with it. The same mistake inside a hook, through [Reading], is caught
+// and fails the spec by name.
 func (s *Server) AddVariable(name string, value any) *Variable {
+	s.t.Helper()
+	// The key is the node's StringID at both ends, the way behaviors is
+	// keyed. gopcua builds the node's ID from name, so the key has to be
+	// built the same way rather than from name directly.
+	key := ua.NewStringNodeID(s.ns.ID(), name).StringID()
+	s.ns.mu.Lock()
+	if first, dup := s.ns.vars[key]; dup {
+		s.ns.mu.Unlock()
+		s.t.Fatalf("faultopcua: AddVariable: %q is already a node on this server; "+
+			"a second node of that name would alias the first, whose handle would then count nothing", name)
+		return first
+	}
 	n := s.ns.AddNewVariableStringNode(name, value)
 	v := &Variable{ns: s.ns, id: n.ID(), name: name}
-	s.ns.mu.Lock()
 	s.ns.vars[n.ID().StringID()] = v
 	s.ns.mu.Unlock()
 	return v
 }
+
+// Behave makes v answer through b, replacing whatever it answered through
+// before. Behavior{} is an honest node, so it is also how a node is put back.
+//
+// A Variable from another server fails the test: its node is in the other
+// server's namespace, and the behaviour would sit here answering nothing.
+func (s *Server) Behave(v *Variable, b Behavior) {
+	s.t.Helper()
+	if v == nil {
+		s.t.Fatalf("faultopcua: Behave: nil Variable")
+		return
+	}
+	if v.ns != s.ns {
+		s.t.Fatalf("faultopcua: Behave: the Variable was not added by this Server, so its node is not here to misbehave")
+		return
+	}
+	s.ns.mu.Lock()
+	defer s.ns.mu.Unlock()
+	s.ns.behaviors[v.id.StringID()] = b
+}
+
+// Done is closed when the server closes. A hook that blocks selects on it as
+// well, so Close can let go of the request it is holding. Being let go is not
+// permission to store: a write released this way is answered BadServerHalted
+// and its value does not land.
+func (s *Server) Done() <-chan struct{} { return s.ns.closed }
 
 // Endpoint is the URL a client connects to: the proxy's address, not the
 // server's. It is valid as soon as New has returned.
@@ -150,8 +205,8 @@ func (s *Server) Endpoint() string {
 // sees a client reconnect.
 func (s *Server) Dials() int { return s.proxy.dialCount() }
 
-// Cuts reports how many connections a DropSession fault actually closed. It
-// is the witness beside Fault.Count: Count says the fault ran, Cuts says a
+// Cuts reports how many connections [Conn.Cut] actually closed. It is the
+// witness beside the hook's own record: the hook says it cut, Cuts says a
 // socket closed. Closing the server does not change it.
 func (s *Server) Cuts() int { return s.proxy.cutCount() }
 
@@ -164,8 +219,9 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.closed {
 		return errors.New("faultopcua: Start: the server is closed")
 	}
-	// gopcua's Start on a bound port replaces its listener with nil, and
-	// its Close would then leave the first listener open.
+	// gopcua v0.9.1's Start on a bound port replaces its listener with
+	// nil, and its Close would then leave the first listener open. Still
+	// there in v0.9.4; ENG-8555.
 	if s.started {
 		return errors.New("faultopcua: Start: the server is already running")
 	}
@@ -182,15 +238,10 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close stops the server and releases any request a fault is holding. New
-// registers it with t.Cleanup; calling it again is safe.
-//
-// The order matters. Releasing the faults lets the service loop out of any
-// request they hold, and the handlers serve and store nothing more once the
-// server is closing. gopcua's Close then closes the listener and the secure
-// channels and waits for the goroutines that read them. Those hand their requests to
-// the service loop over a channel with no way out, so the loop must run until
-// they are gone. Only then does cancel end the service loop.
+// Close stops the server and releases any request a hook is holding. New
+// registers it with t.Cleanup; calling it again, or before Start, is safe.
+// The four steps below have to run in the order they are written, and each
+// says why.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -201,9 +252,20 @@ func (s *Server) Close() error {
 	if s.stopOnDone != nil {
 		s.stopOnDone()
 	}
+	// First: closing Done lets the service loop out of any request a hook
+	// is holding, and the handlers serve and store nothing more.
 	s.ns.release()
-	s.proxy.shutdown() // not counted as cuts: closing is not a session drop
+	// Then the proxy, whose own connections are not counted as cuts,
+	// because closing the server is not a session drop.
+	s.proxy.shutdown()
+	// Then gopcua's Close, which closes the listener and the secure
+	// channels and waits for the goroutines reading them. In v0.9.1 those
+	// hand their requests to the service loop over an unbuffered channel
+	// with no escape, so the loop must still be running until they are
+	// gone. Still there in v0.9.4; ENG-8552.
 	err := s.srv.Close()
+	// Only now: cancel ends the service loop gopcua's Close left running,
+	// the other half of ENG-8552.
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -212,8 +274,10 @@ func (s *Server) Close() error {
 
 // getEndpoints answers with every endpoint the server has, each naming the
 // proxy. gopcua's handler answers only endpoints whose URL equals the one the
-// client asked about, and its endpoints name the listener, so a client asking
-// about Endpoint() would get none.
+// client asked about (server/discovery_service.go, v0.9.1 and v0.9.4), and its
+// endpoints name the listener, so a
+// client asking about Endpoint() would get none. Answering all of them is a
+// deviation from what a real server does; ENG-8568.
 func (s *Server) getEndpoints(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
 	req, ok := r.(*ua.GetEndpointsRequest)
 	if !ok {
@@ -248,7 +312,7 @@ func (s *Server) findServers(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.
 // Only discovery is rewritten. CreateSession is gopcua's, and its
 // ServerEndpoints lists only endpoints whose URL is the one the client asked
 // for, which through the proxy is none. gopcua's client accepts that; a
-// client that checks the list against discovery would not.
+// client that checks the list against discovery would not. ENG-8568.
 func (s *Server) advertised() []*ua.EndpointDescription {
 	url := s.Endpoint()
 	eps := s.srv.Endpoints()
@@ -264,6 +328,43 @@ func (s *Server) advertised() []*ua.EndpointDescription {
 	}
 	return eps
 }
+
+// A Variable is one node on the server, and the handle a Behavior is given
+// against. A handle rather than a name means there is no name to mistype.
+type Variable struct {
+	ns   *faultNamespace
+	id   *ua.NodeID
+	name string
+
+	writes atomic.Int64
+}
+
+// ID is the node's full identifier, the form a client config carries, e.g.
+// ns=2;s=Setpoint.
+func (v *Variable) ID() string {
+	return fmt.Sprintf("ns=%d;s=%s", v.id.Namespace(), v.name)
+}
+
+// Value is what the machine currently holds: after a Write hook that accepted
+// a write without storing it, the client believes the write landed and Value
+// still answers the old value. It reads the node directly rather than through
+// the Read service, so it answers even while a hook is holding the service
+// loop, and no Read hook rewrites what it sees.
+func (v *Variable) Value() any {
+	dv := v.ns.attribute(v.id, ua.AttributeIDValue)
+	if dv == nil || dv.Value == nil {
+		return nil
+	}
+	return dv.Value.Value()
+}
+
+// Writes reports how many writes of the node's value reached the server,
+// including those a hook then refused, stalled or dropped.
+func (v *Variable) Writes() int { return int(v.writes.Load()) }
+
+// sawWrite is called for each value write that reaches the node, before any
+// hook acts on it.
+func (v *Variable) sawWrite() { v.writes.Add(1) }
 
 // innerNamespaceName and namespaceName are the URIs of the namespace gopcua
 // registers on its own and of the wrapper the server dispatches to.

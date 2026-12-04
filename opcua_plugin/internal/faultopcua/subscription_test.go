@@ -16,63 +16,88 @@ package faultopcua_test
 
 import (
 	"context"
-	"testing"
+	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/ua"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/united-manufacturing-hub/benthos-umh/opcua_plugin/internal/faultopcua"
 )
 
-// TestFault_CountsAWriteToAMonitoredNodeOnce pins that one request makes one
-// firing when the node it touches is also watched by a subscription.
+// Subscriptions are the OPC UA input's main mode, so the fixture has to
+// deliver them whatever else it is doing. Two separate properties live here,
+// and the same client proves both: the server announces a stored value to a
+// subscriber, and it does so without consulting the node's hooks.
 //
-// The server announces every stored value to the node's monitored items by
-// reading the node back. That read is part of the write: if it met the fault
-// again, an AnswerLate write would count twice and be late twice, and a test
-// asserting how often the machine misbehaved would be told about a request
-// that never happened.
-func TestFault_CountsAWriteToAMonitoredNodeOnce(t *testing.T) {
-	srv, client, v := startServer(t, "Setpoint", int32(7))
-	id := nodeID(t, v)
+// The second is the behaviour change the hook model brought: under the arm
+// methods a monitored item's read met an armed fault, and now it does not.
+// [Server.ns] answers it directly. The internal suite pins that against
+// Attribute itself; this pins it where a consumer would meet it, through a
+// real subscription.
+var _ = Describe("a node a client subscribes to", func() {
+	It("announces a written value to the subscriber without asking the hooks", func() {
+		srv, client, v := startServer("Setpoint", int32(7))
+		id := nodeID(v)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	notify := make(chan *opcua.PublishNotificationData, 16)
-	sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, notify)
-	if err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-	req := opcua.NewMonitoredItemCreateRequestWithDefaults(id, ua.AttributeIDValue, 1)
-	if _, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, req); err != nil {
-		t.Fatalf("monitor: %v", err)
-	}
-	// The item's first value comes from its own read, before anything is
-	// armed, so it is not counted below.
-	waitForValue(t, notify, int32(7))
+		// A Read hook that would be impossible to miss if the monitored
+		// read ever reached it: it counts first, then refuses. A
+		// subscriber that met it would see BadInternalError rather than
+		// a value, and hit would be above zero at the end.
+		var hit atomic.Int64
+		srv.Behave(v, faultopcua.Behavior{
+			Read: func(_ *faultopcua.Conn) *ua.DataValue {
+				hit.Add(1)
+				return faultopcua.Status(ua.StatusBadInternalError)
+			},
+		})
 
-	f := srv.AnswerLate(v, 100*time.Millisecond)
-	if st := writeValue(t, client, id, int32(4200)); st != ua.StatusOK {
-		t.Fatalf("the write answered %v, want OK: AnswerLate is slow, not refusing", st)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		notify := make(chan *opcua.PublishNotificationData, 16)
+		sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, notify)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			unsub, cancelUnsub := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelUnsub()
+			_ = sub.Cancel(unsub)
+		})
+		req := opcua.NewMonitoredItemCreateRequestWithDefaults(id, ua.AttributeIDValue, 1)
+		_, err = sub.Monitor(ctx, ua.TimestampsToReturnBoth, req)
+		Expect(err).NotTo(HaveOccurred())
 
-	// The subscriber still hears about the write.
-	waitForValue(t, notify, int32(4200))
-	if got := f.Count(); got != 1 {
-		t.Errorf("one write took effect %d times, want 1: the change notification met the fault again", got)
-	}
-}
+		// The item's own first read, answered from the node rather than
+		// from the hook that refuses every read.
+		waitForChange(notify, int32(7))
 
-// waitForValue waits for a data change carrying want, and fails the test if
-// none arrives.
-func waitForValue(t *testing.T, notify <-chan *opcua.PublishNotificationData, want any) {
-	t.Helper()
+		Expect(writeValue(client, id, int32(4200))).To(Equal(ua.StatusOK),
+			"the write is honest: only the Read side has a hook")
+
+		// This is the assertion the notification plumbing lives for.
+		// Without it, deleting the announcement from store() leaves the
+		// whole suite green.
+		waitForChange(notify, int32(4200))
+
+		Expect(v.Value()).To(Equal(int32(4200)))
+		Expect(hit.Load()).To(BeZero(),
+			"a hook answered a read no client made: the monitored item went through the hook")
+	})
+})
+
+// waitForChange waits for a data change carrying want and fails if none
+// arrives. It drains the channel rather than inspecting one notification,
+// because a publish carries whatever items changed since the last one and the
+// value being waited for need not be in the first.
+func waitForChange(notify <-chan *opcua.PublishNotificationData, want any) {
+	GinkgoHelper()
 	deadline := time.After(5 * time.Second)
 	for {
 		select {
 		case n := <-notify:
-			if n.Error != nil {
-				t.Fatalf("subscription: %v", n.Error)
-			}
+			Expect(n.Error).NotTo(HaveOccurred(), "the subscription itself failed")
 			dc, ok := n.Value.(*ua.DataChangeNotification)
 			if !ok {
 				continue
@@ -83,7 +108,7 @@ func waitForValue(t *testing.T, notify <-chan *opcua.PublishNotificationData, wa
 				}
 			}
 		case <-deadline:
-			t.Fatalf("no data change carrying %v arrived within 5s", want)
+			Fail(fmt.Sprintf("no data change carrying %v arrived within 5s", want))
 		}
 	}
 }
