@@ -45,9 +45,13 @@ func (e *statusError) Error() string {
 
 	switch {
 	case e.routing:
-		fmt.Fprintf(&b, "a router on the route path could not forward the request, with %d words of the route path still to go", e.remainingPath)
+		words := "words"
+		if e.remainingPath == 1 {
+			words = "word"
+		}
+		fmt.Fprintf(&b, "a router on the route path could not forward the request, with %d %s of the route path still to go; check the path setting", e.remainingPath, words)
 	case e.general == 0x06:
-		b.WriteString("the value does not fit into one reply, and this client does not send fragmented reads")
+		b.WriteString("the value does not fit into one reply, and this client does not send fragmented reads; for an array, lower its length setting until the elements fit into one reply")
 	default:
 		b.WriteString("the controller refused the request")
 	}
@@ -94,11 +98,13 @@ func newStatusError(reply cipReply, typeWord bool) *statusError {
 }
 
 // isRoutingStatus reports whether general and additional are one of the
-// routing errors of Volume 1 Table 3-5.25.
+// routing errors of Volume 1 Table 3-5.25. A 0x01 status is classified by
+// its first extended status word: §3-5.6.1 lets a device send more words,
+// for its own debug information.
 func isRoutingStatus(general byte, additional []uint16) bool {
 	switch general {
 	case 0x01:
-		return len(additional) == 1 && slices.Contains([]uint16{0x0204, 0x0311, 0x0312, 0x0315}, additional[0])
+		return len(additional) >= 1 && slices.Contains([]uint16{0x0204, 0x0311, 0x0312, 0x0315}, additional[0])
 	case 0x02, 0x04:
 		return len(additional) == 0
 	default:

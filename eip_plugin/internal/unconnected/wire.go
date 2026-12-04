@@ -20,7 +20,8 @@ import (
 )
 
 // The encapsulation command codes and common packet format item ids below
-// are Volume 2's, Tables 2-3.2 and 2-6.3. gologix does not export its own
+// are Volume 2's, Tables 2-3.2 and 2-6.3, and a UCMM request and reply are
+// framed as its Tables 3-2.1 and 3-2.2 show. gologix does not export its own
 // copies — eipHeader, send_recv_data and the cipItem_* constants are
 // unexported — which is why this package builds its own frames.
 const (
@@ -34,6 +35,10 @@ const (
 	// originator used an invalid session handle when sending an
 	// encapsulation message to the target."
 	encapStatusInvalidSession uint32 = 0x0064
+
+	// ucmmMaxSize is the largest UCMM message, Volume 2 §2-3.1: "a CIP
+	// UCMM message is still limited to 504 bytes even when encapsulated".
+	ucmmMaxSize = 504
 )
 
 const (
@@ -44,8 +49,8 @@ const (
 
 	// serviceUnconnectedSendReply is the Unconnected Send's own reply
 	// service. Volume 1 §3-5.5.4 lets a reply carry either the embedded
-	// service with the reply bit or this code, for a success as well as a
-	// failure (Tables 3-5.23 and 3-5.24), so both are parsed the same way.
+	// service with the reply bit or this code, whether the message reached
+	// the target or failed in the routing, so both are parsed the same way.
 	serviceUnconnectedSendReply byte = 0xD2
 
 	// connectionManager is the request path of an Unconnected Send: class
@@ -77,7 +82,8 @@ type header struct {
 
 // buildUnconnectedSend frames embedded, the CIP part of an embedded
 // request, as an Unconnected Send (Volume 1 Tables 2-4.1 and 3-5.22).
-// route must be a padded route path of whole words, as paddedRoute returns.
+// route is a padded route path as paddedRoute returns it; its size is
+// announced in whole words, so a trailing odd byte is not counted.
 func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	out := make([]byte, 0, 16+len(embedded)+len(route))
 	out = append(out, serviceUnconnectedSend)
@@ -112,10 +118,7 @@ func paddedRoute(route []byte) ([]byte, error) {
 		// identifier 15 announces a 16-bit extended port identifier
 		size, linkSize := 1, 1
 		extended := segment&0x10 != 0
-		if extended {
-			if i+1 >= len(route) {
-				return nil, fmt.Errorf("the port segment at byte %d ends before its link address size", i)
-			}
+		if extended && i+1 < len(route) {
 			linkSize = int(route[i+1])
 			size++
 		}
@@ -124,7 +127,17 @@ func paddedRoute(route []byte) ([]byte, error) {
 		}
 		size += linkSize
 		if i+size > len(route) {
-			return nil, fmt.Errorf("the port segment at byte %d announces %d bytes and the path carries %d", i, size, len(route)-i)
+			// a last segment cut short, like the "1,0,1" that
+			// allowOddLengthPath lets through, goes out unchanged, as the
+			// connected transport sends it; the route path size counts
+			// whole words, so a stray last byte is not counted
+			out = append(out, route[i:]...)
+
+			break
+		}
+		// §C-1.4.1: "Port Number 0 shall be reserved."
+		if segment&0x0F == 0 {
+			return nil, fmt.Errorf("the port segment at byte %d names port 0, which is reserved", i)
 		}
 
 		out = append(out, route[i:i+size]...)
@@ -134,12 +147,18 @@ func paddedRoute(route []byte) ([]byte, error) {
 		i += size
 	}
 
+	// Table 3-5.22: Route_Path_Size is a USINT count of words
+	if words := len(out) / 2; words > 255 {
+		return nil, fmt.Errorf("the route path is %d words, and an Unconnected Send carries at most 255", words)
+	}
+
 	return out, nil
 }
 
 // buildSendRRData wraps cip, an Unconnected Send's CIP part, in the common
-// packet format of a SendRRData request: the interface handle, the
-// timeout, two items — the null address item and the unconnected data item.
+// packet format of a SendRRData request (Volume 2 Table 3-2.1): the
+// interface handle, the timeout, two items — the null address item and the
+// unconnected data item.
 func buildSendRRData(cip []byte) []byte {
 	out := binary.LittleEndian.AppendUint32(nil, 0) // interface handle
 	// timeout 0: the encapsulation layer has no timeout of its own and
@@ -156,7 +175,7 @@ func buildSendRRData(cip []byte) []byte {
 }
 
 // unconnectedReplyItem returns the CIP part out of the unconnected data
-// item of a SendRRData reply: the interface handle, the timeout, the item
+// item of a SendRRData reply (Volume 2 Table 3-2.2): the interface handle, the timeout, the item
 // count, then the null address item and the unconnected data item. Any
 // other shape is an error, not a best effort: a reply that is not shaped
 // like an answer to this request leaves the stream untrustworthy, and the

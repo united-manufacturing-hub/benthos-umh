@@ -15,6 +15,7 @@
 package unconnected
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -58,11 +59,14 @@ var _ = Describe("the wire format", func() {
 	// behind them.
 	Describe("buildUnconnectedSend frames Table 3-5.22", func() {
 		route := []byte{0x01, 0x00}
-		odd := []byte{0x4C, 0x01, 0x91, 0x04, 'd', 'i', 'n', 't', 0x01}
+		// a synthetic odd request, no real service's: a Get Attribute
+		// Single of 1.1.1 with one stray byte behind it
+		odd := []byte{0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01, 0xAA}
 		embeddedSize := []byte{0x09, 0x00}
 
 		It("frames an even embedded request field for field", func() {
-			embedded := []byte{0x4C, 0x01, 0x91, 0x04, 'd', 'i', 'n', 't', 0x01, 0x00}
+			// a Read Tag of one element of "dint": the three-word path
+			embedded := []byte{0x4C, 0x03, 0x91, 0x04, 'd', 'i', 'n', 't', 0x01, 0x00}
 
 			want := []byte{
 				0x52,                   // the Unconnected Send service
@@ -138,18 +142,40 @@ var _ = Describe("the wire format", func() {
 				slices.Concat([]byte{0x12, 0x08}, []byte("10.0.0.1"))),
 		)
 
-		// a route that is not port segments is refused, not sent with a
-		// truncated word count
-		DescribeTable("refuses a route that is not port segments",
-			func(route []byte) {
+		// a last segment cut short goes out unchanged, as the connected
+		// transport sends it: the "1,0,1" allowOddLengthPath lets through,
+		// behind a Route_Path_Size of its whole words
+		DescribeTable("passes a last segment cut short through unchanged",
+			func(route []byte, wantWords byte) {
 				got, err := paddedRoute(route)
-				Expect(err).To(HaveOccurred(), "paddedRoute(% X) = % X, want an error", route, got)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got).To(equalBytes(route))
+
+				frame := buildUnconnectedSend([]byte{0x4C, 0x00}, got)
+				Expect(frame[12]).To(Equal(wantWords), "the frame announces the wrong word count for the route")
+				Expect(frame[14:]).To(equalBytes(route))
 			},
-			Entry("a logical segment", []byte{0x20, 0x06}),
-			Entry("an extended segment with no size byte", []byte{0x12}),
-			Entry("an extended segment shorter than its size", []byte{0x12, 0x09, '1'}),
-			Entry("a port segment with no link address", []byte{0x01}),
-			Entry("an extended port identifier with no link address", []byte{0x0F, 0x12, 0x00}),
+			Entry("1,0,1", []byte{0x01, 0x00, 0x01}, byte(1)),
+			Entry("an extended segment with no size byte", []byte{0x01, 0x00, 0x12}, byte(1)),
+			Entry("an extended segment shorter than its size", []byte{0x12, 0x09, '1'}, byte(1)),
+			Entry("a port segment with no link address", []byte{0x01}, byte(0)),
+			Entry("an extended port identifier with no link address", []byte{0x0F, 0x12, 0x00}, byte(1)),
+		)
+
+		// a route that cannot be sent is refused, not sent with a
+		// truncated word count
+		DescribeTable("refuses a route it cannot send",
+			func(route []byte, want string) {
+				got, err := paddedRoute(route)
+				Expect(err).To(MatchError(ContainSubstring(want)), "paddedRoute(% X) = % X, want an error", route, got)
+			},
+			Entry("a logical segment", []byte{0x20, 0x06}, "does not start a port segment"),
+			Entry("a logical segment in the middle", []byte{0x01, 0x00, 0x20, 0x06, 0x01, 0x00}, "byte 2 (0x20)"),
+			// §C-1.4.1: "Port Number 0 shall be reserved."
+			Entry("port 0", []byte{0x00, 0x00}, "port 0"),
+			Entry("port 0 with an extended link address", []byte{0x01, 0x00, 0x10, 0x02, 0x00, 0x00}, "port 0"),
+			// Table 3-5.22: Route_Path_Size is a USINT
+			Entry("256 words", bytes.Repeat([]byte{0x01, 0x00}, 256), "256 words"),
 		)
 	})
 
@@ -167,6 +193,9 @@ var _ = Describe("the wire format", func() {
 		Entry("0x01 0x0204, a timeout at a router", cipReply{general: 0x01, additional: []uint16{0x0204}, data: []byte{0x03}}, true, true, byte(3), nil),
 		Entry("0x01 0x0312, an invalid node address", cipReply{general: 0x01, additional: []uint16{0x0312}, data: []byte{0x01}}, false, true, byte(1), nil),
 		Entry("0x01 0x0315, an invalid segment type", cipReply{general: 0x01, additional: []uint16{0x0315}, data: []byte{0x00}}, true, true, byte(0), nil),
+		// Volume 1 §3-5.6.1: a device may send more extended status words
+		// than the first, which decides
+		Entry("0x01 0x0311 and a debug word, an invalid port", cipReply{general: 0x01, additional: []uint16{0x0311, 0x1234}, data: []byte{0x01}}, true, true, byte(1), nil),
 		Entry("0x02, a router out of resources", cipReply{general: 0x02, data: []byte{0x04}}, true, true, byte(4), nil),
 		Entry("0x04, a router's parse error", cipReply{general: 0x04, data: []byte{0x02}}, true, true, byte(2), nil),
 		Entry("0x04 with additional status is the target's", cipReply{general: 0x04, additional: []uint16{0x0000}}, true, false, byte(0), nil),
@@ -247,10 +276,10 @@ var _ = Describe("the wire format", func() {
 	Describe("parseCIPReply", func() {
 		// the embedded reply: the request's service with the reply bit
 		It("accepts the embedded service with the reply bit", func() {
-			reply, err := parseCIPReply([]byte{0xCC, 0x00, 0x04, 0x02, 0x11, 0x03, 0x12, 0x03}, 0x4C)
+			reply, err := parseCIPReply([]byte{0xCC, 0x00, 0x01, 0x02, 0x11, 0x03, 0x12, 0x03}, 0x4C)
 			Expect(err).NotTo(HaveOccurred(), "parsing an embedded reply")
 			Expect(reply.service).To(Equal(byte(0xCC)))
-			Expect(reply.general).To(Equal(byte(0x04)))
+			Expect(reply.general).To(Equal(byte(0x01)))
 			Expect(reply.additional).To(Equal([]uint16{0x0311, 0x0312}), "want 0311 0312 in wire order")
 			Expect(reply.data).To(BeEmpty())
 		})
@@ -343,6 +372,11 @@ var _ = Describe("the wire format", func() {
 			Entry("an index that is not a number", "arr[x]", "not an array index"),
 			Entry("a negative index", "arr[-1]", "not an array index"),
 			Entry("a bracket that never opened", "arr]", "never opened"),
+			Entry("a doubled dot", "a..b", "empty part"),
+			Entry("a trailing dot", "a.", "empty part"),
+			Entry("a leading dot", ".a", "empty part"),
+			Entry("a bracket with no name before it", "[3]", "empty part"),
+			Entry("an empty name", "", "empty part"),
 		)
 	})
 })

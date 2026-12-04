@@ -13,8 +13,9 @@
 // limitations under the License.
 
 // Package unconnected reads CIP tags and attributes over Unconnected Send
-// messages (UCMM), without the CIP connection a Forward Open would open, for
-// controllers that answer UCMM but implement no Forward Open.
+// messages, through the target's UCMM (Unconnected Message Manager), without
+// the CIP connection a Forward Open would open, for controllers that answer
+// UCMM but implement no Forward Open.
 //
 // A [Client] implements the eip input's CIPReader: Connect opens a TCP
 // connection and registers an encapsulation session, every read travels as
@@ -23,9 +24,11 @@
 // which Volume 1 Table 3-5.7 marks Conditional, even when the route path is
 // empty.
 //
-// A refused read is an error that keeps the session up. A lost socket, or a
-// reply the client cannot match to its request or cannot read, drops the
-// session, and Connected reports false.
+// A refused read, or a reply whose body does not fit the configured type,
+// is an error that keeps the session up. A lost socket, a reply frame the
+// client cannot match to its request or cannot parse, or an invalid session
+// handle (encapsulation status 0x0064) drops the session, and Connected
+// reports false.
 //
 // The tag-name grammar and the string shapes the reads parse follow
 // gologix's ioi.go and read.go, the reference implementation for Logix

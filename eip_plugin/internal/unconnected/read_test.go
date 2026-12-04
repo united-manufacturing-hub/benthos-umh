@@ -28,8 +28,8 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// tagPathBytes is the requested path of a tag name: one ANSI symbolic
-// segment, 0x91, the length, the bytes and the pad of an odd one.
+// tagPathBytes is the requested path of a tag name: one ANSI Extended
+// Symbol Segment, 0x91, the length, the bytes and the pad of an odd one.
 func tagPathBytes(name string) []byte {
 	p := []byte{0x91, byte(len(name))}
 	p = append(p, name...)
@@ -200,7 +200,6 @@ var _ = Describe("Client reads against faulteip", func() {
 
 			var value any
 			Expect(client.Read("udt", &value)).To(Succeed(), "Read udt")
-			Expect(value).To(BeAssignableToTypeOf([]byte{}), "Read udt did not fill the structure's bytes")
 			Expect(value).To(Equal(binary.LittleEndian.AppendUint32(nil, 42)),
 				"Read udt did not get the structure's bytes 2A 00 00 00")
 		})
@@ -215,7 +214,6 @@ var _ = Describe("Client reads against faulteip", func() {
 			// "program:prog" and "mytag[3]": 0x91 0C "program:prog", 0x91 05
 			// "mytag" 00, 0x28 03
 			path := slices.Concat(tagPathBytes("program:prog"), tagPathBytes("mytag"), []byte{0x28, 0x03})
-			putDint(srv, "unused", 0)
 			srv.PutTag(path, 0xC4, binary.LittleEndian.AppendUint32(nil, 77))
 			client := connectedClient(srv)
 
@@ -268,8 +266,8 @@ var _ = Describe("Client reads against faulteip", func() {
 		It("surface a refused read's status and keep the session", func() {
 			srv := faulteip.New(GinkgoT())
 			dint := putDint(srv, "dint", 1)
-			other := putDint(srv, "other", 2)
-			refuse := srv.RefuseTagRead(dint, 0x04, 0x0311, 0x0312)
+			putDint(srv, "other", 2)
+			refuse := srv.RefuseTagRead(dint, 0x01, 0x0311, 0x0312)
 			client := connectedClient(srv)
 
 			var v int32
@@ -281,7 +279,7 @@ var _ = Describe("Client reads against faulteip", func() {
 
 			status, ok := statusOf(err)
 			Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
-			Expect(status.general).To(Equal(byte(0x04)))
+			Expect(status.general).To(Equal(byte(0x01)))
 			Expect(status.additional).To(Equal([]uint16{0x0311, 0x0312}), "want 0311 0312 in wire order")
 			Expect(status.data).To(BeEmpty(), "a refused read attached data, want none")
 			Expect(err.Error()).To(And(ContainSubstring("0x0311"), ContainSubstring("0x0312")),
@@ -292,7 +290,6 @@ var _ = Describe("Client reads against faulteip", func() {
 			Expect(client.Connected()).To(BeTrue(), "a refused read dropped the session")
 			Expect(client.Read("other", &v)).To(Succeed(), "a read after a refusal")
 			Expect(v).To(Equal(int32(2)), "the other tag read the wrong value")
-			_ = other // the handle proves the tag is in the table, nothing more
 			Expect(client.Read("dint", &v)).NotTo(Succeed(), "the refused tag read on the second attempt")
 			Expect(refuse.Count()).To(Equal(2), "Count after two refused reads")
 		})
