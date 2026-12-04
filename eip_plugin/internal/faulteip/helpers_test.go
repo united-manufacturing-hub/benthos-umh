@@ -290,35 +290,33 @@ type triad struct {
 	originator uint32
 }
 
+// forwardOpenCIP is the CIP part of a Forward Open (service 0x54) or Large
+// Forward Open (0x5B) request with T->O network connection id to and
+// connection triad tr, in the layout gologix sends. The connection triad
+// ends at +24, so a request cut shorter leaves the request without one.
+func forwardOpenCIP(service byte, to uint32, tr triad) []byte {
+	cip := make([]byte, 36)
+	cip[0] = service
+	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
+	binary.LittleEndian.PutUint32(cip[12:], to)
+	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
+
+	return cip
+}
+
 // forwardOpen is a SendRRData body that carries a Forward Open (service 0x54)
 // or Large Forward Open (0x5B) with T->O network connection id to and
 // connection triad tr, in the layout gologix sends.
 func forwardOpen(service byte, to uint32, tr triad) []byte {
-	cip := make([]byte, 36)
-	cip[0] = service
-	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
-	binary.LittleEndian.PutUint32(cip[12:], to)
-	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
-	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
-	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
-
-	return cpf(0x0000, nil, 0x00B2, cip)
+	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr))
 }
 
 // forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
-// to a CIP part of exactly size bytes starting at the service byte. The
-// connection triad ends at +24, so a smaller size leaves the request
-// without one.
+// to a CIP part of exactly size bytes starting at the service byte.
 func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {
-	cip := make([]byte, 36)
-	cip[0] = service
-	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
-	binary.LittleEndian.PutUint32(cip[12:], to)
-	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
-	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
-	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
-
-	return cpf(0x0000, nil, 0x00B2, cip[:size])
+	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr)[:size])
 }
 
 // unitData is a SendUnitData body that sends service on the CIP connection
