@@ -559,14 +559,9 @@ func (u *NodeREDJSProcessor) processSingleMessage(ctx context.Context, msg *serv
 	jsMsg["meta"] = meta
 
 	// Setup JS environment.
-	// No message shape reaches this on a fresh runtime, but a pooled one whose
-	// globals a script made read-only does (ENG-8380). The cause is the script
-	// either way, so it is a script fault.
-	//
-	// Reported as js_throw rather than infra_failed: preparing a script's own
-	// globals is part of running that script, not of the infrastructure around
-	// it, and it drops exactly the one message either way. logJSError also
-	// prints the user's code, which the old path did not.
+	// A script can make console, cache or protobuf read-only, and clearVMState
+	// does not undo that, so a pooled runtime can fail here (ENG-8380). The script
+	// caused it, so it is a script fault.
 	if err = u.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
 		u.logJSError(err, jsMsg)
 		return nil, false, "js_throw", err

@@ -16,6 +16,9 @@ package nodered_js_plugin_test
 
 import (
 	"context"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dop251/goja"
@@ -25,20 +28,10 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin/cache"
 )
 
-// What a message alone can do to the bind path, and what it cannot.
-//
 // Every name SetupJSEnvironment binds is a fixed identifier and every value is
 // one goja accepts, so no payload or metadata shape makes the bind fail on a
-// runtime that has not yet run a user's program. That is what this test pins.
-//
-// It does NOT cover a pooled runtime. A script can make one of the bound
-// globals read-only, clearVMState resets only msg, and the next message then
-// fails here for the rest of the process's life. That path is reachable today
-// and is pinned by TestAPoisonedPooledRuntimeFailsTheBind below, under
-// ENG-8380.
-//
-// So the reclassification this change makes is user-visible on the pooled path
-// and inert on the fresh one.
+// runtime that has not yet run a user's program. A pooled runtime can fail it;
+// see TestAPoisonedPooledRuntimeFailsTheBind.
 func TestNoMessageShapeFailsTheBindOnAFreshRuntime(t *testing.T) {
 	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
 		`msg.payload = 1;`,
@@ -67,11 +60,11 @@ func TestNoMessageShapeFailsTheBindOnAFreshRuntime(t *testing.T) {
 		msg := service.NewMessage(p)
 		msg.MetaSetMut("plain", "value")
 		msg.MetaSetMut("struct", map[string]any{"k": []any{1, nil, "s"}})
-		msg.MetaSetMut("func", func() {}) // a value goja has no conversion for
+		msg.MetaSetMut("func", func() {})
 
 		jsMsg, convErr := nodered_js_plugin.ConvertMessageToJSObject(msg)
 		if convErr != nil {
-			continue // conversion is a different path, with its own reason
+			t.Fatalf("convert payload %q: %v", p, convErr)
 		}
 		meta := make(map[string]any)
 		_ = msg.MetaWalkMut(func(k string, v any) error { meta[k] = v; return nil })
@@ -85,10 +78,12 @@ func TestNoMessageShapeFailsTheBindOnAFreshRuntime(t *testing.T) {
 
 // KNOWN DEFECT, pinned: ENG-8380.
 //
-// A script that makes one of the globals the plugin binds read-only poisons the
-// runtime it ran on. clearVMState resets msg and nothing else, so the runtime
-// goes back into the pool in that state and every later message fails the bind
-// and is dropped. The bridge keeps running and delivers nothing.
+// A script that makes console, cache or protobuf read-only poisons the runtime
+// it ran on. clearVMState resets msg and nothing else, so the runtime goes back
+// into the pool in that state, and every later message fails the bind and is
+// dropped. (A read-only msg makes clearVMState fail instead, and the runtime is
+// discarded.) The bridge keeps running and delivers nothing. Each lost
+// message is recorded as js_throw, and its WARN log shows the user's code.
 //
 // This pins the loss, not an endorsement of it. When ENG-8380 is fixed this
 // test changes, which is what makes the fix visible.
@@ -97,9 +92,11 @@ func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
 		{value: 1, writable: false, configurable: false});
 	return msg;`
 
-	res := service.MockResources()
+	logs := &logSink{}
+	logger := service.NewLoggerFromSlog(slog.New(logs))
+	code := nodered_js_plugin.WrapScript(script)
 	proc, err := nodered_js_plugin.NewNodeREDJSProcessor(
-		nodered_js_plugin.WrapScript(script), res.Logger(), res.Metrics(), cache.NewMemoryStore(0),
+		code, logger, service.MockResources().Metrics(), cache.NewMemoryStore(0),
 	)
 	if err != nil {
 		t.Fatalf("construct: %v", err)
@@ -111,6 +108,7 @@ func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
 	const runs = 10
 	lost := 0
 	for i := 0; i < runs; i++ {
+		logs.reset()
 		batches, procErr := proc.ProcessBatch(context.Background(), service.MessageBatch{
 			service.NewMessage([]byte(`{"n":1}`)),
 		})
@@ -123,6 +121,13 @@ func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
 		}
 		if n == 0 {
 			lost++
+			got := logs.warnings()
+			if !strings.Contains(got, "reason=js_throw") {
+				t.Errorf("message %d was lost but not recorded as js_throw. WARN logs:\n%s", i+1, got)
+			}
+			if !strings.Contains(got, "Code:\n"+code) {
+				t.Errorf("message %d was lost but its WARN log does not show the user's code. WARN logs:\n%s", i+1, got)
+			}
 		}
 	}
 
@@ -130,4 +135,37 @@ func TestAPoisonedPooledRuntimeFailsTheBind(t *testing.T) {
 		t.Fatalf("pinned defect changed: all %d messages were delivered. "+
 			"If a poisoned runtime is no longer pooled, ENG-8380 is fixed and this test should be deleted.", runs)
 	}
+}
+
+// logSink collects the WARN records the processor logs.
+type logSink struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (s *logSink) Enabled(context.Context, slog.Level) bool { return true }
+
+func (s *logSink) Handle(_ context.Context, r slog.Record) error {
+	if r.Level != slog.LevelWarn {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = append(s.lines, r.Message)
+	return nil
+}
+
+func (s *logSink) WithAttrs([]slog.Attr) slog.Handler { return s }
+func (s *logSink) WithGroup(string) slog.Handler      { return s }
+
+func (s *logSink) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = nil
+}
+
+func (s *logSink) warnings() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.lines, "\n")
 }
