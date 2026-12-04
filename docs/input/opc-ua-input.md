@@ -119,7 +119,7 @@ input:
     subscribeEnabled: false | true # optional (default: false)
     useHeartbeat: false | true # optional (default: false)
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the OPC UA server when not using subscriptions
-    autoReconnect: false | true # optional (default: false)
+    autoReconnect: false | true # optional (default: true)
     reconnectIntervalInSeconds: 5 # optional (default: 5) The rate in seconds at which to reconnect to the OPC UA server when the connection is lost
     # Advanced options - only modify if you understand your OPC UA server's behavior
     queueSize: 10 # optional (default: 10) Number of subscription notifications to buffer
@@ -281,7 +281,7 @@ input:
 
 **Auto Reconnect**
 
-Whether the bridge rebuilds a lost session by itself. The default is `false`.
+Whether the bridge rebuilds a lost session by itself. The default is `true`.
 
 With `autoReconnect: true`, a dropped session is rebuilt and reading continues. If the server kept the subscription, the bridge also asks for the values it missed during the break, as far as the server still holds them.
 
@@ -480,7 +480,7 @@ Counter tracking OPC UA subscription failures by reason and node ID.
   - A batch the bridge's output does not acknowledge is retried from memory without limit, before any new batch.
   - In pull mode, any status other than *Good* on the first node, *Uncertain* included, fails the whole read. No node of that read is delivered until the first node reads *Good* again.
   - In pull mode, a read that fails with `BadSessionIdInvalid`, `BadCommunicationError`, `BadConnectionClosed`, `BadTimeout`, `BadConnectionRejected` or `BadServerNotConnected` closes the connection, and the bridge opens a new one.
-  - Any other lost connection, and every lost connection in subscription mode, shows up as a read error. With `autoReconnect` on, the client rebuilds the session, and the reconnect is not logged. With it off, which is the default, the session stays lost, and only `useHeartbeat` recovers it: ten seconds without any message close the connection, and the bridge opens a new one. This check also runs with `autoReconnect` on. The ten seconds start only once the input has finished browsing and, in subscription mode, subscribing. If both settings are off, the input stays down until it is restarted. In subscription mode nothing is logged as an error, but every 3 seconds the input logs the warning `Subscribe timeout: this will happen if the server does not send any data updates within 3s`, which is what to search the logs for. Restart the bridge to recover, and turn on **Auto Reconnect** in the bridge's advanced settings, or set `autoReconnect: true`, to keep it from happening again.
+  - Any other lost connection, and every lost connection in subscription mode, shows up as a read error. With `autoReconnect` on, which is the default, the client rebuilds the session, and the reconnect is not logged. With it off, the session stays lost, and only `useHeartbeat` recovers it: ten seconds without any message close the connection, and the bridge opens a new one. This check also runs with `autoReconnect` on. The ten seconds start only once the input has finished browsing and, in subscription mode, subscribing. If both settings are off, the input stays down until it is restarted. In subscription mode nothing is logged as an error, but every 3 seconds the input logs the warning `Subscribe timeout: this will happen if the server does not send any data updates within 3s`, which is what to search the logs for. Restart the bridge to recover, and turn on **Auto Reconnect** in the bridge's advanced settings, or set `autoReconnect: true`, to keep it from happening again.
   - In subscription mode, a node the server refuses to monitor fails the whole subscription. The input closes the connection and returns an error, and the bridge connects again. The `opcua_subscription_failures_total` metric counts the refused node, by node and reason. Only the first refused node is counted. The one exception is the first time a server without a known profile refuses the deadband filter (`BadFilterNotAllowed`): the input then subscribes the remaining nodes again without the filter.
 - **Limits**:
   - Apart from the first node in pull mode, a value with a *Bad* or *Uncertain* status is delivered like any other value. Only a warning in the log and the metadata field `opcua_attr_statuscode` show the status.
