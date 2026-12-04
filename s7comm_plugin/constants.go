@@ -14,37 +14,39 @@
 
 package s7comm_plugin
 
-// The words of an input address, as in DB1.DW20, named once. Code that branches
-// on a type or an area uses these constants and not string literals, so that a
-// renamed or added token is a compile error or an exhaustive-switch finding,
-// and not a case that silently never matches.
+// A token is a part of an address as the user types it, as DB and DW in
+// DB1.DW20. A code is the number the S7 protocol uses for it in a request.
+// Tokens are named once here. Code that branches on a type or an area uses
+// these constants and not string literals, so that a renamed or added token is
+// a compile error or an exhaustive-switch finding, and not a case that silently
+// never matches.
 
-// dataType is the type token of an address.
-type dataType string
+// typeToken is the type token of an address.
+type typeToken string
 
 const (
-	typeBit      dataType = "X"
-	typeByte     dataType = "B"
-	typeChar     dataType = "C"
-	typeString   dataType = "S"
-	typeWord     dataType = "W"
-	typeInt      dataType = "I"
-	typeDWord    dataType = "DW"
-	typeDInt     dataType = "DI"
-	typeReal     dataType = "R"
-	typeDateTime dataType = "DT"
+	typeBit      typeToken = "X"
+	typeByte     typeToken = "B"
+	typeChar     typeToken = "C"
+	typeString   typeToken = "S"
+	typeWord     typeToken = "W"
+	typeInt      typeToken = "I"
+	typeDWord    typeToken = "DW"
+	typeDInt     typeToken = "DI"
+	typeReal     typeToken = "R"
+	typeDateTime typeToken = "DT"
 )
 
-// area is the area token of an address.
-type area string
+// areaToken is the areaToken token of an address.
+type areaToken string
 
 const (
-	areaProcessInput  area = "PE"
-	areaProcessOutput area = "PA"
-	areaMerker        area = "MK"
-	areaDataBlock     area = "DB"
-	areaCounter       area = "C"
-	areaTimer         area = "T"
+	areaProcessInput  areaToken = "PE"
+	areaProcessOutput areaToken = "PA"
+	areaMerker        areaToken = "MK"
+	areaDataBlock     areaToken = "DB"
+	areaCounter       areaToken = "C"
+	areaTimer         areaToken = "T"
 )
 
 // The names of the parts of an address in addressRegexp.
@@ -66,16 +68,16 @@ const (
 	areaCodeTimer         = 0x1D
 )
 
-// The word lengths of the S7 protocol, as they go into a request. A string is
+// The type codes of the S7 protocol (its word lengths), as they go into a request. A string is
 // read as a run of characters.
 const (
-	wordLengthBit      = 0x01
-	wordLengthByte     = 0x02
-	wordLengthChar     = 0x03
-	wordLengthWord     = 0x04
-	wordLengthInt      = 0x05
-	wordLengthDWord    = 0x06
-	wordLengthDInt     = 0x07
-	wordLengthReal     = 0x08
-	wordLengthDateTime = 0x0F // see https://support.industry.siemens.com/cs/document/36479/date_and_time-format-for-s7-?dti=0&lc=en-DE
+	typeCodeBit      = 0x01
+	typeCodeByte     = 0x02
+	typeCodeChar     = 0x03
+	typeCodeWord     = 0x04
+	typeCodeInt      = 0x05
+	typeCodeDWord    = 0x06
+	typeCodeDInt     = 0x07
+	typeCodeReal     = 0x08
+	typeCodeDateTime = 0x0F // see https://support.industry.siemens.com/cs/document/36479/date_and_time-format-for-s7-?dti=0&lc=en-DE
 )

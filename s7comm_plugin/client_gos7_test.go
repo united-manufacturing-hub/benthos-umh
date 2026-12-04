@@ -64,7 +64,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 	It("sends every field of an item to gos7 and takes the bytes it filled in", func() {
 		stub := &gos7Stub{}
 		client := s7comm_plugin.NewGos7ClientForTest(stub, 240)
-		items := []s7comm_plugin.Item{{Area: 0x84, WordLength: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
+		items := []s7comm_plugin.Item{{AreaCode: 0x84, TypeCode: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
 
 		Expect(client.ReadItems(context.Background(), items)).To(Succeed())
 
@@ -79,8 +79,8 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 		stub := &gos7Stub{refused: map[int]string{1: "Item not available"}}
 		client := s7comm_plugin.NewGos7ClientForTest(stub, 240)
 		items := []s7comm_plugin.Item{
-			{Area: 0x84, WordLength: 0x04, Amount: 1, Data: make([]byte, 2)},
-			{Area: 0x84, WordLength: 0x04, DBNumber: 99, Amount: 1, Data: make([]byte, 2)},
+			{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)},
+			{AreaCode: 0x84, TypeCode: 0x04, DBNumber: 99, Amount: 1, Data: make([]byte, 2)},
 		}
 
 		Expect(client.ReadItems(context.Background(), items)).To(Succeed())
@@ -93,7 +93,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 		reset := errors.New("connection reset by peer")
 		client := s7comm_plugin.NewGos7ClientForTest(&gos7Stub{readErr: reset}, 240)
 
-		err := client.ReadItems(context.Background(), []s7comm_plugin.Item{{Area: 0x84, WordLength: 0x04, Amount: 1, Data: make([]byte, 2)}})
+		err := client.ReadItems(context.Background(), []s7comm_plugin.Item{{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)}})
 
 		Expect(err).To(MatchError(reset))
 	})

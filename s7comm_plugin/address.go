@@ -28,7 +28,7 @@ const (
 
 var (
 	regexAddr = regexp.MustCompile(addressRegexp)
-	areaMap   = map[area]int{
+	areaCodes = map[areaToken]int{
 		areaProcessInput:  areaCodeProcessInput,
 		areaProcessOutput: areaCodeProcessOutput,
 		areaMerker:        areaCodeMerker,
@@ -36,17 +36,17 @@ var (
 		areaCounter:       areaCodeCounter,
 		areaTimer:         areaCodeTimer,
 	}
-	wordLenMap = map[dataType]int{
-		typeBit:      wordLengthBit,
-		typeByte:     wordLengthByte,
-		typeChar:     wordLengthChar,
-		typeString:   wordLengthChar,
-		typeWord:     wordLengthWord,
-		typeInt:      wordLengthInt,
-		typeDWord:    wordLengthDWord,
-		typeDInt:     wordLengthDInt,
-		typeReal:     wordLengthReal,
-		typeDateTime: wordLengthDateTime,
+	typeCodes = map[typeToken]int{
+		typeBit:      typeCodeBit,
+		typeByte:     typeCodeByte,
+		typeChar:     typeCodeChar,
+		typeString:   typeCodeChar,
+		typeWord:     typeCodeWord,
+		typeInt:      typeCodeInt,
+		typeDWord:    typeCodeDWord,
+		typeDInt:     typeCodeDInt,
+		typeReal:     typeCodeReal,
+		typeDateTime: typeCodeDateTime,
 	}
 )
 
@@ -137,19 +137,19 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 	if _, found := groups[groupStart]; !found {
 		return nil, nil, errors.New("start address is missing from address")
 	}
-	dtype := dataType(groups[groupType])
+	dtype := typeToken(groups[groupType])
 
 	// Lookup the item values from names and check the params
-	areaCode, found := areaMap[area(groups[groupArea])]
+	areaCode, found := areaCodes[areaToken(groups[groupArea])]
 	if !found {
 		return nil, nil, errors.New("invalid area")
 	}
-	wordlen, found := wordLenMap[dtype]
+	wordlen, found := typeCodes[dtype]
 	if !found {
 		return nil, nil, errors.New("unknown data type")
 	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
-	areaName := area(groups[groupArea])
+	areaName := areaToken(groups[groupArea])
 	var (
 		areaidx int
 		err     error
@@ -231,8 +231,8 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 
 	// Setup the data item
 	item := &Item{
-		Area:       areaCode,
-		WordLength: wordlen,
+		AreaCode:   areaCode,
+		TypeCode:   wordlen,
 		Bit:        bit,
 		DBNumber:   areaidx,
 		ByteOffset: start,
@@ -248,8 +248,8 @@ func handleFieldAddress(address string) (*Item, converterFunc, error) {
 // sameRead reports whether two items read the same bytes: the same area, block,
 // offset, bit, word length, amount and buffer size.
 func (i Item) sameRead(other Item) bool {
-	return i.Area == other.Area &&
-		i.WordLength == other.WordLength &&
+	return i.AreaCode == other.AreaCode &&
+		i.TypeCode == other.TypeCode &&
 		i.DBNumber == other.DBNumber &&
 		i.ByteOffset == other.ByteOffset &&
 		i.Bit == other.Bit &&
