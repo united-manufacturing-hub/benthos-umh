@@ -31,7 +31,9 @@ import (
 // into a *gologix.Controller struct, which is needed for connection
 // - `endpoint` consists of the ip-address and if provided the port
 // otherwise it will just use the default-port 44818
-func parseController(endpoint string, pathStr string) (*gologix.Controller, error) {
+// - `allowOddLengthPath` is the escape hatch of the even-byte guard in
+// buildCIPPath
+func parseController(endpoint string, pathStr string, allowOddLengthPath bool) (*gologix.Controller, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		host = endpoint
@@ -43,7 +45,7 @@ func parseController(endpoint string, pathStr string) (*gologix.Controller, erro
 		return nil, err
 	}
 
-	path, err := buildCIPPath(pathStr)
+	path, err := buildCIPPath(pathStr, allowOddLengthPath)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +62,11 @@ func parseController(endpoint string, pathStr string) (*gologix.Controller, erro
 // like <port,slot> and is set by default to `1,0`. The empty path is a valid
 // zero-length route path for devices that need no routing, such as gologix's
 // own Micro820 example, so it returns an empty buffer instead of failing.
-func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
+//
+// allowOddLengthPath is the escape hatch of the even-byte guard below: it
+// sends a path of an odd number of bytes, which cannot be declared in a
+// Forward Open but which a tolerant controller may still accept.
+func buildCIPPath(pathStr string, allowOddLengthPath bool) (*bytes.Buffer, error) {
 	if pathStr == "" {
 		// gologix substitutes a default backplane path when Path is nil, so a
 		// device that needs no route path must reach Controller.Path as a
@@ -84,18 +90,21 @@ func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
 
 	// gologix declares the path size of a Forward Open as bytes ÷ 2, so a
 	// path with an odd number of bytes would ship a request whose declared
-	// size disagrees with its bytes. The guard counts bytes, not element
-	// pairs: an extended port segment with a multi-byte link address is legal
-	// CIP with an odd element count, and its bytes still come out even —
-	// CIP Volume 1, Edition 3.3, Appendix C-1.4.2 (Port Segment): "If the
-	// Link Address is greater than one byte it shall be padded so that the
-	// length of the entire port segment is an even number of bytes."
-	if size := path.Len(); size%2 != 0 {
+	// size disagrees with its bytes. In this syntax one element is one
+	// byte, so the byte count is the element count, and a well-formed path
+	// never has odd bytes: CIP Volume 1, Edition 3.3, Appendix C-1.4.2
+	// (Port Segment) requires a segment with a multi-byte link address to
+	// be padded "so that the length of the entire port segment is an even
+	// number of bytes". A tolerant controller reads the declared size and
+	// ignores the stray byte, so a path like "1,0,1" could connect by
+	// luck; allowOddLengthPath is the escape hatch that keeps such a
+	// config running, and the caller warns while it is set.
+	if size := path.Len(); size%2 != 0 && !allowOddLengthPath {
 		sizeWord := "bytes"
 		if size == 1 {
 			sizeWord = "byte"
 		}
-		return nil, fmt.Errorf("invalid CIP path %q: %d %s, but a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0')", pathStr, size, sizeWord)
+		return nil, fmt.Errorf("invalid CIP path %q: %d %s, but a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway", pathStr, size, sizeWord)
 	}
 
 	return path, nil

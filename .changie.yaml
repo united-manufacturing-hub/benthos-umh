@@ -23,8 +23,15 @@ kindFormat: '### {{.Kind}}'
 changeFormat: '- {{.Body}}'
 body:
   block: true
-# The kind keys match umh-core's, so the release workflow copies these fragments into umh-core unchanged.
+# The kind keys match umh-core's, so the release workflow copies these fragments into umh-core unchanged,
+# except `breaking`, which umh-core does not have yet: the umh-core version-bump PR rewords that fragment
+# under its nearest section, as its instructions say.
+# Kinds render in this order, so `breaking` (the handbook's "Action required") comes first.
 kinds:
+  # pre-1.0: a breaking change bumps the minor number, as `new` and `improvements` do.
+  - key: breaking
+    label: Breaking Changes
+    auto: minor
   - key: new
     label: New
     auto: minor

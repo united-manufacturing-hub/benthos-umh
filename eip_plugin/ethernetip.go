@@ -105,8 +105,13 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
 	Field(service.NewStringField("path").Description("CIP route path to the device as comma-separated bytes: the first number is the port (1 is the backplane), the second is the chassis slot. " +
 		"Examples: '1,0' for backplane port 1, slot 0; '1,3' for backplane port 1, slot 3; '2,1,1,0' to route through a bridge module. " +
-		"The path must be an even number of bytes (the ordinary case is a port followed by a slot). Set `path: \"\"` for a device that needs no route path, such as a Micro820.").
+		"The path must be an even number of bytes (the ordinary case is a port followed by a slot). Set `path: \"\"` for a device that needs no route path, such as a Micro820").
 		Default("1,0")).
+	Field(service.NewBoolField("allowOddLengthPath").
+		Description("Sends the path even when its byte length is odd, which the input refuses at startup because the request would declare a path size that disagrees with the path's bytes. " +
+			"Set this only if the controller accepted an odd path before, such as '1,0,1' on a tolerant controller that reads only the declared size. " +
+			"While it is set the input warns at startup; switch it back to false to restore the guard.").
+		Default(false)).
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
@@ -150,6 +155,11 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		return nil, err
 	}
 
+	allowOddLengthPath, err := conf.FieldBool("allowOddLengthPath")
+	if err != nil {
+		return nil, err
+	}
+
 	attributesConf, err := conf.FieldObjectList("attributes")
 	if err != nil {
 		return nil, err
@@ -187,9 +197,16 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		}
 	}
 
-	controller, err := parseController(endpoint, path)
+	controller, err := parseController(endpoint, path, allowOddLengthPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if allowOddLengthPath {
+		// The escape hatch of the even-byte guard: the input is degraded
+		// until the hatch is switched off again, so the user is told here,
+		// once, at startup.
+		mgr.Logger().Warnf("allowOddLengthPath is set: the input sends the CIP path even when its byte length is odd, so the request's declared path size can disagree with its bytes and a strict controller refuses it. Switch allowOddLengthPath back to false to restore the guard.")
 	}
 
 	m := &EIPInput{
