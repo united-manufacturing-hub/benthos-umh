@@ -29,7 +29,7 @@ import (
 // gopcuaLoops are the goroutines gopcua's server starts in Start and stops
 // only when the context it was started with ends. Naming gopcua's private
 // functions is the only way to see them: a goroutine that outlives its server
-// has no behaviour to observe from here. These assertions fail loud when
+// has no behavior to observe from here. These assertions fail loud when
 // gopcua renames them, and they retire when the upstream fix lands.
 var gopcuaLoops = []string{
 	"opcua/server.(*Server).monitorConnections",

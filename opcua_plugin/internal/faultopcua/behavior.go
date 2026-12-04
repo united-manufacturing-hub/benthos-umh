@@ -61,7 +61,7 @@ type Conn struct {
 // run.
 //
 // A Cut that closed nothing fails the test. A hook that cuts has recorded a
-// misbehaviour, and a cut that closed no socket did not perform it, which
+// misbehavior, and a cut that closed no socket did not perform it, which
 // reads to the client exactly like a server that answered rudely. While the
 // server is closing the proxy is already gone, and a cut that closes nothing
 // is expected.

@@ -54,7 +54,7 @@ func connectClient(srv *faultopcua.Server) *opcua.Client {
 	GinkgoHelper()
 	// AutoReconnect off, for two reasons. A dropped session during a
 	// handshake is the thing under test, and a client that quietly rebuilt
-	// it would hide the misbehaviour. And gopcua's reconnect monitor races
+	// it would hide the misbehavior. And gopcua's reconnect monitor races
 	// its own Close -- Dial writes c.conn at client.go:617 while Close reads
 	// it at :664, unguarded -- which this package's cut spec reproduces
 	// under -race every time. That is gopcua's defect, tracked as ENG-8156,
@@ -144,8 +144,8 @@ func readWithContext(ctx context.Context, c *opcua.Client, id *ua.NodeID) (*ua.R
 }
 
 // Describe("the control") is the spec this package needs before any
-// misbehaviour spec can mean anything. With every node honest, a write lands
-// and the read-back returns what was written. A misbehaviour spec is only
+// misbehavior spec can mean anything. With every node honest, a write lands
+// and the read-back returns what was written. A misbehavior spec is only
 // evidence if this one is green beside it: when both go red, the server
 // underneath is broken, not the code under test.
 var _ = Describe("an honest server", func() {
