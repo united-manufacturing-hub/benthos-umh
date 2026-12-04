@@ -55,7 +55,7 @@ const unconnectedHint = "The controller refused to open a CIP connection. If it 
 // refuses a Forward Open whose triad matches an open connection (CIP Vol 1
 // §3-5.5.2), and gologix seeds the connection serial from the clock, so two
 // inputs sharing a serial and connecting in the same millisecond collide. It
-// is never zero: some controllers have been seen to refuse a zero one.
+// is never zero, because a controller may treat a zero one as invalid.
 func newOriginatorSerial() uint32 {
 	for {
 		if serial := rand.Uint32(); serial != 0 {
