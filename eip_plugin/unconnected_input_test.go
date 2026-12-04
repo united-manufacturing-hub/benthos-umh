@@ -29,12 +29,12 @@ import (
 )
 
 // The unconnected transport is a CIPReader like gologix's connected client.
-// Until the input exposes this transport in its config, these specs put it
-// in the input's CIP field by hand: the input's connect, device-properties
-// query, poll and cleanup all run over Unconnected Send, and the per-tag
-// skip path logs the transport's refusals.
+// The input's config has no setting that selects this transport, so these
+// specs put it in the input's CIP field by hand: the input's connect,
+// device-properties query, poll and cleanup all run over Unconnected Send,
+// and the per-tag skip path logs the transport's refusals.
 
-// the transport implements the input's seam
+// the transport implements the input's `CIPReader` interface
 var _ CIPReader = (*unconnected.Client)(nil)
 
 // unconnectedTagPath is the requested path of a tag name: one ANSI

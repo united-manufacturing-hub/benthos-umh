@@ -308,6 +308,8 @@ var _ = Describe("Client reads against faulteip", func() {
 			status, ok := statusOf(err)
 			Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
 			Expect(status.general).To(Equal(byte(0x05)), "want 0x05 (path destination unknown)")
+			Expect(err.Error()).To(ContainSubstring("check that it exists on the controller"),
+				"the error does not say what to check")
 			Expect(client.Connected()).To(BeTrue(), "an unknown tag dropped the session")
 		})
 
@@ -325,6 +327,8 @@ var _ = Describe("Client reads against faulteip", func() {
 			status, ok := statusOf(err)
 			Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
 			Expect(status.general).To(Equal(byte(0x08)))
+			Expect(err.Error()).To(ContainSubstring("the device does not support this read"),
+				"the error does not say what the status means")
 			Expect(client.Connected()).To(BeTrue(), "a refused attribute read dropped the session")
 		})
 	})

@@ -100,11 +100,15 @@ func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	return append(out, route...)
 }
 
-// paddedRoute returns route, a sequence of port segments as gologix's
-// ParsePath writes them, as the Padded EPATH Route_Path must be (Volume 1
-// Table 3-5.22): every port segment whose link address is longer than one
-// byte padded to an even length (§C-1.4.1). gologix's ParsePath writes an
-// IP address segment without that pad.
+// paddedRoute returns route, a sequence of port segments, as the Padded
+// EPATH Route_Path must be (Volume 1 Table 3-5.22): every port segment
+// whose link address is longer than one byte padded to an even length
+// (§C-1.4.1). A route comes in either shape: gologix's ParsePath writes an
+// IP address segment without the pad, and a path typed as decimal bytes,
+// like "18,13,49,…,48,0,1,0", may carry the pad already. A 0x00 right
+// behind an odd-length segment is taken as its pad, not as the start of
+// the next segment, because a port segment starting 0x00 names port 0,
+// which §C-1.4.1 reserves.
 func paddedRoute(route []byte) ([]byte, error) {
 	out := make([]byte, 0, len(route)+len(route)/2)
 
@@ -141,10 +145,13 @@ func paddedRoute(route []byte) ([]byte, error) {
 		}
 
 		out = append(out, route[i:i+size]...)
+		i += size
 		if extended && size%2 == 1 {
 			out = append(out, 0x00) // the pad, not counted in the link address size
+			if i < len(route) && route[i] == 0x00 {
+				i++ // the route carries the pad already
+			}
 		}
-		i += size
 	}
 
 	// Table 3-5.22: Route_Path_Size is a USINT count of words
@@ -175,11 +182,11 @@ func buildSendRRData(cip []byte) []byte {
 }
 
 // unconnectedReplyItem returns the CIP part out of the unconnected data
-// item of a SendRRData reply (Volume 2 Table 3-2.2): the interface handle, the timeout, the item
-// count, then the null address item and the unconnected data item. Any
-// other shape is an error, not a best effort: a reply that is not shaped
-// like an answer to this request leaves the stream untrustworthy, and the
-// caller drops the session.
+// item of a SendRRData reply (Volume 2 Table 3-2.2): the interface
+// handle, the timeout, the item count, then the null address item and the
+// unconnected data item. Any other shape is an error, not a best effort: a
+// reply that is not shaped like an answer to this request leaves the
+// stream untrustworthy, and the caller drops the session.
 func unconnectedReplyItem(body []byte) ([]byte, error) {
 	// interface handle (4), timeout (2), item count (2), one item header (4)
 	const firstItem = 4 + 2 + 2 + 4

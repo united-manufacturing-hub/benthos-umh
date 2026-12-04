@@ -24,7 +24,7 @@ import (
 
 // statusError is the error for a reply that carries a CIP general status: a
 // refused request, a routing error, or a partial transfer. The target
-// answered, so the session stays up.
+// answered, so the client keeps the session.
 type statusError struct {
 	general byte
 	// additional holds the reply's additional status words in wire order.
@@ -54,8 +54,11 @@ func (e *statusError) Error() string {
 		b.WriteString("the value does not fit into one reply, and this client does not send fragmented reads; for an array, lower its length setting until the elements fit into one reply")
 	default:
 		b.WriteString("the controller refused the request")
+		if hint := generalStatusHint(e.general); hint != "" {
+			b.WriteString("; ")
+			b.WriteString(hint)
+		}
 	}
-	b.WriteString("; the connection stays up")
 
 	fmt.Fprintf(&b, " [general status 0x%02X: %s", e.general, strings.TrimSuffix(gologix.CIPStatus(e.general).String(), "."))
 	if len(e.additional) > 0 {
@@ -71,6 +74,25 @@ func (e *statusError) Error() string {
 	b.WriteString("]")
 
 	return b.String()
+}
+
+// generalStatusHint returns what to check for a refused request with
+// general status general, by its meaning in Volume 1 Table B-1.1, or ""
+// for a status with no advice to give. A routing error and a partial
+// transfer carry their own.
+func generalStatusHint(general byte) string {
+	switch general {
+	case 0x01: // Connection failure: "A connection related service failed along the connection path."
+		return "a connection related service failed along the route path; check the path setting"
+	case 0x04: // Path segment error: "The path segment identifier or the segment syntax was not understood"
+		return "the controller could not parse the request path; check the tag name or the attribute"
+	case 0x05: // Path destination unknown: an "object class, instance or structure element that is not known"
+		return "the controller does not know the tag or the attribute; check that it exists on the controller"
+	case 0x08: // Service not supported: "not implemented or was not defined for this Object Class/Instance"
+		return "the device does not support this read; check that it reads tags by name, or that the class and instance of the attribute are right"
+	default:
+		return ""
+	}
 }
 
 // newStatusError builds the error for reply, whose general status is not
