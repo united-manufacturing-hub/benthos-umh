@@ -60,7 +60,7 @@
 // that reads a Logix controller sends the same bytes, but the Rockwell
 // publication stating the forms was not located while this package was
 // written, so gologix is the reference implementation here, not a
-// citation. No byte string in this package has been seen on a real wire.
+// citation.
 //
 // # What it is not
 //
