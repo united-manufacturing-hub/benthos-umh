@@ -933,8 +933,13 @@ nodered_js:
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			runDone := make(chan error, 1)
 			go func() {
-				_ = stream.Run(ctx)
+				runDone <- stream.Run(ctx)
+			}()
+			defer func() {
+				Expect(stream.Stop(ctx)).To(Succeed())
+				Eventually(runDone, "5s").Should(Receive())
 			}()
 
 			testMsg := service.NewMessage(nil)

@@ -92,9 +92,7 @@ jobs:
               - '!sensorconnect_plugin/**/*.md'
             tag_processor:
               - 'tag_processor_plugin/**'
-              - 'nodered_js_plugin/**'
               - '!tag_processor_plugin/**/*.md'
-              - '!nodered_js_plugin/**/*.md'
             topic_browser:
               - 'topic_browser_plugin/**'
               - '!topic_browser_plugin/**/*.md'
@@ -298,6 +296,7 @@ jobs:
       needs.lint.result == 'success' &&
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.tag_processor == 'true' ||
+       needs.detect-changes.outputs.nodered_js == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
        needs.detect-changes.outputs.pkg == 'true')
