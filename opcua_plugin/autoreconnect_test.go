@@ -61,6 +61,11 @@ var _ = Describe("autoReconnect: false", func() {
 		// returns while the hook is still running. hits is written before the
 		// cut and cutDone after it, so waiting on cutDone is what makes
 		// anything the hook recorded after the cut safe to read.
+		//
+		// Neither assertion below needs that today: hits is written before
+		// the cut, and Cuts is interlocked by the proxy's own lock. The wait
+		// is here so that an assertion added after the cut is safe by
+		// construction rather than by whoever adds it noticing.
 		Expect(hits.Load()).To(BeNumerically(">", 0), "the session-dropping hook never ran")
 		Eventually(cutDone, "5s").Should(Receive(), "the session-dropping hook never finished")
 		Expect(srv.Cuts()).To(BeNumerically(">", 0), "the server dropped no connection")
