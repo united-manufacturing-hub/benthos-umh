@@ -780,6 +780,32 @@ var _ = Describe("ethernetip input whose session delivered a read and then dropp
 	})
 })
 
+var _ = Describe("ethernetip input whose every read fails with an error that is not a controller reply", func() {
+	// Only a CIP status the controller answered with keeps the session when
+	// no item could be read. A plain error, such as a reply that would not
+	// decode, says nothing about the session, so the input asks Benthos to
+	// reconnect and pauses a poll interval before it does.
+	It("asks to reconnect and pauses before the next Connect", func(ctx SpecContext) {
+		// the mock holds neither tag, so each Read fails with a plain error
+		// and leaves the client connected: not a transport error
+		mock := &MockCIPReader{Tags: map[string]any{}}
+		input := inputFor(controllerAt("127.0.0.1", 0))
+		input.PollRate = 0
+		input.Items = []*CIPReadItem{
+			{TagName: "first", CIPDatatype: gologix.CIPTypeDINT},
+			{TagName: "second", CIPDatatype: gologix.CIPTypeDINT},
+		}
+		input.CIP = mock
+
+		Expect(input.Connect(ctx)).To(Succeed())
+		_, _, err := input.ReadBatch(ctx)
+		Expect(err).To(MatchError(service.ErrNotConnected),
+			"a poll whose every read failed with an unclassified error kept the session")
+		Expect(mock.Connected()).To(BeFalse(), "the input asked to reconnect without dropping the session")
+		Expect(input.PauseBeforeConnect()).To(BeTrue(), "the reconnect would not wait a poll interval")
+	})
+})
+
 var _ = Describe("ethernetip input that shuts down during a pause", func() {
 	// a pause lasts a pollRate, which can be a minute; a shutdown must not
 	// wait for it

@@ -521,7 +521,7 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 			// a reconnect would not change the answers. An empty batch is
 			// not the end of the input: Benthos calls ReadBatch again after
 			// its read backoff.
-			g.Log.Errorf("None of the %d configured items could be read; the controller answered every read with an error status, so the session is kept", failed)
+			g.Log.Warnf("No configured tag or attribute could be read: the controller answered every read with an error status, see the warning for each one above")
 
 			err := g.pause(ctx)
 			if err != nil {

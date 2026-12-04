@@ -139,7 +139,7 @@ tags:
     length: 200
 `)
 		Expect(err).To(HaveOccurred())
-		Expect(err).To(MatchError(`messagingMode: unconnected reads about 500 bytes of data per tag, and "big" needs 800 bytes. Read them over a CIP connection (set messagingMode to connected or leave it unset), or remove them from the tag list`))
+		Expect(err).To(MatchError(`messagingMode: unconnected reads about 500 bytes of data per tag, and "big" needs 800 bytes. Read it over a CIP connection (set messagingMode to connected or leave it unset), or remove it from the tag list`))
 	})
 
 	It("keeps today's behavior for a connected configuration, big tags included", func() {
@@ -269,7 +269,7 @@ var _ = Describe("the unconnected transport chosen by the field", func() {
 		func(ctx SpecContext) {
 			srv := faulteip.New(GinkgoT())
 			putIdentityAttributes(srv)
-			good := srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+			srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
 			// 12345 is 39 30 00 00 little-endian, so the two bytes that fit
 			// are 39 30
 			partial := srv.PutTag(unconnectedTagPath("partial"), 0xC4, binary.LittleEndian.AppendUint32(nil, 12345))
@@ -311,7 +311,8 @@ tags:
 			batch, _, err = input.ReadBatch(ctx)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(batch).To(HaveLen(1))
-			Expect(good).NotTo(BeNil())
+			name, _ = batch[0].MetaGet("eip_tag_name")
+			Expect(name).To(Equal("good"), "the second poll did not publish the good tag")
 			Expect(partialFault.Count()).To(Equal(2))
 
 			Expect(input.Close(ctx)).To(Succeed())

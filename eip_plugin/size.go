@@ -71,9 +71,9 @@ func unconnectedVerdict(item *CIPReadItem, budget int) sizeVerdict {
 // cannot be sized from the configuration: a UDT's and an AOI's size lives
 // in the controller's template, a STRING's depends on its string type, as
 // custom string types differ in length, and an attribute's is its object's
-// to define. Each of them is sizeUnknown, whatever
-// its configured type says: the configured type of an attribute is the
-// converter the value is read through, not a wire size.
+// to define. Each of them is sizeUnknown, whatever its configured type
+// says: the configured type of an attribute is the converter the value is
+// read through, not a wire size.
 func unconnectedSize(item *CIPReadItem, budget int) (sizeVerdict, int) {
 	if item.IsAttribute {
 		return sizeUnknown, 0
@@ -106,19 +106,18 @@ func unconnectedSize(item *CIPReadItem, budget int) (sizeVerdict, int) {
 	if item.CIPDatatype == gologix.CIPTypeBOOL {
 		// CIP packs BOOL arrays 32 bits to a word, and the read requests one
 		// word per 32 elements, so the reply carries four bytes per 32
-		// elements. The count is bounded before the word arithmetic, so a
-		// configured length near the int limit cannot wrap into a fits.
-		if item.ArrayLength > budget*32 {
-			// more elements than even the packed form could fit: one word per
-			// 32 of them, four bytes to the word, saturated past any arithmetic
-			return sizeTooBig, dataBytes(item.ArrayLength/32+1, 4)
+		// elements. The words are rounded up without adding to the length,
+		// so a length near the int limit cannot wrap.
+		words := item.ArrayLength / 32
+		if item.ArrayLength%32 != 0 {
+			words++
 		}
-		words := (item.ArrayLength + 31) / 32
-		if words*4 > budget {
-			return sizeTooBig, words * 4
+		bytes := dataBytes(words, 4)
+		if bytes > budget {
+			return sizeTooBig, bytes
 		}
 
-		return sizeFits, words * 4
+		return sizeFits, bytes
 	}
 
 	bytes := dataBytes(item.ArrayLength, elem)
@@ -177,7 +176,12 @@ func refuseTagsOverUnconnectedBudget(items []*CIPReadItem, budget int) error {
 		return nil
 	}
 
+	pronoun := "it"
+	if len(over) > 1 {
+		pronoun = "them"
+	}
+
 	return fmt.Errorf(
-		"messagingMode: unconnected reads about 500 bytes of data per tag, and %s. Read them over a CIP connection (set messagingMode to connected or leave it unset), or remove them from the tag list",
-		strings.Join(over, ", "))
+		"messagingMode: unconnected reads about 500 bytes of data per tag, and %s. Read %s over a CIP connection (set messagingMode to connected or leave it unset), or remove %s from the tag list",
+		strings.Join(over, ", "), pronoun, pronoun)
 }

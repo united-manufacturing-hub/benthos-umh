@@ -24,9 +24,7 @@ import (
 // The tests in this file pin PartialTagRead, the fault that answers a Read
 // Tag with general status 0x06 and the bytes of the tag's value that fit: the
 // reply a controller sends when the value does not fit into the reply packet,
-// 1756-PM020I-EN-P p. 18: "Any data that fits into the reply packet is
-// returned, even if it does not all fit. If all the data does not fit into
-// the packet, the error 0x06 is returned along with the data."
+// as [Server.PartialTagRead] cites.
 //
 // The assertions are on a raw socket, for the reason unconnected_test.go
 // gives: the gologix client has no send path for an unconnected read, and a
