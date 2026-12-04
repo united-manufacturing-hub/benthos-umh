@@ -146,8 +146,8 @@ var _ = Describe("the wire format", func() {
 		// The eip input's buildCIPPath turns each decimal element of the
 		// path into one byte, so a user routing through an IP address types
 		// the segment as the spec writes it (Table C-1.2), pad included.
-		// buildCIPPath lives in the eip_plugin package, which imports this
-		// one, so each entry spells out the bytes it writes.
+		// buildCIPPath is unexported in the eip_plugin package, so each
+		// entry spells out the bytes it writes.
 		DescribeTable("keeps the pad of a route that carries it",
 			func(route []byte, want []byte) {
 				got, err := paddedRoute(route)

@@ -89,7 +89,7 @@ func generalStatusHint(general byte) string {
 	case 0x05: // Path destination unknown: an "object class, instance or structure element that is not known"
 		return "the controller does not know the tag or the attribute; check that it exists on the controller"
 	case 0x08: // Service not supported: "not implemented or was not defined for this Object Class/Instance"
-		return "the device does not support this read; check that it reads tags by name, or that the class and instance of the attribute are right"
+		return "the device does not support this read; check that it accepts Unconnected Send messages and reads tags by name, or that the class and instance of the attribute are right"
 	default:
 		return ""
 	}
