@@ -178,6 +178,32 @@ test-snowflake-put: $(GOTESTSUM)
 test-sparkplug:
 	$(GINKGO_CMD) $(GINKGO_FLAGS) ./sparkplug_plugin/...
 
+# Runs the Sparkplug B specification tests (sparkplug_plugin/specification_*_test.go) against a Mosquitto broker
+# in Docker. The tests drop and hold connections, so they run on one process.
+SPARKPLUG_SPEC_CONTAINER ?= sparkplug-specification-mosquitto
+SPARKPLUG_SPEC_PORT ?= 18830
+# The tests parse Mosquitto's log text, so the image is pinned by version and digest.
+SPARKPLUG_SPEC_IMAGE ?= eclipse-mosquitto:2.1.4-alpine@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+
+.PHONY: test-sparkplug-specification
+test-sparkplug-specification:
+	@docker rm -f $(SPARKPLUG_SPEC_CONTAINER) >/dev/null 2>&1 || true
+	docker run -d --name $(SPARKPLUG_SPEC_CONTAINER) -p 127.0.0.1:$(SPARKPLUG_SPEC_PORT):1883 \
+		-v $(CURDIR)/sparkplug_plugin/testdata/mosquitto-specification.conf:/mosquitto/config/mosquitto.conf:ro \
+		$(SPARKPLUG_SPEC_IMAGE)
+	@for attempt in $$(seq 1 50); do \
+		docker logs $(SPARKPLUG_SPEC_CONTAINER) 2>&1 | grep -q ' running$$' && exit 0; \
+		sleep 0.2; \
+	done; \
+	echo "could not set the test up: Mosquitto did not report that it is running within 10 s"; \
+	docker logs $(SPARKPLUG_SPEC_CONTAINER); \
+	docker rm -f $(SPARKPLUG_SPEC_CONTAINER) >/dev/null; \
+	exit 1
+	@TZ=Asia/Kolkata SPARKPLUG_SPEC_BROKER=127.0.0.1:$(SPARKPLUG_SPEC_PORT) SPARKPLUG_SPEC_CONTAINER=$(SPARKPLUG_SPEC_CONTAINER) \
+		$(GINKGO_CMD) --tags=specification --label-filter=specification --procs=1 --fail-on-empty -v \
+		$(if $(JUNIT_REPORT),--junit-report=$(JUNIT_REPORT)) ./sparkplug_plugin; \
+		status=$$?; docker rm -f $(SPARKPLUG_SPEC_CONTAINER) >/dev/null; exit $$status
+
 .PHONY: test-classic-to-core
 test-classic-to-core:
 	@TEST_CLASSIC_TO_CORE=1 \
