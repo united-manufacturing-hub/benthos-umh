@@ -28,14 +28,10 @@ import (
 //
 // Cut closes the socket from inside the hook, so the caller's request returns
 // while the hook is still running and anything the hook writes after the cut
-// can be read before it is written. hits increments first, so it is written
-// before the client can be released; done is signaled last, so a scenario
-// that waits on it reads a counter the hook has finished writing.
-//
-// The autoreconnect spec and the handshake fault scenarios both use it, which
-// is why it sits in a file of its own rather than beside either of them: it
-// carries a happens-before contract, and a second copy would drift from it
-// silently.
+// can be read before it is written. The returned counter is incremented
+// before the cut, and the returned channel is signaled after it. Once a spec
+// has received from the channel, anything the cut changed, such as the
+// server's cut count, is safe to read.
 func cutHook() (faultopcua.Behavior, *atomic.Int64, <-chan struct{}) {
 	var n atomic.Int64
 	finished := make(chan struct{}, 1)

@@ -208,6 +208,8 @@ dist
 *.profile.*
 benthos-umh
 benthos
+# The binary name above also matches the main package directory.
+!/cmd/benthos/
 
 # Temporary files
 code_review.md
