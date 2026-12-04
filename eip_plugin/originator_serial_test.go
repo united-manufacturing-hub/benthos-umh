@@ -18,6 +18,7 @@ import (
 	"github.com/danomagnum/gologix"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 

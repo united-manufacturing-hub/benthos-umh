@@ -75,8 +75,10 @@ func TestForwardOpenPathIsRecorded(t *testing.T) {
 				slot = 2
 			}
 			path := []byte{0x01, slot, 0x20, 0x02, 0x24, 0x01}
-			send(t, conn, request{cmd: cmdSendRRData, handle: handle,
-				body: forwardOpenWithPath(service, 0x0BEEF000, testTriad(service), path)})
+			send(t, conn, request{
+				cmd: cmdSendRRData, handle: handle,
+				body: forwardOpenWithPath(service, 0x0BEEF000, testTriad(service), path),
+			})
 
 			reply, body, ok := readReply(conn, within)
 			if !ok || reply.status != 0 {
@@ -103,16 +105,20 @@ func TestAForwardOpenWithNoPathIsRecordedAsNone(t *testing.T) {
 	srv := faulteip.New(t)
 	conn, handle := dialSession(t, srv)
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle,
-		body: forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, []byte{0x01, 0x00, 0x20, 0x02, 0x24, 0x01})})
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, []byte{0x01, 0x00, 0x20, 0x02, 0x24, 0x01}),
+	})
 	if _, _, ok := readReply(conn, within); !ok {
 		t.Fatal("no reply to the Forward Open with a path, so this test proved nothing")
 	}
 
 	// forwardOpen's request carries no path: its CIP part ends at +36, short
 	// of the fixed fields
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle,
-		body: forwardOpen(serviceForwardOpen, 0x0BEEF000, triad{})})
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpen(serviceForwardOpen, 0x0BEEF000, triad{}),
+	})
 	if _, _, ok := readReply(conn, within); !ok {
 		t.Fatal("no reply to the Forward Open without a path, so this test proved nothing")
 	}
