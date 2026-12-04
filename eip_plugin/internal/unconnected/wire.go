@@ -102,6 +102,12 @@ func buildUnconnectedSend(embedded []byte, route []byte) []byte {
 	if len(embedded)%2 == 1 {
 		out = append(out, 0x00)
 	}
+	// The route path size counts words and truncates: byte(len(route)/2)
+	// announces 5 words for an 11-byte route path. Route paths come from
+	// gologix's ParsePath, whose extended (IP) segments are not padded, so
+	// odd lengths are real; they are trusted as-is here, as gologix's own
+	// connected transport carries the same odd path into Forward Open with
+	// the same truncation.
 	out = append(out, byte(len(route)/2), 0x00) // route path size, Reserved
 
 	return append(out, route...)

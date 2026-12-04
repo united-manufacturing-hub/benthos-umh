@@ -40,7 +40,7 @@ func (c *Client) Read(tag string, data any) error {
 		return readInto(c, tag, data)
 	case *byte:
 		return readInto(c, tag, data)
-	case *int8: // and *uint8, which Go spells the same type
+	case *int8: // *uint8 matches *byte above: Go spells uint8 and byte the same type, not int8
 		return readInto(c, tag, data)
 	case *int16:
 		return readInto(c, tag, data)
@@ -222,6 +222,11 @@ func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any
 		// a structure: the two-byte header gologix's cipStructHeader reads,
 		// then the structure's bytes, which is what a *any receives
 		if len(data) < 2 {
+			// a reply too short to hold the structure header it announced
+			// is unreadable, not a refusal, so the session is dropped, as
+			// the type-word guard above drops it
+			c.dropSession()
+
 			return nil, fmt.Errorf("reading tag %q: the reply carries no structure header", tag)
 		}
 		return []any{data[2:]}, nil
