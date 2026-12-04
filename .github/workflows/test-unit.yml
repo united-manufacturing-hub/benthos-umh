@@ -13,14 +13,20 @@
 # limitations under the License.
 
 ---
-name: Test pkg
+name: Unit tests
 
+# Runs `make test-<target>` for a test suite that needs nothing but Go.
 on:
   workflow_call:
+    inputs:
+      target:
+        description: Suffix of the make target, for example pkg for `make test-pkg`.
+        required: true
+        type: string
 
 jobs:
   test:
-    name: pkg Unittest
+    name: ${{ inputs.target }} Unittest
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -31,11 +37,13 @@ jobs:
       - name: Setup Test Environment
         uses: ./.github/actions/setup-test
       - name: Test
-        run: make test-pkg
+        run: make "test-${TARGET}"
+        env:
+          TARGET: ${{ inputs.target }}
       - name: Upload test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: test-report-pkg
+          name: test-report-${{ inputs.target }}
           path: test-reports/
           retention-days: 1

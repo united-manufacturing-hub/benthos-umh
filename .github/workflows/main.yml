@@ -22,7 +22,16 @@ on:
   # No branches filter: a stacked pull request bases on the pull request below
   # it, not on staging, and still needs its sha- image and PR comment.
   pull_request:
-  workflow_dispatch:
+  # No workflow_dispatch: it has no pull request to comment on, and would tag
+  # the image with the dispatched branch's name (main, master, ...), an image
+  # the staging-only push filter never produces. Each pull request already
+  # gets its own sha- image from the pull_request trigger above.
+
+# A new push to a pull request cancels its older run. Each push to staging gets
+# a group of its own, so every staging commit gets its image.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-docker:

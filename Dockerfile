@@ -21,6 +21,7 @@ WORKDIR /go/src/github.com/united-manufacturing-hub/benthos-umh
 ENV GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct
 
 COPY go.mod go.sum ./
+COPY ./third_party ./third_party
 RUN go mod download
 
 COPY ./pkg ./pkg
