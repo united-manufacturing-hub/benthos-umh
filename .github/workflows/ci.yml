@@ -102,13 +102,11 @@ jobs:
             nodered_js:
               - 'nodered_js_plugin/**'
               - '!nodered_js_plugin/**/*.md'
+            # predicate-quantifier: every needs each pattern to match, so the
+            # positive paths are one brace alternation, not separate patterns.
             js_behavior:
-              - 'nodered_js_plugin/**'
-              - 'tag_processor_plugin/**'
-              - 'pkg/jsruntime/**'
-              - 'probe_behavior/**'
-              - '!nodered_js_plugin/**/*.md'
-              - '!tag_processor_plugin/**/*.md'
+              - '{nodered_js_plugin/**,tag_processor_plugin/**,pkg/**,probe_behavior/**,.github/workflows/test-js-behavior.yml}'
+              - '!{nodered_js_plugin,tag_processor_plugin,probe_behavior}/**/*.md'
             stream_processor:
               - 'stream_processor_plugin/**'
               - '!stream_processor_plugin/**/*.md'
@@ -345,11 +343,11 @@ jobs:
     if: |
       always() &&
       needs.lint.result == 'success' &&
-      (needs.detect-changes.outputs.js_behavior == 'true' ||
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.js_behavior == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true')
     uses: ./.github/workflows/test-js-behavior.yml
-    secrets: inherit
 
   test-stream-processor:
     needs: [detect-changes, lint]
@@ -527,6 +525,7 @@ jobs:
       - test-topic-browser
       - test-uns
       - test-nodered-js
+      - test-js-behavior
       - test-stream-processor
       - test-downsampler
       - test-classic-to-core
