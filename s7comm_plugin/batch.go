@@ -32,8 +32,8 @@ const (
 	respItemHeaderSize = 4
 )
 
-// BuildBatches splits S7 addresses into batches that respect protocol limits.
-func BuildBatches(items []readItem, pduSize int) ([][]readItem, error) {
+// buildReadBatches splits S7 addresses into batches that respect protocol limits.
+func buildReadBatches(items []readItem, pduSize int) ([][]readItem, error) {
 	var batches [][]readItem
 	var batch []readItem
 
@@ -41,7 +41,7 @@ func BuildBatches(items []readItem, pduSize int) ([][]readItem, error) {
 	respBytes := respHeaderSize
 
 	for _, item := range items {
-		dataSize := len(item.Item.Data)
+		dataSize := len(item.item.Data)
 		if dataSize%2 != 0 {
 			dataSize++
 		}
@@ -53,7 +53,7 @@ func BuildBatches(items []readItem, pduSize int) ([][]readItem, error) {
 		singleItemRespSize := respHeaderSize + itemRespBytes
 		if singleItemReqSize > pduSize || singleItemRespSize > pduSize {
 			return nil, fmt.Errorf("address %q exceeds PDU size %d (request: %d bytes, response: %d bytes)",
-				item.Address, pduSize, singleItemReqSize, singleItemRespSize)
+				item.address, pduSize, singleItemReqSize, singleItemRespSize)
 		}
 
 		// Check all three constraints

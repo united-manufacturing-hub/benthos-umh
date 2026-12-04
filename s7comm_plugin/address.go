@@ -50,10 +50,12 @@ var (
 	}
 )
 
+// readItem is one address to read: the string the user wrote, the item it
+// parses to and the decoder of its type.
 type readItem struct {
-	Address string
-	Decode  decoderFunc
-	Item    Item
+	address string
+	decode  decoderFunc
+	item    Item
 }
 
 // decoderFunc turns the bytes read for an address into a value.
@@ -81,19 +83,21 @@ func deprecatedAddressWarning(address string) string {
 		address, suggestion, groups[groupArea])
 }
 
-func ParseAddresses(addresses []string) ([]readItem, error) {
+// parseAddresses parses the addresses of the config in order. The error names
+// the first address it refuses.
+func parseAddresses(addresses []string) ([]readItem, error) {
 	parsedAddresses := make([]readItem, 0, len(addresses))
 
 	for _, address := range addresses {
-		item, decode, err := handleFieldAddress(address)
+		item, decode, err := parseAddress(address)
 		if err != nil {
 			return nil, fmt.Errorf("address %q: %w", address, err)
 		}
 
 		parsedAddresses = append(parsedAddresses, readItem{
-			Address: address,
-			Decode:  decode,
-			Item:    *item,
+			address: address,
+			decode:  decode,
+			item:    *item,
 		})
 	}
 
@@ -103,7 +107,7 @@ func ParseAddresses(addresses []string) ([]readItem, error) {
 			if i == j {
 				continue
 			}
-			if a.Item.sameRead(b.Item) {
+			if a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %v", a)
 			}
 		}
@@ -112,7 +116,9 @@ func ParseAddresses(addresses []string) ([]readItem, error) {
 	return parsedAddresses, nil
 }
 
-func handleFieldAddress(address string) (*Item, decoderFunc, error) {
+// parseAddress parses one address into the item to request and the decoder of
+// its type.
+func parseAddress(address string) (*Item, decoderFunc, error) {
 	// Parse the address into the different parts
 	if !regexAddr.MatchString(address) {
 		return nil, nil, fmt.Errorf("invalid address %q", address)

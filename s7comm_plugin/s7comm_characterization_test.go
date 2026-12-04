@@ -81,19 +81,21 @@ func mustHex(text string) []byte {
 	return decoded
 }
 
-func newCharacterizedInput(addresses []string, recorder *readRecorder) *s7comm_plugin.S7CommInput {
-	parsed, err := s7comm_plugin.ParseAddresses(addresses)
-	Expect(err).NotTo(HaveOccurred())
-	batches, err := s7comm_plugin.BuildBatches(parsed, 240)
+func newInputForTest(options s7comm_plugin.InputOptionsForTest) *s7comm_plugin.InputForTest {
+	input, err := s7comm_plugin.NewInputForTest(options)
 	Expect(err).NotTo(HaveOccurred())
 
-	return &s7comm_plugin.S7CommInput{
+	return input
+}
+
+func newCharacterizedInput(addresses []string, recorder *readRecorder) *s7comm_plugin.InputForTest {
+	return newInputForTest(s7comm_plugin.InputOptionsForTest{
+		Addresses:        addresses,
+		PDULength:        240,
 		Client:           s7comm_plugin.NewGos7ClientForTest(recorder, 240),
 		Log:              service.MockResources().Logger(),
-		ParsedAddresses:  parsed,
-		Batches:          batches,
 		TimeBetweenReads: time.Millisecond,
-	}
+	})
 }
 
 var _ = Describe("S7Comm input behavior that must not change", func() {
@@ -110,7 +112,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 	DescribeTable("an address becomes the item that is read",
 		func(address string, want parsedItem) {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{address})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(parsed).To(HaveLen(1))
 
@@ -139,7 +141,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 	DescribeTable("an address that is rejected",
 		func(address, reason string) {
-			_, err := s7comm_plugin.ParseAddresses([]string{address})
+			_, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 			Expect(err).To(MatchError(ContainSubstring(reason)))
 		},
 		Entry("DB without a block number", "DB.W0", "DB requires a block number"),
@@ -160,7 +162,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 	DescribeTable("the bytes of a read become a value",
 		func(address, bytesHex string, want any) {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{address})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want))
 		},
@@ -182,7 +184,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 	// millisecond field that takes one digit from the last byte's high nibble.
 	DescribeTable("the bytes of a date-and-time read become Unix nanoseconds",
 		func(bytesHex string, want time.Time) {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.DT0"})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{"DB1.DT0"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want.UnixNano()))
 		},
@@ -214,7 +216,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 				case "S":
 					address += ".4"
 				}
-				parsed, err := s7comm_plugin.ParseAddresses([]string{address})
+				parsed, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 				Expect(err).NotTo(HaveOccurred(), "type %s", token)
 				Expect(func() { parsed[0].Decode(parsed[0].Item.Data) }).NotTo(Panic(), "type %s", token)
 			}
@@ -229,7 +231,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 				if token == "DB" {
 					address = "DB1.W0"
 				}
-				_, err := s7comm_plugin.ParseAddresses([]string{address})
+				_, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 				Expect(err).NotTo(HaveOccurred(), "area %s", token)
 			}
 		})
@@ -285,10 +287,11 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(messages).To(HaveLen(30))
 
-			Expect(recorder.calls).To(HaveLen(len(input.Batches)))
+			batches := input.BatchesForTest()
+			Expect(recorder.calls).To(HaveLen(len(batches)))
 			total := 0
 			for index, call := range recorder.calls {
-				Expect(call).To(HaveLen(len(input.Batches[index])))
+				Expect(call).To(HaveLen(len(batches[index])))
 				Expect(len(call)).To(BeNumerically("<=", 20))
 				total += len(call)
 			}
@@ -354,7 +357,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		})
 
 		It("fails when there is no client yet", func() {
-			input := &s7comm_plugin.S7CommInput{TimeBetweenReads: time.Millisecond}
+			input := newInputForTest(s7comm_plugin.InputOptionsForTest{TimeBetweenReads: time.Millisecond})
 
 			_, _, err := input.ReadBatch(context.Background())
 
@@ -363,7 +366,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 		It("stops waiting between reads when the context ends", func() {
 			input := newCharacterizedInput([]string{"DB1.W0"}, recorder)
-			input.TimeBetweenReads = time.Hour
+			input.SetTimeBetweenReadsForTest(time.Hour)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -375,18 +378,18 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 		It("waits the configured time before every read", func() {
 			input := newCharacterizedInput([]string{"DB1.W0"}, recorder)
-			input.TimeBetweenReads = 50 * time.Millisecond
+			input.SetTimeBetweenReadsForTest(50 * time.Millisecond)
 
 			for range 2 {
 				start := time.Now()
 				_, _, err := input.ReadBatch(context.Background())
 				Expect(err).NotTo(HaveOccurred())
-				Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReads))
+				Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReadsForTest()))
 			}
 		})
 
 		It("closes without a connection", func() {
-			input := &s7comm_plugin.S7CommInput{}
+			input := newInputForTest(s7comm_plugin.InputOptionsForTest{})
 
 			Expect(input.Close(context.Background())).To(Succeed())
 		})
@@ -537,10 +540,10 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 	// bytes of header and 4 per item plus its data, rounded up to an even length.
 	DescribeTable("addresses are split into requests that fit the PDU",
 		func(addresses []string, pduSize int, want []int) {
-			parsed, err := s7comm_plugin.ParseAddresses(addresses)
+			parsed, err := s7comm_plugin.ParseAddressesForTest(addresses)
 			Expect(err).NotTo(HaveOccurred())
 
-			batches, err := s7comm_plugin.BuildBatches(parsed, pduSize)
+			batches, err := s7comm_plugin.BuildBatchesForTest(parsed, pduSize)
 			Expect(err).NotTo(HaveOccurred())
 
 			got := make([]int, 0, len(batches))
@@ -561,10 +564,10 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 
 	DescribeTable("an address that cannot fit one PDU is refused",
 		func(addresses []string, pduSize int) {
-			parsed, err := s7comm_plugin.ParseAddresses(addresses)
+			parsed, err := s7comm_plugin.ParseAddressesForTest(addresses)
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = s7comm_plugin.BuildBatches(parsed, pduSize)
+			_, err = s7comm_plugin.BuildBatchesForTest(parsed, pduSize)
 
 			Expect(err).To(MatchError(ContainSubstring("exceeds PDU size")))
 		},
@@ -574,7 +577,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 
 	DescribeTable("an address at the edge of what is valid",
 		func(address string, want parsedEdge) {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{address})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{address})
 			Expect(err).NotTo(HaveOccurred())
 
 			item := parsed[0].Item
@@ -587,7 +590,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 
 	DescribeTable("the bytes of a string read, at the edges",
 		func(bytesHex string, want string) {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.S0.10"})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{"DB1.S0.10"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(parsed[0].Decode(mustHex(bytesHex))).To(Equal(want))
 		},
@@ -693,19 +696,16 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 		}
 	})
 
-	newInput := func(addresses []string, client *fakeClient) *s7comm_plugin.S7CommInput {
-		parsed, err := s7comm_plugin.ParseAddresses(addresses)
-		Expect(err).NotTo(HaveOccurred())
-
-		input := &s7comm_plugin.S7CommInput{
-			TcpDevice:        "plc.local:102",
+	newInput := func(addresses []string, client *fakeClient) *s7comm_plugin.InputForTest {
+		input := newInputForTest(s7comm_plugin.InputOptionsForTest{
+			Addresses:        addresses,
+			TCPDevice:        "plc.local:102",
 			Rack:             2,
 			Slot:             3,
 			Timeout:          7 * time.Second,
 			TimeBetweenReads: time.Millisecond,
-			ParsedAddresses:  parsed,
 			Log:              service.MockResources().Logger(),
-		}
+		})
 		input.UseClientFactoryForTest(func(string, int, int, time.Duration) (s7comm_plugin.Client, error) { return client, nil })
 
 		return input
@@ -738,8 +738,8 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 
 		Expect(input.Connect(context.Background())).To(Succeed())
 
-		Expect(input.Batches).To(HaveLen(10))
-		for _, batch := range input.Batches {
+		Expect(input.BatchesForTest()).To(HaveLen(10))
+		for _, batch := range input.BatchesForTest() {
 			Expect(batch).To(HaveLen(3))
 		}
 	})
@@ -776,7 +776,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 	It("does not ask the CPU when the user disabled it", func() {
 		client := &fakeClient{pduLength: 240}
 		input := newInput([]string{"DB1.W0"}, client)
-		input.DisableCPUInfo = true
+		input.SetDisableCPUInfoForTest(true)
 
 		Expect(input.Connect(context.Background())).To(Succeed())
 
@@ -797,7 +797,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 	})
 
 	It("reads the connection fields of the config, with their defaults", func() {
-		conf, err := s7comm_plugin.S7CommConfigSpec.ParseYAML("tcpDevice: plc.local\naddresses: [DB1.W0]", nil)
+		conf, err := s7comm_plugin.ConfigSpecForTest().ParseYAML("tcpDevice: plc.local\naddresses: [DB1.W0]", nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		connection, err := s7comm_plugin.ParseConnectionForTest(conf)
@@ -807,7 +807,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 	})
 
 	It("reads the timeout of the config in seconds", func() {
-		conf, err := s7comm_plugin.S7CommConfigSpec.ParseYAML("tcpDevice: plc.local\nrack: 1\nslot: 4\ntimeout: 5\naddresses: [DB1.W0]", nil)
+		conf, err := s7comm_plugin.ConfigSpecForTest().ParseYAML("tcpDevice: plc.local\nrack: 1\nslot: 4\ntimeout: 5\naddresses: [DB1.W0]", nil)
 		Expect(err).NotTo(HaveOccurred())
 
 		connection, err := s7comm_plugin.ParseConnectionForTest(conf)
