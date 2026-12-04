@@ -14,94 +14,113 @@
 
 //go:build ignore
 
-// surface.go measures the exported surface check.sh gates, from go/types'
-// view of the package, because a regex over the source cannot see what Go
-// sees: a declaration grouped inside a var (, const ( or type ( block, and
-// a struct field with no whitespace after its name, match nothing. check.sh
-// runs it with go run; the ignore tag keeps it out of the package's build
-// and go vet. It prints the number of exported declarations, the number of
-// exported struct types it scanned for fields, the number of exported struct
-// fields it found, and every exported struct field it found, one per line,
-// and exits nonzero when the package does not load or type-check, so a
-// broken scanner fails the gate instead of printing a zero an honest one
-// could print too.
+// surface.go counts the exported surface that check.sh gates. It parses the
+// files Go builds into the package and prints three lines: the number of
+// exported declarations, the number of exported struct types, and the number
+// of exported struct fields, followed by each such field. It exits nonzero
+// when the package does not parse.
+//
+// A declaration is an exported func, var, const or type, or an exported
+// method on an exported type. The ignore tag keeps this file out of the
+// package's build.
 
 package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
 	"go/token"
-	"go/types"
 	"os"
-
-	"golang.org/x/tools/go/packages"
 )
 
 func main() {
-	pkgs, err := packages.Load(&packages.Config{
-		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax,
-	}, ".")
+	bp, err := build.ImportDir(".", 0)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "surface: could not load the package: %v\n", err)
-		os.Exit(1)
+		fail(err)
 	}
-	if len(pkgs) != 1 {
-		fmt.Fprintf(os.Stderr, "surface: loaded %d packages, want 1\n", len(pkgs))
-		os.Exit(1)
-	}
-	if len(pkgs[0].Errors) > 0 {
-		for _, e := range pkgs[0].Errors {
-			fmt.Fprintf(os.Stderr, "surface: %v\n", e)
-		}
-		os.Exit(1)
-	}
-
-	// The declarations are the ones go doc -all lists: exported functions,
-	// methods on exported types, types, and top-level variables and
-	// constants. The methods of an interface are part of its counted
-	// declaration; the methods of every other type are counted one by one.
-	scope := pkgs[0].Types.Scope()
+	fset := token.NewFileSet()
 	decls, structs := 0, 0
 	var fields []string
-	for _, name := range scope.Names() {
-		if !token.IsExported(name) {
-			continue
+	for _, name := range bp.GoFiles {
+		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			fail(err)
 		}
-		switch obj := scope.Lookup(name).(type) {
-		case *types.Func, *types.Var, *types.Const:
-			decls++
-		case *types.TypeName:
-			decls++
-			named, ok := obj.Type().(*types.Named)
-			if !ok {
-				continue // an alias carries no methods of its own
-			}
-			under := named.Underlying()
-			if _, iface := under.(*types.Interface); iface {
-				continue
-			}
-			for i := range named.NumMethods() {
-				if token.IsExported(named.Method(i).Name()) {
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Name.IsExported() && (d.Recv == nil || ast.IsExported(recvType(d.Recv.List[0].Type))) {
 					decls++
 				}
-			}
-			if _, structType := under.(*types.Struct); !structType {
-				continue
-			}
-			structs++
-			st := under.(*types.Struct)
-			for i := range st.NumFields() {
-				if token.IsExported(st.Field(i).Name()) {
-					fields = append(fields, name+"."+st.Field(i).Name())
+			case *ast.GenDecl:
+				for _, s := range d.Specs {
+					switch s := s.(type) {
+					case *ast.ValueSpec:
+						for _, n := range s.Names {
+							if n.IsExported() {
+								decls++
+							}
+						}
+					case *ast.TypeSpec:
+						if !s.Name.IsExported() {
+							continue
+						}
+						decls++
+						st, ok := s.Type.(*ast.StructType)
+						if !ok || s.Assign.IsValid() {
+							continue
+						}
+						structs++
+						for _, fl := range st.Fields.List {
+							names := fl.Names
+							if len(names) == 0 { // embedded: the field is named after its type
+								names = []*ast.Ident{{Name: recvType(fl.Type)}}
+							}
+							for _, n := range names {
+								if n.IsExported() {
+									fields = append(fields, s.Name.Name+"."+n.Name)
+								}
+							}
+						}
+					}
 				}
 			}
 		}
 	}
-
 	fmt.Println(decls)
 	fmt.Println(structs)
 	fmt.Println(len(fields))
 	for _, f := range fields {
 		fmt.Println(f)
 	}
+}
+
+// recvType returns the base type name of a receiver or embedded field,
+// stripping pointers, type parameters and package qualifiers.
+func recvType(e ast.Expr) string {
+	for {
+		switch t := e.(type) {
+		case *ast.StarExpr:
+			e = t.X
+		case *ast.IndexExpr:
+			e = t.X
+		case *ast.IndexListExpr:
+			e = t.X
+		case *ast.SelectorExpr:
+			e = t.Sel
+		case *ast.ParenExpr:
+			e = t.X
+		case *ast.Ident:
+			return t.Name
+		default:
+			return ""
+		}
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintf(os.Stderr, "surface: %v\n", err)
+	os.Exit(1)
 }

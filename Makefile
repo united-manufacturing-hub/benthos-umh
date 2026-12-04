@@ -95,8 +95,8 @@ test-schema-export: $(GOTESTSUM)
 	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
 
 # faulteip's tests use plain testing, which Ginkgo cannot report, so gotestsum
-# runs them and writes their JUnit report. check.sh gates its exported
-# surface first, so a growth of it stops the target that sees it.
+# runs them and writes their JUnit report. check.sh first fails the target
+# if faulteip's exported surface no longer matches its BUDGET.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
 	@eip_plugin/internal/faulteip/check.sh
