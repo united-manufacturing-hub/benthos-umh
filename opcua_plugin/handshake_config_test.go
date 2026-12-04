@@ -526,7 +526,7 @@ func TestDeprecatedHandshake_RefusesNumbersThatCannotWork(t *testing.T) {
 		},
 		{
 			name: "a negative delay between retries",
-			yaml: "timeBetweenRetriesMs: -1000",
+			yaml: "maxWriteAttempts: 2\n  timeBetweenRetriesMs: -1000",
 			says: "cannot be negative",
 		},
 	} {
@@ -580,7 +580,7 @@ handshake:
 		wantErr string
 	}{
 		{"an hour-long read-back timeout", "readbackTimeoutMs", "3600001", "check the units"},
-		{"an hour-long retry delay", "timeBetweenRetriesMs", "3600001", "check the units"},
+		{"an hour-long retry delay", "timeBetweenRetriesMs", "3600001\n  maxWriteAttempts: 2", "check the units"},
 		{"a read-back timeout of zero", "readbackTimeoutMs", "0", "at least 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -625,6 +625,32 @@ handshake:
 		}
 		if output.HandshakeEnabled {
 			t.Errorf("readbackTimeoutMs: %s: the read-back should stay disabled", value)
+		}
+	}
+}
+
+// With a single write attempt, Write never waits between attempts, so the
+// delay is never read and not checked: a legacy config that left any number
+// there next to the default of one attempt keeps starting.
+func TestHandshakeConfig_ASingleAttemptIgnoresTheRetryDelay(t *testing.T) {
+	for _, value := range []string{"-1", "3600001"} {
+		output, err := parseOutputForTest(t, `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  enabled: false
+  maxWriteAttempts: 1
+  timeBetweenRetriesMs: `+value+`
+`)
+		if err != nil {
+			t.Errorf("timeBetweenRetriesMs: %s with one attempt was refused: %v", value, err)
+			continue
+		}
+		if output.MaxWriteAttempts != 1 {
+			t.Errorf("timeBetweenRetriesMs: %s: MaxWriteAttempts got %d, want 1", value, output.MaxWriteAttempts)
 		}
 	}
 }

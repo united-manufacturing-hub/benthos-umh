@@ -317,8 +317,9 @@ func TestRunHandshake_AStopDuringOnErrorKeepsThePersistentClass(t *testing.T) {
 // context.DeadlineExceeded, but only the caller's is a stop, and it did not
 // interrupt the script.
 func TestRunHandshake_ACallerDeadlineDuringOnErrorKeepsThePersistentClass(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
+	// The caller's context is made just before the run, below, so building
+	// the engine cannot use up its 300 ms; the closure reads it then.
+	var ctx context.Context
 	fake := okMachine()
 	fake.writeFn = func(context.Context, *ua.WriteRequest) (*ua.WriteResponse, error) {
 		<-ctx.Done() // the caller's deadline passes while onError runs
@@ -340,6 +341,8 @@ func TestRunHandshake_ACallerDeadlineDuringOnErrorKeepsThePersistentClass(t *tes
 	}
 	defer func() { _ = output.Close(context.Background()) }()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
 	err = output.runHandshake(ctx, structuredMessage(map[string]any{}))
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatal("the caller's deadline never passed, so the test proves nothing")

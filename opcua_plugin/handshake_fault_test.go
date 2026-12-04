@@ -120,10 +120,11 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 // machine is working; it is just not finished yet.
 func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Loaded", true)
-	// The 500ms window starts when the hook is installed, so it is installed
-	// after the client has connected: connection setup must not eat the
-	// window. start is taken then too, so connection time does not count
-	// towards the wait.
+	// The 500ms window starts at the first read the hook answers, not when
+	// it is installed: a stall between the two must not eat the window and
+	// let the first read see the flag already up. start is that first read,
+	// so connection time does not count towards the wait, and lowered
+	// records that the hook really answered with the flag down.
 	//
 	// This window is a clock rather than a channel the scenario closes,
 	// unlike the package's own specs. The flag has to come up while the
@@ -132,15 +133,15 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	// could close a channel. The engine owns the timing here, and the window
 	// is what it has to outlast. A stall of the scenario's goroutine can only
 	// make waited larger, never smaller, so it cannot fail a correct run.
-	var hits atomic.Int64
-	var start time.Time
+	var hits, lowered, firstRead atomic.Int64
 	arm := func() {
-		armed := time.Now()
-		start = armed
 		srv.Behave(node, faultopcua.Behavior{
 			Read: func(_ *faultopcua.Conn) *ua.DataValue {
 				hits.Add(1)
-				if time.Since(armed) < 500*time.Millisecond {
+				now := time.Now().UnixNano()
+				firstRead.CompareAndSwap(0, now)
+				if time.Duration(now-firstRead.Load()) < 500*time.Millisecond {
+					lowered.Add(1)
 					return faultopcua.Reading(false)
 				}
 				return nil // then the value the node really holds
@@ -158,8 +159,13 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 	}, map[string]any{}, arm)
 
 	assertOutcome(t, err, "delivered")
-	if waited := time.Since(start); waited < 400*time.Millisecond {
-		t.Errorf("the run finished in %v, so it never waited for the flag", waited)
+	if lowered.Load() == 0 {
+		t.Error("no read saw the flag down, so the scenario never waited for it")
+	}
+	if first := firstRead.Load(); first != 0 {
+		if waited := time.Since(time.Unix(0, first)); waited < 400*time.Millisecond {
+			t.Errorf("the run finished %v after its first read, so it never waited for the flag", waited)
+		}
 	}
 	assertHookRan(t, &hits, "the late-flag hook on Loaded")
 }

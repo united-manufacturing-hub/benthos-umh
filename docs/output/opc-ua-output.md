@@ -86,7 +86,7 @@ The OPC UA output plugin supports the following commonly used data types for wri
 | **handshake.enabled**              | **Deprecated.** Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
 | **handshake.readbackTimeoutMs**    | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads: above an hour it is a unit mistake far more often than an intention. With `enabled: false` the value is not used and not checked.                                                                                                        |
 | **handshake.maxWriteAttempts**     | **Deprecated.** Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
-| **handshake.timeBetweenRetriesMs** | **Deprecated.** Delay between write attempts (default 1000 ms). A negative value or one above 3600000 (one hour) is refused when the config loads.                                                                                                                                                                                                                                                                             |
+| **handshake.timeBetweenRetriesMs** | **Deprecated.** Delay between write attempts (default 1000 ms). With `maxWriteAttempts` above 1, a negative value or one above 3600000 (one hour) is refused when the config loads. With one attempt the delay is not used and not checked.                                                                                                                                                                                                                                                                             |
 
 ***
 
@@ -338,7 +338,7 @@ This example does not make a repeated message harmless. If the connection drops 
 
 ### Rules for a script
 
-1. **Wait for a state, read for a value.** Use `wait_until` when you are waiting for the machine to be in a state, such as ready or finished. Use `read` when you want a value to compare or carry, such as an idempotency key. A read before the committing write costs nothing when it fails: nothing has been written, and the bridge re-runs the script from the top.
+1. **Wait for a state, read for a value.** Use `wait_until` when you are waiting for the machine to be in a state, such as ready or finished. Use `read` when you want a value to compare or carry, such as an idempotency key. A read that fails before the script has written anything costs nothing: the machine has not been changed, and the bridge re-runs the script from the top. A read that fails after a write, even one before the committing write, leaves that write on the machine.
 2. **Start with a wait.** A server that has just connected to its device answers the first read or two under a status that clears. Whichever operation goes first absorbs that, so make it the readiness wait and the rest of the run talks to a settled server.
 3. **Check that the machine is ready, with reads only.** The check itself writes nothing, so retrying it is safe. `onError` still runs after it (rule 6). Return `error_not_ready()` when the machine is busy or not in remote mode, meaning it does not take commands from outside.
 4. **Require the confirmation flag to be down before you start.** A flag left up by the last message ends the next wait at once, and the run reports a delivery that never happened.
@@ -368,7 +368,7 @@ This example does not make a repeated message harmless. If the connection drops 
    // ... committing write and wait ...
    ```
 
-   The check in the script is not enough on its own. If the machine finishes order A between the read of `LastOrderId` and the readiness check, a retry of A passes both and sends A again. So the machine must also refuse, at the committing write, an order whose key equals its `LastOrderId`. Only then is a repeated order harmless.
+   The check in the script is not enough on its own. If the script reads `LastOrderId` while the machine is still working on order A, and the machine finishes A before the committing write, the retry of A has already passed the check and sends A again. So the machine must also refuse, at the committing write, an order whose key equals its `LastOrderId`. Only then is a repeated order harmless.
 
    This recognizes only a repeat of the last order. If order B arrives between two copies of order A, the second A is loaded again. If your order numbers only grow, the script can also refuse a key below the last one as persistent.
 11. **Agree on the machine's side with the PLC programmer.** The machine must publish flags the script can read for rules 3 and 4. Without them, no script can tell a busy machine from a ready one, and the handshake is not safe to use. If the script clears a request flag, as in the second example, the machine must raise it again when no recipe arrives within a time the PLC sets. Otherwise, a failed transfer leaves the machine waiting forever.
@@ -444,7 +444,7 @@ The output does not start, and the error says why, when:
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
 - it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
-- `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000 while `handshake.enabled` is true, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000.
+- `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000 while `handshake.enabled` is true, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000 while `handshake.maxWriteAttempts` is above 1.
 
 A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
@@ -485,7 +485,7 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 
 #### Reading values
 
-`opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds an array.
+`opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds a one-dimensional array.
 
 **Only a *Good* status returns a value.** Any other status ends the run, and the error names the status and what to do about it. You will see one of these:
 
@@ -521,7 +521,8 @@ The rest of what `read` refuses:
 
 - An *Uncertain* read in `onError` or `onSuccess` is a failed read, too. If the block does not catch it, the block did not finish (see [Cleanup blocks](#cleanup-blocks)), and after `onError` that makes the run persistent.
 - An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly. A read returns ±2^53 itself, but a write refuses it: the write cannot tell 2^53 from a larger number that was rounded down to it.
-- A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText` or a structure, ends the run as persistent.
+- A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText`, a structure or an array of two or more dimensions, ends the run as persistent.
+- A `Double` or `Float` value that is `NaN` or infinity, alone or in an array, ends the run as persistent: a comparison with it means nothing, and a write refuses the same values.
 
 #### Writing values
 
@@ -560,7 +561,7 @@ A status that holds rather than clears ends the wait at once rather than running
 
 A wait that runs out ends the run even if the script catches it, and every later call in that run fails. Inside `onSuccess` and `onError`, `onTimeout` is ignored: a wait that runs out there means the block did not finish (see [Cleanup blocks](#cleanup-blocks)).
 
-Do not put `acceptStatusCodes` on an address you pass to `wait_until`. The check would receive the object rather than the value, so `v => v === true` would never match.
+An address with `acceptStatusCodes` is refused by `wait_until` before anything is read, as a persistent failure the script can catch like any other read failure. A wait confirms only from a *Good* reading; to act on a value under an accepted status, read it with `opcua.read`.
 
 #### Reading under a status that holds
 
@@ -597,7 +598,7 @@ A *Bad* status is never accepted. The specification requires the server to send 
 | `UncertainConfigurationError` | a configuration issue at the server | no |
 | `UncertainDominantValueChanged`, `UncertainDependentValueChanged` | an engineering unit changed and has not been applied | no |
 
-A status in the first group ends the run as transient, so the bridge retries the message. A status in the second ends it as persistent and the message goes to the dead-letter queue, because the next read answers the same way. An *Uncertain* status not listed here is treated as one that holds: none of them is defined as clearing on its own, so the error names it and tells you to put it in `acceptStatusCodes` if the value is one you can act on.
+A status in the first group ends the run as transient, so the bridge retries the message. A status in the second ends it as persistent and the message goes to the dead-letter queue, because the next read answers the same way. An *Uncertain* status not listed here is treated as one that holds: none of them is defined as clearing on its own, so the error names it and tells you to put it in `acceptStatusCodes` if the value is one you can act on. After a `wait_until`, which refuses `acceptStatusCodes`, the error tells you to read the node with `opcua.read` instead.
 
 #### Handling a failure yourself
 
@@ -642,7 +643,7 @@ These statuses are persistent, because the server gives them again for the same 
 
 `BadTypeMismatch`, `BadNodeIdUnknown`, `BadNodeIdInvalid`, `BadAttributeIdInvalid`, `BadIndexRangeInvalid`, `BadIndexRangeNoData`, `BadNotWritable`, `BadNotReadable`, `BadOutOfRange`, `BadNotSupported`, `BadNotFound`, `BadObjectDeleted`, `BadWriteNotSupported`, `BadUserAccessDenied`, `BadServiceUnsupported`, `BadMethodInvalid`, `BadArgumentsMissing`, `BadInvalidArgument` and `BadTooManyArguments`.
 
-Every other status is transient.
+For a write or `call_method`, every other failing status is transient. A `read` or `wait_until` classifies an *Uncertain* status as [The statuses](#the-statuses) table does, so one that holds, such as `UncertainSensorNotAccurate`, is persistent; every other *Bad* status is transient there too.
 
 ### Cleanup blocks
 
@@ -663,7 +664,7 @@ A failed `read`, an *Uncertain* one included, is the exception, because a read c
 
 ### Migrating from the deprecated read-back
 
-The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000. Any other config that uses only the deprecated read-back behaves as before, with one exception: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
+The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000 when `maxWriteAttempts` is above 1. Any other config that uses only the deprecated read-back behaves as before, with one exception: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
 
 When you move a config to the programmable handshake, remove `nodeMappings` and every deprecated read-back field (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) from it. The output does not start while one of them is set next to `script`.
 
@@ -700,7 +701,7 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
 - **Limits**:
   - Not suited for a machine that publishes no state the script can read (rule 11 under [Rules for a script](#rules-for-a-script)).
   - One message is handled at a time per output. A machine with two different handshakes needs two outputs and two connections. Some servers, such as some Siemens PLCs, drop one connection when the other opens.
-  - Every `read` and `write` is one round trip; nothing is batched. A recipe of 640 values costs 640 round trips. A `call_method` without inputs costs one. A `call_method` with inputs first looks up the method's input arguments, with a browse and a read, so it usually costs three. Each further page of the browse adds one, and so does releasing a page it no longer needs.
+  - Every `read` and `write` is one round trip; nothing is batched. A recipe of 640 values costs 640 round trips. A `call_method` without inputs costs one. A `call_method` with inputs first looks up the method's input arguments, with a browse and a read, so it usually costs three. Each further page of the browse adds one, and so does releasing a page it no longer needs. That release runs on its own half-second limit, so it still reaches the server when the lookup was cut off by its deadline, and can end a run up to half a second after it.
   - Two reads in a script can come from two different PLC cycles, so the machine can change between them.
   - Not exactly-once: a message can reach the machine twice.
   - If nothing on the machine identifies a request, a repeated message can send an old recipe as the answer to a new request.

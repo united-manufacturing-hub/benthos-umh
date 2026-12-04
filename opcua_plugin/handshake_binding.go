@@ -284,6 +284,15 @@ func (b *binding) Read(ctx context.Context, a address) (handshake.ReadResponse, 
 }
 
 func (b *binding) read(ctx context.Context, a address) (any, error) {
+	// A wait's check must never confirm from a non-Good reading, and an
+	// address that names acceptStatusCodes hands the check one. So the
+	// address is refused there, before anything is sent: a wait polls for a
+	// state, and a status that holds is not one it can wait through.
+	if a.accept != nil && handshake.InWait(ctx) {
+		return nil, persistentErr(
+			"acceptStatusCodes cannot be used on a wait_until address: a wait confirms only from a Good reading. " +
+				"Read the node with opcua.read to take its value under an accepted status")
+	}
 	c, err := b.conn()
 	if err != nil {
 		return nil, err
@@ -298,8 +307,16 @@ func (b *binding) read(ctx context.Context, a address) (any, error) {
 		return nil, errNoResult
 	}
 	dv := resp.Results[0]
-	if !isGoodStatus(dv.Status) && !a.accept[dv.Status] {
-		return nil, readStatusErr(a, dv.Status)
+	// The low 16 bits of a status carry the DataValue's info bits, such as
+	// the limit and overflow flags, not the condition. The condition is what
+	// acceptStatusCodes names and what the classification below reads, so
+	// both see the base code.
+	status := baseStatus(dv.Status)
+	if !isGoodStatus(status) && !a.accept[status] {
+		if handshake.InWait(ctx) && isUncertainStatus(status) && !clearingStatuses[status] {
+			return nil, waitHoldsErr(a, status)
+		}
+		return nil, readStatusErr(a, status)
 	}
 	value, err := variantToValue(dv.Value)
 	if err != nil {
@@ -311,8 +328,16 @@ func (b *binding) read(ctx context.Context, a address) (any, error) {
 	// An address that named any status answers the same shape every time,
 	// Good reads included. A shape that followed the status could not be
 	// written against: the script would have to test which one it got.
-	return map[string]any{"value": value, "status": statusName(dv.Status)}, nil
+	return map[string]any{"value": value, "status": statusName(status)}, nil
 }
+
+// statusInfoBits are the low 16 bits of a StatusCode: the info type and the
+// flags it carries (Part 4, 7.39), which qualify a condition without
+// changing it. Every code the specification defines has them clear.
+const statusInfoBits = ua.StatusCode(0xFFFF)
+
+// baseStatus is code without its info bits, the condition alone.
+func baseStatus(code ua.StatusCode) ua.StatusCode { return code &^ statusInfoBits }
 
 // Write sends one value, converted to the address's declared type. A value
 // that will not convert, or a status the server gives again for the same
@@ -506,7 +531,7 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 			return nil, fmt.Errorf("browse the method: %w", statusErr(result.StatusCode))
 		}
 		for _, ref := range result.References {
-			if ref != nil && ref.BrowseName != nil && ref.BrowseName.Name == "InputArguments" && ref.NodeID != nil {
+			if ref != nil && isStandardInputArguments(ref.BrowseName) && ref.NodeID != nil {
 				if len(result.ContinuationPoint) > 0 {
 					releaseContinuationPoint(ctx, bc, result.ContinuationPoint)
 				}
@@ -533,11 +558,28 @@ func inputArgumentsNode(ctx context.Context, bc browser, method *ua.NodeID) (*ua
 	}
 }
 
+// isStandardInputArguments reports whether a browse name is the standard
+// InputArguments property, 0:InputArguments. A vendor may put a property of
+// the same name in its own namespace, and that one holds whatever the vendor
+// chose, not the argument list.
+func isStandardInputArguments(name *ua.QualifiedName) bool {
+	return name != nil && name.NamespaceIndex == 0 && name.Name == "InputArguments"
+}
+
+// releaseTimeout bounds the release of a continuation point. The release
+// runs on its own clock, because the lookup often gives up on the point
+// exactly when its context has ended, and a release sent on that context
+// would never leave the client. It is short, so a server that does not
+// answer the release holds the call up by this much at most.
+const releaseTimeout = 500 * time.Millisecond
+
 // releaseContinuationPoint tells the server to free a continuation point the
 // lookup will not follow. A server holds only a few per session, so an
 // abandoned one could starve the next browse until it times out. Its failure
 // changes nothing for the call, so it is not returned.
 func releaseContinuationPoint(ctx context.Context, bc browser, point []byte) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
 	_, _ = bc.BrowseNext(ctx, &ua.BrowseNextRequest{
 		ReleaseContinuationPoints: true,
 		ContinuationPoints:        [][]byte{point},
@@ -668,8 +710,10 @@ var recurringStatuses = map[ua.StatusCode]bool{
 // transient.
 func requestErr(err error) error {
 	var code ua.StatusCode
-	if errors.As(err, &code) {
-		return statusErr(code)
+	if errors.As(err, &code) && recurringStatuses[code] {
+		// The marker wraps err itself, so whatever err said around the
+		// status stays reachable.
+		return persistentError{err}
 	}
 	return err
 }
@@ -703,6 +747,20 @@ var waitingStatuses = map[ua.StatusCode]bool{
 // and a user who has to look it up has been handed that work back.
 func readStatusErr(a address, code ua.StatusCode) error {
 	return withStatus(code, readStatusMessage(a, code))
+}
+
+// waitHoldsErr is readStatusErr for a wait that read a status that holds.
+// The remedy readStatusErr names, acceptStatusCodes, is one a wait refuses,
+// so this one sends the script to opcua.read instead.
+func waitHoldsErr(a address, code ua.StatusCode) error {
+	name := statusName(code)
+	return withStatus(code, noReadingErr("%w",
+		persistentErr(
+			"the server returned status %s. Only a Good status returns a value.\n"+
+				"This status holds until the condition at the server changes, so waiting will not clear it.\n"+
+				"A wait confirms only from a Good reading. To read the value under this status, read the node and name the status:\n\n"+
+				"    opcua.read({ nodeId: %q, acceptStatusCodes: [%q] })",
+			name, a.nodeID, name)))
 }
 
 // readStatusMessage is the sentence readStatusErr wraps, split out so the
@@ -1188,6 +1246,12 @@ const dateTimeTick = 100
 // valid-looking date on the machine. The zero time (0001-01-01T00:00:00Z) is
 // kept: the encoder sends it as tick 0, the OPC UA minimum DateTime.
 func parseDateTime(s string) (time.Time, error) {
+	// time.Parse keeps nine fractional digits and drops the rest, so
+	// .0000001001 would arrive as a whole tick. The digits it drops are
+	// checked here: any of them that is not 0 is finer than a tick.
+	if frac := fractionalDigits(s); len(frac) > 9 && strings.Trim(frac[9:], "0") != "" {
+		return time.Time{}, persistentErr("value %q is finer than the 100 ns an OPC UA DateTime holds, so it cannot be written exactly", clipped(s))
+	}
 	for _, format := range dateTimeFormats {
 		if t, err := time.Parse(format, s); err == nil {
 			if !t.IsZero() && (t.Before(minWritableDateTime) || t.After(maxWritableDateTime)) {
@@ -1203,6 +1267,29 @@ func parseDateTime(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, persistentErr("value %q is not a recognized DateTime format", clipped(s))
+}
+
+// fractionalDigits returns the digits after the seconds' decimal point in a
+// DateTime string, or "" when it has none. The seconds are the two digits
+// after the second colon, so a date's own digits never count.
+func fractionalDigits(s string) string {
+	first := strings.IndexByte(s, ':')
+	if first < 0 {
+		return ""
+	}
+	second := strings.IndexByte(s[first+1:], ':')
+	if second < 0 {
+		return ""
+	}
+	rest := s[first+1+second+1:]
+	if len(rest) < 3 || (rest[2] != '.' && rest[2] != ',') {
+		return ""
+	}
+	end := 3
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	return rest[3:end]
 }
 
 // variantForValue converts one method input whose type is not declared to
@@ -1246,6 +1333,11 @@ func variantForValue(value any) (*ua.Variant, error) {
 func variantToValue(variant *ua.Variant) (any, error) {
 	if variant == nil {
 		return nil, nil
+	}
+	// gopcua decodes a matrix into nested slices, which have no script
+	// form. Refused by name, so the error says what the node holds.
+	if dims := variant.ArrayDimensions(); len(dims) > 1 {
+		return nil, persistentErr("a script cannot read a %d-dimensional array: only one-dimensional arrays are read", len(dims))
 	}
 	switch v := variant.Value().(type) {
 	case int64:
@@ -1301,8 +1393,18 @@ func variantToValue(variant *ua.Variant) (any, error) {
 		out := make([]float64, len(v))
 		for i, e := range v {
 			out[i] = float64(e)
+			if err := finiteRead(out[i]); err != nil {
+				return nil, fmt.Errorf("element %d: %w", i, err)
+			}
 		}
 		return out, nil
+	case []float64:
+		for i, e := range v {
+			if err := finiteRead(e); err != nil {
+				return nil, fmt.Errorf("element %d: %w", i, err)
+			}
+		}
+		return v, nil
 	case []ua.XMLElement:
 		out := make([]string, len(v))
 		for i, e := range v {
@@ -1315,7 +1417,7 @@ func variantToValue(variant *ua.Variant) (any, error) {
 			out[i] = formatTime(e)
 		}
 		return out, nil
-	case []bool, []float64, []string:
+	case []bool, []string:
 		return v, nil
 	default:
 		return scalarToValue(v)
@@ -1326,7 +1428,12 @@ func variantToValue(variant *ua.Variant) (any, error) {
 // and refuses a type it does not know.
 func scalarToValue(v any) (any, error) {
 	switch v := v.(type) {
-	case bool, float64, string:
+	case float64:
+		if err := finiteRead(v); err != nil {
+			return nil, err
+		}
+		return v, nil
+	case bool, string:
 		return v, nil
 	case int8:
 		return int64(v), nil
@@ -1343,7 +1450,11 @@ func scalarToValue(v any) (any, error) {
 	case ua.StatusCode:
 		return int64(v), nil
 	case float32:
-		return float64(v), nil
+		f := float64(v)
+		if err := finiteRead(f); err != nil {
+			return nil, err
+		}
+		return f, nil
 	case ua.XMLElement:
 		return string(v), nil
 	case time.Time:
@@ -1351,6 +1462,16 @@ func scalarToValue(v any) (any, error) {
 	default:
 		return nil, persistentErr("a script cannot read a value of type %T", v)
 	}
+}
+
+// finiteRead refuses a NaN or infinite value the server holds. A script
+// that compares it gets an answer that means nothing, NaN !== NaN among
+// them, and a write refuses the same values, so a read hands out none.
+func finiteRead(f float64) error {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return persistentErr("value %v is not a finite number, which a script cannot compare", f)
+	}
+	return nil
 }
 
 // formatTime renders a DateTime the server holds for a script. The time

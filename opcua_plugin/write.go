@@ -305,7 +305,7 @@ func parseNodeMapping(i int, conf *service.ParsedConfig) (NodeMapping, error) {
 		return NodeMapping{}, fmt.Errorf("valueFrom is required in node mapping %d: %w", i, err)
 	}
 	if valueFrom == "" {
-		return NodeMapping{}, fmt.Errorf("valueFrom in node mapping %d is empty: set the message field to read the value from, such as value or data.temperature", i)
+		return NodeMapping{}, fmt.Errorf("valueFrom in node mapping %d is empty: set the top-level message field to read the value from, such as value: a dot in the name is part of the key, not a path", i)
 	}
 
 	dataType, err := conf.FieldInterpolatedString("dataType")
@@ -394,6 +394,12 @@ func (o *OPCUAOutput) parseDeprecatedReadback(handshakeConf *service.ParsedConfi
 	if o.MaxWriteAttempts < 1 {
 		return fmt.Errorf("handshake.maxWriteAttempts is %d: it must be at least 1, or nothing is ever written "+
 			"and every message is reported as delivered", o.MaxWriteAttempts)
+	}
+	// The delay is waited only between two attempts, so with a single attempt
+	// it is never read and, like a disabled read-back's timeout, not checked:
+	// such a config was accepted before these checks existed, and still is.
+	if o.MaxWriteAttempts == 1 {
+		return nil
 	}
 	if o.TimeBetweenRetriesMs < 0 {
 		return fmt.Errorf("handshake.timeBetweenRetriesMs is %d: a delay cannot be negative", o.TimeBetweenRetriesMs)
