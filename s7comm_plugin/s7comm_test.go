@@ -43,9 +43,9 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 
 	Describe("Parsing Addresses", func() {
 		type testCase struct {
-			address            string
-			inputBytesHex      string
-			expectedConversion interface{}
+			address       string
+			inputBytesHex string
+			expectedValue any
 		}
 
 		It("correctly parses addresses and converts input bytes", func() {
@@ -63,17 +63,17 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				By("Testing address "+tc.address+" with bytes "+tc.inputBytesHex, func() {
 					addresses := []string{tc.address}
 
-					parsedAddresses, err := s7comm_plugin.ParseAddresses(addresses)
+					parsedAddresses, err := s7comm_plugin.ParseAddressesForTest(addresses)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(parsedAddresses).To(HaveLen(1))
 
-					converterFunc := parsedAddresses[0].ConverterFunc
+					decode := parsedAddresses[0].Decode
 
 					inputBytes, err := hex.DecodeString(tc.inputBytesHex)
 					Expect(err).NotTo(HaveOccurred())
 
-					actualConversionResult := converterFunc(inputBytes)
-					Expect(actualConversionResult).To(Equal(tc.expectedConversion))
+					actualValue := decode(inputBytes)
+					Expect(actualValue).To(Equal(tc.expectedValue))
 				})
 			}
 		})
@@ -85,7 +85,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 	}
 
 	DescribeTable("Parsing duplicate Addresses", func(entries S7Addresses) {
-		_, err := s7comm_plugin.ParseAddresses(entries.addresses)
+		_, err := s7comm_plugin.ParseAddressesForTest(entries.addresses)
 
 		if entries.expectedErrMsg != nil {
 			Expect(err).To(HaveOccurred())
@@ -147,11 +147,11 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 					addresses[i] = fmt.Sprintf("DB1.W%d", i*2)
 				}
 
-				parsed, err := s7comm_plugin.ParseAddresses(addresses)
+				parsed, err := s7comm_plugin.ParseAddressesForTest(addresses)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(parsed).To(HaveLen(30))
 
-				batches, err := s7comm_plugin.BuildBatches(parsed, pduSize)
+				batches, err := s7comm_plugin.BuildBatchesForTest(parsed, pduSize)
 				Expect(err).NotTo(HaveOccurred())
 
 				Expect(batches).To(HaveLen(expectedBatches))
@@ -164,10 +164,10 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		)
 
 		It("returns error when single item exceeds PDU size", func() {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.S0.250"})
+			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{"DB1.S0.250"})
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = s7comm_plugin.BuildBatches(parsed, 240)
+			_, err = s7comm_plugin.BuildBatchesForTest(parsed, 240)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds PDU size"))
 		})
@@ -181,7 +181,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 			rack     int
 			slot     int
 			ctx      context.Context
-			input    *s7comm_plugin.S7CommInput
+			input    *s7comm_plugin.InputForTest
 			cancel   context.CancelFunc
 		)
 
@@ -203,17 +203,14 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 
 			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 
-			addresses := []string{"DB2.W0"}
-
-			parsedAddresses, err := s7comm_plugin.ParseAddresses(addresses)
-			Expect(err).NotTo(HaveOccurred())
-
-			input = &s7comm_plugin.S7CommInput{
-				TcpDevice:       endpoint,
-				Rack:            rack,
-				Slot:            slot,
-				ParsedAddresses: parsedAddresses,
-			}
+			var err2 error
+			input, err2 = s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
+				Addresses: []string{"DB2.W0"},
+				TCPDevice: endpoint,
+				Rack:      rack,
+				Slot:      slot,
+			})
+			Expect(err2).NotTo(HaveOccurred())
 		})
 
 		AfterEach(func() {
@@ -252,7 +249,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 		// NOTE: as we don't exactly have time response-time by the plcs + they
 		// differ on each device, we only check that the time between the reads work
 		It("waits the configured timeBetweenReads before every read", func() {
-			input.TimeBetweenReads = 500 * time.Millisecond
+			input.SetTimeBetweenReadsForTest(500 * time.Millisecond)
 
 			By("Connecting to the remote instance", func() {
 				err := input.Connect(ctx)
@@ -271,7 +268,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 					Expect(wasFound).To(BeTrue())
 					Expect(s7Address).To(Equal("DB2.W0"))
 
-					Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReads))
+					Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReadsForTest()))
 				}
 			})
 		})

@@ -1,0 +1,273 @@
+// Copyright 2024 UMH Systems GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package s7comm_plugin
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/redpanda-data/benthos/v4/public/service"
+)
+
+const defaultTimeBetweenReads = time.Second
+
+//------------------------------------------------------------------------------
+
+// input is the s7comm input: it reads the configured addresses from a PLC.
+type input struct {
+	conn             connectionConfig
+	timeBetweenReads time.Duration
+	disableCPUInfo   bool
+	client           Client
+	log              *service.Logger
+	addresses        []readItem   // All parsed addresses (before batching)
+	batches          [][]readItem // Batches calculated after connect with actual PDU
+
+	// newClient opens the connection. It is the gos7 adapter unless a test sets another.
+	newClient clientFactory
+}
+
+// configSpec defines the configuration options available for the input plugin.
+// It outlines the required information to establish a connection with the PLC and the data to be read.
+var configSpec = service.NewConfigSpec().
+	Summary("Creates an input that reads data from Siemens S7 PLCs. Created & maintained by the United Manufacturing Hub. About us: www.umh.app").
+	Description("This input plugin enables Benthos to read data directly from Siemens S7 PLCs using the S7comm protocol. " +
+		"Configure the plugin by specifying the PLC's IP address, rack and slot numbers, and the data blocks to read.").
+	Field(service.NewStringField("tcpDevice").
+		Description("IP address or hostname of the S7 PLC, optionally with port. Format: '192.168.1.100' or '192.168.1.100:102'. If no port is specified, the default S7 port 102 is used. Ensure to pick the IP address from your hardware configuration.").
+		Examples("192.168.1.100", "192.168.1.100:102", "10.0.0.50:20000", "plc.local")).
+	Field(service.NewIntField("rack").
+		Description("Rack number from hardware configuration, usually 0.").
+		Default(0).
+		Examples(0, 1, 2)).
+	Field(service.NewIntField("slot").
+		Description("Slot number from hardware configuration, usually 1.").
+		Default(1).
+		Examples(1, 2, 3)).
+	Field(service.NewDurationField("timeBetweenReads").
+		Description("The time we are waiting between read-cycles from the s7 device. Be careful to not overflow the device with very low rates here as this might crash the plc.").
+		Default(defaultTimeBetweenReads.String()).
+		Advanced().
+		Examples("1000ms", "1s", "200ms")).
+	Field(service.NewIntField("timeout").
+		Description("The timeout duration in seconds for connection attempts and read requests.").
+		Default(10).
+		Optional().
+		Advanced().
+		Examples(10, 5, 30)).
+	Field(service.NewIntField("batchMaxSize").
+		Description("DEPRECATED: PDU size is now automatically negotiated with the PLC. This field is ignored.").
+		Optional().
+		Deprecated()).
+	Field(service.NewBoolField("disableCPUInfo").
+		Description("Set this to true to not fetch CPU information from the PLC. Should be used when you get the error 'Failed to get CPU information'").
+		Default(false).
+		Optional().
+		Advanced().
+		Examples(false, true)).
+	Field(service.NewStringListField("addresses").
+		Description("S7 memory addresses to read. Addresses are automatically batched to respect "+
+			"protocol limits (max 20 per request) and PDU size. "+
+			"Format: DB<n>.<type><offset>[.extra] for data blocks, AREA.<type><offset>[.extra] for others. "+
+			"Areas: DB (data block, requires block number), MK (marker), PE (input), PA (output), C (counter), T (timer). "+
+			"Types: X (bit), B (byte), W (word), DW (dword), I (int), DI (dint), R (real), DT (datetime), C (char), S (string). "+
+			"For bits (X), add bit number 0-7. For strings (S), add max length.").
+		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"}))
+
+// newInput is the constructor function for input. It parses the plugin configuration,
+// establishes a connection with the S7 PLC, and initializes the input plugin instance.
+func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+	connection, err := parseConnectionConfig(conf)
+	if err != nil {
+		return nil, err
+	}
+
+	timeBetweenReads, err := conf.FieldDuration("timeBetweenReads")
+	if err != nil {
+		return nil, err
+	}
+
+	if timeBetweenReads <= 0 {
+		mgr.Logger().Warnf("invalid timeBetweenReads %v, must be greater than 0. Using default %v.", timeBetweenReads, defaultTimeBetweenReads)
+		timeBetweenReads = defaultTimeBetweenReads
+	}
+
+	addresses, err := conf.FieldStringList("addresses")
+	if err != nil {
+		return nil, err
+	}
+
+	disableCPUInfo, err := conf.FieldBool("disableCPUInfo")
+	if err != nil {
+		return nil, err
+	}
+
+	batchMaxSize, _ := conf.FieldInt("batchMaxSize")
+	if batchMaxSize != 0 {
+		mgr.Logger().Warn("The 'batchMaxSize' field is deprecated and ignored. PDU size is now automatically negotiated with the PLC.")
+	}
+
+	for _, address := range addresses {
+		if warning := deprecatedAddressWarning(address); warning != "" {
+			mgr.Logger().Warn(warning)
+		}
+	}
+
+	parsedAddresses, err := parseAddresses(addresses)
+	if err != nil {
+		return nil, err
+	}
+
+	m := &input{
+		conn:             connection,
+		timeBetweenReads: timeBetweenReads,
+		log:              mgr.Logger(),
+		addresses:        parsedAddresses,
+		disableCPUInfo:   disableCPUInfo,
+	}
+
+	return service.AutoRetryNacksBatched(m), nil
+}
+
+//------------------------------------------------------------------------------
+
+func init() {
+	err := service.RegisterBatchInput(
+		"s7comm", configSpec,
+		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+			return newInput(conf, mgr)
+		})
+	if err != nil {
+		panic(err)
+	}
+}
+
+// Connect opens the connection, builds the batches for the PDU size the PLC
+// negotiated and logs the CPU information unless the user turned that off.
+func (s *input) Connect(ctx context.Context) error {
+	newClient := s.newClient
+	if newClient == nil {
+		newClient = newGos7Client
+	}
+
+	client, err := newClient(ctx, s.conn)
+	if err != nil {
+		s.log.Errorf("Failed to connect to S7 PLC at %s: %v", s.conn.tcpDevice, err)
+		return err
+	}
+
+	s.client = client
+	s.log.Infof("Successfully connected to S7 PLC at %s", s.conn.tcpDevice)
+
+	// Build batches using the PDU size negotiated with the PLC
+	batches, err := buildReadBatches(s.addresses, client.PDULength())
+	if err != nil {
+		return fmt.Errorf("failed to build batches: %w", err)
+	}
+	s.batches = batches
+	s.log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.batches), len(s.addresses), client.PDULength())
+
+	// Fetch and show CPU information, but only if the user has not disabled it
+	if !s.disableCPUInfo {
+		cpuInfo, err := client.CPUInfo()
+		if err != nil {
+			s.log.Warnf("Failed to get CPU information: %v", err)
+		} else {
+			s.log.Infof("CPU Information: %s", cpuInfo)
+		}
+	}
+
+	return nil
+}
+
+// ReadBatch waits timeBetweenReads, reads every batch and returns one message
+// per address. A failed request drops the connection and asks for a reconnect.
+func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
+	if s.client == nil {
+		return nil, nil, fmt.Errorf("S7Comm client is not initialized")
+	}
+
+	// NOTE: this is the wait between reads, not a cycle time: it does not
+	// subtract the time the read itself takes.
+	err := s.pause(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	msgs := make(service.MessageBatch, 0)
+	for i, b := range s.batches {
+		// Create a new batch to read
+		batchToRead := make([]Item, len(b))
+		for i, item := range b {
+			batchToRead[i] = item.item
+		}
+
+		// Read the batch. A refused item is reported in its Err, which is not
+		// looked at: the value is then converted from the zeroed buffer.
+		s.log.Debugf("Reading batch %d...", i+1)
+		if err := s.client.ReadItems(ctx, batchToRead); err != nil {
+			// Try to reconnect and skip this gather cycle to avoid hammering
+			// the network if the server is down or under load.
+			s.log.Errorf("Failed to read batch %d: %v", i+1, err)
+			return nil, nil, service.ErrNotConnected
+		}
+
+		// Read the data from the batch and decode it with the decoder of its type
+		for _, item := range b {
+			// Run the decoder to get the value
+			convertedData := item.decode(item.item.Data)
+
+			// Convert any type of convertedData to a string.
+			// The fmt.Sprintf function is used here for its ability to handle various types gracefully.
+			dataAsString := fmt.Sprintf("%v", convertedData)
+
+			// Convert the string representation to a []byte
+			dataAsBytes := []byte(dataAsString)
+
+			// Create a new message with the current state of the buffer
+			// Note: Depending on your requirements, you may want to reset the buffer
+			// after creating each message or keep accumulating data in it.
+			msg := service.NewMessage(dataAsBytes)
+			msg.MetaSet("s7_address", item.address)
+
+			// Append the new message to the msgs slice
+			msgs = append(msgs, msg)
+		}
+	}
+
+	return msgs, func(_ context.Context, _ error) error {
+		return nil // Acknowledgment handling here if needed
+	}, nil
+}
+
+func (s *input) pause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(s.timeBetweenReads):
+	}
+	return nil
+}
+
+// Close ends the connection. Closing without a connection is not an error.
+func (s *input) Close(_ context.Context) error {
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+
+	return nil
+}
