@@ -202,7 +202,7 @@ func TestHandshakeWrite_ADeliveryStandsWhenOnSuccessFails(t *testing.T) {
 	srv := faultopcua.New(t)
 	setpoint := srv.AddVariable("Setpoint", int32(0))
 	done := srv.AddVariable("Done", false)
-	hook, hits := refuseWrite(ua.StatusBadTypeMismatch)
+	hook, hits := refuseWrite(t, ua.StatusBadTypeMismatch)
 	srv.Behave(done, hook)
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("start fault server: %v", err)

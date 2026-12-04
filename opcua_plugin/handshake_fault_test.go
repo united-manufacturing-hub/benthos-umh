@@ -86,7 +86,7 @@ func TestFault_AReadTheMachineRefuses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Ready", true)
-			hook, hits := refuseRead(tc.status)
+			hook, hits := refuseRead(t, tc.status)
 			srv.Behave(node, hook)
 
 			err := runFaultHandshake(t, srv, handshake.Config{
@@ -169,7 +169,7 @@ func TestFault_AMachineThatConfirmsLate(t *testing.T) {
 // the run has to end on its own timing rather than on the machine's.
 func TestFault_AMachineThatAnswersTooLate(t *testing.T) {
 	srv, node := startFaultServer(t, "Ready", true)
-	hook, hits := answerLate(srv, 3*time.Second)
+	hook, hits := answerLate(t, srv, 3*time.Second)
 	srv.Behave(node, hook)
 
 	// start is taken just before the message runs, so connection setup and
@@ -213,6 +213,10 @@ func TestFault_TheSessionDropsOnTheCommittingWrite(t *testing.T) {
 	// time, so the message goes back to the flow to be retried.
 	assertOutcome(t, err, "transient")
 	assertHookRan(t, hits, "the session-dropping hook on Apply")
+	// Neither assertion here needs the fence today: hits is written before
+	// the cut, and Cuts is interlocked by the proxy's own lock. It is here
+	// so that an assertion added after the cut is safe by construction
+	// rather than by whoever adds it noticing.
 	awaitHook(t, cutDone, "the session-dropping hook on Apply")
 	if n := srv.Cuts(); n == 0 {
 		t.Error("no connection was closed, so the run failed for some other reason")
@@ -331,6 +335,21 @@ func assertHookRan(t *testing.T, hits *atomic.Int64, what string) {
 	}
 }
 
+// rejectGood fails the test when a refusing hook is handed a status that is
+// not a refusal. A hook built that way answers honestly, the scenario passes,
+// and it proves nothing about the refusal it is named for -- the exact
+// failure the counter beside it exists to catch. The old fault constructors
+// checked this and the hook API cannot, so the helpers do.
+func rejectGood(t *testing.T, who string, status ua.StatusCode) {
+	t.Helper()
+	// Good is both severity bits clear, the top two. Uncertain and Bad are
+	// not Good.
+	const severity ua.StatusCode = 0xC0000000
+	if status&severity == 0 {
+		t.Fatalf("%s: status must not be Good, got %v", who, status)
+	}
+}
+
 // The hooks below are the misbehaviours these scenarios drive the handshake
 // against. Each returns the Behavior to hand to Server.Behave and the counter
 // the scenario asserts on, and each increments that counter as its first
@@ -350,7 +369,9 @@ func acceptWriteNeverApply() (faultopcua.Behavior, *atomic.Int64) {
 }
 
 // refuseRead answers a read with status instead of a value.
-func refuseRead(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+func refuseRead(t *testing.T, status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+	t.Helper()
+	rejectGood(t, "refuseRead", status)
 	var hits atomic.Int64
 	return faultopcua.Behavior{
 		Read: func(_ *faultopcua.Conn) *ua.DataValue {
@@ -361,7 +382,9 @@ func refuseRead(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
 }
 
 // refuseWrite answers a write with status and changes nothing.
-func refuseWrite(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+func refuseWrite(t *testing.T, status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
+	t.Helper()
+	rejectGood(t, "refuseWrite", status)
 	var hits atomic.Int64
 	return faultopcua.Behavior{
 		Write: func(_ *faultopcua.Conn, _ *ua.DataValue) (ua.StatusCode, bool) {
@@ -375,7 +398,11 @@ func refuseWrite(status ua.StatusCode) (faultopcua.Behavior, *atomic.Int64) {
 // on Done as well, so a request it is holding when the server closes is let
 // go: a write released that way is answered BadServerHalted and not stored,
 // because the store itself refuses once the server is closing.
-func answerLate(srv *faultopcua.Server, delay time.Duration) (faultopcua.Behavior, *atomic.Int64) {
+func answerLate(t *testing.T, srv *faultopcua.Server, delay time.Duration) (faultopcua.Behavior, *atomic.Int64) {
+	t.Helper()
+	if delay <= 0 {
+		t.Fatalf("answerLate: delay must be positive, got %v; a hook that is not late tests nothing", delay)
+	}
 	var hits atomic.Int64
 	hold := func() {
 		select {
@@ -507,7 +534,7 @@ func TestFault_TheMachineRefusesTheCommittingWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Setpoint", int32(0))
-			hook, hits := refuseWrite(tc.status)
+			hook, hits := refuseWrite(t, tc.status)
 			srv.Behave(node, hook)
 
 			err := runFaultHandshake(t, srv, handshake.Config{
