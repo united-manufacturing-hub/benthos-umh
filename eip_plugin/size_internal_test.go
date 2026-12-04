@@ -93,6 +93,16 @@ var _ = Describe("the unconnected size check", func() {
 			want:  sizeTooBig,
 			bytes: 500,
 		}),
+		Entry("16000 BOOLs are exactly 500 words", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 16000, CIPDatatype: gologix.CIPTypeBOOL},
+			want:  sizeTooBig,
+			bytes: 2000,
+		}),
+		Entry("16001 BOOLs start a 501st word", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 16001, CIPDatatype: gologix.CIPTypeBOOL},
+			want:  sizeTooBig,
+			bytes: 2004,
+		}),
 		Entry("a UDT's size lives in the controller", row{
 			item:  &CIPReadItem{TagName: "udt", CIPDatatype: gologix.CIPTypeStruct},
 			want:  sizeUnknown,
@@ -159,7 +169,7 @@ var _ = Describe("the unconnected size check", func() {
 		Expect(err.Error()).To(ContainSubstring(`"big" needs 800 bytes`))
 		Expect(err.Error()).To(ContainSubstring("about 500 bytes of data per tag"),
 			"the error must name the budget the mode costs")
-		Expect(err.Error()).To(ContainSubstring("Read them over a CIP connection"),
+		Expect(err.Error()).To(ContainSubstring("Read it over a CIP connection"),
 			"the error must say what to do")
 		Expect(err.Error()).To(ContainSubstring("messagingMode"),
 			"the error must name the field")
@@ -187,5 +197,8 @@ var _ = Describe("the unconnected size check", func() {
 		Expect(err.Error()).To(ContainSubstring(`"one" needs 800 bytes`))
 		Expect(err.Error()).To(ContainSubstring(`"two" needs 800 bytes`))
 		Expect(strings.Count(err.Error(), " needs ")).To(Equal(2))
+		Expect(err.Error()).To(ContainSubstring("Read them over a CIP connection"),
+			"two tags take the plural")
+		Expect(err.Error()).To(ContainSubstring("remove them from the tag list"))
 	})
 })

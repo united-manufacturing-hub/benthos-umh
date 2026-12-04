@@ -22,3 +22,9 @@ import "time"
 func (g *EIPInput) SetSocketTimeout(d time.Duration) {
 	g.socketTimeout = d
 }
+
+// PauseBeforeConnect reports whether the next Connect waits a poll interval
+// first, as ReadBatch arranges when it asks Benthos to reconnect.
+func (g *EIPInput) PauseBeforeConnect() bool {
+	return g.pauseBeforeConnect
+}

@@ -451,15 +451,13 @@ func readTagReply(tag *Tag) []byte {
 	return out.Bytes()
 }
 
-// readTagReplyPartial is a partial-transfer Read Tag reply: the reply
-// header with general status 0x06 and no additional words, the type word and the first keep bytes of the value — the bytes that
-// fit into a reply the whole value would not have. A DINT 12345 with keep 2
-// is CC 00 06 00 C4 00 39 30: "Any data that fits into the reply packet is
-// returned, even if it does not all fit. If all the data does not fit into
-// the packet, the error 0x06 is returned along with the data."
-// (1756-PM020I-EN-P p. 18). The type word rides in front of the partial data
-// as in the honest reply, because the error says the read failed, not that
-// the reply lost its framing.
+// readTagReplyPartial is a partial-transfer Read Tag reply: the reply header
+// with general status 0x06 and no additional words, the type word, and the
+// first keep bytes of the value, the bytes that fit into a reply the whole
+// value would not have. A DINT 12345 with keep 2 is CC 00 06 00 C4 00 39 30;
+// [Server.PartialTagRead] cites the manual. The type word rides in front of
+// the partial data as in the honest reply, because the error says the read
+// failed, not that the reply lost its framing.
 func readTagReplyPartial(tag *Tag, keep int) []byte {
 	out := new(bytes.Buffer)
 	out.Write(routerReply(serviceReadTag, statusPartialTransfer, nil))
