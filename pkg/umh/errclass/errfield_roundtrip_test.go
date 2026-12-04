@@ -28,8 +28,11 @@ import (
 )
 
 // logfmtLine returns r as Benthos writes it to stdout with logger.format
-// logfmt. The formatter settings are copied from internal/log/logrus.go of
-// github.com/redpanda-data/benthos/v4 v4.84.0, which this test cannot call.
+// logfmt.
+//
+// shortcut: the formatter settings are copied from internal/log/logrus.go of
+// github.com/redpanda-data/benthos/v4 v4.84.0, which this test cannot call;
+// compare them again when benthos is updated.
 func logfmtLine(r record) string {
 	levels := map[slog.Level]logrus.Level{slog.LevelError: logrus.ErrorLevel, slog.LevelWarn: logrus.WarnLevel}
 	Expect(levels).To(HaveKey(r.level))
