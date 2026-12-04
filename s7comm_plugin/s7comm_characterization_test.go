@@ -502,6 +502,13 @@ func warningsOf(inputYAML string) []string {
 	defer cancel()
 	_ = stream.Run(ctx) // ends with the context, the connection never opens
 
+	// Run returns when its context ends but leaves the stream running. Stop it
+	// with a fresh context, because the one above has ended. Stop fails for a
+	// stream that never started, as with an address the parser refuses.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopCancel()
+	_ = stream.Stop(stopCtx)
+
 	recorder.mutex.Lock()
 	defer recorder.mutex.Unlock()
 	return append([]string(nil), recorder.warnings...)
