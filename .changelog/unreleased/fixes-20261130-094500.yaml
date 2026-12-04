@@ -1,0 +1,3 @@
+kind: fixes
+body: A Go panic raised inside a function exposed to JavaScript in the nodered_js and tag_processor processors now drops that one message instead of taking the whole pipeline down. The message is counted in messages_dropped under reason js_throw (ENG-8283)
+time: 2026-11-30T09:45:00.000000000Z
