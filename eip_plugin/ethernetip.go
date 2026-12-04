@@ -17,6 +17,7 @@ package eip_plugin
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -47,6 +48,23 @@ const (
 // "may" because some refusals, such as a bad route path, fail an
 // Unconnected Send the same way.
 const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
+
+// originatorSerialNumber is the originator serial number this process
+// presents in the connection triad of every Forward Open it sends (ENG-8528):
+// with the connection serial number and the vendor id it identifies the
+// connection's originator, and a controller can treat a zero one as part of
+// an invalid connection request. The input's client was built as a struct
+// literal from its first commit, which set none of this, and no commit ever
+// chose gologix's constructor and moved away from it: the history is silent
+// on why, and the code answers. NewClient would build its own Controller
+// with the default path 1,0 and port 44818, discarding the configured
+// endpoint port and path field; set AutoConnect: true, which reintroduces
+// the session leak ENG-8436 describes, because gologix's internal reconnect
+// inside a read skips the cleanup Connect goes through; and replace
+// cipLogger, bypassing the log-discipline prefix. So this rung sets only the
+// field the literal was missing: one serial per process, drawn the way the
+// constructor draws one per client.
+var originatorSerialNumber = rand.Uint32()
 
 type EIPInput struct {
 	// IP address of the EIP plc
@@ -384,6 +402,7 @@ func (g *EIPInput) newCIPClient() CIPReader {
 	return gologixClient{&gologix.Client{
 		Controller:         *g.Controller,
 		VendorId:           vendorIdDefault,
+		SerialNumber:       originatorSerialNumber,
 		ConnectionSize:     connSizeLargeDefault,
 		AutoConnect:        false,
 		KeepAliveAutoStart: false,

@@ -493,6 +493,15 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 	}
 	c.lastTriad.Store(&req.triad)
 
+	// the path is parsed before the fault is looked for, like the triad
+	// above it: a request that lies about its path size is reported through
+	// Err, not answered and read past its end
+	path, err := parseForwardOpenPath(service, cip)
+	if err != nil {
+		return err
+	}
+	c.setForwardOpenPath(path)
+
 	f := s.armed(slotForwardOpen, service)
 	if f == nil {
 		ot := s.openCIPConnection(req.to)
@@ -679,6 +688,42 @@ func parseForwardOpen(cip []byte) (forwardOpenRequest, error) {
 			originator: binary.LittleEndian.Uint32(cip[base+originatorOffset:]),
 		},
 	}, nil
+}
+
+// The fixed fields of a Forward Open request before its connection path, in
+// the CIP part starting at the service byte. The two variants differ only in
+// their Network Connection Parameters, a DWORD in the Large one against a WORD
+// in the standard one, twice, so the Large one's fixed fields are four bytes
+// longer. The last of them is the connection path size in words, and the path
+// bytes follow it to the request's end. The layout is gologix's
+// cipForwardOpen, because Volume 1 was not read.
+const (
+	forwardOpenFixedStandard = 42
+	forwardOpenFixedLarge    = 46
+)
+
+// parseForwardOpenPath reads the connection path out of a Forward Open
+// request, the CIP part starting at the service byte, where it is the last
+// field: a size in words, then the path's bytes, behind the variant's fixed
+// fields. A request too short to carry the fixed fields has no path and
+// parses as none; one whose declared path does not end with its bytes is an
+// error, so a parser reading the wrong offset cannot pass as one reading the
+// right one.
+func parseForwardOpenPath(service byte, cip []byte) ([]byte, error) {
+	fixed := forwardOpenFixedStandard
+	if service == serviceLargeFwdOpen {
+		fixed = forwardOpenFixedLarge
+	}
+	if len(cip) < fixed {
+		return nil, nil
+	}
+
+	words := int(cip[fixed-1])
+	if len(cip) != fixed+2*words {
+		return nil, fmt.Errorf("faulteip: Forward Open request of %d bytes declares a connection path of %d words it does not end with", len(cip), words)
+	}
+
+	return cip[fixed:], nil
 }
 
 // rejectForwardOpen is an unsuccessful Forward Open reply: the armed general
