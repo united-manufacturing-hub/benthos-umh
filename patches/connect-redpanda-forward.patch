@@ -151,10 +151,10 @@ index 786cf22..9178830 100644
  func redpandaPartitionAssignmentFromConfig(conf *service.ParsedConfig) ([]kgo.GroupBalancer, error) {
 diff --git a/public/components/kafka/redpandaforward/redpandaforward.go b/public/components/kafka/redpandaforward/redpandaforward.go
 new file mode 100644
-index 0000000..10eb7ce
+index 0000000..ae3a001
 --- /dev/null
 +++ b/public/components/kafka/redpandaforward/redpandaforward.go
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,42 @@
 +// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -184,6 +184,13 @@ index 0000000..10eb7ce
 +	return append(kafka.RedpandaInputConfigFields(), kafka.FranzReaderOrderedKeyPatternField())
 +}
 +
++// LintRule returns the redpanda input's lint rule. A spec built from
++// ConfigFields needs it too, via ConfigSpec.LintRule, or a config with topics
++// but no consumer_group passes lint and never commits an offset.
++func LintRule() string {
++	return kafka.FranzConsumerFieldLintRules
++}
++
 +// NewRedpandaInput builds a redpanda input with connect's own constructor,
 +// from a config parsed with a spec of ConfigFields. Records that key_pattern
 +// drops are never delivered; their offsets are still committed.
@@ -192,10 +199,10 @@ index 0000000..10eb7ce
 +}
 diff --git a/public/components/kafka/redpandaforward/redpandaforward_test.go b/public/components/kafka/redpandaforward/redpandaforward_test.go
 new file mode 100644
-index 0000000..736f23c
+index 0000000..75e2571
 --- /dev/null
 +++ b/public/components/kafka/redpandaforward/redpandaforward_test.go
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,112 @@
 +// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -247,6 +254,43 @@ index 0000000..736f23c
 +	topics, err := conf.FieldStringList("topics")
 +	require.NoError(t, err)
 +	assert.Equal(t, []string{"foo"}, topics)
++}
++
++func TestUMHPatchRedpandaForwardLintRule(t *testing.T) {
++	env := service.NewEmptyEnvironment()
++	spec := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).LintRule(redpandaforward.LintRule())
++	require.NoError(t, env.RegisterBatchInput("umh_patch_forward", spec, redpandaforward.NewRedpandaInput))
++	linter := env.NewComponentConfigLinter()
++
++	lint := func(t *testing.T, yaml string) []string {
++		t.Helper()
++		lints, err := linter.LintInputYAML([]byte("umh_patch_forward:" + yaml))
++		require.NoError(t, err)
++		msgs := make([]string, len(lints))
++		for i, l := range lints {
++			msgs[i] = l.Error()
++		}
++		return msgs
++	}
++
++	t.Run("accepts topics with a consumer group", func(t *testing.T) {
++		assert.Empty(t, lint(t, `
++  seed_brokers: [ "localhost:9092" ]
++  topics: [ "foo" ]
++  consumer_group: cg
++  key_pattern: '^umh\.v1\.'
++`))
++	})
++
++	t.Run("refuses topics without a consumer group", func(t *testing.T) {
++		msgs := lint(t, `
++  seed_brokers: [ "localhost:9092" ]
++  topics: [ "foo" ]
++  key_pattern: '^umh\.v1\.'
++`)
++		require.Len(t, msgs, 1)
++		assert.Contains(t, msgs[0], "a consumer group is mandatory when not using explicit topic partitions")
++	})
 +}
 +
 +func TestUMHPatchRedpandaForwardNewRedpandaInput(t *testing.T) {

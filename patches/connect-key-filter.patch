@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/franz_reader_ordered.go b/internal/impl/kafka/franz_reader_ordered.go
-index 263a478..0889570 100644
+index 263a478..e53073a 100644
 --- a/internal/impl/kafka/franz_reader_ordered.go
 +++ b/internal/impl/kafka/franz_reader_ordered.go
 @@ -11,12 +11,16 @@
@@ -59,7 +59,7 @@ index 263a478..0889570 100644
  
  	// lagMetricName is the name of the consumer lag gauge emitted by this
  	// reader. It is owned by the input rather than the reader so that inputs
-@@ -156,10 +179,22 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
+@@ -156,10 +179,23 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
  		return nil, err
  	}
  
@@ -78,11 +78,12 @@ index 263a478..0889570 100644
  type messageWithRecord struct {
 +	// m is nil for a placeholder: a record that key_pattern dropped, kept
 +	// only so that its offset is checkpointed and committed. A placeholder
-+	// has size 0 and is never delivered (see partitionCache.pop).
++	// has size 0, is never delivered (see partitionCache.pop) and holds only
++	// a copy of the record's position (see placeholderRecord).
  	m    *service.Message
  	r    *kgo.Record
  	size uint64
-@@ -170,25 +205,44 @@ type batchWithRecords struct {
+@@ -170,25 +206,44 @@ type batchWithRecords struct {
  	size uint64
  }
  
@@ -130,7 +131,7 @@ index 263a478..0889570 100644
 +			batch.size += rmsg.size
 +		case i == len(records)-1:
 +			keyFiltered.Incr(1)
-+			batch.b = append(batch.b, &messageWithRecord{r: r})
++			batch.b = append(batch.b, &messageWithRecord{r: placeholderRecord(r)})
 +		default:
 +			keyFiltered.Incr(1)
  		}
@@ -141,7 +142,51 @@ index 263a478..0889570 100644
  		// The record lives on for checkpointing, but we don't need the contents
  		// going forward so discard these. This looked fine to me but could
  		// potentially be a source of problems so treat this as sus.
-@@ -284,64 +338,81 @@ func (p *partitionCache) pop() *batchWithAckFn {
+@@ -198,6 +253,19 @@ func recordsToBatch(records []*kgo.Record, consumerLag *ConsumerLag) (batch batc
+ 	return
+ }
+ 
++// placeholderRecord copies the fields of r that the checkpointer and
++// kgo.Client.MarkCommitRecords read. Keeping r itself would pin the fetch's
++// shared record slab and decompressed buffer, which r's headers point into,
++// for as long as the placeholder waits in the cache.
++func placeholderRecord(r *kgo.Record) *kgo.Record {
++	return &kgo.Record{
++		Topic:       r.Topic,
++		Partition:   r.Partition,
++		Offset:      r.Offset,
++		LeaderEpoch: r.LeaderEpoch,
++	}
++}
++
+ //------------------------------------------------------------------------------
+ 
+ type partitionCache struct {
+@@ -238,10 +306,21 @@ func (p *partitionCache) push(bufferSize, maxBatchSize uint64, batch *batchWithR
+ 		// collapse as many of our new batch into it as possible.
+ 		indexEnd := len(p.cache) - 1
+ 
+-		for len(batch.b) > 0 && p.cache[indexEnd].size < maxBatchSize {
++		for len(batch.b) > 0 {
++			// A placeholder behind a placeholder replaces it: committing the
++			// later offset commits the earlier one too. Placeholders have
++			// size 0 and never pause the fetch, so without this a partition
++			// whose records are all dropped would grow the cache without
++			// bound while the output stalls.
++			if last := p.cache[indexEnd].b; batch.b[0].m == nil && last[len(last)-1].m == nil {
++				last[len(last)-1] = batch.b[0]
++				batch.b = batch.b[1:]
++				continue
++			}
++
+ 			nextMsgSize := batch.b[0].size
+ 
+-			if p.cache[indexEnd].size+nextMsgSize > maxBatchSize {
++			if p.cache[indexEnd].size >= maxBatchSize || p.cache[indexEnd].size+nextMsgSize > maxBatchSize {
+ 				break
+ 			}
+ 
+@@ -284,64 +363,81 @@ func (p *partitionCache) pop() *batchWithAckFn {
  	p.mut.Lock()
  	defer p.mut.Unlock()
  
@@ -168,7 +213,9 @@ index 263a478..0889570 100644
 +				outBatch = append(outBatch, mr.m)
 +			}
 +		}
-+
+ 
+-	nextBatch := p.cache[0]
+-	p.cache = p.cache[1:]
 +		// A batch of only placeholders has nothing to deliver, so it is acked
 +		// here and the next batch is popped. The checkpointer holds its
 +		// offset back until every earlier batch is acked.
@@ -177,16 +224,15 @@ index 263a478..0889570 100644
 +			continue
 +		}
  
--	nextBatch := p.cache[0]
--	p.cache = p.cache[1:]
+-	batchID := nextBatch.b[0].r.Offset
+-	p.pendingDispatch[batchID] = struct{}{}
 +		batchID := nextBatch.b[0].r.Offset
 +		p.pendingDispatch[batchID] = struct{}{}
  
--	batchID := nextBatch.b[0].r.Offset
--	p.pendingDispatch[batchID] = struct{}{}
+-	dispatchCounter := int64(len(nextBatch.b))
 +		dispatchCounter := int64(len(outBatch))
  
--	dispatchCounter := int64(len(nextBatch.b))
+-	outBatch := make(service.MessageBatch, len(nextBatch.b))
 +		for i, m := range outBatch {
 +			var incOnce sync.Once
 +			outBatch[i] = m.WithContext(dispatch.CtxOnTriggerSignal(m.Context(), func() {
@@ -199,11 +245,6 @@ index 263a478..0889570 100644
 +				})
 +			}))
 +		}
- 
--	outBatch := make(service.MessageBatch, len(nextBatch.b))
-+		onAck := func() {
-+			p.mut.Lock()
-+			defer p.mut.Unlock()
  
 -	for i := range nextBatch.b {
 -		var incOnce sync.Once
@@ -237,6 +278,10 @@ index 263a478..0889570 100644
 -		// handler returns.
 -		if !p.revoked && releaseRecord != nil && *releaseRecord != nil {
 -			p.commitFn(*releaseRecord)
++		onAck := func() {
++			p.mut.Lock()
++			defer p.mut.Unlock()
++
 +			delete(p.pendingDispatch, batchID)
 +			p.releaseLocked(releaseFn, nextBatch.size)
 +		}
@@ -271,7 +316,7 @@ index 263a478..0889570 100644
  	}
  }
  
-@@ -632,7 +703,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
+@@ -632,7 +728,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
  					return
  				}
  
@@ -282,10 +327,10 @@ index 263a478..0889570 100644
  				}
 diff --git a/internal/impl/kafka/franz_reader_ordered_key_filter_test.go b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
 new file mode 100644
-index 0000000..497559c
+index 0000000..9b23a32
 --- /dev/null
 +++ b/internal/impl/kafka/franz_reader_ordered_key_filter_test.go
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,608 @@
 +// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -303,12 +348,18 @@ index 0000000..497559c
 +package kafka
 +
 +import (
++	"context"
++	"fmt"
 +	"regexp"
 +	"sync"
++	"sync/atomic"
 +	"testing"
++	"time"
 +
 +	"github.com/stretchr/testify/assert"
 +	"github.com/stretchr/testify/require"
++	"github.com/twmb/franz-go/pkg/kadm"
++	"github.com/twmb/franz-go/pkg/kfake"
 +	"github.com/twmb/franz-go/pkg/kgo"
 +
 +	"github.com/redpanda-data/benthos/v4/public/service"
@@ -431,6 +482,22 @@ index 0000000..497559c
 +		assert.Equal(t, int64(2), filtered.n, "the placeholder is counted once, as a dropped record")
 +	})
 +
++	t.Run("a placeholder copies only the record's position", func(t *testing.T) {
++		records := keyFilterTestRecords(0, "keep-0", "drop-1")
++		dropped := records[1]
++		dropped.Partition = 3
++		dropped.LeaderEpoch = 7
++		dropped.Headers = []kgo.RecordHeader{{Key: "h", Value: []byte("pins the fetch buffer")}}
++		dropped.Timestamp = time.Unix(1, 0)
++
++		batch := recordsToBatch(records, nil, filter, &countingCounter{})
++
++		require.Len(t, batch.b, 2)
++		placeholder := batch.b[1].r
++		assert.NotSame(t, dropped, placeholder, "the fetched record is not kept")
++		assert.Equal(t, &kgo.Record{Topic: "t", Partition: 3, Offset: 1, LeaderEpoch: 7}, placeholder)
++	})
++
 +	t.Run("an all-unmatched fetch yields one placeholder", func(t *testing.T) {
 +		filtered := &countingCounter{}
 +		records := keyFilterTestRecords(0, "drop-0", "drop-1", "drop-2")
@@ -549,6 +616,253 @@ index 0000000..497559c
 +		ack.onAck()
 +		assert.Equal(t, []int64{0, 1}, rec.offsetsFor("t", 0))
 +	})
++
++	t.Run("a mixed batch commits through its trailing placeholder", func(t *testing.T) {
++		rec := newCommitRecorder()
++		pc := newPartitionCache(rec.commitFunc)
++		push(t, pc, keyFilterTestRecords(0, "keep-0", "drop-1"))
++
++		ack := pc.pop()
++		require.NotNil(t, ack)
++		assert.Equal(t, []string{"value-keep-0"}, batchValues(t, ack.batch))
++		dispatch.TriggerSignal(ack.batch[0].Context())
++
++		ack.onAck()
++		assert.Equal(t, []int64{1}, rec.offsetsFor("t", 0), "the dropped offset 1 is committed, not only the delivered 0")
++	})
++
++	t.Run("a placeholder behind a placeholder replaces it", func(t *testing.T) {
++		rec := newCommitRecorder()
++		pc := newPartitionCache(rec.commitFunc)
++		push(t, pc, keyFilterTestRecords(0, "keep-0"))
++
++		// The first batch is popped but neither dispatched nor acked, as with
++		// a stalled output, so nothing more is popped.
++		first := pc.pop()
++		require.NotNil(t, first)
++
++		const fetches = 100
++		for i := range fetches {
++			push(t, pc, keyFilterTestRecords(int64(1+2*i), "drop", "drop"))
++		}
++		require.Len(t, pc.cache, 1, "the dropped fetches share one batch")
++		require.Len(t, pc.cache[0].b, 1, "that batch holds one placeholder, not one per fetch")
++		assert.Equal(t, int64(2*fetches), pc.cache[0].b[0].r.Offset, "the placeholder is the last dropped offset")
++		assert.Equal(t, uint64(len("keep-0")+len("value-keep-0")), pc.cacheSize, "the placeholders add no bytes")
++
++		dispatch.TriggerSignal(first.batch[0].Context())
++		first.onAck()
++		assert.Nil(t, pc.pop())
++		assert.Equal(t, []int64{0, 2 * fetches}, rec.offsetsFor("t", 0), "the last placeholder commits the whole dropped run")
++	})
++
++	t.Run("a placeholder replaces the trailing placeholder of a full batch", func(t *testing.T) {
++		rec := newCommitRecorder()
++		pc := newPartitionCache(rec.commitFunc)
++		full := keyFilterTestRecords(0, "keep-0", "drop-1")
++		full[0].Value = make([]byte, maxBatch-uint64(len("keep-0")))
++		push(t, pc, full)
++		push(t, pc, keyFilterTestRecords(2, "drop-2"))
++
++		require.Len(t, pc.cache, 1)
++		assert.Equal(t, []int64{0, 2}, batchOffsets(*pc.cache[0]))
++
++		ack := pc.pop()
++		require.NotNil(t, ack)
++		dispatch.TriggerSignal(ack.batch[0].Context())
++		ack.onAck()
++		assert.Equal(t, []int64{2}, rec.offsetsFor("t", 0))
++	})
++
++	t.Run("a kept record behind a placeholder is appended after it", func(t *testing.T) {
++		rec := newCommitRecorder()
++		pc := newPartitionCache(rec.commitFunc)
++		push(t, pc, keyFilterTestRecords(0, "drop-0"))
++		push(t, pc, keyFilterTestRecords(1, "drop-1"))
++		push(t, pc, keyFilterTestRecords(2, "keep-2", "drop-3"))
++
++		require.Len(t, pc.cache, 1)
++		assert.Equal(t, []int64{1, 2, 3}, batchOffsets(*pc.cache[0]))
++	})
++}
++
++// metricsRecorder is a metrics exporter that records the counters created
++// through it by name.
++type metricsRecorder struct {
++	mu       sync.Mutex
++	counters map[string]*atomic.Int64
++}
++
++type recordedCounter struct{ n *atomic.Int64 }
++
++func (c recordedCounter) Incr(count int64) { c.n.Add(count) }
++
++type noopMetric struct{}
++
++func (noopMetric) Timing(int64) {}
++func (noopMetric) Set(int64)    {}
++
++func (m *metricsRecorder) NewCounterCtor(name string, _ ...string) service.MetricsExporterCounterCtor {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	n, ok := m.counters[name]
++	if !ok {
++		n = new(atomic.Int64)
++		m.counters[name] = n
++	}
++	return func(...string) service.MetricsExporterCounter { return recordedCounter{n} }
++}
++
++func (*metricsRecorder) NewTimerCtor(string, ...string) service.MetricsExporterTimerCtor {
++	return func(...string) service.MetricsExporterTimer { return noopMetric{} }
++}
++
++func (*metricsRecorder) NewGaugeCtor(string, ...string) service.MetricsExporterGaugeCtor {
++	return func(...string) service.MetricsExporterGauge { return noopMetric{} }
++}
++
++func (*metricsRecorder) Close(context.Context) error { return nil }
++
++// counter returns the count of the counter called name, and whether a
++// counter of that name was created.
++func (m *metricsRecorder) counter(name string) (int64, bool) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	n, ok := m.counters[name]
++	if !ok {
++		return 0, false
++	}
++	return n.Load(), true
++}
++
++// newRecordingResources returns resources whose metrics go to the returned
++// recorder.
++func newRecordingResources(t *testing.T) (*service.Resources, *metricsRecorder) {
++	t.Helper()
++	rec := &metricsRecorder{counters: map[string]*atomic.Int64{}}
++	env := service.NewEnvironment()
++	require.NoError(t, env.RegisterMetricsExporter("umh_patch_recorder", service.NewConfigSpec(),
++		func(*service.ParsedConfig, *service.Logger) (service.MetricsExporter, error) {
++			return rec, nil
++		}))
++	rb := env.NewResourceBuilder()
++	require.NoError(t, rb.SetMetricsYAML(`umh_patch_recorder: {}`))
++	res, closeRes, err := rb.Build()
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = closeRes(context.Background()) })
++	return res, rec
++}
++
++func TestUMHPatchFranzReaderOrderedKeyPatternMetricName(t *testing.T) {
++	res, rec := newRecordingResources(t)
++	spec := service.NewConfigSpec().
++		Fields(FranzConnectionFields()...).
++		Fields(FranzConsumerFields()...).
++		Fields(FranzReaderOrderedConfigFields()...).
++		Field(FranzReaderOrderedKeyPatternField())
++	conf, err := spec.ParseYAML(keyFilterTestBaseConfig+`key_pattern: '^keep'`, nil)
++	require.NoError(t, err)
++
++	rdr, err := NewFranzReaderOrderedFromConfig(conf, res, nil)
++	require.NoError(t, err)
++
++	_, ok := rec.counter("redpanda_key_filtered_records_total")
++	require.True(t, ok, "the drop counter is registered under its documented name")
++
++	rdr.keyFiltered.Incr(2)
++	n, _ := rec.counter("redpanda_key_filtered_records_total")
++	assert.Equal(t, int64(2), n, "the reader counts drops in that counter")
++}
++
++// TestUMHPatchFranzReaderOrderedKeyPatternEndToEnd reads through a fake
++// cluster with a consumer group, so that it covers the path from the fetch
++// to the committed offset that the unit tests above stub out.
++func TestUMHPatchFranzReaderOrderedKeyPatternEndToEnd(t *testing.T) {
++	const topic, group = "umh", "cg"
++
++	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
++	require.NoError(t, err)
++	t.Cleanup(cluster.Close)
++	addrs := cluster.ListenAddrs()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	t.Cleanup(cancel)
++
++	// Offsets 0 to 5; the last two records are a dropped run that only a
++	// placeholder can commit.
++	keys := []string{"keep-0", "drop-1", "keep-2", "drop-3", "drop-4", "drop-5"}
++	producer, err := kgo.NewClient(kgo.SeedBrokers(addrs...), kgo.DefaultProduceTopic(topic))
++	require.NoError(t, err)
++	t.Cleanup(producer.Close)
++	for _, k := range keys {
++		require.NoError(t, producer.ProduceSync(ctx, &kgo.Record{Key: []byte(k), Value: []byte("value-" + k)}).FirstErr())
++	}
++
++	res, rec := newRecordingResources(t)
++	spec := service.NewConfigSpec().
++		Fields(FranzConnectionFields()...).
++		Fields(FranzConsumerFields()...).
++		Fields(FranzReaderOrderedConfigFields()...).
++		Field(FranzReaderOrderedKeyPatternField())
++	conf, err := spec.ParseYAML(fmt.Sprintf(`
++seed_brokers: [ %q ]
++topics: [ %q ]
++consumer_group: %q
++commit_period: 100ms
++key_pattern: '^keep'
++`, addrs[0], topic, group), nil)
++	require.NoError(t, err)
++
++	connDetails, err := FranzConnectionDetailsFromConfig(conf, res.Logger())
++	require.NoError(t, err)
++	consumerOpts, err := FranzConsumerOptsFromConfig(conf)
++	require.NoError(t, err)
++	rdr, err := NewFranzReaderOrderedFromConfig(conf, res, func() ([]kgo.Opt, error) {
++		return append(connDetails.FranzOpts(), consumerOpts...), nil
++	})
++	require.NoError(t, err)
++	require.NoError(t, rdr.Connect(ctx))
++	t.Cleanup(func() {
++		closeCtx, closeDone := context.WithTimeout(context.Background(), 10*time.Second)
++		defer closeDone()
++		assert.NoError(t, rdr.Close(closeCtx))
++	})
++
++	var delivered []string
++	for len(delivered) < 2 {
++		batch, ack, err := rdr.ReadBatch(ctx)
++		require.NoError(t, err, "delivered so far: %v", delivered)
++		delivered = append(delivered, batchValues(t, batch)...)
++		require.NoError(t, ack(ctx, nil))
++	}
++	assert.Equal(t, []string{"value-keep-0", "value-keep-2"}, delivered)
++
++	admCl, err := kgo.NewClient(kgo.SeedBrokers(addrs...))
++	require.NoError(t, err)
++	t.Cleanup(admCl.Close)
++	adm := kadm.NewClient(admCl)
++
++	// A dropped run in a later fetch is released by the next ReadBatch, so
++	// keep reading while waiting for the commit. Nothing more may arrive.
++	require.Eventually(t, func() bool {
++		readCtx, readDone := context.WithTimeout(ctx, 10*time.Millisecond)
++		batch, _, err := rdr.ReadBatch(readCtx)
++		readDone()
++		if err == nil {
++			t.Errorf("unexpected delivery: %v", batchValues(t, batch))
++		}
++
++		offsets, err := adm.FetchOffsets(ctx, group)
++		if err != nil {
++			return false
++		}
++		o, ok := offsets.Lookup(topic, 0)
++		return ok && o.At == int64(len(keys))
++	}, 20*time.Second, 20*time.Millisecond, "the group commits past the trailing dropped records")
++
++	n, ok := rec.counter(keyFilteredMetricName)
++	require.True(t, ok)
++	assert.Equal(t, int64(4), n, "each dropped record is counted once")
 +}
 +
 +const keyFilterTestBaseConfig = `
