@@ -95,13 +95,17 @@ test-schema-export: $(GOTESTSUM)
 	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
 
 # faulteip's and unconnected's tests use plain testing, which Ginkgo cannot
-# report, so gotestsum runs them and writes their JUnit report. check.sh
-# gates their exported surface first, so a growth of it stops the target
-# that sees it.
+# report, so gotestsum runs them and writes their JUnit report.
+# check-surface.sh gates their exported surface first, so a growth of it
+# stops the target that sees it. Each call passes the package's budget of
+# exported declarations; a pull request that grows one bumps it here and
+# updates the reason beside it.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
-	@eip_plugin/internal/faulteip/check.sh
-	@eip_plugin/internal/unconnected/check.sh
+# 45: faulteip's fault server API
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 45
+# 7: Client, NewClient and the five CIPReader methods on Client
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 7
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip,unconnected ./eip_plugin/...
 	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile test-reports/$@-internal.xml) -- -race ./eip_plugin/internal/faulteip/... ./eip_plugin/internal/unconnected/...
 
