@@ -333,6 +333,8 @@ This is the typical pattern for read bridges that fetch a JSON array from an API
 
 If the function throws an exception, or returns a value that is not a message object or `null`, that message is dropped: it is absent from the output, counted in `messages_dropped` (reason `js_throw`, `bad_return`, or `bad_array_element`), and a warning is logged. The rest of the batch continues normally. Returning `null` or `undefined` is a normal drop, not an error.
 
+Do not make one of the globals the processor provides (`console`, `cache`, `protobuf`) read-only, for example with `Object.defineProperty(globalThis, "console", {writable: false})`. The processor reuses its JavaScript runtime and does not undo that change, so later messages that run on it can be dropped and counted under `js_throw` until the bridge restarts.
+
 **Performance Comparison**
 
 When choosing between Node-RED JavaScript and Bloblang for message processing, consider the performance implications. Here's a benchmark comparison of both processors performing a simple operation (doubling a number) on 1000 messages:

@@ -1013,9 +1013,9 @@ tag_processor:
 	// 20 — a script that poisons its own runtime, and what the next stage
 	// does about it. Object.defineProperty makes console read-only, the
 	// pooled runtime goes back in that state (clearVMState resets only msg),
-	// and the very next stage of the SAME message fails the bind. Before
-	// ENG-8282 the drop was labeled infra_failed and the log showed no code;
-	// after, js_throw with the user's source, like any other script fault.
+	// and the very next stage of the SAME message fails the bind. The drop
+	// is js_throw, like any other script fault, and the WARN names the
+	// failing stage but not its code, because an earlier stage caused it.
 	// Both stages of one message, so which pooled runtime the message lands
 	// on is not in play here — the same put/get adjacency cases 4 and 5 rely
 	// on. nodered_js has only one stage per processor, so its equivalent

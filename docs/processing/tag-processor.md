@@ -169,6 +169,8 @@ pipeline:
    - Can modify both metadata and payload
    - Must return a message object
 
+Do not make one of the globals the processor provides (`console`, `cache`, `protobuf`) read-only in any stage, for example with `Object.defineProperty(globalThis, "console", {writable: false})`. The processor reuses its JavaScript runtime and does not undo that change, so later stages and messages that run on it can be dropped and counted in `messages_dropped` under reason `js_throw` until the bridge restarts. The warning names the stage that failed, which is not necessarily the stage that made the global read-only.
+
 **How Metadata Works**
 
 The tag processor uses a two-step process for handling metadata:

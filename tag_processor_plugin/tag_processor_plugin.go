@@ -224,24 +224,12 @@ func (p *TagProcessor) clearVMState(vm *goja.Runtime) error {
 	return vm.GlobalObject().Set("msg", nil)
 }
 
-// errJSEnvironment marks a failure to bind a script's own globals — msg, cache,
-// console, protobuf. Preparing those is part of running the script, not of the
-// infrastructure around it, so it is reported as js_throw and logged with the
-// user's code. Walking the message's metadata, in the same helper, is
-// infrastructure and keeps infra_failed.
+// errJSEnvironment marks a failure to bind the globals a script relies on
+// (msg, cache, console, protobuf) on the pooled runtime. Only a script can
+// cause it, by making console, cache or protobuf read-only (ENG-8380), so it
+// counts as js_throw. A read-only msg does not reach here: clearVMState then
+// fails and putVM discards the runtime instead of pooling it.
 var errJSEnvironment = errors.New("JS environment setup failed")
-
-// scriptFor returns the user's source for a stage, for error logging.
-func (p *TagProcessor) scriptFor(stageName string) string {
-	switch stageName {
-	case "defaults":
-		return p.originalDefaults
-	case "advanced":
-		return p.originalAdvanced
-	default:
-		return fmt.Sprintf("compiled program: %s", stageName)
-	}
-}
 
 // setupMessageForVM prepares a VM with message data for execution
 func (p *TagProcessor) setupMessageForVM(ctx context.Context, vm *goja.Runtime, msg *service.Message, jsMsg map[string]any) error {
@@ -392,6 +380,18 @@ Message content: %v`,
 			code,
 			jsMsg)
 	}
+}
+
+// logJSEnvironmentError logs an errJSEnvironment failure at Warn level. It
+// names the stage but not its code: the script that made console, cache or
+// protobuf read-only ran earlier, in this or another stage (ENG-8380).
+func (p *TagProcessor) logJSEnvironmentError(err error, stageName string, jsMsg map[string]any) {
+	p.logger.Warnf(`JavaScript stage %s dropped this message: a script in this tag_processor made console, cache or protobuf read-only (for example with Object.defineProperty). Messages that run on that runtime can be dropped until the bridge restarts. Remove that code from defaults, conditions or advancedProcessing.
+Error: %v
+Message content: %v`,
+		stageName,
+		err,
+		jsMsg)
 }
 
 // logError logs general processing errors with message context at Warn level.
@@ -852,16 +852,13 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	}
 
 	// Setup VM environment
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
-	//
-	// A failure to bind the script's own globals is reported as js_throw: see
-	// errJSEnvironment. Walking the message's metadata is infrastructure and
-	// keeps infra_failed.
+	// defensive: the metadata walk and vm.Set("msg") do not fail for normal
+	// messages. Binding the globals fails on a poisoned pooled runtime (ENG-8380).
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
 		reason := "infra_failed"
 		if errors.Is(err, errJSEnvironment) {
 			reason = "js_throw"
-			p.logJSError(err, p.scriptFor(stageName), jsMsg)
+			p.logJSEnvironmentError(err, stageName, jsMsg)
 		}
 		nodered_js_plugin.RecordDrop(p.messagesDropped, p.logger, reason, "tag_processor", stageName, msg, err)
 		return nil
@@ -920,13 +917,15 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 	}
 
 	// Setup VM environment using optimized helper method
-	// defensive: MetaWalkMut callback + vm.Set unreachable from normal messages; kept for future-proofing
+	// defensive: the metadata walk and vm.Set("msg") do not fail for normal
+	// messages. Binding the globals fails on a poisoned pooled runtime (ENG-8380).
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
+		reason := "infra_failed"
 		if errors.Is(err, errJSEnvironment) {
-			p.logJSError(err, p.originalConditions[conditionIndex].If, jsMsg)
-			return nil, "js_throw", "condition-if", err
+			reason = "js_throw"
+			p.logJSEnvironmentError(err, "condition-if", jsMsg)
 		}
-		return nil, "infra_failed", "condition-if", err
+		return nil, reason, "condition-if", err
 	}
 
 	// Evaluate condition using compiled program
