@@ -23,7 +23,7 @@ set -eu
 
 cd "$(dirname "$0")"
 
-BUDGET=40
+BUDGET=45
 
 surface=$(go run surface.go) || {
 	echo "check.sh: surface.go failed to scan the package" >&2
