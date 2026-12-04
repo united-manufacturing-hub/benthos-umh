@@ -16,8 +16,6 @@ package tag_processor_plugin
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -27,30 +25,27 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/jsruntime"
 )
 
-// isScriptFault is the split 5b added: Run and RunBool return both a fault in
-// the script's own run and a failure to bind the script's globals from one
-// call, and only this function decides which drop text and which log the
-// message gets. This is the classification matrix behind the two texts:
+// Run and RunBool return both a fault in the script's own run and a failure
+// to bind the script's globals from one call, and isScriptFault decides which
+// drop text the message gets. This is the classification matrix behind the
+// two texts:
 //
 //	"JS environment setup failed: …"      for a bind failure
 //	"JavaScript error in <stage>: …"      for a fault in the run
 //
 // Every error kind Runner.Run and Runner.RunBool can return is produced here
 // for real — by running a program, not by synthesizing an error — and
-// classified. The one documented exception: there is no context error from
-// the cache, because neither the old setupCache nor the new bindCache calls
-// the cache while binding; the four cache methods only capture the context
+// classified. The one exception: there is no context error from the cache,
+// because binding the cache does not call it; the four cache methods only
+// capture the context
 // and call it from inside the script's run, where a failure is logged by the
 // binding and never returned by Run. That half of the matrix is reading, not
-// testing.
+// testing. The wraps the production error paths add are covered by
+// drop_path_test.go.
 func TestIsScriptFaultClassifiesEveryErrorRunCanReturn(t *testing.T) {
 	res := service.MockResources()
 	newRunner := func(c cache.Cache) *jsruntime.Runner {
-		return jsruntime.New(
-			jsruntime.WithNodeRED(res.Logger()),
-			jsruntime.WithCache(c),
-			jsruntime.WithProtobuf(),
-		)
+		return jsruntime.NewNodeREDRunner(res.Logger(), c)
 	}
 
 	ctx := context.Background()
@@ -167,25 +162,6 @@ func TestIsScriptFaultClassifiesEveryErrorRunCanReturn(t *testing.T) {
 			fault:   false,
 			textBit: "failed to set console in JS environment",
 		},
-		{
-			name: "a fault wrapped the way executeCompiledProgram wraps it",
-			err: func() error {
-				_, err := newRunner(cache.NewMemoryStore(0)).Run(ctx, throwing, nil)
-				return fmt.Errorf("JavaScript error in %s: %w", "defaults", err)
-			}(),
-			fault:   true,
-			textBit: "user throw",
-		},
-		{
-			name: "a bind failure wrapped the way the error paths wrap it",
-			err: fmt.Errorf("%w: %w", errJSEnvironment,
-				bindFailure(func(r *jsruntime.Runner) (error, bool) {
-					_, err := r.Run(ctx, innocent, nil)
-					return err, err != nil
-				})),
-			fault:   false,
-			textBit: "JS environment setup failed",
-		},
 	}
 
 	for _, tc := range cases {
@@ -198,10 +174,6 @@ func TestIsScriptFaultClassifiesEveryErrorRunCanReturn(t *testing.T) {
 			}
 			if !strings.Contains(tc.err.Error(), tc.textBit) {
 				t.Errorf("the error text changed: want it to contain %q, got %q", tc.textBit, tc.err.Error())
-			}
-			// The classification must survive the wrapping the drop paths add.
-			if tc.fault && errors.Is(tc.err, errJSEnvironment) {
-				t.Errorf("a script fault must not also carry errJSEnvironment, or the wrong half of the split fires")
 			}
 		})
 	}

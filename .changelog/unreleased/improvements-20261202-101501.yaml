@@ -1,3 +1,3 @@
 kind: improvements
-body: 'Tag Processor (`tag_processor`) and Node-RED JavaScript processor (`nodered_js`): the docs now warn that `cache` is shared by every message in flight, so a stage that reads an entry, changes it and writes it back can lose an update without an error (ENG-8199)'
+body: 'Tag Processor (`tag_processor`) and Node-RED JavaScript processor (`nodered_js`): reading a `cache` entry, changing it and writing it back is not atomic, so at the default concurrency two messages can lose an update with no error. The docs now say so and how to avoid it with `pipeline.threads: 1` (ENG-8618)'
 time: 2026-12-02T10:15:01.000000000Z

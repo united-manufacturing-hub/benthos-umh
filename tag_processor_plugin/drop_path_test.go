@@ -75,6 +75,17 @@ func dropLines(lines []string) []string {
 	return out
 }
 
+// jsErrorLines returns the lines logJSError wrote among the logged lines.
+func jsErrorLines(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "JavaScript execution failed:") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func newMessage(payload any) *service.Message {
 	m := service.NewMessage(nil)
 	m.SetStructured(payload)
@@ -95,7 +106,9 @@ func countMessages(batches []service.MessageBatch) int {
 // errJSEnvironment wrap in the production error paths, not one this test
 // builds. TestIsScriptFaultClassifiesEveryErrorRunCanReturn classifies the
 // error; this drives the whole processor through it, once for each of the two
-// wrap sites: Run (advanced) and RunBool (condition-if).
+// wrap sites: Run (advanced) and RunBool (condition-if). It also checks the
+// Warn line logJSError writes for the failure, with the failing stage's own
+// source under "Code:".
 //
 // The defaults stage poisons the runtime it ran on, and the next stage draws
 // from the same pool. Which runtime sync.Pool hands back is not ours to
@@ -111,6 +124,7 @@ func TestABindFailureDropsTheMessageAsJSThrow(t *testing.T) {
 		name   string
 		config TagProcessorConfig
 		stage  string
+		code   string // the failing stage's source, as logJSError prints it
 	}{
 		{
 			name: "advanced stage (Run)",
@@ -119,14 +133,16 @@ func TestABindFailureDropsTheMessageAsJSThrow(t *testing.T) {
 				AdvancedProcessing: "return msg;",
 			},
 			stage: "advanced",
+			code:  "return msg;",
 		},
 		{
 			name: "condition if (RunBool)",
 			config: TagProcessorConfig{
 				Defaults:   requiredMeta + poisonConsole + "return msg;",
-				Conditions: []ConditionConfig{{If: "true", Then: "return msg;"}},
+				Conditions: []ConditionConfig{{If: "msg.payload === 1", Then: "return msg;"}},
 			},
 			stage: "condition-if",
+			code:  "msg.payload === 1",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,7 +156,8 @@ func TestABindFailureDropsTheMessageAsJSThrow(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ProcessBatch returned an error rather than dropping the message: %v", err)
 				}
-				drops := dropLines(logged())
+				lines := logged()
+				drops := dropLines(lines)
 				if n := countMessages(out); n == 1 && len(drops) == 0 {
 					// The stage drew a fresh runtime; the bind succeeded.
 					continue
@@ -161,6 +178,21 @@ func TestABindFailureDropsTheMessageAsJSThrow(t *testing.T) {
 						t.Errorf("drop line does not contain %q: %s", want, line)
 					}
 				}
+
+				jsErrors := jsErrorLines(lines)
+				if len(jsErrors) != 1 {
+					t.Fatalf("want exactly one %q line, got %q", "JavaScript execution failed", jsErrors)
+				}
+				for _, want := range []string{
+					// logJSError prints the engine's exception, which the bind
+					// failure's error chain ends in.
+					"Cannot assign to read only property 'console'",
+					"Code:\n" + tc.code + "\nMessage content:",
+				} {
+					if !strings.Contains(jsErrors[0], want) {
+						t.Errorf("JavaScript error line does not contain %q: %s", want, jsErrors[0])
+					}
+				}
 				return
 			}
 			t.Fatalf("a hundred attempts after poisoning never hit the poisoned runtime; " +
@@ -176,8 +208,8 @@ func TestABindFailureDropsTheMessageAsJSThrow(t *testing.T) {
 // script can reach through the real bindings panics on demand: the protobuf
 // bindings recover their own panics, and the in-memory cache and console do
 // not panic on any input. So this test replaces the processor's runner with
-// one whose cache panics — the same grants in the same order, only the cache
-// differs — and drives the real ProcessBatch, wrap and drop path through it.
+// one built by the same jsruntime.NewNodeREDRunner with a cache that panics,
+// and drives the real ProcessBatch, wrap and drop path through it.
 // The swap is test-only; production has no hook for it.
 //
 // The test's own recover is what makes a regression legible: without it the
@@ -197,11 +229,7 @@ func TestANativePanicDropsTheMessageNotTheProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct: %v", err)
 	}
-	p.runner = jsruntime.New(
-		jsruntime.WithNodeRED(logger),
-		jsruntime.WithCache(panickingCacheForGuardTest{}),
-		jsruntime.WithProtobuf(),
-	)
+	p.runner = jsruntime.NewNodeREDRunner(logger, panickingCacheForGuardTest{})
 
 	ctx := context.Background()
 	out, err := p.ProcessBatch(ctx, service.MessageBatch{newMessage(1), newMessage(2), newMessage(3)})
@@ -222,8 +250,9 @@ func TestANativePanicDropsTheMessageNotTheProcess(t *testing.T) {
 		}
 	}
 
-	// The runtime that saw the panic was discarded; the next batch runs on
-	// another one and processes normally.
+	// The next batch processes normally. That the runtime which saw the
+	// panic leaves the pool is pkg/jsruntime's to check, in
+	// panic_discard_test.go.
 	out, err = p.ProcessBatch(ctx, service.MessageBatch{newMessage(4)})
 	if err != nil {
 		t.Fatalf("ProcessBatch after the panic: %v", err)

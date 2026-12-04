@@ -607,7 +607,7 @@ tag_processor:
 	// reaching the next message would move no line here. That is the first
 	// item of ENG-8467. Sharing a global between stages of one message is
 	// timing too, since each stage draws its own runtime from the pool; see
-	// where cases 4 and 5 were below.
+	// the note below on why no tagproc case pins it.
 	report(t, "nodered/global-fresh-first-run", `
 nodered_js:
   code: |
@@ -621,20 +621,13 @@ nodered_js:
     return msg;
 `, []any{0, 1, 2})
 
-	// Case 4 was tagproc/global-defaults-to-advanced: a global left by defaults,
-	// read by advanced. It is gone from here with this commit. Holding one runtime
-	// for the whole message is what made it deterministic; the shared runner takes
-	// and returns a runtime per call, so a GC between the two decides the answer.
-	// Measured on this commit: it flipped in 1 of 6 full regenerations. Passing a
-	// value between stages through a global is not supported — see
-	// docs/processing/tag-processor.md — and tagproc/cache-across-stages gates the
-	// path that is. ENG-8467.
-
-	// Case 5 was tagproc/global-defaults-to-if: a global left by defaults, seen
-	// by the condition `if` expression. It goes for the same reason as case 4:
-	// the `if` draws its runtime from the pool, so whether it gets the one
-	// defaults used is sync.Pool timing. It failed 1 in 3 runs under
-	// GOGC=1 go test -race. ENG-8467.
+	// No case pins whether a global set by one tag_processor stage reaches a
+	// later stage (defaults to advanced, defaults to the condition `if`). Each
+	// stage takes a runtime from the pool and returns it, so a GC between two
+	// stages decides the answer: a defaults-to-advanced case flipped in 1 of 6
+	// full regenerations, and a defaults-to-if case failed 1 in 3 runs under
+	// GOGC=1 go test -race. Passing a value between stages through a global is
+	// not supported (see docs/processing/tag-processor.md). ENG-8467.
 
 	// 6 — msg left behind by one run must not reach the next.
 	report(t, "nodered/msg-does-not-leak", `
@@ -796,13 +789,16 @@ tag_processor:
         throw new Error("boom");
 `, []any{1})
 
-	// 13b — cache carries a value from one tag_processor stage to the next,
-	// and on to the next message. This is the supported way to do it: `msg`
-	// carries within a message, `cache` carries across stages and across
-	// messages, and a JavaScript global carries neither reliably (see the
-	// global cases above, and docs/processing/tag-processor.md). Unlike those,
-	// this one does not depend on which pooled runtime a stage draws, so it
-	// gates the path we actually promise.
+	// 13b — one tag_processor has one cache, visible to all its stages and
+	// to later messages: a value defaults writes is read by advanced. Unlike
+	// a JavaScript global, this does not depend on which pooled runtime a
+	// stage draws, so the line is deterministic. Each message arrives in its
+	// own batch here. With more than one message in a batch, defaults runs
+	// over the whole batch before advanced, so advanced would read what the
+	// last message wrote; that is why docs/processing/tag-processor.md points
+	// a same-message hand-off to msg.meta and keeps cache for values that
+	// outlive a message. Both messages write the same value, so this line
+	// does not depend on that order either.
 	//
 	// The value is written whole and never read-modify-written. `cache` has
 	// no atomic increment, and at the default pipeline concurrency two
@@ -997,31 +993,21 @@ tag_processor:
     return msg;
 `, []any{1})
 
-	// 20 — a script that poisons its own runtime, and what the next stage
-	// does about it. Object.defineProperty makes console read-only, the
-	// pooled runtime goes back in that state (clearVMState resets only msg),
-	// and the very next stage of the SAME message fails the bind. Before
-	// ENG-8282 the drop was labeled infra_failed and the log showed no code;
-	// after, js_throw with the user's source, like any other script fault.
-	// nodered_js has only one stage per processor, so its equivalent
-	// (poison survives only across messages, through the pool) is timing and
-	// cannot be probed deterministically — see case 3.
-	// tagproc/poison-advanced-bind goes with the other cross-stage cases, and
-	// for the same reason: defaults poisons the runtime and advanced binds on whatever the
-	// pool hands back. It survived the first six regenerations and flipped on
-	// the seventh, which is the worst kind of case to keep — it would have gone
-	// green in review and red in somebody else's CI run. After this commit every
-	// cross-stage observation of the pool is timing, not behavior. ENG-8467.
-
-	// tagproc/poison-if-bind is gone from here with this commit, for the same
-	// reason as case 4: the condition used to hold one runtime, so the `if`
-	// stage was guaranteed the runtime `defaults` had poisoned. Now it draws
-	// one from the pool and may get a clean one, and the message flows instead
-	// of dropping. Measured on this commit: 6 of 6 full regenerations disagreed
-	// with the line, after an earlier regeneration had recorded the other
-	// answer. The classification it was pinning is covered deterministically by
-	// TestIsScriptFaultClassifiesEveryErrorRunCanReturn, which retries the draw.
-	// ENG-8467.
+	// 20 — not pinned: a script that poisons its runtime, and what a later
+	// stage does about it. Object.defineProperty makes console read-only and
+	// the pooled runtime goes back in that state (clearVMState resets only
+	// msg). A later stage that binds on that runtime fails, and since ENG-8282
+	// the drop is js_throw with the user's source, like any other script
+	// fault, instead of infra_failed with no code. Which runtime a later stage
+	// binds on is pool timing in both plugins: nodered_js has one stage, so
+	// poison survives only across messages (see case 3), and in tag_processor
+	// each stage draws its own runtime, so advanced or the condition `if` may
+	// get a clean one and the message flows. A defaults-to-advanced case
+	// flipped on the seventh regeneration, and a defaults-to-if case disagreed
+	// with its line in 6 of 6, so neither is pinned here. The js_throw
+	// classification is covered deterministically by
+	// TestIsScriptFaultClassifiesEveryErrorRunCanReturn, which retries the
+	// draw. ENG-8467.
 
 	// 21 — a script that returns nothing drops the message, silently. Both
 	// plugins agree today and ENG-8128 keeps it, so this case pins the answer
@@ -1056,12 +1042,8 @@ tag_processor:
 `, []any{1}, map[string]string{"source": "upstream"})
 }
 
-// TestBehaviorStageAdjacency and its one case, tagproc/global-if-to-then, are
-// deleted with this commit. The case existed to show that this move changes
-// which stages see each other's globals, and it did its job: it is why this
-// commit has a changelog entry at all. It cannot stay. Carrying a value
-// between stages through a global is not supported, so pinning an answer here
-// would commit us to behavior the documentation now declines to promise, and
-// after this commit the answer is pool timing rather than a property. ENG-8467
-// records what that leaves unwatched; tagproc/cache-across-stages gates the
-// supported path in its place.
+// No case pins whether a global set by a condition's `if` reaches its `then`.
+// Carrying a value between stages through a global is not supported, so
+// pinning an answer would promise behavior the documentation declines to
+// promise, and the answer is pool timing rather than a property. ENG-8467
+// records what that leaves unwatched.

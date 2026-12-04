@@ -1,3 +1,3 @@
 kind: improvements
-body: 'Tag Processor (`tag_processor`): a value passed from one stage to a later stage through a JavaScript global can now give a different result than before. Such configs worked by chance, and this is not supported: pass a value within a message through `msg.meta`, and across messages through `cache` (ENG-8199)'
+body: 'Tag Processor (`tag_processor`): a stage that reads a JavaScript global set by an earlier stage, through `globalThis` or a variable assigned in an `if` expression, may now get the value, get nothing (a variable read by its name then throws a `ReferenceError` and the message is dropped) or get a value left by an earlier message. Before, a global set in `defaults` reliably reached `advancedProcessing` and the condition `if`, but passing values through globals was never supported. Pass a value within one message through `msg.meta`, and across messages through `cache` (ENG-8199)'
 time: 2026-12-02T10:15:00.000000000Z

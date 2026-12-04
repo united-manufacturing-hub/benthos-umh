@@ -1,5 +1,5 @@
-# The exported surface of pkg/jsruntime, frozen by the spec at thirty-three
-# identifiers: twenty-five declarations and eight methods. surface_test.go
+# The exported surface of pkg/jsruntime: thirty-five identifiers,
+# twenty-seven declarations and eight methods. surface_test.go
 # parses the package's own (non-test) files with go/ast and compares against
 # this file.
 #
@@ -9,7 +9,7 @@
 # DropReason values count as eight. A method on an exported type is NOT a
 # declaration; the methods are the eight below, listed as Type.Method.
 #
-# The test asserts the exact sets against this file AND both counts (25, 8)
+# The test asserts the exact sets against this file AND both counts (27, 8)
 # separately, so a name silently swapped for another fails the set
 # comparison, and a golden file edited to match a drifted surface still
 # fails the counts.
@@ -23,6 +23,7 @@ ErrNativePanic
 Logger
 MessageToJS
 New
+NewNodeREDRunner
 Option
 PayloadFrom
 Program
@@ -40,6 +41,7 @@ ScriptError
 WithCache
 WithNodeRED
 WithProtobuf
+WrapScript
 
 methods:
 Runner.Granted

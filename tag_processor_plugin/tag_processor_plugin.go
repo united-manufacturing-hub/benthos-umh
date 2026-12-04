@@ -134,8 +134,9 @@ type TagProcessor struct {
 	config TagProcessorConfig
 	logger *service.Logger
 
-	// The pooled runner every stage runs on, with the same three grants
-	// nodered_js gives its scripts (msg and console, cache, protobuf). Each
+	// The pooled runner every stage runs on, built by the same
+	// jsruntime.NewNodeREDRunner nodered_js uses, so both plugins grant the
+	// same capabilities (msg and console, cache, protobuf). Each
 	// stage draws its own runtime from the pool, so a global one stage sets
 	// is not guaranteed to reach the next stage; scripts must not rely on it
 	// (see docs/processing/tag-processor.md).
@@ -158,14 +159,9 @@ type TagProcessor struct {
 }
 
 func newTagProcessor(config TagProcessorConfig, logger *service.Logger, metrics *service.Metrics) (*TagProcessor, error) {
-	// The same three grants, in the same order, as nodered_js's newRunner.
 	// The cache is a per-processor in-memory store with no expiration; it is
 	// never closed.
-	runner := jsruntime.New(
-		jsruntime.WithNodeRED(logger),
-		jsruntime.WithCache(cache.NewMemoryStore(0)),
-		jsruntime.WithProtobuf(),
-	)
+	runner := jsruntime.NewNodeREDRunner(logger, cache.NewMemoryStore(0))
 
 	processor := &TagProcessor{
 		config: config,
@@ -235,13 +231,15 @@ func isScriptFault(err error) bool {
 // neither a ScriptError nor ErrNativePanic. ENG-8617 tracks replacing that
 // with a typed error from pkg/jsruntime.
 func (p *TagProcessor) runError(err error, code string, jsMsg map[string]any, faultPrefix string) error {
+	// A fault in the run logs the bare error and returns it prefixed; a bind
+	// failure logs and returns the same wrapped error.
+	logged, returned := err, fmt.Errorf("%s: %w", faultPrefix, err)
 	if !isScriptFault(err) {
-		err = fmt.Errorf("%w: %w", errJSEnvironment, err)
-		p.logJSError(err, code, jsMsg)
-		return err
+		logged = fmt.Errorf("%w: %w", errJSEnvironment, err)
+		returned = logged
 	}
-	p.logJSError(err, code, jsMsg)
-	return fmt.Errorf("%s: %w", faultPrefix, err)
+	p.logJSError(logged, code, jsMsg)
+	return returned
 }
 
 // TODO: Each time there is any execution error, output the code where the error happened as well as the message that caused it (see the nodered_js plugin). Double-check that it is not being outputted twice.

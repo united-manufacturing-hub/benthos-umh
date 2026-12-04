@@ -40,9 +40,9 @@ type NodeREDJSProcessor struct {
 // NewNodeREDJSProcessor creates a new NodeREDJSProcessor instance.
 //
 // code is the user's raw source; the wrap that makes a top-level return
-// legal lives inside jsruntime.Compile. The same wrapped form is kept as
-// originalCode, because the "Code:" section of an execution error logs the
-// wrapped source and always has.
+// legal lives inside jsruntime.Compile. originalCode keeps the wrapped form
+// jsruntime.WrapScript returns, which is what Compile compiled, because the
+// "Code:" section of an execution error logs the wrapped source.
 func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service.Metrics, c cache.Cache) (*NodeREDJSProcessor, error) {
 	// Compile the JavaScript code once
 	program, err := jsruntime.Compile("nodered-fn.js", code)
@@ -52,8 +52,8 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 
 	processor := &NodeREDJSProcessor{
 		program:           program,
-		runner:            newRunner(logger, c),
-		originalCode:      wrapScript(code),
+		runner:            jsruntime.NewNodeREDRunner(logger, c),
+		originalCode:      jsruntime.WrapScript(code),
 		logger:            logger,
 		cache:             c,
 		messagesProcessed: metrics.NewCounter("messages_processed"),
@@ -61,19 +61,6 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 	}
 
 	return processor, nil
-}
-
-// newRunner builds the runner this plugin's messages run on, granting the
-// three capabilities both plugins have always given a script. Built once,
-// here; tag_processor builds the identical runner when it moves onto the
-// package (5b), and a test in pkg/jsruntime asserts the two Granted() lists
-// cannot drift apart.
-func newRunner(logger *service.Logger, c cache.Cache) *jsruntime.Runner {
-	return jsruntime.New(
-		jsruntime.WithNodeRED(logger),
-		jsruntime.WithCache(c),
-		jsruntime.WithProtobuf(),
-	)
 }
 
 // handleExecutionResult converts a JS return value into output messages, and
