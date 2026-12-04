@@ -83,22 +83,27 @@ func (e *JSError) Error() string { return e.Msg }
 // err unchanged otherwise. vm must be the runtime that threw, still held.
 func DetachJSError(vm *goja.Runtime, err error) error {
 	var ex *goja.Exception
-	detached := err
+	var msg string
 	if tryEx := vm.Try(func() {
 		if errors.As(err, &ex) {
-			detached = &JSError{Msg: err.Error(), Stack: ex.String()}
+			// The only call that runs the thrown value's toString, so a
+			// toString with side effects runs once.
+			msg = err.Error()
 		}
 	}); tryEx != nil {
-		// The thrown value's toString threw too.
-		var stack bytes.Buffer
-		if ex != nil {
-			for _, frame := range ex.Stack() {
-				stack.WriteString("\tat ")
-				frame.Write(&stack)
-				stack.WriteByte('\n')
-			}
-		}
-		detached = &JSError{Msg: "a thrown value that cannot be converted to a string", Stack: stack.String()}
+		// The thrown value's toString threw too. The wrapping context is
+		// in the same Error call, so it is lost; the stack still says where.
+		msg = "a thrown value that cannot be converted to a string"
+	} else if ex == nil {
+		return err
 	}
-	return detached
+	var stack bytes.Buffer
+	if ex != nil {
+		for _, frame := range ex.Stack() {
+			stack.WriteString("\tat ")
+			frame.Write(&stack)
+			stack.WriteByte('\n')
+		}
+	}
+	return &JSError{Msg: msg, Stack: stack.String()}
 }
