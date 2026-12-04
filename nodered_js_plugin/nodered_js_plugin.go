@@ -40,9 +40,9 @@ type NodeREDJSProcessor struct {
 // NewNodeREDJSProcessor creates a new NodeREDJSProcessor instance.
 //
 // code is the user's raw source; the wrap that makes a top-level return
-// legal lives inside jsruntime.Compile. The same wrapped form is kept as
-// originalCode, because the "Code:" section of an execution error logs the
-// wrapped source and always has.
+// legal lives inside jsruntime.Compile. originalCode keeps the wrapped form
+// jsruntime.WrapScript returns, which is what Compile compiled, because the
+// "Code:" section of an execution error logs the wrapped source.
 func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service.Metrics, c cache.Cache) (*NodeREDJSProcessor, error) {
 	// Compile the JavaScript code once
 	program, err := jsruntime.Compile("nodered-fn.js", code)
@@ -52,8 +52,8 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 
 	processor := &NodeREDJSProcessor{
 		program:           program,
-		runner:            newRunner(logger, c),
-		originalCode:      WrapScript(code),
+		runner:            jsruntime.NewNodeREDRunner(logger, c),
+		originalCode:      jsruntime.WrapScript(code),
 		logger:            logger,
 		cache:             c,
 		messagesProcessed: metrics.NewCounter("messages_processed"),
@@ -61,19 +61,6 @@ func NewNodeREDJSProcessor(code string, logger *service.Logger, metrics *service
 	}
 
 	return processor, nil
-}
-
-// newRunner builds the runner this plugin's messages run on, granting the
-// three capabilities both plugins have always given a script. Built once,
-// here; tag_processor builds the identical runner when it moves onto the
-// package (5b), and a test in pkg/jsruntime asserts the two Granted() lists
-// cannot drift apart.
-func newRunner(logger *service.Logger, c cache.Cache) *jsruntime.Runner {
-	return jsruntime.New(
-		jsruntime.WithNodeRED(logger),
-		jsruntime.WithCache(c),
-		jsruntime.WithProtobuf(),
-	)
 }
 
 // handleExecutionResult converts a JS return value into output messages, and
@@ -134,18 +121,6 @@ func messageFromReturnValue(v any) (*service.Message, error) {
 		return nil, err
 	}
 	return newMsg, nil
-}
-
-// RecordDrop drops a poisoned message loudly (bumps messages_dropped + Warn log); never errors or panics.
-// Dropping (not forwarding) is intentional: errored messages lack umh_topic, so forwarding would nack the batch.
-//
-// Superseded by jsruntime.RecordDrop, which this forwards to. It stays until
-// tag_processor migrates one commit later, and is deleted there. It carries no
-// Deprecated: marker, because the only caller is in this repository and would
-// fail its own lint for the one commit this wrapper exists. The reason stays a
-// string because tag_processor's stages pass it through as one.
-func RecordDrop(counter *service.MetricCounter, logger *service.Logger, reason string, plugin string, stage string, msg *service.Message, err error) {
-	jsruntime.RecordDrop(counter, logger, jsruntime.DropReason(reason), plugin, stage, msg, err)
 }
 
 // ProcessBatch applies JS to each message. Per-message errors drop via RecordDrop;

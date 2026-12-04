@@ -1,0 +1,3 @@
+kind: improvements
+body: 'Tag Processor (`tag_processor`): the "Duplicating Messages" example in the docs now runs. Copied as it was, it dropped every message with a `ReferenceError`, because it assigned variables it never declared (ENG-8199)'
+time: 2026-12-02T10:15:02.000000000Z

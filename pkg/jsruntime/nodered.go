@@ -24,6 +24,8 @@ import (
 	"strings"
 
 	"github.com/dop251/goja"
+
+	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin/cache"
 )
 
 // A Logger receives console.debug/log/info/warn/error. *service.Logger
@@ -47,6 +49,18 @@ func WithNodeRED(l Logger) Option {
 		r.msg = true
 		r.logger = l
 	})
+}
+
+// NewNodeREDRunner builds the runner both nodered_js and tag_processor run
+// their scripts on: the Node-RED surface on l, cache on c, and protobuf, in
+// that order. Both plugins call it, so the two cannot grant different
+// capabilities.
+func NewNodeREDRunner(l Logger, c cache.Cache) *Runner {
+	return New(
+		WithNodeRED(l),
+		WithCache(c),
+		WithProtobuf(),
+	)
 }
 
 // bindConsole binds console.debug/log/info/warn/error onto l, exactly as the

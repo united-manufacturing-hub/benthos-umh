@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package nodered_js_plugin_test
+package jsruntime_test
 
 import (
 	"errors"
@@ -21,13 +21,11 @@ import (
 
 	"github.com/dop251/goja"
 
-	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/jsruntime"
 )
 
-// A user's line N must be reported as line N.
-//
-// RED before this change for nodered_js, which opened its wrapper with a
-// newline and indented the source, so a user who wrote line 1 read line 4.
+// A user's line N must be reported as line N: the wrapper adds no line
+// before the source.
 func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, want string
@@ -37,7 +35,7 @@ func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 		{"after a blank line", "\n\nthrow new Error(\"boom\");", "fn.js:3:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(tc.source), false)
+			prog, err := goja.Compile("fn.js", jsruntime.WrapScript(tc.source), false)
 			if err != nil {
 				t.Fatalf("compile: %v", err)
 			}
@@ -62,7 +60,7 @@ func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 // formatting.
 func TestAScriptReadsItsOwnLineNumbers(t *testing.T) {
 	src := `try { throw new Error("boom"); } catch (e) { globalThis.out = String(e.stack); }`
-	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(src), false)
+	prog, err := goja.Compile("fn.js", jsruntime.WrapScript(src), false)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
@@ -76,19 +74,16 @@ func TestAScriptReadsItsOwnLineNumbers(t *testing.T) {
 	}
 }
 
-// A script whose last line is a // comment must compile.
-//
-// RED before this change for tag_processor, whose wrapper put the closing
-// })() on that same line: the comment swallowed it and the plugin refused to
-// start. It needs a source with no trailing newline, which is what a YAML |-
-// or quoted scalar produces.
+// A script whose last line is a // comment must compile: the closing })()
+// sits on its own line, so the comment cannot swallow it. The cases have no
+// trailing newline, which is what a YAML |- or quoted scalar produces.
 func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 	for _, src := range []string{
 		`msg.payload = "ok"; return msg; // trailing comment`,
 		"msg.payload = \"ok\";\nreturn msg; // trailing comment",
 		`return msg; //`,
 	} {
-		if _, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(src), false); err != nil {
+		if _, err := goja.Compile("fn.js", jsruntime.WrapScript(src), false); err != nil {
 			t.Errorf("source ending in a line comment did not compile: %v\nsource: %q", err, src)
 		}
 	}
@@ -97,19 +92,38 @@ func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 // The wrapper exists so a Node-RED function may end in a top-level return,
 // which goja rejects in an unwrapped program.
 func TestWrapScriptAllowsATopLevelReturn(t *testing.T) {
-	if _, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`return 42;`), false); err != nil {
+	if _, err := goja.Compile("fn.js", jsruntime.WrapScript(`return 42;`), false); err != nil {
 		t.Errorf("a top-level return did not compile: %v", err)
 	}
 }
 
-// The wrapper makes the script strict, which both plugins have always relied
-// on and which users' scripts are already written against.
+// The wrapper makes the script strict, which both plugins rely on and which
+// users' scripts are written against.
 func TestWrapScriptIsStrict(t *testing.T) {
-	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`undeclared = 1;`), false)
+	prog, err := goja.Compile("fn.js", jsruntime.WrapScript(`undeclared = 1;`), false)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
 	if _, err := goja.New().RunProgram(prog); err == nil {
 		t.Error("an undeclared assignment did not throw, so the script was not strict")
+	}
+}
+
+// WrapScript returns the exact source Compile compiles, so a plugin that logs
+// it logs what ran. A syntax error reports a line and column into the
+// compiled source; the two must agree to the byte.
+func TestWrapScriptIsWhatCompileCompiles(t *testing.T) {
+	for _, src := range []string{
+		`return msg +;`,
+		"var a = 1;\nreturn a +;",
+	} {
+		_, compileErr := jsruntime.Compile("fn.js", src)
+		_, wrapErr := goja.Compile("fn.js", jsruntime.WrapScript(src), false)
+		if compileErr == nil || wrapErr == nil {
+			t.Fatalf("expected both to fail on %q; Compile: %v, WrapScript: %v", src, compileErr, wrapErr)
+		}
+		if compileErr.Error() != wrapErr.Error() {
+			t.Errorf("Compile and WrapScript disagree on %q\n Compile:    %v\n WrapScript: %v", src, compileErr, wrapErr)
+		}
 	}
 }

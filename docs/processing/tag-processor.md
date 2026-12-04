@@ -6,6 +6,28 @@ Use the `tag_processor` compared to the `nodered_js` when you are processing tag
 
 The JavaScript stages use the same environment as the `nodered_js` processor. For the full list of available globals (`msg`, `console`, `cache`), see the [JavaScript API Reference](javascript-api.md).
 
+Each stage is its own script run. To carry a value from one stage to the next stage of the same message, put it in `msg.meta`:
+
+```javascript
+// defaults
+msg.meta.unit = "celsius";
+return msg;
+
+// advancedProcessing
+if (msg.meta.unit === "celsius") { msg.payload = msg.payload * 1.8 + 32; }
+return msg;
+```
+
+Metadata values are stored as text, so a number set in `msg.meta` comes back as a string. The value also stays on the message as metadata after the processor.
+
+Use `cache` only for values that must outlive one message, such as the last value seen. The processor runs `defaults` over the whole batch, then each condition over the whole batch, then `advancedProcessing`. So do not use `cache` to hand a value from one of these stages to a later one for the same message: with more than one message in a batch, the later stage sees what the last message wrote. Only the `if` and `then` of one condition run right after each other for each message, but `msg.meta` is the simpler choice there too.
+
+Each `tag_processor` has one `cache`, shared by every message it handles, and by default it runs on several threads at once. `cache.get` and `cache.set` are separate operations with no way to combine them. So a stage that reads an entry, changes it and writes it back can interleave with another message doing the same, and one of the two updates is lost. Nothing reports this: there is no error and no log line. Write values you already hold rather than values derived from a `cache.get` you just made. `pipeline.threads: 1` runs one message at a time and makes read-then-write safe, at the cost of the pipeline's parallelism.
+
+Passing a value between stages through a JavaScript global is **not supported**. The stages share a pool of JavaScript environments, so what a global holds when the next stage reads it is undefined: it may be what the previous stage set, it may be missing, and it may be a value left behind by an earlier message. That is not going to change. If a config moves values between stages through `globalThis`, move them to `msg.meta`, or to `cache` if they must outlive the message.
+
+See the [JavaScript API Reference](javascript-api.md) for `cache.set`, `cache.get`, `cache.exists` and `cache.delete`.
+
 **Message Formatting Behavior**
 
 The processor automatically formats different input types into a consistent structure with a "value" field:
@@ -534,12 +556,12 @@ tag_processor:
     // 2. Doubled value for custom
     let doubledValue = msg.payload * 2;
 
-    msg1 = {
+    let msg1 = {
       payload: msg.payload,
       meta: { ...msg.meta, data_contract: "_historian" }
     };
 
-    msg2 = {
+    let msg2 = {
       payload: doubledValue,
       meta: { ...msg.meta, data_contract: "_custom", tag_name: msg.meta.tag_name + "_doubled" }
     };

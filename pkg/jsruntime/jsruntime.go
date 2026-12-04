@@ -26,11 +26,11 @@
 // takes is there for the cache's operations, nothing more — and this package
 // contains no interrupt, deadline or timeout machinery.
 //
-// Globals survive between runs. A runtime goes back to the pool with the
-// global object as the last script left it, exactly as upstream Benthos does;
-// only the per-run msg binding is reset (to null, never deleted). Scripts can
-// and do rely on this: a global set in one stage of tag_processor reaches the
-// next stage when both land on the same pooled runtime.
+// Globals are not reset between runs. A runtime goes back to the pool with
+// the global object as the last script left it, exactly as upstream Benthos
+// does; only the per-run msg binding is reset (to null, never deleted). Which
+// runtime a run draws is up to the pool, so a global one run leaves behind
+// may or may not be visible to a later run: carry-over is not a contract.
 //
 // There is nothing to close. A Runner holds a pool of runtimes, not a
 // resource with a lifecycle, so it has no Close method and needs none.
@@ -69,7 +69,7 @@ type Program struct {
 // })() sits on the line after the source, so a script ending in a // comment
 // does not comment it out.
 func Compile(name string, source string) (*Program, error) {
-	return compile(name, wrapScript(source))
+	return compile(name, WrapScript(source))
 }
 
 // CompileExpression compiles source unwrapped and non-strict, so the
@@ -88,18 +88,19 @@ func compile(name string, source string) (*Program, error) {
 	return &Program{prog: prog}, nil
 }
 
-// wrapScript puts a user's script inside (function(){ 'use strict'; ... })()
-// so that it may end in a top-level return, which the engine rejects at the
-// top level of a program. Strictness comes from the directive inside the
-// wrap, not from the engine's strict compile flag, so error columns on the
-// first line are shifted only by the length of the header — byte-identical
-// to the wrapper both plugins shared before this package existed.
+// WrapScript returns the exact source Compile compiles for source: the
+// user's script inside (function(){ 'use strict'; ... })(), so that it may
+// end in a top-level return, which the engine rejects at the top level of a
+// program. A caller that logs the compiled source (nodered_js's "Code:"
+// section) logs this. Strictness comes from the directive inside the wrap,
+// not from the engine's strict compile flag, so error columns on the first
+// line are shifted only by the length of the header.
 //
 // Do not add a newline after the header. Every error path would have to
 // subtract a line offset again, and one of them cannot: e.stack read inside
 // the user's own script is the engine's value and never passes through our
 // formatting.
-func wrapScript(source string) string {
+func WrapScript(source string) string {
 	return "(function(){'use strict';" + source + "\n})()"
 }
 
@@ -269,10 +270,12 @@ func (r *Runner) bind(ctx context.Context, vm *goja.Runtime, msg map[string]any)
 }
 
 // getVM acquires a runtime from the pool, constructing one when the pool is
-// empty. sync.Pool is LIFO per-P, so a runtime put back is the one the next
-// run on the same P receives: a global one stage leaves behind reaches the
-// next stage. Do not replace the pool with anything FIFO — that ordering is
-// user-visible state (see the tag_processor defaults→if tests).
+// empty. sync.Pool hands back the runtime most recently put on the same P,
+// which keeps a warm runtime in use instead of constructing a new one. The
+// pool may also drop runtimes at any GC, so a global left on a runtime is not
+// guaranteed to reach any later run; carry-over between runs is not a
+// contract. Whether a global reaches a later message is pool timing, which
+// is why probe_behavior cannot record it (ENG-8467).
 func (r *Runner) getVM() *goja.Runtime {
 	if v := r.pool.Get(); v != nil {
 		return v.(*goja.Runtime)

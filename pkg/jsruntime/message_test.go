@@ -16,6 +16,7 @@ package jsruntime
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -81,6 +82,55 @@ func TestMessageToJSPayloadAndMeta(t *testing.T) {
 	}
 	if m["payload"] != "not json" {
 		t.Errorf("non-JSON payload must pass as the raw string; got %#v", m["payload"])
+	}
+}
+
+// TestMessageToJSParsesPayload pins the payload rule of MessageToJS as a
+// table: the bytes are JSON-unmarshalled when parseable, else passed as the
+// raw string.
+//
+// This table moved from nodered_js_plugin/nodered_js_plugin_test.go
+// ("ConvertMessageToJSObject") when the conversion moved into this package
+// (ENG-8199), and leaves with the shim that carried the old function. One
+// entry shape changed with the move: the old function returned a map holding
+// exactly the payload key, while MessageToJS also initializes meta (empty
+// for a message with no metadata) — the plugins' own code always added meta
+// immediately after the old call, so the object a script sees is unchanged.
+// The payload expectations themselves are byte-identical.
+func TestMessageToJSParsesPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want any
+	}{
+		{`empty input`, "", ""},
+		{`generic string input as string`, "foo", "foo"},
+		{`boolean input as boolean`, "true", true},
+		{`null string as null`, "null", nil},
+		{`quoted number as string`, `"42"`, "42"},
+		{`number input as float`, "42", float64(42)},
+		{`decimal input as float`, "42.42", float64(42.42)},
+		{`empty json string as empty object`, "{}", map[string]any{}},
+		{`json string with key and value as string`, `{"foo":"bar"}`, map[string]any{"foo": "bar"}},
+		{`json string with value as null`, `{"foo":null}`, map[string]any{"foo": nil}},
+		{`json string with value as boolean`, `{"foo":true}`, map[string]any{"foo": true}},
+		{`json string with numeric value as float`, `{"foo":42}`, map[string]any{"foo": float64(42)}},
+		{`json string with negative numeric value as negative float`, `{"foo":-42}`, map[string]any{"foo": float64(-42)}},
+		{`json string with value as decimal number`, `{"foo":42.42}`, map[string]any{"foo": float64(42.42)}},
+		{`json string nested object`, `{"foo":{}}`, map[string]any{"foo": map[string]any{}}},
+		{`json string with value as array`, `{"foo":[1,2,3]}`, map[string]any{"foo": []any{float64(1), float64(2), float64(3)}}},
+		{`json array with numbers as float array`, `[1,2,3]`, []any{float64(1), float64(2), float64(3)}},
+	} {
+		msg := service.NewMessage([]byte(tc.in))
+		got, err := MessageToJS(msg)
+		if err != nil {
+			t.Errorf("%s: MessageToJS: %v", tc.name, err)
+			continue
+		}
+		want := map[string]any{"payload": tc.want, "meta": map[string]any{}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: MessageToJS = %v, want %v", tc.name, got, want)
+		}
 	}
 }
 

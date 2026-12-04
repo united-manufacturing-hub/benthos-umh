@@ -605,8 +605,9 @@ tag_processor:
 	// one build disagree, and "did ANY run see it" is no better, because
 	// all-fresh is also possible. So a change to the reset that stops globals
 	// reaching the next message would move no line here. That is the first
-	// item of ENG-8467. Cross-stage sharing, which IS deterministic, is gated
-	// by cases 4 and 5 below.
+	// item of ENG-8467. Sharing a global between stages of one message is
+	// timing too, since each stage draws its own runtime from the pool; see
+	// the note below on why no tagproc case pins it.
 	report(t, "nodered/global-fresh-first-run", `
 nodered_js:
   code: |
@@ -620,34 +621,13 @@ nodered_js:
     return msg;
 `, []any{0, 1, 2})
 
-	// 4 — a global left by defaults, seen by advanced (same message).
-	report(t, "tagproc/global-defaults-to-advanced", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    globalThis.crossStage = "set-in-defaults";
-    return msg;
-  advancedProcessing: |
-    msg.payload = (typeof globalThis.crossStage === "undefined") ? "absent" : globalThis.crossStage;
-    return msg;
-`, []any{1})
-
-	// 5 — a global left by defaults, seen by the condition if expression.
-	report(t, "tagproc/global-defaults-to-if", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    globalThis.seenByIf = "set-in-defaults";
-    return msg;
-  conditions:
-    - if: typeof globalThis.seenByIf !== "undefined"
-      then: |
-        msg.payload = "if-saw-it";
-        return msg;
-  advancedProcessing: |
-    if (msg.payload !== "if-saw-it") { msg.payload = "if-did-not-see-it"; }
-    return msg;
-`, []any{1})
+	// No case pins whether a global set by one tag_processor stage reaches a
+	// later stage (defaults to advanced, defaults to the condition `if`). Each
+	// stage takes a runtime from the pool and returns it, so a GC between two
+	// stages decides the answer: a defaults-to-advanced case flipped in 1 of 6
+	// full regenerations, and a defaults-to-if case failed 1 in 3 runs under
+	// GOGC=1 go test -race. Passing a value between stages through a global is
+	// not supported (see docs/processing/tag-processor.md). ENG-8467.
 
 	// 6 — msg left behind by one run must not reach the next.
 	report(t, "nodered/msg-does-not-leak", `
@@ -776,8 +756,8 @@ tag_processor:
 `, []any{1})
 
 	// 12b — two cases a UAT against the built binary found unwatched
-	// (2026-12-03). Both are inherent to WrapScript's shape rather than
-	// defects it introduced, and both are what a customer reads when their
+	// (2026-12-03). Both are inherent to the shape of pkg/jsruntime's
+	// wrapScript rather than defects it introduced, and both are what a customer reads when their
 	// script will not start or throws, so they are pinned here: a change to
 	// either is a diff hunk, not a surprise.
 	//
@@ -809,13 +789,16 @@ tag_processor:
         throw new Error("boom");
 `, []any{1})
 
-	// 13b — cache carries a value from one tag_processor stage to the next,
-	// and on to the next message. This is the supported way to do it: `msg`
-	// carries within a message, `cache` carries across stages and across
-	// messages, and a JavaScript global carries neither reliably (see the
-	// global cases above, and docs/processing/tag-processor.md). Unlike those,
-	// this one does not depend on which pooled runtime a stage draws, so it
-	// gates the path we actually promise.
+	// 13b — one tag_processor has one cache, visible to all its stages and
+	// to later messages: a value defaults writes is read by advanced. Unlike
+	// a JavaScript global, this does not depend on which pooled runtime a
+	// stage draws, so the line is deterministic. Each message arrives in its
+	// own batch here. With more than one message in a batch, defaults runs
+	// over the whole batch before advanced, so advanced would read what the
+	// last message wrote; that is why docs/processing/tag-processor.md points
+	// a same-message hand-off to msg.meta and keeps cache for values that
+	// outlive a message. Both messages write the same value, so this line
+	// does not depend on that order either.
 	//
 	// The value is written whole and never read-modify-written. `cache` has
 	// no atomic increment, and at the default pipeline concurrency two
@@ -1010,40 +993,21 @@ tag_processor:
     return msg;
 `, []any{1})
 
-	// 20 — a script that poisons its own runtime, and what the next stage
-	// does about it. Object.defineProperty makes console read-only, the
-	// pooled runtime goes back in that state (clearVMState resets only msg),
-	// and the very next stage of the SAME message fails the bind. Before
-	// ENG-8282 the drop was labeled infra_failed and the log showed no code;
-	// after, js_throw with the user's source, like any other script fault.
-	// Both stages of one message, so which pooled runtime the message lands
-	// on is not in play here — the same put/get adjacency cases 4 and 5 rely
-	// on. nodered_js has only one stage per processor, so its equivalent
-	// (poison survives only across messages, through the pool) is timing and
-	// cannot be probed deterministically — see case 3.
-	report(t, "tagproc/poison-advanced-bind", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    Object.defineProperty(globalThis, "console", {value: 1, writable: false, configurable: false});
-    return msg;
-  advancedProcessing: |
-    msg.payload = "advanced-ran";
-    return msg;
-`, []any{1})
-
-	report(t, "tagproc/poison-if-bind", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    Object.defineProperty(globalThis, "console", {value: 1, writable: false, configurable: false});
-    return msg;
-  conditions:
-    - if: msg.payload === 1
-      then: |
-        msg.payload = "then-ran";
-        return msg;
-`, []any{1})
+	// 20 — not pinned: a script that poisons its runtime, and what a later
+	// stage does about it. Object.defineProperty makes console read-only and
+	// the pooled runtime goes back in that state (clearVMState resets only
+	// msg). A later stage that binds on that runtime fails, and since ENG-8282
+	// the drop is js_throw with the user's source, like any other script
+	// fault, instead of infra_failed with no code. Which runtime a later stage
+	// binds on is pool timing in both plugins: nodered_js has one stage, so
+	// poison survives only across messages (see case 3), and in tag_processor
+	// each stage draws its own runtime, so advanced or the condition `if` may
+	// get a clean one and the message flows. A defaults-to-advanced case
+	// flipped on the seventh regeneration, and a defaults-to-if case disagreed
+	// with its line in 6 of 6, so neither is pinned here. The js_throw
+	// classification is covered deterministically by
+	// TestIsScriptFaultClassifiesEveryErrorRunCanReturn, which retries the
+	// draw. ENG-8467.
 
 	// 21 — a script that returns nothing drops the message, silently. Both
 	// plugins agree today and ENG-8128 keeps it, so this case pins the answer
@@ -1078,48 +1042,8 @@ tag_processor:
 `, []any{1}, map[string]string{"source": "upstream"})
 }
 
-// TestBehaviorStageAdjacency gates which of tag_processor's four stages can
-// see each other's JavaScript globals through the runtime pool — the surface
-// the separation's second half (moving tag_processor onto pkg/jsruntime)
-// changed while all 55 cases above stayed byte-identical across it, which is
-// why these exist: the gate was blind to the change that mattered, twice.
-// The function name keeps the gate's -run TestBehavior matching it, and it
-// sits in its own function so the determinism loops below can run it alone —
-// run()'s 600 ms settle makes a full 55-case pass too slow to repeat 50+20
-// times per tree.
-func TestBehaviorStageAdjacency(t *testing.T) {
-	// 23 — a global set by the condition `if` expression, read by the `then`
-	// stage of the same message. Before the move,
-	// processConditionForMessageWithProgram drew one runtime and held it for
-	// the whole condition: the `if` ran on it and — because the pool was empty
-	// for exactly that window — the `then` drew a fresh runtime and the global
-	// was absent. The move's RunBool acquires and releases around the `if`, so
-	// the `then` draws that same runtime back from the LIFO pool and the global
-	// carries. Both sides are deterministic in the pool-adjacency sense:
-	// "absent" before is by construction (the `if`'s runtime is held while
-	// the `then` runs, so no pool state, GC included, can hand it over), and
-	// "carries" after needs one put/get adjacency — the same class as cases 4
-	// and 5. Measured 2026-12-01 on this tree: 50/50 carries at default GOGC
-	// and 50/50 at GOGC=1; on the pre-move tree, 50/50 absent at default GOGC
-	// and 50/50 absent at GOGC=1. The payload names both stages, so the line
-	// reads without the case's source.
-	report(t, "tagproc/global-if-to-then", `
-tag_processor:
-  defaults: |
-    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
-    return msg;
-  conditions:
-    - if: '(globalThis.fromIf = "if", true)'
-      then: |
-        msg.payload = (typeof globalThis.fromIf === "undefined") ? "then-global-absent" : "then-saw-if-global";
-        return msg;
-`, []any{1})
-
-	// NOT gated: defaults -> then. The carry is real — it flipped with the same
-	// move — but it needs TWO chained pool adjacencies to survive, so it flaps
-	// once the collector is squeezed, and a case that passes on a re-run teaches
-	// everyone to re-run the gate. The if→then case above needs one adjacency
-	// and carries the gating load for the move on its own. Tracked in ENG-8467
-	// with the measurement; defaults -> if needs no case, because case 5 pins it
-	// and it does not change across the move.
-}
+// No case pins whether a global set by a condition's `if` reaches its `then`.
+// Carrying a value between stages through a global is not supported, so
+// pinning an answer would promise behavior the documentation declines to
+// promise, and the answer is pool timing rather than a property. ENG-8467
+// records what that leaves unwatched.

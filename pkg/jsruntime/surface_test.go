@@ -28,17 +28,17 @@ import (
 )
 
 // TestExportedSurface pins the package's exported surface to the exact
-// thirty-three identifiers the spec freezes: twenty-five declarations and
-// eight methods.
+// thirty-five identifiers in testdata/exported.golden: twenty-seven
+// declarations and eight methods. Changing the surface means editing the
+// golden file and both counts below.
 //
-// It would catch: any new exported name (the thirty-fourth identifier), a
+// It would catch: any new exported name (the thirty-sixth identifier), a
 // name renamed or silently swapped for another (the set comparison fails
 // even when the counts hold), and any method that appears or disappears
 // without touching declarations (the two counts are asserted separately,
 // so a declaration cannot hide as a method or vice versa).
 //
-// The counting rule, made explicit because the spec's own count was wrong
-// twice under two different rules: a declaration is an exported top-level
+// The counting rule: a declaration is an exported top-level
 // func, type, var, or const, with each named constant in a const block
 // counting as one declaration (the eight DropReason values are eight
 // declarations, not one const block). A method on an exported type is NOT
@@ -49,8 +49,8 @@ func TestExportedSurface(t *testing.T) {
 		t.Fatalf("parsing the package's own files: %v", err)
 	}
 
-	if got := len(decls); got != 25 {
-		t.Errorf("declaration count = %d, want 25: %v", got, decls)
+	if got := len(decls); got != 27 {
+		t.Errorf("declaration count = %d, want 27: %v", got, decls)
 	}
 	if got := len(methods); got != 8 {
 		t.Errorf("method count = %d, want 8: %v", got, methods)
