@@ -64,6 +64,9 @@ type Server struct {
 	faults map[slot][]*Fault
 	conns  []*Conn
 	errs   []error
+	// tags is the tag table: the request path of every unconnected read
+	// the server answers, keyed by the path's bytes.
+	tags map[string]*Tag
 	// cipCount counts the CIP connections opened on any TCP connection,
 	// and toIDs maps each one's O->T network connection id to its T->O id.
 	cipCount uint32
@@ -85,7 +88,7 @@ func New(t TB) *Server {
 		return nil
 	}
 
-	s := &Server{t: t, ln: ln, faults: map[slot][]*Fault{}, toIDs: map[uint32]uint32{}}
+	s := &Server{t: t, ln: ln, faults: map[slot][]*Fault{}, tags: map[string]*Tag{}, toIDs: map[uint32]uint32{}}
 	s.wg.Add(1)
 	go s.accept()
 	t.Cleanup(func() {
@@ -328,16 +331,21 @@ func (s *Server) ended(c *Conn, err error) {
 //     [Conn.UnRegistered];
 //   - the CIP connections opened through it: [Conn.LargeForwardOpens],
 //     [Conn.ForwardOpens], [Conn.CIPConnections], [Conn.ForwardCloses].
+//
+// Each counter counts a request before the server answers it, so a client
+// that has its answer finds it counted.
 type Conn struct {
 	conn net.Conn
 
-	handle          atomic.Uint32
-	registerHandle  atomic.Uint32
-	registerOptions atomic.Uint32
-	unregistered    atomic.Bool
-	ignored         atomic.Int32
-	staleHandles    atomic.Int32
-	unsupported     atomic.Int32
+	handle            atomic.Uint32
+	registerHandle    atomic.Uint32
+	registerOptions   atomic.Uint32
+	unregistered      atomic.Bool
+	ignored           atomic.Int32
+	staleHandles      atomic.Int32
+	unsupported       atomic.Int32
+	unconnectedReads  atomic.Int32
+	connectedRequests atomic.Int32
 
 	largeForwardOpens atomic.Int32
 	forwardOpens      atomic.Int32
@@ -401,6 +409,20 @@ func (c *Conn) StaleHandleRequests() int {
 // requires.
 func (c *Conn) UnsupportedCommands() int {
 	return int(c.unsupported.Load())
+}
+
+// UnconnectedReads counts the unconnected Read Tag and Get Attribute Single
+// requests this connection carried, however the server answered them. A
+// request the server could not parse is not counted.
+func (c *Conn) UnconnectedReads() int {
+	return int(c.unconnectedReads.Load())
+}
+
+// ConnectedRequests counts the requests this connection carried on its CIP
+// connections (SendUnitData, Vol. 2 §2-4.8), answered honestly or by a
+// fault. The Forward Open that opens a CIP connection is not one of them.
+func (c *Conn) ConnectedRequests() int {
+	return int(c.connectedRequests.Load())
 }
 
 // LargeForwardOpens counts the Large Forward Open requests (service 0x5B) the

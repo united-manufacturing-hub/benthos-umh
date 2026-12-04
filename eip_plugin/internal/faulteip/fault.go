@@ -30,16 +30,20 @@ type Fault struct {
 	// refusal is what a refuse kind answers with; nil for every other kind
 	refusal *refusal
 
+	// tag is the tag a tag read refusal answers the reads of, or nil.
+	tag *Tag
+
 	mu   sync.Mutex
 	hits int
 }
 
-// refusal is the error a refused Forward Open reports.
+// refusal is the error a refuse kind answers with.
 type refusal struct {
 	status byte // CIP general status
 	// remainingPathSize is the Connection_Path size, in words, at the point
-	// the request failed, or 0 (Vol. 1 p. 3-68). The reply always carries it,
-	// as that page's format "for all Forward_Open failures" does.
+	// a Forward Open failed, or 0 (Vol. 1 p. 3-68). A Forward Open refusal's
+	// reply always carries it, as that page's format "for all Forward_Open
+	// failures" does; a tag read refusal's reply does not.
 	remainingPathSize byte
 	additional        []uint16 // additional status words, in wire order
 }
@@ -56,18 +60,20 @@ const (
 	faultNeverAnswerRegisterSession
 	faultRefuseRegisterSession
 	faultDropOnGetAttribute
+	faultRefuseTagRead
 )
 
 // slot is the request a fault answers in place of the honest server. A slot
 // can hold more than one fault as long as no two have the same precedence:
 // a fault that names its variants answers them before one that answers every
-// request in the slot.
+// request in the slot. Faults on different tags never answer the same read.
 type slot int
 
 const (
 	slotRegisterSession slot = iota + 1
 	slotForwardOpen
 	slotGetAttribute
+	slotTagRead
 )
 
 // kindInfo is what the server needs to know about a fault kind: its name, the
@@ -91,6 +97,7 @@ var kinds = map[faultKind]kindInfo{
 	faultNeverAnswerRegisterSession:   {name: "NeverAnswerRegisterSession", slot: slotRegisterSession},
 	faultRefuseRegisterSession:        {name: "RefuseRegisterSession", slot: slotRegisterSession},
 	faultDropOnGetAttribute:           {name: "DropOnGetAttribute", slot: slotGetAttribute},
+	faultRefuseTagRead:                {name: "RefuseTagRead", slot: slotTagRead},
 }
 
 func (k faultKind) info() kindInfo {
@@ -138,6 +145,12 @@ func (k faultKind) String() string {
 	}
 
 	return info.name
+}
+
+// conflictsWith reports whether this fault cannot be armed beside other:
+// both answer the same tag, or no tag, and their kinds conflict.
+func (f *Fault) conflictsWith(other *Fault) bool {
+	return f.tag == other.tag && f.kind.conflictsWith(other.kind)
 }
 
 // Fired reports whether the fault took effect at least once.
@@ -202,7 +215,7 @@ func (f *Fault) tookEffect() {
 func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.armRefusal(faultRefuseForwardOpen, status, remainingPathSize, additional)
+	return s.armRefusal(&Fault{kind: faultRefuseForwardOpen}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
 }
 
 // RefuseLargeForwardOpen refuses only the Large Forward Open (service 0x5B)
@@ -213,26 +226,25 @@ func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, addition
 func (s *Server) RefuseLargeForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.armRefusal(faultRefuseLargeForwardOpen, status, remainingPathSize, additional)
+	return s.armRefusal(&Fault{kind: faultRefuseLargeForwardOpen}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
 }
 
-// armRefusal arms a refusal after the arm-time guards doc.go's "Adding a
-// fault" explains.
-func (s *Server) armRefusal(kind faultKind, status byte, remainingPathSize byte, additional []uint16) *Fault {
+// armRefusal arms f to answer with r after the arm-time guards doc.go's
+// "Adding a fault" explains. It keeps its own copy of r's additional status
+// words.
+func (s *Server) armRefusal(f *Fault, r refusal) *Fault {
 	s.t.Helper()
 
-	if status == 0 {
-		return s.refuse(kind, "general status 0x00 is a success, so it cannot refuse a request")
+	if r.status == 0 {
+		return s.refuse(f.kind, "general status 0x00 is a success, so it cannot refuse a request")
 	}
-	if len(additional) > 255 {
-		return s.refuse(kind, "the reply announces the additional status words in a size byte, so %d of them overflow it", len(additional))
+	if len(r.additional) > 255 {
+		return s.refuse(f.kind, "the reply announces the additional status words in a size byte, so %d of them overflow it", len(r.additional))
 	}
+	r.additional = slices.Clone(r.additional)
+	f.refusal = &r
 
-	return s.armWith(kind, &refusal{
-		status:            status,
-		remainingPathSize: remainingPathSize,
-		additional:        slices.Clone(additional),
-	})
+	return s.armFault(f)
 }
 
 // FailForwardOpenEncapsulation answers every Forward Open with encapsulation
@@ -306,34 +318,55 @@ func (s *Server) DropOnGetAttribute() *Fault {
 	return s.arm(faultDropOnGetAttribute)
 }
 
+// RefuseTagRead answers every unconnected Read Tag and Get Attribute Single
+// of tag with the given CIP general status, its additional status words in
+// wire order, and no data. Reads of other tags are served from the tag table,
+// and the session stays registered and its socket open.
+func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultRefuseTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+
+	return s.armRefusal(&Fault{kind: faultRefuseTagRead, tag: tag}, refusal{status: status, additional: additional})
+}
+
 func (s *Server) arm(kind faultKind) *Fault {
 	s.t.Helper()
 
-	return s.armWith(kind, nil)
+	return s.armFault(&Fault{kind: kind})
 }
 
-// armWith arms a fault of kind that answers with r, which is nil unless kind
-// is a refusal.
-func (s *Server) armWith(kind faultKind, r *refusal) *Fault {
+// armFault stores f in its slot and ties it to s. It fails the test instead
+// when f answers a tag the table does not hold, or when a fault is armed in
+// the slot that would answer the same request. Both are checked under the
+// lock that stores f, so a PutTag cannot replace f's tag in between.
+func (s *Server) armFault(f *Fault) *Fault {
 	s.t.Helper()
 
-	f := &Fault{kind: kind, srv: s, refusal: r}
-
 	s.mu.Lock()
-	var other faultKind
-	for _, armed := range s.faults[kind.slot()] {
-		if kind.conflictsWith(armed.kind) {
-			other = armed.kind
-			break
+	held := f.tag == nil || s.tags[string(f.tag.path)] == f.tag
+	var other *Fault
+	if held {
+		for _, armed := range s.faults[f.kind.slot()] {
+			if f.conflictsWith(armed) {
+				other = armed
+				break
+			}
 		}
-	}
-	if other == 0 {
-		s.faults[kind.slot()] = append(s.faults[kind.slot()], f)
+		if other == nil {
+			f.srv = s
+			s.faults[f.kind.slot()] = append(s.faults[f.kind.slot()], f)
+		}
 	}
 	s.mu.Unlock()
 
-	if other != 0 {
-		return s.refuse(kind, "%s is already armed on the same request; Disarm it first", other)
+	if !held {
+		return s.refuse(f.kind, "the tag table does not hold this tag: a later PutTag replaced it, or another server's PutTag handed it back, so a fault armed on it can never fire")
+	}
+	if other != nil {
+		return s.refuse(f.kind, "%s is already armed on the same request; Disarm it first", other.kind)
 	}
 
 	return f
@@ -356,9 +389,15 @@ func (s *Server) armed(sl slot, service byte) *Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.armedLocked(sl, service, nil)
+}
+
+// armedLocked returns the fault armed on tag that answers a request with the
+// given service in slot, or nil. The caller holds s.mu.
+func (s *Server) armedLocked(sl slot, service byte, tag *Tag) *Fault {
 	var every *Fault
 	for _, f := range s.faults[sl] {
-		if !f.kind.answers(service) {
+		if f.tag != tag || !f.kind.answers(service) {
 			continue
 		}
 		if f.kind.info().services != nil {

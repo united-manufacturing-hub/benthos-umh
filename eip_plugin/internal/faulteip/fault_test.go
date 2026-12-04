@@ -462,6 +462,7 @@ func TestEveryFaultHasARow(t *testing.T) {
 		"NeverAnswerRegisterSession": "TestNeverAnswerRegisterSessionTimesOutBeforeASession",
 		"RefuseRegisterSession":      "TestRefuseRegisterSessionLeavesNoSession",
 		"DropOnGetAttribute":         "TestDropIsNotAClientClose",
+		"RefuseTagRead":              "TestRefuseTagReadSendsTheStatusItWasArmedWith",
 	}
 	for _, f := range forwardOpenFaults {
 		covered[f.name] = "TestForwardOpenFaultsReachGologix/" + f.name
