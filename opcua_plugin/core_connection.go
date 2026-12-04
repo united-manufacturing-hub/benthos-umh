@@ -85,10 +85,9 @@ var OPCUAConnectionConfigSpec = service.NewConfigSpec().
 		Examples(false, true).
 		Advanced()).
 	Field(service.NewBoolField("autoReconnect").
-		Description("Whether the bridge rebuilds a lost session by itself. Defaults to true, which is what "+
-			"every bridge has done so far, whatever this field said. Set it to false to stop reconnecting: "+
-			"an output then fails every write until it is restarted, and an input in subscription mode stops "+
-			"delivering, so only set it where that is what you want.").
+		Description("Whether the bridge rebuilds a lost session by itself. With false, an output fails "+
+			"every write after a connection loss until it is restarted, and an input in subscription mode "+
+			"stops delivering unless useHeartbeat is on.").
 		Default(true).
 		Examples(false, true).
 		Advanced()).
