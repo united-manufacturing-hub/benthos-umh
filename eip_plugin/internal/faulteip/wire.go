@@ -267,10 +267,8 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 // 2-4.1 and 3-5.22 frame it: the embedded request the Connection Manager is
 // told to deliver, and the route path it is told to deliver it along.
 type unconnectedSend struct {
-	service   byte   // the embedded request's service
-	path      []byte // the embedded request's requested path, its EPATH bytes
-	data      []byte // the embedded request's service data
-	routePath []byte
+	service byte   // the embedded request's service
+	path    []byte // the embedded request's requested path, its EPATH bytes
 }
 
 // parseUnconnectedSend reads an Unconnected Send request out of its CIP part,
@@ -335,10 +333,8 @@ func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
 	}
 
 	return unconnectedSend{
-		service:   embedded[0],
-		path:      embedded[2 : 2+2*embeddedPathSize],
-		data:      embedded[2+2*embeddedPathSize:],
-		routePath: rest,
+		service: embedded[0],
+		path:    embedded[2 : 2+2*embeddedPathSize],
 	}, nil
 }
 
