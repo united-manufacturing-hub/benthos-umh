@@ -470,8 +470,9 @@ func TestATruncatedForwardOpenIsReported(t *testing.T) {
 
 	// a Forward Open whose CIP part, starting at the service byte, is 10
 	// bytes: the triad ends at +24
-	body := make([]byte, 26)
-	body[16] = serviceForwardOpen
+	cip := make([]byte, 10)
+	cip[0] = serviceForwardOpen
+	body := rrCIP(cip)
 	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
 
 	deadline := time.Now().Add(within)
@@ -488,11 +489,7 @@ func TestATruncatedForwardOpenIsReported(t *testing.T) {
 		t.Error("a request too short to parse was counted as answered by the refusal")
 	}
 
-	// run now, not when the test ends, to see what the cleanup reports
-	tb.runCleanups()
-	if !strings.Contains(tb.errors.String(), "no connection triad") {
-		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
-	}
+	expectCleanupReports(t, tb, "no connection triad")
 }
 
 // TestTheForwardOpenTriadLengthBoundaryIsExact pins both sides of the triad
@@ -528,11 +525,7 @@ func TestTheForwardOpenTriadLengthBoundaryIsExact(t *testing.T) {
 			t.Error("a request too short to parse was counted as answered by the refusal")
 		}
 
-		// run now, not when the test ends, to see what the cleanup reports
-		tb.runCleanups()
-		if !strings.Contains(tb.errors.String(), "no connection triad") {
-			t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
-		}
+		expectCleanupReports(t, tb, "no connection triad")
 	})
 
 	t.Run("a CIP part of 24 bytes is answered", func(t *testing.T) {

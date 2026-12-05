@@ -60,8 +60,17 @@ const (
 	cmdSendRRData   = 0x6F
 	cmdSendUnitData = 0x70
 
-	serviceForwardOpen  = 0x54
-	serviceLargeFwdOpen = 0x5B
+	serviceForwardOpen     = 0x54
+	serviceLargeFwdOpen    = 0x5B
+	serviceUnconnectedSend = 0x52
+	serviceReadTag         = 0x4C
+	serviceGetAttrSingle   = 0x0E
+
+	// the common packet format item ids, Vol. 2 Table 2-6.3
+	itemNull             = 0x0000
+	itemConnectedAddress = 0x00A1
+	itemConnectedData    = 0x00B1
+	itemUnconnectedData  = 0x00B2
 
 	// probeContext marks the probe request, so its reply cannot be taken for
 	// a reply to anything sent before it.
@@ -305,6 +314,18 @@ func lastTriad(c *faulteip.Conn) triad {
 	return triad{serial: serial, vendor: vendor, originator: originator}
 }
 
+// expectCleanupReports runs tb's cleanups and fails the test unless the
+// cleanup New registered reported an error containing want, so a test that
+// forgets to check Err still fails.
+func expectCleanupReports(t *testing.T, tb *fakeTB, want string) {
+	t.Helper()
+
+	tb.runCleanups()
+	if !strings.Contains(tb.errors.String(), want) {
+		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+	}
+}
+
 func dialRaw(srv *faulteip.Server) (net.Conn, error) {
 	return net.Dial("tcp", net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))))
 }
@@ -316,7 +337,9 @@ func dialRaw(srv *faulteip.Server) (net.Conn, error) {
 func expectProbeIsNextReply(t *testing.T, conn net.Conn, handle uint32) {
 	t.Helper()
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, context: probeContext, body: make([]byte, 20)})
+	// a four-byte request of service 0x00, which the server does not serve
+	probe := rrCIP(make([]byte, 4))
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, context: probeContext, body: probe})
 	reply, _, ok := readReply(conn, within)
 	if !ok {
 		t.Fatal("no reply to the probe")
@@ -373,13 +396,13 @@ func forwardOpenCIPWithPath(service byte, path []byte, to uint32, tr triad) []by
 // or Large Forward Open (0x5B) with T->O network connection id to and
 // connection triad tr, as forwardOpenCIP builds it.
 func forwardOpen(service byte, to uint32, tr triad) []byte {
-	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr))
+	return rrCIP(forwardOpenCIP(service, to, tr))
 }
 
 // forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
 // to a CIP part of exactly size bytes starting at the service byte.
 func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {
-	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr)[:size])
+	return rrCIP(forwardOpenCIP(service, to, tr)[:size])
 }
 
 // unitData is a SendUnitData body that sends service on the CIP connection
@@ -387,7 +410,13 @@ func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {
 func unitData(ot uint32, service byte) []byte {
 	id := binary.LittleEndian.AppendUint32(nil, ot)
 
-	return cpf(0x00A1, id, 0x00B1, []byte{0x01, 0x00, service, 0x00})
+	return cpf(itemConnectedAddress, id, itemConnectedData, []byte{0x01, 0x00, service, 0x00})
+}
+
+// rrCIP is the SendRRData body that carries the CIP message cip, request or
+// reply.
+func rrCIP(cip []byte) []byte {
+	return cpf(itemNull, nil, itemUnconnectedData, cip)
 }
 
 // cpf is a common packet format body with an address item and a data item.
