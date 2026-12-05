@@ -58,5 +58,7 @@ func isTransportError(err error) bool {
 // unconnected transport's errors carry the status; gologix's are text, so a
 // connected read is never classified as one.
 func isControllerReply(err error) bool {
-	return unconnected.IsStatusReply(err)
+	_, ok := unconnected.StatusOf(err)
+
+	return ok
 }

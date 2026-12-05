@@ -425,13 +425,12 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 	return nil
 }
 
-// forwardOpenRefused reports whether err is a Forward Open the controller
-// answered with a CIP status, by gologix's wording, e.g. "bad status on
-// response status: Connection failure". The connect specs pin the wording,
-// so a gologix bump that changes it fails CI. ENG-8525 replaces the match
-// with the controller's status.
+// forwardOpenRefused reports whether err carries a CIP status, which on
+// the connect path means the controller refused the Forward Open.
 func forwardOpenRefused(err error) bool {
-	return strings.Contains(err.Error(), "bad status on response")
+	_, ok := refusalStatusOf(err)
+
+	return ok
 }
 
 func (g *EIPInput) logDeviceProperties() error {

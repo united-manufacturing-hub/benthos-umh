@@ -456,6 +456,10 @@ var _ = Describe("the error of a refused Forward Open", func() {
 		Entry("the PLC closes the socket on Forward Open", (*faulteip.Server).DropOnForwardOpen,
 			Or(ContainSubstring("EOF"), ContainSubstring("connection reset by peer"))),
 		Entry("no answer to Forward Open", (*faulteip.Server).NeverAnswerForwardOpen, ContainSubstring("i/o timeout")),
+		Entry("encapsulation error on Forward Open", (*faulteip.Server).FailForwardOpenEncapsulation,
+			ContainSubstring("forward open failed. status: 3")),
+		Entry("Forward Open reply cut short", (*faulteip.Server).TruncateForwardOpenReply,
+			ContainSubstring("error deserializing forward open response content")),
 	)
 
 	It("carries no advice for a failed dial", func(ctx SpecContext) {
