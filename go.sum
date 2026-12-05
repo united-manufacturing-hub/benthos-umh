@@ -588,8 +588,6 @@ github.com/cyphar/filepath-securejoin v0.6.1 h1:5CeZ1jPXEiYt3+Z6zqprSAgSWiggmpVy
 github.com/cyphar/filepath-securejoin v0.6.1/go.mod h1:A8hd4EnAeyujCJRrICiOWqjS1AX0a9kM5XL+NwKoYSc=
 github.com/danieljoos/wincred v1.2.3 h1:v7dZC2x32Ut3nEfRH+vhoZGvN72+dQ/snVXo/vMFLdQ=
 github.com/danieljoos/wincred v1.2.3/go.mod h1:6qqX0WNrS4RzPZ1tnroDzq9kY3fu1KwE7MRLQK4X0bs=
-github.com/danomagnum/gologix v0.35.1-beta h1:h5pktnSTg492N8/g3mZsAWLw51BUg32zV5J0l3VeOhs=
-github.com/danomagnum/gologix v0.35.1-beta/go.mod h1:a0mVZ0+1vBg6R56BLSk68iO9XQGHyqEkyh33OCCIr9k=
 github.com/databricks/databricks-sql-go v1.18.0 h1:RZ/IaKOdXMNYu1lSQqlpfpVwQuEmtfGOEFYXi2MsBjY=
 github.com/databricks/databricks-sql-go v1.18.0/go.mod h1:IWUgt5h0j4Ds0jc8uy3Tgn+E4DZ9XENfRegR/drtqOU=
 github.com/databricks/databricks-sql-kernel-bindings/lib/darwin_amd64 v1.3.0 h1:jsqIggzibHpPMCSrnBvszP3Pp0kIClAmp53MevmggNg=
@@ -1581,6 +1579,8 @@ github.com/twpayne/go-geom v1.6.1 h1:iLE+Opv0Ihm/ABIcvQFGIiFBXd76oBIar9drAwHFhR4
 github.com/twpayne/go-geom v1.6.1/go.mod h1:Kr+Nly6BswFsKM5sd31YaoWS5PeDDH2NftJTK7Gd028=
 github.com/ugorji/go v1.1.7/go.mod h1:kZn38zHttfInRq0xu/PH0az30d+z6vm202qpg1oXVMw=
 github.com/ugorji/go/codec v1.1.7/go.mod h1:Ax+UKWsSmolVDwsd+7N3ZtXu+yMGCf907BLYF3GoBXY=
+github.com/united-manufacturing-hub/gologix v0.44.0-umh.2 h1:+t0VVBMtp3xWMqIVbq/P6+0bstFtdTdOfSvPEZaPtM4=
+github.com/united-manufacturing-hub/gologix v0.44.0-umh.2/go.mod h1:a0mVZ0+1vBg6R56BLSk68iO9XQGHyqEkyh33OCCIr9k=
 github.com/urfave/cli/v2 v2.27.7 h1:bH59vdhbjLv3LAvIu6gd0usJHgoTTPhCFib8qqOwXYU=
 github.com/urfave/cli/v2 v2.27.7/go.mod h1:CyNAG/xg+iAOg0N4MPGZqVmv2rCoP267496AOXUZjA4=
 github.com/vmihailenco/msgpack/v5 v5.4.1 h1:cQriyiUvjTwOHg8QZaPihLWeRAAVoCpE00IUPn0Bjt8=

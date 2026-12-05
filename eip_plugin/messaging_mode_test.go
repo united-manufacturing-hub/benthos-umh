@@ -417,6 +417,8 @@ var _ = Describe("the error of a refused Forward Open", func() {
 		err := input.Connect(ctx)
 		Expect(err).To(MatchError(ContainSubstring("bad status on response status: Connection failure")),
 			"the controller's own status must stay in the error")
+		Expect(err).To(MatchError(ContainSubstring("additional status 0x0100")),
+			"the controller's additional status says why it refused, so it must stay in the error too")
 		Expect(err).To(MatchError(HaveSuffix(". The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag).")),
 			"the hint must follow the controller's status, name the field and the budget it costs")
 		Expect(refuse.Count()).To(Equal(2), "the refusal never fired, so this spec proved nothing")

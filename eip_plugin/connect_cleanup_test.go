@@ -1003,7 +1003,8 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	})
 })
 
-// controlPort is the port gologix's server always listens on.
+// controlPort is the TCP port gologix's ListenAndServe binds, the EtherNet/IP
+// default. It also binds UDP port 2222.
 const controlPort = 44818
 
 // controlReservation holds controlPort from the start of the suite until the
@@ -1059,11 +1060,11 @@ var startControl = sync.OnceValue(func() error {
 
 	srv := gologix.NewServer(&r)
 	srv.Logger = slog.New(slog.DiscardHandler)
-	// gologix's server has no way to stop; it runs until the test process
-	// ends. Serve returns only when it could not start, for example when
-	// its UDP port 2222 is taken.
+	// The test never closes the server's listeners, so the server runs until
+	// the test process ends. ListenAndServe returns early only when it could
+	// not start, for example when its UDP port 2222 is taken.
 	served := make(chan error, 1)
-	go func() { served <- srv.Serve() }()
+	go func() { served <- srv.ListenAndServe() }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -1091,8 +1092,8 @@ var startControl = sync.OnceValue(func() error {
 // comes from the same project as the gologix client, so a protocol misreading
 // the two share passes both. ENG-8441 tracks a control built on another stack.
 //
-// It is Serial because the server binds the fixed EtherNet/IP port 44818, so
-// only one may run per machine.
+// It is Serial because the control is started with ListenAndServe, which binds
+// the fixed EtherNet/IP ports 44818 and 2222, so only one may run per machine.
 var _ = Describe("ethernetip input against gologix's server (control)", Serial, Label("control"), func() {
 	It("connects, reads a tag, and connects again after Close", func(ctx SpecContext) {
 		Expect(startControl()).To(Succeed())
