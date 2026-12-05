@@ -48,16 +48,19 @@ var _ = Describe("the originator serial number the input presents", func() {
 		for i, c := range []*faulteip.Conn{firstConn, secondConn} {
 			Expect(c.LargeForwardOpens()).To(Equal(1),
 				"connection %d carried %d Forward Opens, so this spec proved nothing", i+1, c.LargeForwardOpens())
-			Expect(c.LastForwardOpenOriginatorSerial()).NotTo(BeZero(),
+			_, vendor, originator := c.LastForwardOpenTriad()
+			Expect(originator).NotTo(BeZero(),
 				"connection %d: the Forward Open presented originator serial number 0", i+1)
 			// 0x9999 is the input's vendor id, gologix's default, spelled out
 			// here so this spec pins it as the wire sees it
-			Expect(c.LastForwardOpenVendorID()).To(Equal(uint16(0x9999)),
+			Expect(vendor).To(Equal(uint16(0x9999)),
 				"connection %d: the Forward Open presented another vendor id than the input's 0x9999", i+1)
 			Expect(c.RegisterRequestHandle()).To(BeZero(),
 				"connection %d: RegisterSession carried session handle %d", i+1, c.RegisterRequestHandle())
 		}
-		Expect(firstConn.LastForwardOpenOriginatorSerial()).NotTo(Equal(secondConn.LastForwardOpenOriginatorSerial()),
+		_, _, firstOriginator := firstConn.LastForwardOpenTriad()
+		_, _, secondOriginator := secondConn.LastForwardOpenTriad()
+		Expect(firstOriginator).NotTo(Equal(secondOriginator),
 			"two inputs in one process presented the same originator serial number")
 
 		// the connection path bytes are what gologix serializes for the
