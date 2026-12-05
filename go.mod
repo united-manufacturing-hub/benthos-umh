@@ -546,4 +546,4 @@ replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 // the fork tag, so vulnerability triage reads the fork tag, not the require line.
 //
 // Drop this replace once upstream gologix carries the extended status (ENG-8463).
-replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.3

@@ -64,10 +64,8 @@ type forwardOpenFault struct {
 	name string
 	arm  func(*faulteip.Server) *faulteip.Fault
 	err  string
-	// standard is how many standard Forward Opens reach the server after the
-	// Large one; a dropped socket carries no second request
-	standard int
-	dropped  bool
+	// dropped marks the fault that closes the socket instead of answering
+	dropped bool
 }
 
 var forwardOpenFaults = []forwardOpenFault{
@@ -75,31 +73,33 @@ var forwardOpenFaults = []forwardOpenFault{
 		"RefuseForwardOpen", func(s *faulteip.Server) *faulteip.Fault {
 			return s.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 		},
-		"bad status on response status: Connection failure", 1, false,
+		"bad status on response status: Connection failure", false,
 	},
 	{
 		"FailForwardOpenEncapsulation", (*faulteip.Server).FailForwardOpenEncapsulation,
-		"forward open failed. status: 3", 1, false,
+		"forward open failed. status: 3", false,
 	},
 	{
 		"TruncateForwardOpenReply", (*faulteip.Server).TruncateForwardOpenReply,
-		"error deserializing forward open response content", 1, false,
+		"error deserializing forward open response content", false,
 	},
 	{
 		"NeverAnswerForwardOpen", (*faulteip.Server).NeverAnswerForwardOpen,
-		"i/o timeout", 1, false,
+		"i/o timeout", false,
 	},
 	{
 		"DropOnForwardOpen", (*faulteip.Server).DropOnForwardOpen,
-		"EOF", 0, true,
+		"EOF", true,
 	},
 }
 
 // TestForwardOpenFaultsReachGologix pins that each Forward Open fault reaches
 // gologix as the error it is meant to be, not as a reply gologix cannot
-// parse, that it answers both Forward Open variants, and that the server
-// leaves the socket open or drops it, as documented. Whether gologix closes
-// its socket after the failed connect is not checked here.
+// parse, that it answers the one Forward Open a failed connect sends — none
+// of these refusals is about the connection size, so the client sends no
+// second one at the standard size — and that the server leaves the socket
+// open or drops it, as documented. Where the server keeps it open, it also
+// checks that gologix's Connect closes its socket after the failure.
 func TestForwardOpenFaultsReachGologix(t *testing.T) {
 	for _, tc := range forwardOpenFaults {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,12 +116,12 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 			if c.Handle() == 0 {
 				t.Fatal("the session was never registered, so the fault ran on the wrong layer")
 			}
-			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != tc.standard {
-				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, want 1 and %d",
-					c.LargeForwardOpens(), c.ForwardOpens(), tc.standard)
+			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 0 {
+				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, want 1 and 0: a failure that is not a size refusal ends the connect",
+					c.LargeForwardOpens(), c.ForwardOpens())
 			}
-			if fault.Count() != 1+tc.standard {
-				t.Errorf("Count = %d, want %d: the fault must answer every Forward Open", fault.Count(), 1+tc.standard)
+			if fault.Count() != 1 {
+				t.Errorf("Count = %d, want 1: the fault must answer the one Forward Open the client sends", fault.Count())
 			}
 			if c.CIPConnections() != 0 {
 				t.Errorf("CIPConnections = %d, want 0", c.CIPConnections())
@@ -131,19 +131,18 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 				if !c.Dropped() || c.Open() {
 					t.Fatalf("Dropped = %v, Open = %v, want true and false", c.Dropped(), c.Open())
 				}
-				client.DebugCloseConn()
 				return
 			}
 
-			// whether the client keeps its socket after the failed connect is
-			// the client's business; the fault must only not close it
+			// the fault must not close the socket; gologix's Connect closes
+			// it itself after the failure, so the close seen here is the
+			// client's own
 			if c.Dropped() || c.UnRegistered() {
 				t.Fatal("the server closed the connection: the fault must keep it open")
 			}
 
-			client.DebugCloseConn()
 			if !closedWithin(c.ClosedByClient(), within) {
-				t.Fatal("the connection did not close when the client closed it")
+				t.Fatal("gologix's Connect did not close the connection after the failed connect")
 			}
 			if n := heldWithin(t, srv, 0, within); n != 0 {
 				t.Errorf("the kernel witness counts %d client sockets after the close, want 0", n)
@@ -184,26 +183,89 @@ func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 	}
 }
 
-// TestRefuseLargeForwardOpenOpensTheStandardOne pins that a PLC rejecting only
-// the Large Forward Open still gets gologix connected through its fallback,
-// so that fault alone does not make a connect fail.
+// TestRefuseLargeForwardOpenOpensTheStandardOne pins that a PLC rejecting
+// only the Large Forward Open with a size refusal still gets gologix
+// connected through its fallback, so that fault alone does not make a
+// connect fail. A refusal with any other status ends the connect instead,
+// which TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect below pins.
 func TestRefuseLargeForwardOpenOpensTheStandardOne(t *testing.T) {
-	srv := faulteip.New(t)
-	fault := srv.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
-	client := newClient(t, srv)
+	for _, tc := range []struct {
+		name string
+		arm  func(*faulteip.Server) *faulteip.Fault
+	}{
+		{
+			// maxConnectionSize is the word a real controller sends after
+			// extInvalidConnectionSize: the largest size it supports
+			"extended status 0x0109, invalid connection size",
+			func(s *faulteip.Server) *faulteip.Fault {
+				return s.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, extInvalidConnectionSize, maxConnectionSize)
+			},
+		},
+		{
+			"general status 0x08, service not supported",
+			func(s *faulteip.Server) *faulteip.Fault {
+				return s.RefuseLargeForwardOpen(statusServiceNotSupported, noRemainingPath)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := faulteip.New(t)
+			fault := tc.arm(srv)
+			client := newClient(t, srv)
 
-	if err := client.Connect(); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Disconnect() })
+			if err := client.Connect(); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			t.Cleanup(func() { _ = client.Disconnect() })
 
-	c := onlyConn(t, srv)
-	if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 1 || fault.Count() != 1 {
-		t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, Count = %d, want 1 each",
-			c.LargeForwardOpens(), c.ForwardOpens(), fault.Count())
+			c := onlyConn(t, srv)
+			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 1 || fault.Count() != 1 {
+				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, Count = %d, want 1 each",
+					c.LargeForwardOpens(), c.ForwardOpens(), fault.Count())
+			}
+			if c.CIPConnections() != 1 {
+				t.Errorf("CIPConnections = %d, want 1", c.CIPConnections())
+			}
+		})
 	}
-	if c.CIPConnections() != 1 {
-		t.Errorf("CIPConnections = %d, want 1", c.CIPConnections())
+}
+
+// TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect pins the other
+// half of RefuseLargeForwardOpen's contract: armed with a status that is not
+// about the connection size, it fails the connect on the Large Forward Open,
+// and the standard one it would open is never sent. The second row puts
+// extInvalidConnectionSize in the second additional status word, where it is
+// a parameter, not the extended status, so it must not count as a size
+// refusal either.
+func TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		additional []uint16
+	}{
+		{"extended status 0x0100, connection in use", []uint16{extConnectionInUse}},
+		{"extended status 0x0100 with a parameter word of 0x0109", []uint16{extConnectionInUse, extInvalidConnectionSize}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := faulteip.New(t)
+			fault := srv.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, tc.additional...)
+			client := newClient(t, srv)
+
+			const want = "bad status on response status: Connection failure"
+			err := client.Connect()
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("Connect error = %v, want one containing %q", err, want)
+			}
+
+			c := onlyConn(t, srv)
+			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 0 || fault.Count() != 1 {
+				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, Count = %d, want 1, 0 and 1: "+
+					"a refusal that is not about the size ends the connect",
+					c.LargeForwardOpens(), c.ForwardOpens(), fault.Count())
+			}
+			if c.CIPConnections() != 0 {
+				t.Errorf("CIPConnections = %d, want 0", c.CIPConnections())
+			}
+		})
 	}
 }
 
