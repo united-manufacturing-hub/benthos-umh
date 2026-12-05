@@ -28,8 +28,11 @@ type Tag struct {
 // PutTag puts a tag in the server's tag table and returns it. An unconnected
 // Read Tag of path, a request path such as an ANSI Extended Symbol segment,
 // is answered with typeWord (0x00C4 for a DINT) and value, a Get Attribute
-// Single with value alone. PutTag of a path the table holds replaces that
-// tag, and a refusal armed on the replaced one stops firing.
+// Single with value alone. The Read Tag element count is not read: a read
+// of any count gets value as PutTag stored it, so a test that reads more
+// than one element puts all of them in value. PutTag of a path the table
+// holds replaces that tag, and a refusal armed on the replaced one stops
+// firing.
 func (s *Server) PutTag(path []byte, typeWord uint16, value []byte) *Tag {
 	tag := &Tag{path: slices.Clone(path), typeWord: typeWord, value: slices.Clone(value)}
 
