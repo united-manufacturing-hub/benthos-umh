@@ -32,31 +32,46 @@ var _ = Describe("the unconnected size check", func() {
 
 	DescribeTable("the verdict over one item",
 		func(r row) {
-			verdict, bytes := unconnectedSize(r.item, unconnectedReplyCeiling)
+			verdict, bytes := unconnectedSize(r.item, unconnectedDataBudget)
 			Expect(verdict).To(Equal(r.want))
 			Expect(bytes).To(Equal(r.bytes))
-			Expect(unconnectedVerdict(r.item, unconnectedReplyCeiling)).To(Equal(r.want),
-				"unconnectedVerdict and unconnectedSize disagree, and the cascade reads the former")
+			Expect(unconnectedVerdict(r.item, unconnectedDataBudget)).To(Equal(r.want),
+				"unconnectedVerdict and unconnectedSize disagree, and the ENG-8531 fallback reads the former")
 		},
 		Entry("a single DINT", row{
 			item:  &CIPReadItem{TagName: "dint", CIPDatatype: gologix.CIPTypeDINT},
 			want:  sizeFits,
 			bytes: 4,
 		}),
-		Entry("126 DINTs are the whole ceiling", row{
-			item:  &CIPReadItem{TagName: "dint", IsArray: true, ArrayLength: 126, CIPDatatype: gologix.CIPTypeDINT},
+		Entry("124 DINTs fit the 498-byte budget", row{
+			item:  &CIPReadItem{TagName: "dint", IsArray: true, ArrayLength: 124, CIPDatatype: gologix.CIPTypeDINT},
 			want:  sizeFits,
-			bytes: 504,
+			bytes: 496,
 		}),
-		Entry("127 DINTs are over it", row{
-			item:  &CIPReadItem{TagName: "dint", IsArray: true, ArrayLength: 127, CIPDatatype: gologix.CIPTypeDINT},
+		Entry("125 DINTs are over it", row{
+			item:  &CIPReadItem{TagName: "dint", IsArray: true, ArrayLength: 125, CIPDatatype: gologix.CIPTypeDINT},
 			want:  sizeTooBig,
-			bytes: 508,
+			bytes: 500,
+		}),
+		Entry("126 DINTs fill the whole 504-byte message, the reply header aside", row{
+			item:  &CIPReadItem{TagName: "dint", IsArray: true, ArrayLength: 126, CIPDatatype: gologix.CIPTypeDINT},
+			want:  sizeTooBig,
+			bytes: 504,
 		}),
 		Entry("an array of LINTs", row{
-			item:  &CIPReadItem{TagName: "lints", IsArray: true, ArrayLength: 63, CIPDatatype: gologix.CIPTypeLINT},
+			item:  &CIPReadItem{TagName: "lints", IsArray: true, ArrayLength: 62, CIPDatatype: gologix.CIPTypeLINT},
 			want:  sizeFits,
-			bytes: 504,
+			bytes: 496,
+		}),
+		Entry("498 SINTs are the whole budget", row{
+			item:  &CIPReadItem{TagName: "sints", IsArray: true, ArrayLength: 498, CIPDatatype: gologix.CIPTypeSINT},
+			want:  sizeFits,
+			bytes: 498,
+		}),
+		Entry("499 SINTs are over it", row{
+			item:  &CIPReadItem{TagName: "sints", IsArray: true, ArrayLength: 499, CIPDatatype: gologix.CIPTypeSINT},
+			want:  sizeTooBig,
+			bytes: 499,
 		}),
 		Entry("a BOOL is a byte", row{
 			item:  &CIPReadItem{TagName: "bit", CIPDatatype: gologix.CIPTypeBOOL},
@@ -68,15 +83,15 @@ var _ = Describe("the unconnected size check", func() {
 			want:  sizeFits,
 			bytes: 4,
 		}),
-		Entry("4032 BOOLs are 126 words, the whole ceiling", row{
-			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 4032, CIPDatatype: gologix.CIPTypeBOOL},
+		Entry("3968 BOOLs are 124 words, which fit", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 3968, CIPDatatype: gologix.CIPTypeBOOL},
 			want:  sizeFits,
-			bytes: 504,
+			bytes: 496,
 		}),
-		Entry("4033 BOOLs are over it", row{
-			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 4033, CIPDatatype: gologix.CIPTypeBOOL},
+		Entry("3969 BOOLs are 125 words, over the budget", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 3969, CIPDatatype: gologix.CIPTypeBOOL},
 			want:  sizeTooBig,
-			bytes: 508,
+			bytes: 500,
 		}),
 		Entry("a UDT's size lives in the controller", row{
 			item:  &CIPReadItem{TagName: "udt", CIPDatatype: gologix.CIPTypeStruct},
@@ -110,34 +125,42 @@ var _ = Describe("the unconnected size check", func() {
 		}),
 	)
 
+	// The budget is the 504-byte unconnected message less the Read Tag
+	// reply's 4-byte Message Router header and 2-byte type word.
+	It("budgets 498 bytes of data", func() {
+		Expect(unconnectedDataBudget).To(Equal(498))
+	})
+
 	// A configured length near the int limit must not wrap into a fits: the
 	// product saturates, and the verdict is the one the true product would
 	// decide.
 	It("saturates instead of overflowing on a huge configured length", func() {
 		verdict, bytes := unconnectedSize(
 			&CIPReadItem{TagName: "ints", IsArray: true, ArrayLength: math.MaxInt, CIPDatatype: gologix.CIPTypeDINT},
-			unconnectedReplyCeiling)
+			unconnectedDataBudget)
 		Expect(verdict).To(Equal(sizeTooBig))
 		Expect(bytes).To(Equal(math.MaxInt32))
 
 		verdict, bytes = unconnectedSize(
 			&CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: math.MaxInt, CIPDatatype: gologix.CIPTypeBOOL},
-			unconnectedReplyCeiling)
+			unconnectedDataBudget)
 		Expect(verdict).To(Equal(sizeTooBig))
-		Expect(bytes).To(BeNumerically(">", unconnectedReplyCeiling))
+		Expect(bytes).To(BeNumerically(">", unconnectedDataBudget))
 	})
 
 	It("refuses the tags that cannot fit, by name and with the bytes they need", func() {
-		err := refuseTagsOverUnconnectedCeiling([]*CIPReadItem{
+		err := refuseTagsOverUnconnectedBudget([]*CIPReadItem{
 			{TagName: "small", CIPDatatype: gologix.CIPTypeDINT},
 			{TagName: "big", IsArray: true, ArrayLength: 200, CIPDatatype: gologix.CIPTypeDINT},
 			{IsAttribute: true, AttributeName: "1-1-1", CIPDatatype: gologix.CIPTypeDINT},
 			{TagName: "udt", CIPDatatype: gologix.CIPTypeStruct},
-		}, unconnectedReplyCeiling)
+		}, unconnectedDataBudget)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(`"big" needs about 800 bytes`))
-		Expect(err.Error()).To(ContainSubstring("504"),
-			"the error must name the ceiling the mode costs")
+		Expect(err.Error()).To(ContainSubstring(`"big" needs 800 bytes`))
+		Expect(err.Error()).To(ContainSubstring("about 500 bytes of data per tag"),
+			"the error must name the budget the mode costs")
+		Expect(err.Error()).To(ContainSubstring("Read them over a CIP connection"),
+			"the error must say what to do")
 		Expect(err.Error()).To(ContainSubstring("messagingMode"),
 			"the error must name the field")
 		Expect(err.Error()).NotTo(ContainSubstring("udt"),
@@ -147,22 +170,22 @@ var _ = Describe("the unconnected size check", func() {
 	})
 
 	It("is satisfied by a list whose unknown items are the customer's own", func() {
-		err := refuseTagsOverUnconnectedCeiling([]*CIPReadItem{
+		err := refuseTagsOverUnconnectedBudget([]*CIPReadItem{
 			{TagName: "dint", CIPDatatype: gologix.CIPTypeDINT},
 			{TagName: "udt", CIPDatatype: gologix.CIPTypeStruct},
 			{TagName: "text", CIPDatatype: gologix.CIPTypeSTRING},
-		}, unconnectedReplyCeiling)
+		}, unconnectedDataBudget)
 		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("names every tag that cannot fit", func() {
-		err := refuseTagsOverUnconnectedCeiling([]*CIPReadItem{
+		err := refuseTagsOverUnconnectedBudget([]*CIPReadItem{
 			{TagName: "one", IsArray: true, ArrayLength: 200, CIPDatatype: gologix.CIPTypeDINT},
 			{TagName: "two", IsArray: true, ArrayLength: 100, CIPDatatype: gologix.CIPTypeLREAL},
-		}, unconnectedReplyCeiling)
+		}, unconnectedDataBudget)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(`"one" needs about 800 bytes`))
-		Expect(err.Error()).To(ContainSubstring(`"two" needs about 800 bytes`))
-		Expect(strings.Count(err.Error(), "needs about")).To(Equal(2))
+		Expect(err.Error()).To(ContainSubstring(`"one" needs 800 bytes`))
+		Expect(err.Error()).To(ContainSubstring(`"two" needs 800 bytes`))
+		Expect(strings.Count(err.Error(), " needs ")).To(Equal(2))
 	})
 })

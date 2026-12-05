@@ -668,10 +668,13 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 	// asks to reconnect.
 	//
 	// DropOnGetAttribute drops every read, not only the device-property
-	// queries of the first Connect: gologix asks for the controller's
-	// firmware revision, a Get Attribute Single, before it reads a tag, and
-	// caches only an answer. So each session drops on its first read.
-	It("reconnects at most once per poll interval", func(ctx SpecContext) {
+	// queries of the first Connect. In connected mode gologix asks for the
+	// controller's firmware revision, a Get Attribute Single, before it
+	// reads a tag, and caches only an answer. In unconnected mode the item
+	// is an attribute, read with an unconnected Get Attribute Single: a tag
+	// the table does not hold would be answered with a status, which keeps
+	// the session. So each session drops on its first read.
+	DescribeTable("reconnects at most once per poll interval", func(ctx SpecContext, modeYAML string, itemsYAML string) {
 		srv := faulteip.New(GinkgoT())
 		drop := srv.DropOnGetAttribute()
 
@@ -684,10 +687,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 ethernetip:
   endpoint: "%s"
   pollRate: %d
-  tags:
-    - name: Counter
-      type: int32
-`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds()))).To(Succeed())
+%s%s`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds(), modeYAML, itemsYAML))).To(Succeed())
 		Expect(builder.AddOutputYAML("drop: {}")).To(Succeed())
 
 		stream, err := builder.Build()
@@ -720,7 +720,18 @@ ethernetip:
 
 		stop()
 		expectAllClosed(srv, "the stopped stream left a session open on the PLC")
-	})
+	},
+		Entry("connected", "", `
+  tags:
+    - name: Counter
+      type: int32
+`),
+		Entry("unconnected", "  messagingMode: unconnected\n", `
+  attributes:
+    - path: "1-1-1"
+      type: int16
+`),
+	)
 })
 
 var _ = Describe("ethernetip input whose session delivered a read and then dropped", func() {

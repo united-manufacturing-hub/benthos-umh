@@ -15,9 +15,12 @@
 package eip_plugin_test
 
 import (
+	"context"
 	"encoding/binary"
 	"log/slog"
 	"net"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -28,19 +31,14 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// These specs pin messagingMode (ENG-8530): the field that reads tags without
-// opening a CIP connection, per C4 of the stack's contracts — values
-// connected and unconnected, lowercase, an enum so a typo is rejected at
-// startup, and no default, so an unset field stays distinguishable from a
-// pinned one. Rung 10 reads an unset field as connected and fail; rung 11
-// (ENG-8531) changes only what an unset field does.
+// These specs pin messagingMode (ENG-8530), the field that reads tags without
+// opening a CIP connection: an enum, so a typo is rejected at startup, and no
+// default, so an unset field stays distinguishable from a pinned one for
+// ENG-8531.
 //
-// The transport is chosen where Connect builds the client, and the client is
-// built once and never replaced, so a reconnect keeps the transport: an
-// unconnected input must never send a Forward Open, not on the first connect
-// and not on a reconnect after a transient read failure — the 1 Hz refusal
-// loop of the customer's controller (ENG-8463) comes back the first time the
-// unconnected path hiccups otherwise.
+// The client is built once and never replaced, so a reconnect keeps the
+// transport: an unconnected input never sends a Forward Open, or the 1 Hz
+// refusal loop of ENG-8463 comes back on the first reconnect.
 
 var _ = Describe("the messagingMode field", func() {
 	DescribeTable("parses its values without collapsing an unset field into a pinned one",
@@ -48,7 +46,7 @@ var _ = Describe("the messagingMode field", func() {
 			input, err := parseItemsWithMode(mode, oneDintTagYAML)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(input.MessagingMode).To(Equal(want),
-				"an unset field and a pinned one must stay distinguishable, because rung 11 (ENG-8531) changes only what absence does")
+				"an unset field and a pinned one must stay distinguishable, because ENG-8531 changes only what absence does")
 		},
 		Entry("absent is absence, not connected", "", ""),
 		Entry("connected pins the CIP connection", "connected", "connected"),
@@ -76,6 +74,43 @@ ethernetip:
 			"a typo must be rejected at startup, not read as absence")
 	})
 
+	// The lint is case-insensitive, so an uppercase value passes it; the
+	// constructor must then read it as unconnected, which the size check
+	// shows: only the unconnected transport refuses a 200-DINT array.
+	It("reads an uppercase value that passed the stream builder's linting as unconnected", func(ctx SpecContext) {
+		builder := service.NewStreamBuilder()
+		Expect(builder.SetLoggerYAML("level: none")).To(Succeed())
+		Expect(builder.AddInputYAML(`
+ethernetip:
+  endpoint: 127.0.0.1
+  messagingMode: UNCONNECTED
+  tags:
+    - name: big
+      type: arrayofint32
+      length: 200
+`)).To(Succeed(), "the lint rejected an uppercase value")
+		Expect(builder.AddOutputYAML("drop: {}")).To(Succeed())
+
+		stream, err := builder.Build()
+		Expect(err).NotTo(HaveOccurred())
+
+		// the stream constructs its input when it runs, and a constructor
+		// error ends the run
+		runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		Expect(stream.Run(runCtx)).To(MatchError(ContainSubstring(`"big" needs 800 bytes`)),
+			"the uppercase value did not reach the constructor as unconnected")
+	})
+
+	It("rejects an explicit empty value, which is not the same as leaving the field out", func() {
+		env := service.NewEnvironment()
+		parsedConf, err := EthernetIPConfigSpec.ParseYAML("endpoint: 127.0.0.1\nmessagingMode: \"\"\n"+oneDintTagYAML, env)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = NewEthernetIPInput(parsedConf, service.MockResources())
+		Expect(err).To(MatchError(ContainSubstring(`unsupported messagingMode ""`)))
+	})
+
 	It("builds a stream whose messagingMode is unconnected", func() {
 		builder := service.NewStreamBuilder()
 		Expect(builder.SetLoggerYAML("level: none")).To(Succeed())
@@ -93,12 +128,10 @@ ethernetip:
 
 var _ = Describe("the size check over the configured items", func() {
 	// An item known to be too big for an unconnected reply is refused at
-	// startup by name; an item the check cannot size — every UDT and
-	// Add-On Instruction type, and every string and attribute — starts
-	// anyway and fails per read by name, because pinning the field is an
-	// explicit decision by someone who can see their tag list, and it must
-	// read what fits.
-	It("refuses a tag that cannot fit an unconnected reply, by name and with the ceiling", func() {
+	// startup by name; an item the check cannot size (a user-defined type,
+	// an Add-On Instruction, a STRING or an attribute) starts anyway and
+	// fails per read by name.
+	It("refuses a tag that cannot fit an unconnected reply, by name and with the budget", func() {
 		_, err := parseUnconnectedItems(`
 tags:
   - name: big
@@ -106,9 +139,7 @@ tags:
     length: 200
 `)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(`"big" needs about 800 bytes`))
-		Expect(err.Error()).To(ContainSubstring("504"))
-		Expect(err.Error()).To(ContainSubstring("messagingMode"))
+		Expect(err).To(MatchError(`messagingMode: unconnected reads about 500 bytes of data per tag, and "big" needs 800 bytes. Read them over a CIP connection (set messagingMode to connected or leave it unset), or remove them from the tag list`))
 	})
 
 	It("keeps today's behavior for a connected configuration, big tags included", func() {
@@ -136,7 +167,7 @@ tags:
     type: string
   - name: fits
     type: arrayofint32
-    length: 126
+    length: 124
 `)
 		Expect(err).NotTo(HaveOccurred(),
 			"a tag list of unknown sizes is the customer's own, and refusing it leaves no configuration that reads a UDT without a CIP connection")
@@ -230,12 +261,10 @@ var _ = Describe("the unconnected transport chosen by the field", func() {
 		Expect(input.Close(ctx)).To(Succeed())
 	})
 
-	// C3 of the stack's contracts: a reply with general status 0x06 carries
-	// data, and is never a value. The over-budget tag is skipped by name
-	// through the existing per-tag skip path, with the bytes that fit in the
-	// log line for diagnosis, the good tags of the same poll are published,
-	// the session survives, and the input does not reconnect for it: a
-	// partial transfer is a per-tag failure, not a transport error.
+	// A reply with general status 0x06 carries the data that fit, and is
+	// never a value: the tag is skipped by name with those bytes in the log
+	// line, the good tags of the same poll are published, and the session
+	// survives.
 	It("skips a partial transfer by name, with the bytes that fit attached, and never publishes it",
 		func(ctx SpecContext) {
 			srv := faulteip.New(GinkgoT())
@@ -287,17 +316,99 @@ tags:
 
 			Expect(input.Close(ctx)).To(Succeed())
 		})
+
+	// When every read of a poll fails with a status the controller answered,
+	// the session works and a reconnect would get the same answers, so the
+	// input keeps it: each poll skips the tag by name and returns an empty
+	// batch, which Benthos follows with another ReadBatch.
+	It("keeps the session when the only tag fails with a partial transfer every poll", func(ctx SpecContext) {
+		srv := faulteip.New(GinkgoT())
+		putIdentityAttributes(srv)
+		partial := srv.PutTag(unconnectedTagPath("partial"), 0xC4, binary.LittleEndian.AppendUint32(nil, 12345))
+		partialFault := srv.PartialTagRead(partial, 2)
+		logs := &logRecords{}
+
+		input, err := parseUnconnectedItemsAt(srv, `
+tags:
+  - name: partial
+    type: int32
+`)
+		Expect(err).NotTo(HaveOccurred())
+		input.Log = service.NewLoggerFromSlog(slog.New(logs))
+		Expect(input.Connect(ctx)).To(Succeed())
+
+		const polls = 3
+		for poll := 1; poll <= polls; poll++ {
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).NotTo(HaveOccurred(), "poll %d asked Benthos to reconnect", poll)
+			Expect(batch).To(BeEmpty(), "poll %d published the partial transfer", poll)
+			Expect(input.CIP.Connected()).To(BeTrue(), "poll %d dropped the session", poll)
+		}
+		Expect(partialFault.Count()).To(Equal(polls), "the partial transfer did not fire every poll, so this spec proved nothing")
+
+		conns := srv.Conns()
+		Expect(conns).To(HaveLen(1), "the input registered a new session for a tag the controller answered")
+		Expect(conns[0].Handle()).NotTo(BeZero())
+
+		skips := 0
+		for _, msg := range logs.messages(slog.LevelWarn) {
+			if strings.Contains(msg, "Skipping partial") && strings.Contains(msg, "0x06") {
+				skips++
+			}
+		}
+		Expect(skips).To(Equal(polls), "the tag was not skipped by name on every poll")
+		Expect(logs.messages(slog.LevelWarn)).NotTo(ContainElement(ContainSubstring("requesting reconnect")))
+
+		Expect(input.Close(ctx)).To(Succeed())
+	})
+
+	// A user-defined type is not sized at startup, so one that does not fit
+	// starts and fails each read by name, while the other tags publish.
+	It("starts an unsizeable struct tag and skips it by name when it does not fit", func(ctx SpecContext) {
+		srv := faulteip.New(GinkgoT())
+		putIdentityAttributes(srv)
+		srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+		// a structure's type word is 0x02A0, followed by the structure
+		// handle and the structure's bytes
+		udt := srv.PutTag(unconnectedTagPath("udt"), 0x02A0,
+			[]byte{0x34, 0x12, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08})
+		udtFault := srv.PartialTagRead(udt, 4)
+		logs := &logRecords{}
+
+		input, err := parseUnconnectedItemsAt(srv, `
+tags:
+  - name: good
+    type: int32
+  - name: udt
+    type: struct
+`)
+		Expect(err).NotTo(HaveOccurred(), "a struct tag cannot be sized at startup, so it must start")
+		input.Log = service.NewLoggerFromSlog(slog.New(logs))
+		Expect(input.Connect(ctx)).To(Succeed())
+
+		for poll := 1; poll <= 2; poll++ {
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(batch).To(HaveLen(1), "poll %d published the truncated struct", poll)
+			name, _ := batch[0].MetaGet("eip_tag_name")
+			Expect(name).To(Equal("good"))
+		}
+		Expect(udtFault.Count()).To(Equal(2), "the partial transfer never fired, so this spec proved nothing")
+		Expect(logs.messages(slog.LevelWarn)).To(ContainElement(And(
+			ContainSubstring("Skipping udt"),
+			ContainSubstring("0x06"),
+		)), "the struct tag was not skipped by name with its status")
+		Expect(srv.Conns()).To(HaveLen(1))
+
+		Expect(input.Close(ctx)).To(Succeed())
+	})
 })
 
 var _ = Describe("the error of a refused Forward Open", func() {
-	// The problem this rung solves is not only that the input cannot read a
-	// controller that refuses every Forward Open, but that its error does
-	// not mention that a way exists. The error names the field, the
-	// controller's status, and the ceiling the field costs — and it does so
-	// only for a refusal: a dial failure or a RegisterSession failure
-	// during a plant restart must not carry advice about a mode that needs
-	// the session too.
-	It("names messagingMode, the controller's status and the ceiling", func(ctx SpecContext) {
+	// The error of a refused Forward Open says that unconnected messaging
+	// exists. Only a refusal carries the hint: a dial or RegisterSession
+	// failure would fail an unconnected read too.
+	It("names messagingMode, the controller's status and the budget", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
 		input := inputAt(srv)
@@ -305,10 +416,8 @@ var _ = Describe("the error of a refused Forward Open", func() {
 		err := input.Connect(ctx)
 		Expect(err).To(MatchError(ContainSubstring("bad status on response status: Connection failure")),
 			"the controller's own status must stay in the error")
-		Expect(err).To(MatchError(ContainSubstring("messagingMode: unconnected")),
-			"the error must name the field that reads the same controller without a CIP connection")
-		Expect(err).To(MatchError(ContainSubstring("504")),
-			"the error must name the ceiling the field costs")
+		Expect(err).To(MatchError(HaveSuffix(". The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag).")),
+			"the hint must follow the controller's status, name the field and the budget it costs")
 		Expect(refuse.Count()).To(Equal(2), "the refusal never fired, so this spec proved nothing")
 
 		Expect(input.Close(ctx)).To(Succeed())

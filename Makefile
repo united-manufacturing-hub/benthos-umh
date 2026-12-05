@@ -104,8 +104,8 @@ test-schema-export: $(GOTESTSUM)
 test-eip: $(GOTESTSUM)
 # 46: faulteip's fault server API
 	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 46
-# 7: Client, NewClient and the five CIPReader methods on Client
-	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 7
+# 8: Client, NewClient, the five CIPReader methods on Client, and IsStatusReply
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 8
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip ./eip_plugin/...
 	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile test-reports/$@-faulteip.xml) -- -race ./eip_plugin/internal/faulteip/...
 
