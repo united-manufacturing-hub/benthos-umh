@@ -66,9 +66,9 @@ var _ = Describe("RefusalStatusOf", func() {
 })
 
 var _ = Describe("the connected transport's refusals", func() {
-	// gologix sends a Large Forward Open and, when it is refused, a standard
-	// one on the same socket, so a refusal that answers both fires twice per
-	// connect.
+	// gologix sends a Large Forward Open and retries at the standard size on
+	// the same socket only when the refusal is about the size, so a refusal
+	// that is not fires once per connect.
 
 	// The customer's controller (ENG-8463) answers every Forward Open with
 	// 0x01 and the miscellaneous 0x031C, and trailing bytes where a routing
@@ -80,7 +80,7 @@ var _ = Describe("the connected transport's refusals", func() {
 
 		err := input.Connect(ctx)
 		Expect(err).To(HaveOccurred())
-		Expect(refuse.Count()).To(Equal(2), "the refusal did not answer both Forward Opens, so this spec proved nothing")
+		Expect(refuse.Count()).To(Equal(1), "the refusal did not answer the Forward Open of the refused connect, so this spec proved nothing")
 
 		status, ok := RefusalStatusOf(err)
 		Expect(ok).To(BeTrue(), "the input's own wrap hid the status")
@@ -100,7 +100,9 @@ var _ = Describe("the connected transport's refusals", func() {
 	})
 
 	// 0x0109 is a connection-size refusal, and its second word is the
-	// controller's maximum connection size.
+	// controller's maximum connection size. A size refusal is retried at the
+	// standard size in the same connect, so the refusal answers both Forward
+	// Opens and the error carries the second one's words.
 	It("keep every additional status word, in wire order", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0109, 0x0FDE)
@@ -108,7 +110,7 @@ var _ = Describe("the connected transport's refusals", func() {
 
 		err := input.Connect(ctx)
 		Expect(err).To(HaveOccurred())
-		Expect(refuse.Count()).To(Equal(2), "the refusal did not answer both Forward Opens, so this spec proved nothing")
+		Expect(refuse.Count()).To(Equal(2), "the size refusal did not answer both Forward Opens, so this spec proved nothing")
 
 		status, ok := RefusalStatusOf(err)
 		Expect(ok).To(BeTrue())
@@ -118,6 +120,7 @@ var _ = Describe("the connected transport's refusals", func() {
 	})
 
 	// 0x0311 is a routing error, so the reply carries a remaining path size.
+	// It is not a size refusal, so the connect sends no standard-size retry.
 	It("read the remaining path size of a routing error, and the operator's error names it", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		refuse := srv.RefuseForwardOpen(0x01, 2, 0x0311)
@@ -125,7 +128,7 @@ var _ = Describe("the connected transport's refusals", func() {
 
 		err := input.Connect(ctx)
 		Expect(err).To(HaveOccurred())
-		Expect(refuse.Count()).To(Equal(2), "the refusal did not answer both Forward Opens, so this spec proved nothing")
+		Expect(refuse.Count()).To(Equal(1), "the refusal did not answer the Forward Open of the refused connect, so this spec proved nothing")
 
 		status, ok := RefusalStatusOf(err)
 		Expect(ok).To(BeTrue())
