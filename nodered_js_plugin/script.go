@@ -14,21 +14,13 @@
 
 package nodered_js_plugin
 
-// WrapScript puts a user's script inside (function(){ 'use strict'; ... })()
-// so that it may end in a top-level return, which goja rejects at the top
-// level of a program. Both this plugin and tag_processor compile what it
-// returns.
-//
-// The user's source starts on the wrapper's own first line, so their line 1 is
-// line 1 of what goja compiles and every reported line number is the one they
-// wrote. Only the first line's columns are shifted, by the length of the
-// header. The closing })() sits on the line after the source, so a script
-// ending in a // comment does not comment it out.
-//
-// Do not add a newline after the header. Every error path would have to
-// subtract a line offset again, and one of them cannot: e.stack read inside
-// the user's own script is goja's value and never passes through our
-// formatting.
+// WrapScript wraps a user's script in a strict-mode function that is called
+// immediately, so the script may end in a top-level return. The user's line 1
+// is line 1 of the result; only the first line's columns shift.
 func WrapScript(source string) string {
+	// The source follows the header on the same line, so the wrapper adds no
+	// lines before it and goja's line numbers, including those in e.stack, are
+	// the user's. The closer is on its own line, so a script ending in a //
+	// comment does not comment it out.
 	return "(function(){'use strict';" + source + "\n})()"
 }

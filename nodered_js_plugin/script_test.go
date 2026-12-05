@@ -24,10 +24,7 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
 )
 
-// A user's line N must be reported as line N.
-//
-// RED before this change for nodered_js, which opened its wrapper with a
-// newline and indented the source, so a user who wrote line 1 read line 4.
+// A throw on the user's line N is reported as line N.
 func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, want string
@@ -56,10 +53,8 @@ func TestReportedLineIsTheLineTheUserWrote(t *testing.T) {
 	}
 }
 
-// The wrapper adds no lines, so a script that catches its own error and reads
-// e.stack sees its own line numbers too. Compensating in Go could never have
-// fixed this: e.stack is the engine's own value and never passes through our
-// formatting.
+// A script that catches its own error and reads e.stack sees the line it
+// wrote, since e.stack comes from goja and not from our error formatting.
 func TestAScriptReadsItsOwnLineNumbers(t *testing.T) {
 	src := `try { throw new Error("boom"); } catch (e) { globalThis.out = String(e.stack); }`
 	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(src), false)
@@ -76,12 +71,8 @@ func TestAScriptReadsItsOwnLineNumbers(t *testing.T) {
 	}
 }
 
-// A script whose last line is a // comment must compile.
-//
-// RED before this change for tag_processor, whose wrapper put the closing
-// })() on that same line: the comment swallowed it and the plugin refused to
-// start. It needs a source with no trailing newline, which is what a YAML |-
-// or quoted scalar produces.
+// A script whose last line is a // comment and has no trailing newline, as a
+// YAML |- or quoted scalar produces, compiles.
 func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 	for _, src := range []string{
 		`msg.payload = "ok"; return msg; // trailing comment`,
@@ -94,16 +85,15 @@ func TestAScriptEndingInALineCommentCompiles(t *testing.T) {
 	}
 }
 
-// The wrapper exists so a Node-RED function may end in a top-level return,
-// which goja rejects in an unwrapped program.
+// A script may end in a top-level return, which goja rejects in an unwrapped
+// program.
 func TestWrapScriptAllowsATopLevelReturn(t *testing.T) {
 	if _, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`return 42;`), false); err != nil {
 		t.Errorf("a top-level return did not compile: %v", err)
 	}
 }
 
-// The wrapper makes the script strict, which both plugins have always relied
-// on and which users' scripts are already written against.
+// The wrapped script runs in strict mode, so an undeclared assignment throws.
 func TestWrapScriptIsStrict(t *testing.T) {
 	prog, err := goja.Compile("fn.js", nodered_js_plugin.WrapScript(`undeclared = 1;`), false)
 	if err != nil {
