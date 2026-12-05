@@ -1006,14 +1006,44 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 // controlPort is the port gologix's server always listens on.
 const controlPort = 44818
 
+// controlReservation holds controlPort from the start of the suite until the
+// control binds it. The port lies in Linux's ephemeral range (32768-60999),
+// and the control is Serial, so it runs last: by then every faulteip
+// listener and client socket of the process has drawn a port from that
+// range, and one of them may hold 44818. The kernel hands out no ephemeral
+// port that a listener holds, so the reservation keeps it free.
+// controlReservationErr is why the reservation failed, for example a
+// simulator on the port; the control reports it instead of the suite.
+var (
+	controlReservation    net.Listener
+	controlReservationErr error
+)
+
+// Serial specs run on process 1 only, so only process 1 reserves the port.
+var _ = BeforeSuite(func() {
+	if GinkgoParallelProcess() != 1 {
+		return
+	}
+	controlReservation, controlReservationErr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
+	DeferCleanup(func() {
+		if controlReservation != nil {
+			_ = controlReservation.Close()
+		}
+	})
+})
+
 var startControl = sync.OnceValue(func() error {
 	// a simulator or a stale process on the port would answer in the
-	// control's place, so the port must be free before the server binds it
-	probe, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
-	if err != nil {
-		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, err)
+	// control's place, so the port must be free before the server binds it;
+	// the reservation proves it was, and is released for the server
+	if controlReservationErr != nil {
+		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, controlReservationErr)
 	}
-	err = probe.Close()
+	if controlReservation == nil {
+		return fmt.Errorf("could not set the test up: port %d was not reserved on parallel process %d", controlPort, GinkgoParallelProcess())
+	}
+	err := controlReservation.Close()
+	controlReservation = nil
 	if err != nil {
 		return fmt.Errorf("could not set the test up: %w", err)
 	}
