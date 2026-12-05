@@ -238,4 +238,10 @@ cmd/schema-export/schema-export
 .DS_Store
 
 .self-review/
+
+# Transient patched copy of redpanda/connect, its lock and temporary
+# directories, and its side modfile (see Makefile patch-connect)
+.connect-patched*
+go.patched.mod
+go.patched.sum
 vsdd/

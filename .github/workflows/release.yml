@@ -86,7 +86,7 @@ jobs:
     if: needs.resolve.outputs.release == 'true'
     permissions:
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -127,17 +127,26 @@ jobs:
 
           echo "OUTPUT_NAME=benthos-${{ matrix.goos }}-${{ matrix.goarch }}${FILE_EXTENSION}" >> $GITHUB_ENV
 
+      # Fetches every module, so make build below (patch-connect included)
+      # finds them in the cache and does not need a retry of its own. retry.sh
+      # marks each retry with a warning.
+      - name: Download modules
+        timeout-minutes: 10
+        env:
+          GOPROXY: https://golangproxy.umh.app,https://proxy.golang.org,direct
+        run: .github/scripts/retry.sh go mod download
+
+      # make build builds against patched Redpanda Connect and fails unless the
+      # binary is patched (see Makefile patch-connect and verify-patched).
+      # GOOS, GOARCH, OUTPUT_NAME and APP_VERSION come from "Set up Build
+      # Environment".
       - name: Build Binary
+        env:
+          CGO_ENABLED: "0"
+          GOPROXY: https://golangproxy.umh.app,https://proxy.golang.org,direct
         run: |
           mkdir -p ./dist
-          GOOS=${{ env.GOOS }} GOARCH=${{ env.GOARCH }} \
-            CGO_ENABLED=0 GOPROXY=https://golangproxy.umh.app,https://proxy.golang.org,direct \
-            go build \
-            -ldflags "-s -w \
-            -X github.com/redpanda-data/benthos/v4/internal/cli.Version=${{ env.APP_VERSION }} \
-            -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -o ./dist/${{ env.OUTPUT_NAME }} \
-            cmd/benthos/main.go
+          make build BENTHOS_BIN="./dist/${OUTPUT_NAME}" BENTHOS_VERSION="${APP_VERSION}"
 
       # A re-run of this job replaces the binary of the earlier attempt.
       - name: Upload Artifact
