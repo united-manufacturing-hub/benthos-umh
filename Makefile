@@ -118,6 +118,11 @@ unpatch-connect:
 	@rm -rf go.patched.mod go.patched.sum .connect-patched .connect-patched.tmp.* && \
 	echo "removed go.patched.mod, go.patched.sum and .connect-patched; the committed go.mod was never touched"
 
+# The reliable-delivery specs need the patched build.
+.PHONY: test-uns-patched
+test-uns-patched: patch-connect
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout=900s ./uns_plugin/... -args -ginkgo.label-filter='uns_beta'
+
 .PHONY: lint
 lint: $(LINT)
 	$(LINT) run
@@ -153,7 +158,8 @@ update-benthos:
 
 .PHONY: test
 test: setup-test-deps
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./...
+	@# uns_beta specs need the patched build; test-uns-patched runs them.
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!uns_beta' ./...
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
@@ -190,13 +196,14 @@ test-faultopcua:
 test-integration-opc:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
 
+# uns_beta specs need the patched build; test-uns-patched runs them.
 .PHONY: test-uns
 test-uns:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !uns_beta' ./uns_plugin/...
 
 .PHONY: test-uns-redpanda
 test-uns-redpanda:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!uns_beta' ./uns_plugin/...
 
 .PHONY: test-historian
 test-historian:
