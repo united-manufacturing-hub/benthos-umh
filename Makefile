@@ -102,7 +102,7 @@ test-schema-export: $(GOTESTSUM)
 # changes one updates it here with the reason beside it.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
-# 46: faulteip's fault server API
+# 47: faulteip's fault server API, Conn.LastForwardOpenPath included
 	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 47
 # 8: Client, NewClient, the five CIPReader methods on Client, and IsStatusReply
 	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 8
