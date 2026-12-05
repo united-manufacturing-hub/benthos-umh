@@ -246,7 +246,8 @@ jobs:
     needs: detect-changes
     if: |
       needs.detect-changes.outputs.all == 'true' ||
-      needs.detect-changes.outputs.scripts == 'true'
+      needs.detect-changes.outputs.scripts == 'true' ||
+      needs.detect-changes.outputs.makefile == 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 10
     steps:
