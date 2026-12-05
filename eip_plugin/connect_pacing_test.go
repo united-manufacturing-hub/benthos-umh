@@ -128,6 +128,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 		Entry("0x0311, port not available", uint16(0x0311)),
 		Entry("0x0312, link address not valid", uint16(0x0312)),
 		Entry("0x0315, invalid segment in connection path", uint16(0x0315)),
+		Entry("0x0318, link address to self invalid", uint16(0x0318)),
 	)
 
 	// The extended status is the first additional word, and only under
