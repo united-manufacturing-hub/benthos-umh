@@ -20,12 +20,14 @@ import (
 	"fmt"
 )
 
-// The encapsulation command codes, the status codes and the common packet
-// format item ids below are the ones in Volume 2 of the CIP Networks Library,
-// EtherNet/IP Adaptation of CIP, Edition 1.4: Tables 2-3.2 and 2-3.3 and
-// Table 2-6.3. The CIP service codes, the CIP status values and the Forward
-// Open and Forward Close layouts are defined in Volume 1, which was not read;
-// they are the ones gologix v0.35.1-beta sends and checks.
+// The encapsulation command codes, status codes and common packet format
+// item ids are from Volume 2 of the CIP Networks Library (EtherNet/IP
+// Adaptation of CIP, Edition 1.4), Tables 2-3.2, 2-3.3 and 2-6.3. The CIP
+// layouts are from Volume 1 (Common Industrial Protocol, Edition 3.3): the
+// Message Router request and response, Tables 2-4.1 and 2-4.2 (p. 2-10); the
+// Connection Manager services, Table 3-5.7 (p. 3-56); and the Forward_Open
+// request, successful response and unsuccessful response, Tables 3-5.16,
+// 3-5.17 and 3-5.18 (pp. 3-67 to 3-69).
 const (
 	cmdNOP               uint16 = 0x00
 	cmdRegisterSession   uint16 = 0x65
@@ -44,10 +46,7 @@ const (
 	serviceForwardOpen   byte = 0x54
 	serviceLargeFwdOpen  byte = 0x5B
 
-	statusConnFailure  byte = 0x01
 	statusNotSupported byte = 0x08
-
-	extConnectionInUse uint16 = 0x0100
 
 	encapStatusUnsupportedCommand  uint32 = 0x0001
 	encapStatusIncorrectData       uint32 = 0x0003
@@ -141,7 +140,7 @@ func (s *Server) answerRegisterSession(c *Conn, hdr header, body []byte) error {
 		c.registerOptions.Store(uint32(binary.LittleEndian.Uint16(body[2:])))
 	}
 
-	f := s.armed(slotRegisterSession)
+	f := s.armed(slotRegisterSession, 0)
 	if f != nil {
 		// counted before the client can see the fault, see Fault.Count
 		f.tookEffect()
@@ -225,20 +224,19 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 		c.forwardOpens.Add(1)
 	}
 
-	f := s.armed(slotForwardOpen)
-	if f == nil || !f.kind.answers(service) {
-		// The T->O id follows the service, a 4-byte path to the Connection
-		// Manager, the priority, the timeout ticks and the O->T id, in both
-		// Forward Open and Large Forward Open. The layout is gologix's
-		// cipForwardOpen, because Volume 1 was not read.
-		const toOffset = 1 + 1 + 4 + 1 + 1 + 4
-		if len(cip) < toOffset+4 {
-			return fmt.Errorf("faulteip: Forward Open request of %d bytes has no T->O connection id", len(cip))
-		}
-		to := binary.LittleEndian.Uint32(cip[toOffset:])
-		ot := s.openCIPConnection(to)
+	// The request is parsed before the fault is looked for, because a refusal
+	// echoes its triad too.
+	req, err := parseForwardOpen(cip)
+	if err != nil {
+		return err
+	}
+	c.lastTriad.Store(&req.triad)
+
+	f := s.armed(slotForwardOpen, service)
+	if f == nil {
+		ot := s.openCIPConnection(req.to)
 		c.cipOpened.Add(1)
-		return c.reply(hdr, 0, rrReply(acceptForwardOpen(service, ot, to)))
+		return c.reply(hdr, 0, rrReply(acceptForwardOpen(service, ot, req.to, req.triad)))
 	}
 
 	// counted before the client can see the fault, see Fault.Count
@@ -246,7 +244,7 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 
 	switch f.kind {
 	case faultRefuseForwardOpen, faultRefuseLargeForwardOpen:
-		return c.reply(hdr, 0, rrReply(rejectForwardOpen(service)))
+		return c.reply(hdr, 0, rrReply(rejectForwardOpen(service, req.triad, *f.refusal)))
 	case faultFailForwardOpenEncapsulation:
 		return c.reply(hdr, encapStatusIncorrectData, nil)
 	case faultTruncateForwardOpenReply:
@@ -303,7 +301,7 @@ func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
 	service := body[dataOffset+2]
 
 	if service == serviceGetAttrSingle {
-		f := s.armed(slotGetAttribute)
+		f := s.armed(slotGetAttribute, service)
 		if f != nil {
 			// counted before the client can see the fault, see Fault.Count
 			f.tookEffect()
@@ -368,32 +366,81 @@ func rrReply(cip []byte) []byte {
 	return out.Bytes()
 }
 
-// rejectForwardOpen is a failed Forward Open reply: general status 0x01 with
-// one word of extended status, then the connection triad and the remaining
-// path size.
-func rejectForwardOpen(service byte) []byte {
+// forwardOpenTriad is the connection triad of a Forward Open request: its
+// connection serial number, vendor id and originator serial number, which a
+// controller echoes in its replies.
+type forwardOpenTriad struct {
+	serial     uint16
+	vendor     uint16
+	originator uint32
+}
+
+// forwardOpenRequest is what the server reads from a Forward Open request:
+// the T->O network connection id the originator chose, and the triad.
+type forwardOpenRequest struct {
+	to    uint32
+	triad forwardOpenTriad
+}
+
+// parseForwardOpen reads a Forward Open or Large Forward Open request, the
+// CIP part starting at the service byte. The fields it reads sit at the same
+// offsets from the end of the request path in both variants; the Network
+// Connection Parameters, the only field whose size differs, come after them.
+func parseForwardOpen(cip []byte) (forwardOpenRequest, error) {
+	// Offsets from the end of the request path: priority/time tick,
+	// time-out ticks, O->T id, then these.
+	const (
+		toOffset         = 1 + 1 + 4
+		serialOffset     = toOffset + 4
+		vendorOffset     = serialOffset + 2
+		originatorOffset = vendorOffset + 2
+		end              = originatorOffset + 4
+	)
+	// the service, the request path size in 16-bit words, the request path
+	if len(cip) < 2 || len(cip) < 2+2*int(cip[1])+end {
+		return forwardOpenRequest{},
+			fmt.Errorf("faulteip: Forward Open request of %d bytes has no connection triad", len(cip))
+	}
+	base := 2 + 2*int(cip[1])
+
+	return forwardOpenRequest{
+		to: binary.LittleEndian.Uint32(cip[base+toOffset:]),
+		triad: forwardOpenTriad{
+			serial:     binary.LittleEndian.Uint16(cip[base+serialOffset:]),
+			vendor:     binary.LittleEndian.Uint16(cip[base+vendorOffset:]),
+			originator: binary.LittleEndian.Uint32(cip[base+originatorOffset:]),
+		},
+	}, nil
+}
+
+// rejectForwardOpen is an unsuccessful Forward Open reply: the armed general
+// status and additional status words, then the request's triad echoed back
+// and the remaining path size.
+func rejectForwardOpen(service byte, triad forwardOpenTriad, r refusal) []byte {
 	out := new(bytes.Buffer)
-	out.Write([]byte{service | serviceReplyBit, 0, statusConnFailure, 1})
-	_ = binary.Write(out, binary.LittleEndian, extConnectionInUse)
-	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // connection serial number
-	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // originator vendor id
-	_ = binary.Write(out, binary.LittleEndian, uint32(0)) // originator serial number
-	out.Write([]byte{0, 0})                               // remaining path size, reserved
+	out.Write([]byte{service | serviceReplyBit, 0, r.status, byte(len(r.additional))})
+	for _, w := range r.additional {
+		_ = binary.Write(out, binary.LittleEndian, w)
+	}
+	_ = binary.Write(out, binary.LittleEndian, triad.serial)     // connection serial number
+	_ = binary.Write(out, binary.LittleEndian, triad.vendor)     // originator vendor id
+	_ = binary.Write(out, binary.LittleEndian, triad.originator) // originator serial number
+	out.Write([]byte{r.remainingPathSize, 0})                    // remaining path size, reserved
 
 	return out.Bytes()
 }
 
-// acceptForwardOpen is a successful Forward Open reply in the layout gologix
-// reads: connection ids, the connection triad, both actual packet intervals and
-// an empty application reply.
-func acceptForwardOpen(service byte, ot uint32, to uint32) []byte {
+// acceptForwardOpen is a successful Forward Open reply: both connection ids,
+// the request's triad echoed back, both actual packet intervals and an empty
+// application reply.
+func acceptForwardOpen(service byte, ot uint32, to uint32, triad forwardOpenTriad) []byte {
 	out := new(bytes.Buffer)
 	out.Write([]byte{service | serviceReplyBit, 0, 0, 0})
 	_ = binary.Write(out, binary.LittleEndian, ot)
 	_ = binary.Write(out, binary.LittleEndian, to)
-	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // connection serial number
-	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // originator vendor id
-	_ = binary.Write(out, binary.LittleEndian, uint32(0)) // originator serial number
+	_ = binary.Write(out, binary.LittleEndian, triad.serial)     // connection serial number
+	_ = binary.Write(out, binary.LittleEndian, triad.vendor)     // originator vendor id
+	_ = binary.Write(out, binary.LittleEndian, triad.originator) // originator serial number
 	_ = binary.Write(out, binary.LittleEndian, uint32(1000000))
 	_ = binary.Write(out, binary.LittleEndian, uint32(1000000))
 	out.Write([]byte{0, 0}) // application reply size, reserved

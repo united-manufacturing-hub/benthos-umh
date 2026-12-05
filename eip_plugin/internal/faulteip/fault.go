@@ -27,8 +27,21 @@ type Fault struct {
 	kind faultKind
 	srv  *Server
 
+	// refusal is what a refuse kind answers with; nil for every other kind
+	refusal *refusal
+
 	mu   sync.Mutex
 	hits int
+}
+
+// refusal is the error a refused Forward Open reports.
+type refusal struct {
+	status byte // CIP general status
+	// remainingPathSize is the Connection_Path size, in words, at the point
+	// the request failed, or 0 (Vol. 1 p. 3-68). The reply always carries it,
+	// as that page's format "for all Forward_Open failures" does.
+	remainingPathSize byte
+	additional        []uint16 // additional status words, in wire order
 }
 
 type faultKind int
@@ -45,8 +58,10 @@ const (
 	faultDropOnGetAttribute
 )
 
-// slot is the request a fault answers in place of the honest server. One slot
-// holds at most one fault.
+// slot is the request a fault answers in place of the honest server. A slot
+// can hold more than one fault as long as no two have the same precedence:
+// a fault that names its variants answers them before one that answers every
+// request in the slot.
 type slot int
 
 const (
@@ -97,6 +112,25 @@ func (k faultKind) answers(service byte) bool {
 	return services == nil || slices.Contains(services, service)
 }
 
+// conflictsWith reports whether a fault of this kind cannot be armed beside
+// one of the other kind: the two would answer the same request with the same
+// precedence.
+func (k faultKind) conflictsWith(other faultKind) bool {
+	a, b := k.info().services, other.info().services
+	if a == nil || b == nil {
+		// one of them answers every request in the slot; they conflict only
+		// when both do
+		return a == nil && b == nil
+	}
+	for _, s := range a {
+		if slices.Contains(b, s) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (k faultKind) String() string {
 	info, ok := kinds[k]
 	if !ok {
@@ -133,8 +167,14 @@ func (f *Fault) Disarm() {
 	defer f.srv.mu.Unlock()
 	// a fault armed in the slot after this one was disarmed is not ours to
 	// remove
-	if f.srv.faults[f.kind.slot()] == f {
-		delete(f.srv.faults, f.kind.slot())
+	sl := f.kind.slot()
+	if i := slices.Index(f.srv.faults[sl], f); i >= 0 {
+		faults := slices.Delete(f.srv.faults[sl], i, i+1)
+		if len(faults) == 0 {
+			delete(f.srv.faults, sl)
+		} else {
+			f.srv.faults[sl] = faults
+		}
 	}
 }
 
@@ -145,33 +185,54 @@ func (f *Fault) tookEffect() {
 	f.hits++
 }
 
-// The arm methods below each arm one fault. Arming a fault on a request that
-// already has one calls Fatalf on the test passed to New, so call them from
-// that test's goroutine.
+// The arm methods below each arm one fault. Arming a fault that would answer
+// a request one already armed answers calls Fatalf on the test passed to New,
+// so call them from that test's goroutine.
 //
 // Each Forward Open fault answers the Large Forward Open (service 0x5B) and the
 // standard one (0x54) alike, except RefuseLargeForwardOpen. gologix tries the
 // Large one first and falls back to the standard one on the same socket, so a
 // fault that answers both makes the whole connect fail.
 
-// RefuseForwardOpen answers every Forward Open with CIP general status 0x01
-// ("connection failure") and extended status 0x0100 ("connection in use or
-// duplicate Forward Open"), the status gologix logs as "Connection failure".
-// The session stays registered and its socket open.
-func (s *Server) RefuseForwardOpen() *Fault {
+// RefuseForwardOpen answers every Forward Open with the given CIP general
+// status, remaining path size (in 16-bit words of the Connection_Path, 0 if
+// none), and additional status words in wire order, echoing the request's
+// connection triad, as a controller does. gologix logs a 0x01 as "Connection
+// failure". The session stays registered and its socket open.
+func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.arm(faultRefuseForwardOpen)
+	return s.armRefusal(faultRefuseForwardOpen, status, remainingPathSize, additional)
 }
 
-// RefuseLargeForwardOpen refuses only the Large Forward Open, as
-// RefuseForwardOpen does, and opens a standard one honestly, as a PLC that
-// supports only standard connections would. A client that falls back gets
+// RefuseLargeForwardOpen refuses only the Large Forward Open (service 0x5B)
+// with the given status, as RefuseForwardOpen does, and opens a standard one
+// honestly, as a PLC that supports only standard connections would, unless
+// another armed Forward Open fault answers it. A client that falls back gets
 // connected.
-func (s *Server) RefuseLargeForwardOpen() *Fault {
+func (s *Server) RefuseLargeForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.arm(faultRefuseLargeForwardOpen)
+	return s.armRefusal(faultRefuseLargeForwardOpen, status, remainingPathSize, additional)
+}
+
+// armRefusal arms a refusal after the arm-time guards doc.go's "Adding a
+// fault" explains.
+func (s *Server) armRefusal(kind faultKind, status byte, remainingPathSize byte, additional []uint16) *Fault {
+	s.t.Helper()
+
+	if status == 0 {
+		return s.refuse(kind, "general status 0x00 is a success, so it cannot refuse a request")
+	}
+	if len(additional) > 255 {
+		return s.refuse(kind, "the reply announces the additional status words in a size byte, so %d of them overflow it", len(additional))
+	}
+
+	return s.armWith(kind, &refusal{
+		status:            status,
+		remainingPathSize: remainingPathSize,
+		additional:        slices.Clone(additional),
+	})
 }
 
 // FailForwardOpenEncapsulation answers every Forward Open with encapsulation
@@ -248,17 +309,31 @@ func (s *Server) DropOnGetAttribute() *Fault {
 func (s *Server) arm(kind faultKind) *Fault {
 	s.t.Helper()
 
-	f := &Fault{kind: kind, srv: s}
+	return s.armWith(kind, nil)
+}
+
+// armWith arms a fault of kind that answers with r, which is nil unless kind
+// is a refusal.
+func (s *Server) armWith(kind faultKind, r *refusal) *Fault {
+	s.t.Helper()
+
+	f := &Fault{kind: kind, srv: s, refusal: r}
 
 	s.mu.Lock()
-	other := s.faults[kind.slot()]
-	if other == nil {
-		s.faults[kind.slot()] = f
+	var other faultKind
+	for _, armed := range s.faults[kind.slot()] {
+		if kind.conflictsWith(armed.kind) {
+			other = armed.kind
+			break
+		}
+	}
+	if other == 0 {
+		s.faults[kind.slot()] = append(s.faults[kind.slot()], f)
 	}
 	s.mu.Unlock()
 
-	if other != nil {
-		return s.refuse(kind, "%s is already armed on the same request; Disarm it first", other.kind)
+	if other != 0 {
+		return s.refuse(kind, "%s is already armed on the same request; Disarm it first", other)
 	}
 
 	return f
@@ -275,10 +350,22 @@ func (s *Server) refuse(kind faultKind, format string, args ...any) *Fault {
 	return &Fault{kind: kind}
 }
 
-// armed returns the fault in slot, or nil when the server answers honestly.
-func (s *Server) armed(sl slot) *Fault {
+// armed returns the fault that answers a request with the given service in
+// slot, or nil when the server answers honestly.
+func (s *Server) armed(sl slot, service byte) *Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.faults[sl]
+	var every *Fault
+	for _, f := range s.faults[sl] {
+		if !f.kind.answers(service) {
+			continue
+		}
+		if f.kind.info().services != nil {
+			return f
+		}
+		every = f
+	}
+
+	return every
 }
