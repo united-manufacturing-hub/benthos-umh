@@ -1045,6 +1045,22 @@ tag_processor:
         return msg;
 `, []any{1})
 
+	// A console accessor whose setter makes msg read-only. The next stage's
+	// bind calls that setter after msg is already bound, so msg stays bound
+	// to this message and the stage runs. Binding msg a second time would
+	// fail here and drop the message under the wrong reason.
+	report(t, "tagproc/poison-msg-via-console-setter", `
+tag_processor:
+  defaults: |
+    msg.meta.location_path = "a.b"; msg.meta.data_contract = "_raw"; msg.meta.tag_name = "t";
+    Object.defineProperty(globalThis, "console", {configurable: true, get() { return {}; },
+      set(v) { Object.defineProperty(globalThis, "msg", {writable: false}); }});
+    return msg;
+  advancedProcessing: |
+    msg.payload = "advanced-ran";
+    return msg;
+`, []any{1})
+
 	// 21 — a script that returns nothing drops the message, silently. Both
 	// plugins agree today and ENG-8128 keeps it, so this case pins the answer
 	// for the refactor rather than gating a change in the stack. Case 8 pins

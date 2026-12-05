@@ -247,14 +247,11 @@ func (p *TagProcessor) setupMessageForVM(ctx context.Context, vm *goja.Runtime, 
 		return fmt.Errorf("metadata extraction failed: %w", err)
 	}
 
-	// Setup JS environment using helper from NodeREDJSProcessor
+	// Binds msg as well. Do not bind it again here: a script's setter on
+	// console can make msg read-only during this call, and a second bind would
+	// then fail.
 	if err := p.jsProcessor.SetupJSEnvironment(ctx, vm, jsMsg); err != nil {
 		return fmt.Errorf("%w: %w", errJSEnvironment, err)
-	}
-
-	// Set the msg variable in the JavaScript VM
-	if err := vm.Set("msg", jsMsg); err != nil {
-		return fmt.Errorf("JS message setup failed: %w", err)
 	}
 
 	return nil
@@ -852,8 +849,8 @@ func (p *TagProcessor) processMessageWithProgram(ctx context.Context, msg *servi
 	}
 
 	// Setup VM environment
-	// defensive: the metadata walk and vm.Set("msg") do not fail for normal
-	// messages. Binding the globals fails on a poisoned pooled runtime (ENG-8380).
+	// defensive: the metadata walk does not fail for normal messages.
+	// Binding the globals fails on a poisoned pooled runtime (ENG-8380).
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
 		reason := "infra_failed"
 		if errors.Is(err, errJSEnvironment) {
@@ -917,8 +914,8 @@ func (p *TagProcessor) processConditionForMessageWithProgram(ctx context.Context
 	}
 
 	// Setup VM environment using optimized helper method
-	// defensive: the metadata walk and vm.Set("msg") do not fail for normal
-	// messages. Binding the globals fails on a poisoned pooled runtime (ENG-8380).
+	// defensive: the metadata walk does not fail for normal messages.
+	// Binding the globals fails on a poisoned pooled runtime (ENG-8380).
 	if err = p.setupMessageForVM(ctx, vm, msg, jsMsg); err != nil {
 		reason := "infra_failed"
 		if errors.Is(err, errJSEnvironment) {
