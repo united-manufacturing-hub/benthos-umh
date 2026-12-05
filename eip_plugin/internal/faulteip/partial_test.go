@@ -69,12 +69,12 @@ func TestPartialTagReadSendsTheStatusAndTheBytesThatFit(t *testing.T) {
 
 	// a Get Attribute Single of the same tag is answered honestly: the fault
 	// says the value does not fit a Read Tag reply, not that the tag cannot
-	// be read, and it is counted as answered
+	// be read, and an honest answer is not a firing
 	expectUnconnectedReply(t, conn, handle,
 		unconnectedSendBody(getAttrSingleRequest(tagPath("dint"))),
 		rrCIP([]byte{0x8E, 0x00, 0x00, 0x00, 0x39, 0x30, 0x00, 0x00}))
-	if partial.Count() != 3 {
-		t.Errorf("Count = %d, want 3: an answered read is a firing", partial.Count())
+	if partial.Count() != 2 {
+		t.Errorf("Count = %d, want 2: an honest Get Attribute Single answer is not a partial transfer", partial.Count())
 	}
 
 	// another tag is served from the table, and the partial answer does not
