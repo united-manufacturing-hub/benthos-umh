@@ -599,11 +599,12 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 
 var _ = Describe("ethernetip input in a running stream against a PLC that refuses every connection", func() {
 	// As in production, Benthos's own retry loop drives Connect, with a
-	// backoff that grows from 100 ms to about a second. Unlike the rows
-	// above, the earlier sockets are unreachable here once gologix overwrites its reference, and the GC
-	// would close them through their finalizers and hide a leak, so the GC is
-	// off for this row. An explicit runtime.GC() would still run; nothing on
-	// this path calls one.
+	// backoff that grows from 100 ms to about a second, on top of the
+	// input's own wait after a refusal. Unlike the rows above, the earlier
+	// sockets are unreachable here once gologix overwrites its reference, and
+	// the GC would close them through their finalizers and hide a leak, so
+	// the GC is off for this row. An explicit runtime.GC() would still run;
+	// nothing on this path calls one.
 	It("closes the session of every failed attempt while it retries", func(ctx SpecContext) {
 		DeferCleanup(debug.SetGCPercent, debug.SetGCPercent(-1))
 		DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
@@ -627,7 +628,10 @@ ethernetip:
 
 		stop := runStream(ctx, stream)
 
-		const retries = 4
+		// after each refusal the input waits two poll intervals, then four:
+		// on this row's 1 s pollRate attempts land at about 0 s, 2 s and 6 s,
+		// and three fit the window with margin for a loaded runner
+		const retries = 3
 		Eventually(func() int { return len(srv.Conns()) }).
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
