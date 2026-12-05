@@ -288,25 +288,37 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 	case serviceReadTag, serviceGetAttrSingle:
 		c.unconnectedReads.Add(1)
 
+		if u.service == serviceGetAttrSingle {
+			if f := s.armed(slotGetAttribute, u.service); f != nil {
+				// counted before the client can see the fault, see Fault.Count
+				f.tookEffect()
+				return c.drop()
+			}
+		}
+
 		tag, f := s.tagRead(u.path, u.service)
 		if tag == nil {
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, statusPathDestinationUnknown, nil)))
 		}
 
 		if f != nil {
-			f.tookEffect()
 			if f.kind == faultPartialTagRead {
 				if u.service == serviceReadTag {
 					// a partial transfer is a Read Tag's answer: the status and
 					// the bytes that fit, the type word included, as the honest
-					// reply frames its value
+					// reply frames its value. Counted before the client can
+					// see the fault, see Fault.Count.
+					f.tookEffect()
 					return c.reply(hdr, 0, rrReply(readTagReplyPartial(tag, f.keep)))
 				}
 				// the fault says the tag's value does not fit a Read Tag
 				// reply, not that the tag cannot be read: a Get Attribute
-				// Single of it is answered honestly
+				// Single of it is answered honestly, and the fault did not
+				// fire
 				return c.reply(hdr, 0, rrReply(getAttrSingleReply(tag)))
 			}
+			// counted before the client can see the fault, see Fault.Count
+			f.tookEffect()
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, f.refusal.status, f.refusal.additional)))
 		}
 

@@ -285,8 +285,8 @@ func (s *Server) NeverAnswerForwardOpen() *Fault {
 
 // DropOnForwardOpen closes the socket instead of answering a Forward Open, as a
 // PLC that restarts mid-handshake would. A connection it closed reports
-// [Conn.Dropped]. The server cannot see whether the client later
-// closes its own end; [Server.ClientSockets] can.
+// [Conn.Dropped]. The server cannot see whether the client later closes its
+// own end; [Server.ClientSockets] can.
 func (s *Server) DropOnForwardOpen() *Fault {
 	s.t.Helper()
 
@@ -315,10 +315,10 @@ func (s *Server) RefuseRegisterSession() *Fault {
 	return s.arm(faultRefuseRegisterSession)
 }
 
-// DropOnGetAttribute closes the socket instead of answering a connected Get
-// Attribute Single, as a PLC that restarts or resets its connections would.
-// Requests other than Get Attribute Single are answered honestly. A
-// connection it closed reports [Conn.Dropped].
+// DropOnGetAttribute closes the socket instead of answering a Get Attribute
+// Single, connected or unconnected, as a PLC that restarts or resets its
+// connections would. Requests other than Get Attribute Single are answered
+// honestly. A connection it closed reports [Conn.Dropped].
 func (s *Server) DropOnGetAttribute() *Fault {
 	s.t.Helper()
 
@@ -345,10 +345,10 @@ func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fau
 // reply packet is returned, even if it does not all fit. If all the data does
 // not fit into the packet, the error 0x06 is returned along with the data."
 // The tag is the handle [Server.PutTag] handed back, as for RefuseTagRead. A
-// Get Attribute Single of the tag is still answered honestly: the fault
-// says the tag's value does not fit a Read Tag reply, not that the tag cannot
-// be read, and the input's device-properties queries do not hit it. The
-// session stays registered and its socket open.
+// Get Attribute Single of the tag is still answered honestly and not counted
+// as a firing: the fault says the tag's value does not fit a Read Tag reply,
+// not that the tag cannot be read, and the input's device-properties queries
+// do not hit it. The session stays registered and its socket open.
 func (s *Server) PartialTagRead(tag *Tag, keep int) *Fault {
 	s.t.Helper()
 
