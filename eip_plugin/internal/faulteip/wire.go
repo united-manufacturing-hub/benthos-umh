@@ -51,6 +51,7 @@ const (
 
 	statusNotSupported           byte = 0x08
 	statusPathDestinationUnknown byte = 0x05
+	statusPartialTransfer        byte = 0x06
 
 	encapStatusUnsupportedCommand  uint32 = 0x0001
 	encapStatusIncorrectData       uint32 = 0x0003
@@ -278,12 +279,36 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 	case serviceReadTag, serviceGetAttrSingle:
 		c.unconnectedReads.Add(1)
 
+		if u.service == serviceGetAttrSingle {
+			if f := s.armed(slotGetAttribute, u.service); f != nil {
+				// counted before the client can see the fault, see Fault.Count
+				f.tookEffect()
+				return c.drop()
+			}
+		}
+
 		tag, f := s.tagRead(u.path, u.service)
 		if tag == nil {
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, statusPathDestinationUnknown, nil)))
 		}
 
 		if f != nil {
+			if f.kind == faultPartialTagRead {
+				if u.service == serviceReadTag {
+					// a partial transfer is a Read Tag's answer: the status and
+					// the bytes that fit, the type word included, as the honest
+					// reply frames its value. Counted before the client can
+					// see the fault, see Fault.Count.
+					f.tookEffect()
+					return c.reply(hdr, 0, rrReply(readTagReplyPartial(tag, f.keep)))
+				}
+				// the fault says the tag's value does not fit a Read Tag
+				// reply, not that the tag cannot be read: a Get Attribute
+				// Single of it is answered honestly, and the fault did not
+				// fire
+				return c.reply(hdr, 0, rrReply(getAttrSingleReply(tag)))
+			}
+			// counted before the client can see the fault, see Fault.Count
 			f.tookEffect()
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, f.refusal.status, f.refusal.additional)))
 		}
@@ -391,6 +416,22 @@ func readTagReply(tag *Tag) []byte {
 	out.Write(routerReply(serviceReadTag, 0, nil))
 	_ = binary.Write(out, binary.LittleEndian, tag.typeWord)
 	out.Write(tag.value)
+
+	return out.Bytes()
+}
+
+// readTagReplyPartial is a partial-transfer Read Tag reply: the reply header
+// with general status 0x06 and no additional words, the type word, and the
+// first keep bytes of the value, the bytes that fit into a reply the whole
+// value would not have. A DINT 12345 with keep 2 is CC 00 06 00 C4 00 39 30;
+// [Server.PartialTagRead] cites the manual. The type word rides in front of
+// the partial data as in the honest reply, because the error says the read
+// failed, not that the reply lost its framing.
+func readTagReplyPartial(tag *Tag, keep int) []byte {
+	out := new(bytes.Buffer)
+	out.Write(routerReply(serviceReadTag, statusPartialTransfer, nil))
+	_ = binary.Write(out, binary.LittleEndian, tag.typeWord)
+	out.Write(tag.value[:keep])
 
 	return out.Bytes()
 }

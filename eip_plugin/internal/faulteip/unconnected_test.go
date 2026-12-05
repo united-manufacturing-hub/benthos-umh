@@ -831,6 +831,40 @@ func TestADroppedConnectedRequestIsCounted(t *testing.T) {
 	}
 }
 
+// TestDropOnGetAttributeDropsAnUnconnectedGetAttributeSingle pins that the
+// drop fault answers an unconnected Get Attribute Single the way it answers a
+// connected one, by closing the socket, while an unconnected Read Tag is still
+// served from the tag table, and the dropped read is still counted.
+func TestDropOnGetAttributeDropsAnUnconnectedGetAttributeSingle(t *testing.T) {
+	srv := faulteip.New(t)
+	srv.PutTag(tagPath("dint"), 0xC4, dint12345())
+	drop := srv.DropOnGetAttribute()
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(readTagRequest(tagPath("dint"), 1)),
+		rrCIP([]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00}))
+	if drop.Count() != 0 {
+		t.Fatalf("Count = %d after a Read Tag, want 0: the fault answers only Get Attribute Single", drop.Count())
+	}
+
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: unconnectedSendBody(getAttrSingleRequest(tagPath("dint")))})
+	deadline := time.Now().Add(within)
+	for !c.Dropped() {
+		if time.Now().After(deadline) {
+			t.Fatal("the unconnected Get Attribute Single was not dropped")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if drop.Count() != 1 {
+		t.Errorf("Count = %d, want 1", drop.Count())
+	}
+	if c.UnconnectedReads() != 2 {
+		t.Errorf("UnconnectedReads = %d, want 2: a dropped read is a read", c.UnconnectedReads())
+	}
+}
+
 // TestATruncatedSendUnitDataIsReported pins the length guards of the
 // connected request parse: a request that stops short of its connected data
 // item, a data item that announces more bytes than the request carries, and

@@ -17,10 +17,13 @@ package eip_plugin
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/danomagnum/gologix"
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
 const (
@@ -30,6 +33,20 @@ const (
 	// rpiDefault           = time.Millisecond * 2500
 	socketTimeoutDefault = time.Second * 10
 )
+
+// The values of messagingMode. The field is an enum, so a typo is rejected
+// at startup, and has no default, so an unset field stays distinguishable
+// from a pinned one: today an unset field opens a CIP connection, and
+// ENG-8531 gives it its own meaning without rewriting what a user wrote.
+const (
+	messagingModeConnected   = "connected"
+	messagingModeUnconnected = "unconnected"
+)
+
+// unconnectedHint follows the error of a refused Forward Open. It says
+// "may" because some refusals, such as a bad route path, fail an
+// Unconnected Send the same way.
+const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
 
 type EIPInput struct {
 	// IP address of the EIP plc
@@ -45,6 +62,11 @@ type EIPInput struct {
 
 	// EIP client for communicatino
 	CIP CIPReader
+
+	// MessagingMode is messagingMode as configured: "connected",
+	// "unconnected", or "" when the field was left unset, which opens a CIP
+	// connection like "connected".
+	MessagingMode string
 
 	// set once the device properties were queried, see Connect
 	queriedDeviceProperties bool
@@ -121,6 +143,11 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
+	Field(service.NewStringEnumField("messagingMode", "connected", "unconnected").
+		Description("How the input talks to the controller. 'connected' opens a CIP connection with a Forward Open request; 'unconnected' reads every tag as its own Unconnected Send request, without opening a CIP connection, which works at controllers that refuse every Forward Open. "+
+			"Leave it unset to open a CIP connection. An unconnected reply carries about 500 bytes of data per tag, so a tag of a fixed-size type that needs more is refused at startup. The size of a user-defined type, an Add-On Instruction, a STRING or an attribute is not checked: if it does not fit, its read fails each poll and is logged by name, with the data that fit.").
+		Examples("connected", "unconnected").
+		Optional()).
 	Field(service.NewObjectListField("attributes",
 		service.NewStringField("path").Description("The Path consists of the following: CIP-Class - CIP-Instance - CIP-Attribute, e.g. 1-1-1. They might vary based on which controller you're using."),
 		service.NewStringField("type").Description("The type of the attribute you want to read: e.g. 'bool', 'int16', 'byte'."),
@@ -166,6 +193,28 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		return nil, err
 	}
 
+	// messagingMode has no Default: a default collapses an absent field and
+	// a pinned one into the same value, and ENG-8531 needs to tell them
+	// apart. Only an absent field is unset; an explicit empty string is an
+	// invalid value. The enum's linting is case-insensitive, so the value is
+	// lowercased to match what passes the lint.
+	messagingMode := ""
+	if conf.Contains("messagingMode") {
+		messagingMode, err = conf.FieldString("messagingMode")
+		if err != nil {
+			return nil, err
+		}
+		messagingMode = strings.ToLower(messagingMode)
+
+		switch messagingMode {
+		case messagingModeConnected, messagingModeUnconnected:
+		default:
+			// the lint rejects these at startup; this guards a config that
+			// reached the constructor without it, such as through ParseYAML
+			return nil, fmt.Errorf("unsupported messagingMode %q: use 'connected' or 'unconnected'", messagingMode)
+		}
+	}
+
 	attributesConf, err := conf.FieldObjectList("attributes")
 	if err != nil {
 		return nil, err
@@ -203,6 +252,16 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		}
 	}
 
+	// Only the unconnected transport's replies are bounded this tightly; a
+	// Large Forward Open carries up to 4000 bytes. The check is a function
+	// over the items so the fallback of ENG-8531 can run it per transport.
+	if messagingMode == messagingModeUnconnected {
+		err = refuseTagsOverUnconnectedBudget(allItems, unconnectedDataBudget)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	controller, err := parseController(endpoint, path, allowOddLengthPath)
 	if err != nil {
 		return nil, err
@@ -215,12 +274,13 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	}
 
 	m := &EIPInput{
-		Controller:   controller,
-		Path:         path,
-		PollRate:     time.Duration(pollRate) * time.Millisecond,
-		ListAllTags:  listAllTags,
-		UseMultiRead: useMultiRead,
-		Log:          mgr.Logger(),
+		Controller:    controller,
+		Path:          path,
+		PollRate:      time.Duration(pollRate) * time.Millisecond,
+		ListAllTags:   listAllTags,
+		UseMultiRead:  useMultiRead,
+		MessagingMode: messagingMode,
+		Log:           mgr.Logger(),
 
 		// addresses to read data
 		Items:   allItems,
@@ -251,6 +311,15 @@ func (g *EIPInput) newCIPClient() CIPReader {
 	timeout := g.socketTimeout
 	if timeout == 0 {
 		timeout = socketTimeoutDefault
+	}
+
+	// The client is built once and never replaced, so a reconnect goes
+	// through the same transport: an unconnected input never sends a Forward
+	// Open, not even on a reconnect.
+	if g.MessagingMode == messagingModeUnconnected {
+		// no RPI: it belongs to a CIP connection, which this transport never
+		// opens
+		return unconnected.NewClient(*g.Controller, timeout)
 	}
 
 	return gologixClient{&gologix.Client{
@@ -299,6 +368,15 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 	// Benthos logs the returned error once per attempt
 	err = g.CIP.Connect()
 	if err != nil {
+		// Only a Forward Open the controller answered with a CIP status gets
+		// the hint. A dial, RegisterSession or timeout failure would fail an
+		// unconnected read too, and so would gologix's "forward open failed"
+		// encapsulation error, whose 0x0064 case is a refused RegisterSession
+		// (ENG-8436).
+		if forwardOpenRefused(err) {
+			return fmt.Errorf("%w. %s", err, unconnectedHint)
+		}
+
 		return err
 	}
 
@@ -320,9 +398,23 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 		}
 	}
 
-	g.Log.Infof("EIP connection established at %s", g.Controller.IpAddress)
+	if g.MessagingMode == messagingModeUnconnected {
+		// no CIP connection was opened, only a session
+		g.Log.Infof("EIP unconnected session established at %s", g.Controller.IpAddress)
+	} else {
+		g.Log.Infof("EIP connection established at %s", g.Controller.IpAddress)
+	}
 
 	return nil
+}
+
+// forwardOpenRefused reports whether err is a Forward Open the controller
+// answered with a CIP status, by gologix's wording, e.g. "bad status on
+// response status: Connection failure". The connect specs pin the wording,
+// so a gologix bump that changes it fails CI. ENG-8525 replaces the match
+// with the controller's status.
+func forwardOpenRefused(err error) bool {
+	return strings.Contains(err.Error(), "bad status on response")
 }
 
 func (g *EIPInput) logDeviceProperties() error {
@@ -378,6 +470,9 @@ func (g *EIPInput) logDeviceProperties() error {
 func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
 	var msgs service.MessageBatch
 	failed := 0
+	// set when a failure was not a CIP status the controller answered with,
+	// so the session itself may be at fault
+	unexplained := false
 
 	for _, item := range g.Items {
 		err := ctx.Err()
@@ -407,6 +502,9 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 
 			g.Log.Warnf("Skipping %s: %v", item.name(), err)
 			failed++
+			if !isControllerReply(err) {
+				unexplained = true
+			}
 			continue
 		}
 
@@ -418,6 +516,21 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 	}
 
 	if len(msgs) == 0 && failed > 0 {
+		if !unexplained {
+			// the controller answered every read, so the session works and
+			// a reconnect would not change the answers. An empty batch is
+			// not the end of the input: Benthos calls ReadBatch again after
+			// its read backoff.
+			g.Log.Warnf("No configured tag or attribute could be read: the controller answered every read with an error status, see the warning for each one above")
+
+			err := g.pause(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			return nil, nil, nil
+		}
+
 		g.Log.Errorf("None of the %d configured items could be read, requesting reconnect", failed)
 		g.disconnect()
 		g.pauseBeforeConnect = true

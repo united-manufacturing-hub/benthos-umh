@@ -33,6 +33,11 @@ type Fault struct {
 	// tag is the tag a tag read refusal answers the reads of, or nil.
 	tag *Tag
 
+	// keep is how many bytes of the tag's value a PartialTagRead answer
+	// carries: the part that fits into a reply the controller would not have
+	// had room for. Only faultPartialTagRead reads it.
+	keep int
+
 	mu   sync.Mutex
 	hits int
 }
@@ -61,6 +66,7 @@ const (
 	faultRefuseRegisterSession
 	faultDropOnGetAttribute
 	faultRefuseTagRead
+	faultPartialTagRead
 )
 
 // slot is the request a fault answers in place of the honest server. A slot
@@ -98,6 +104,7 @@ var kinds = map[faultKind]kindInfo{
 	faultRefuseRegisterSession:        {name: "RefuseRegisterSession", slot: slotRegisterSession},
 	faultDropOnGetAttribute:           {name: "DropOnGetAttribute", slot: slotGetAttribute},
 	faultRefuseTagRead:                {name: "RefuseTagRead", slot: slotTagRead},
+	faultPartialTagRead:               {name: "PartialTagRead", slot: slotTagRead},
 }
 
 func (k faultKind) info() kindInfo {
@@ -308,10 +315,10 @@ func (s *Server) RefuseRegisterSession() *Fault {
 	return s.arm(faultRefuseRegisterSession)
 }
 
-// DropOnGetAttribute closes the socket instead of answering a connected Get
-// Attribute Single, as a PLC that restarts or resets its connections would.
-// Requests other than Get Attribute Single are answered honestly. A
-// connection it closed reports [Conn.Dropped].
+// DropOnGetAttribute closes the socket instead of answering a Get Attribute
+// Single, connected or unconnected, as a PLC that restarts or resets its
+// connections would. Requests other than Get Attribute Single are answered
+// honestly. A connection it closed reports [Conn.Dropped].
 func (s *Server) DropOnGetAttribute() *Fault {
 	s.t.Helper()
 
@@ -330,6 +337,32 @@ func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fau
 	}
 
 	return s.armRefusal(&Fault{kind: faultRefuseTagRead, tag: tag}, refusal{status: status, additional: additional})
+}
+
+// PartialTagRead answers the tag's Read Tag with general status 0x06 and the
+// first keep bytes of its value, as a controller does when the value does not
+// fit into the reply: 1756-PM020I-EN-P p. 18: "Any data that fits into the
+// reply packet is returned, even if it does not all fit. If all the data does
+// not fit into the packet, the error 0x06 is returned along with the data."
+// The tag is the handle [Server.PutTag] handed back, as for RefuseTagRead. A
+// Get Attribute Single of the tag is still answered honestly and not counted
+// as a firing: the fault says the tag's value does not fit a Read Tag reply,
+// not that the tag cannot be read, and the input's device-properties queries
+// do not hit it. The session stays registered and its socket open.
+func (s *Server) PartialTagRead(tag *Tag, keep int) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultPartialTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+	if keep < 0 {
+		return s.refuse(faultPartialTagRead, "keep %d is negative: a reply cannot carry %d of the tag's %d bytes", keep, keep, len(tag.value))
+	}
+	if keep >= len(tag.value) {
+		return s.refuse(faultPartialTagRead, "keep %d is the tag's whole value of %d bytes or more of it: data that all fits is returned with a success status, so no part of it is partial", keep, len(tag.value))
+	}
+
+	return s.armFault(&Fault{kind: faultPartialTagRead, tag: tag, keep: keep})
 }
 
 func (s *Server) arm(kind faultKind) *Fault {

@@ -20,7 +20,9 @@
 // request on command. It serves unconnected Read Tag and Get Attribute
 // Single, the two read services the eip input sends, from a tag table the
 // test fills. It answers a read of a path the table does not hold with a CIP
-// status and keeps the connection open.
+// status and keeps the connection open. [Server.PartialTagRead] answers a
+// Read Tag with status 0x06 and the bytes of the tag's value that fit, as a
+// controller does when the value does not fit into the reply.
 //
 // A test builds a server with [New], arms one fault, runs its client against
 // [Server.Host] and [Server.Port], and asserts what the client did and that
