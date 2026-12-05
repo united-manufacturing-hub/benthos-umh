@@ -319,6 +319,9 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 			}
 			// counted before the client can see the fault, see Fault.Count
 			f.tookEffect()
+			if f.kind == faultRouteRefuseTagRead {
+				return c.reply(hdr, 0, rrReply(routingError(f.refusal.status, f.refusal.remainingPathSize, f.refusal.additional)))
+			}
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, f.refusal.status, f.refusal.additional)))
 		}
 
@@ -431,6 +434,15 @@ func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
 // 2-4.2): the request's service with the reply bit, reserved, the general
 // status, the size of the additional status words, and the words themselves
 // in wire order. The reply's data follows it.
+// routingError is an unsuccessful Unconnected Send reply, Volume 1 Table
+// 3-5.24: the Unconnected Send's service with the reply bit, reserved, the
+// general status, the size of the additional status words, the words in wire
+// order, and the remaining path size. 0x01 with 0x0311 and 3 words is
+// D2 00 01 01 11 03 03.
+func routingError(status byte, remainingPathSize byte, additional []uint16) []byte {
+	return append(routerReply(serviceUnconnectedSend, status, additional), remainingPathSize)
+}
+
 func routerReply(service byte, status byte, additional []uint16) []byte {
 	out := []byte{service | serviceReplyBit, 0, status, byte(len(additional))}
 	for _, w := range additional {

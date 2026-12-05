@@ -41,15 +41,56 @@ type statusError struct {
 	remainingPath byte
 }
 
-// IsStatusReply reports whether err, through any number of %w wraps, is a
-// reply in which the controller answered a read with a CIP status: a refused
-// request, a routing error or a partial transfer. The session that carried
-// such a read is up. A nil error, or an error the client raised itself, such
-// as a lost socket, reports false.
-func IsStatusReply(err error) bool {
-	var status *statusError
+// ReplyStatus is the status a CIP reply carried, as a reader outside this
+// package sees it: the general status, every additional status word in wire
+// order, the remaining path size of a routing error, and the data a reply
+// attached after its status.
+//
+// It is deliberately not named CIPStatus: gologix, which this package
+// imports, already exports CIPStatus, a byte, and a second type of the same
+// name reading a different thing would be a trap for the next reader.
+type ReplyStatus struct {
+	e *statusError
+}
 
-	return errors.As(err, &status)
+// GeneralStatus returns the reply's general status code.
+func (s ReplyStatus) GeneralStatus() byte {
+	return s.e.general
+}
+
+// AdditionalStatus returns every additional status word the reply carried,
+// in wire order. The first word is the primary extended error code; the
+// words after it are its parameters.
+func (s ReplyStatus) AdditionalStatus() []uint16 {
+	return s.e.additional
+}
+
+// RemainingPath returns the reply's Remaining Path Size. Present is false
+// when the reply carried none: only a routing error's reply does, and zero
+// is a valid size, so Present is what says whether Words means anything.
+func (s ReplyStatus) RemainingPath() gologix.RemainingPath {
+	return gologix.RemainingPath{Words: s.e.remainingPath, Present: s.e.routing}
+}
+
+// ReplyData returns the data the reply carried after its status. A routing
+// error carries its remaining path size there instead, and reports nil here,
+// so a caller never reads the one as the other.
+func (s ReplyStatus) ReplyData() []byte {
+	return s.e.data
+}
+
+// StatusOf returns the CIP status err carries and whether it carries one,
+// through any number of %w wraps, so a transport may add its own context
+// around the refusal. It is the one helper for reading this transport's
+// status out of an error, so a caller never type-asserts for itself. A nil
+// error, or one without a status, reports false.
+func StatusOf(err error) (ReplyStatus, bool) {
+	var status *statusError
+	if errors.As(err, &status) {
+		return ReplyStatus{e: status}, true
+	}
+
+	return ReplyStatus{}, false
 }
 
 func (e *statusError) Error() string {
