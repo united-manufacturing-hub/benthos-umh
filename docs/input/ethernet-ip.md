@@ -117,7 +117,7 @@ input:
 `messagingMode` decides how the input talks to the controller. Both modes first open a session: the EtherNet/IP registration on the TCP connection that every request travels in.
 
 * `connected` also opens a CIP connection with a Forward Open request, the way the input always read before. Today an unset field behaves the same way.
-* `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open with a CIP status, the error says that it may still be readable without a connection and names this setting.
+* `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open with a CIP status, the error says that it may still be readable without a connection and names this setting. A refused connection path is the exception; see Connection handling.
 
 The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed. The field deliberately has no default. Today an unset field behaves like `connected`, but it is not the same as `connected`: a later version will give it its own meaning ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
 
@@ -199,6 +199,8 @@ If the PLC refuses a connection, the input closes the TCP connection of that att
 
 The error of a refused Forward Open names the controller's own reason, for example `general status 0x01 (connection failure), additional status 0x031C`. The general status comes with its meaning, or `unknown` for a code the input has no meaning for. Every additional status word follows as a bare hex value, in the order the controller sent it, without an interpretation: look it up in the controller's documentation. `0x031C`, for example, is ODVA's code for a miscellaneous connection failure, so the controller gives no more specific reason. For a routing error the message also names the remaining path size, for example `remaining path size 2 words`.
 
+If the controller refuses the Forward Open with a CIP status, the input waits before the next attempt: twice the `pollRate` after the first refusal, doubling after each further refusal, up to one minute. A successful connection resets the wait. If the controller rejects the connection path (extended status `0x0311`, `0x0312` or `0x0315`), the input retries once a minute and its error names the configured `path` and asks you to check it against the controller's configuration; `messagingMode: unconnected` does not help, because it sends the same path. Failures without a CIP status, such as an unreachable device, are retried at Benthos's pace only. A `pollRate` of 0 disables this wait.
+
 If the input loses a connection before it has delivered the values of a poll, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. The input reports the lost connection to Benthos before that wait, not after it. If the input has delivered at least one poll on the connection, it reconnects after Benthos's fixed delay of 100 ms. If none of the configured tags and attributes can be read, the input waits one `pollRate`. Whether it reconnects depends on why the reads failed:
 
 * In `unconnected` mode, if the controller answered every failed read with an error status, such as a partial transfer or an unknown tag, the session works. The input keeps it and polls again. A refusal by a communication module on the CIP route, for example because the CPU was removed or the Unconnected Send timed out, also counts as such an answer: the input keeps the session and logs the failure every poll instead of reconnecting.
@@ -216,7 +218,7 @@ The input polls the configured tags and attributes; a CIP read carries no acknow
 
 ### State
 
-The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
+The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
 
 ### Time
 
@@ -224,7 +226,7 @@ The input carries no timestamps of its own: a CIP read returns values, not the t
 
 ### Errors
 
-A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect. The delay between attempts grows by a factor of 1.5 from 100 ms to one second. The Connection handling section describes the wait before a reconnect. The input waits one `pollRate` when the session has not delivered a poll yet. It also waits one `pollRate` when none of the configured items could be read. Otherwise it reconnects after Benthos's fixed delay of 100 ms. How a refused connection backs off, and which refusals stop the retries, is [ENG-8527](https://linear.app/united-manufacturing-hub/issue/ENG-8527).
+A tag whose read fails is skipped and logged by name, and the other tags of the same poll are published. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect. The delay between attempts grows by a factor of 1.5 from 100 ms to one second. The Connection handling section describes the wait before a reconnect. The input waits one `pollRate` when the session has not delivered a poll yet. It also waits one `pollRate` when none of the configured items could be read. Otherwise it reconnects after Benthos's fixed delay of 100 ms. How long the input waits after a refused Forward Open is described under Connection handling.
 
 ### Limits
 
