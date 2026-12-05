@@ -103,7 +103,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 
 			err := input.Connect(ctx)
 			Expect(err).To(HaveOccurred())
-			Expect(refuse.Count()).To(Equal(2), "the refusal did not answer both Forward Opens, so this spec proved nothing")
+			Expect(refuse.Count()).To(Equal(1), "the refusal did not answer the Forward Open, so this spec proved nothing")
 			Expect(err.Error()).To(ContainSubstring(refusedOpener))
 			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("0x%04X", code)),
 				"the error must show the extended status")
@@ -138,7 +138,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 	// general status 0x01; a parameter word or another general status that
 	// holds 0x0311 or 0x0312 is no route-path refusal.
 	DescribeTable("treats a refusal as route-path only for general status 0x01 and the first additional word",
-		func(ctx SpecContext, status byte, additional []uint16, shown string) {
+		func(ctx SpecContext, status byte, additional []uint16, shown string, forwardOpens int) {
 			srv := faulteip.New(GinkgoT())
 			refuse := srv.RefuseForwardOpen(status, 0, additional...)
 			input := inputAt(srv)
@@ -153,15 +153,17 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 			// paced by two poll intervals, not a minute: the controller is
 			// asked again
 			Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(shown)))
-			Expect(refuse.Count()).To(BeNumerically(">=", 3), "the second attempt did not reach the controller, so this spec proved nothing")
+			Expect(refuse.Count()).To(Equal(forwardOpens), "the second attempt did not reach the controller, so this spec proved nothing")
 			Expect(srv.Conns()).To(HaveLen(2), "the input waited a minute on a refusal that is not route-path")
 
 			Expect(input.Close(ctx)).To(Succeed())
 		},
-		// gologix lowers its connection size for good after 0x0109, so the
-		// second attempt sends only the standard Forward Open
-		Entry("0x0109 whose parameter word is 0x0312", byte(0x01), []uint16{0x0109, 0x0312}, "0x0109"),
-		Entry("general status 0x0C with first word 0x0311", byte(0x0C), []uint16{0x0311}, "0x0311"),
+		// 0x0109 makes gologix retry at the standard size in the same
+		// connect and keep that size, so the second attempt sends only the
+		// standard Forward Open: three in all. Any other refusal is one
+		// Forward Open per attempt.
+		Entry("0x0109 whose parameter word is 0x0312", byte(0x01), []uint16{0x0109, 0x0312}, "0x0109", 3),
+		Entry("general status 0x0C with first word 0x0311", byte(0x0C), []uint16{0x0311}, "0x0311", 2),
 	)
 
 	// The count resets when the controller grants the connect, so a later

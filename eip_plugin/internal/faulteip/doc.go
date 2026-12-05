@@ -94,8 +94,10 @@
 // # Example
 //
 // A PLC that refuses every connection. The client's Connect fails, and the
-// connection it opened must not stay open on the PLC. A bare gologix client
-// fails this test, because its Connect leaves the socket open:
+// connection it opened must not stay open on the PLC. The fork's Connect
+// closes the socket of a failed connect itself, so a bare client passes
+// this; the pattern below is how a test witnesses the close either way, and
+// goes red against a client that leaks:
 //
 //	func TestRefusedConnectClosesTheSocket(t *testing.T) {
 //		srv := faulteip.New(t) // registers Close and the Err check with t.Cleanup
