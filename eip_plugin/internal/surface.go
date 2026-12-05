@@ -14,8 +14,9 @@
 
 //go:build ignore
 
-// surface.go counts the exported surface that check.sh gates. It parses the
-// files Go builds into the package and prints three lines: the number of
+// surface.go counts the exported surface that check-surface.sh gates. Run
+// from a package directory, it parses the files Go builds into that package
+// and prints three lines: the number of
 // exported declarations, the number of exported struct types, and the number
 // of exported struct fields, followed by each such field. It exits nonzero
 // when the package does not parse.

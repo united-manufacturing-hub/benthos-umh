@@ -94,12 +94,18 @@ test: setup-test-deps
 test-schema-export: $(GOTESTSUM)
 	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
 
-# faulteip's tests use plain testing, which Ginkgo cannot report, so gotestsum
-# runs them and writes their JUnit report. check.sh first fails the target
-# if faulteip's exported surface no longer matches its BUDGET.
+# faulteip's tests use plain testing, which Ginkgo cannot report, so
+# gotestsum runs them and writes their JUnit report; every other eip package,
+# unconnected included, is a Ginkgo suite. check-surface.sh gates the
+# exported surface of faulteip and unconnected first: each call passes the
+# package's exact number of exported declarations, and a pull request that
+# changes one updates it here with the reason beside it.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
-	@eip_plugin/internal/faulteip/check.sh
+# 45: faulteip's fault server API
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/faulteip 45
+# 7: Client, NewClient and the five CIPReader methods on Client
+	@eip_plugin/internal/check-surface.sh eip_plugin/internal/unconnected 7
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip ./eip_plugin/...
 	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile test-reports/$@-faulteip.xml) -- -race ./eip_plugin/internal/faulteip/...
 
