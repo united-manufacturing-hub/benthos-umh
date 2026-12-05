@@ -54,6 +54,8 @@ The following options can be specified in the `benthos.yaml` configuration file:
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
+    path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; lint and startup refuse an odd number of bytes unless allowOddLengthPath is true
+    allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     listAllTags: false | true # (currently not supported)
     useMultiRead: false | true # (currently not supported)
@@ -76,6 +78,34 @@ You can specify the endpoint in the configuration file. Node endpoints are autom
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
+    tags:
+      - name: "tagName"
+        type: "bool"
+```
+
+**Path**
+
+The `path` is the CIP route path from the device at `endpoint` to the controller. It is a list of numbers from 0 to 255, separated by commas; spaces around the commas are allowed. The numbers come in pairs: a port, then the link address on that port. On the backplane (port 1) the link address is the chassis slot.
+
+* `1,0`: the backplane, slot 0. This is the default.
+* `1,3`: the backplane, slot 3.
+* `1,2,2,5,1,0`: the backplane to the bridge module in slot 2, out of its port 2 to node 5, then that chassis's backplane to slot 0.
+* `path: ''`: no route, for a device that needs no routing, such as a Micro820.
+
+An Ethernet hop, whose link address is an IP address, cannot be written in this syntax. The input checks only that each number is from 0 to 255, not what it means: a port from 1 to 14 is written as its number, and a larger port needs CIP's extended port form, which this syntax does not build.
+
+`benthos lint` and the input at startup refuse a path with an odd number of bytes, such as `1,0,1`. If your path is refused, first check the path for a missing slot number.
+
+The connection request counts the size of the path in 16-bit words. Right after the path, the input adds the address of the controller's Message Router, which answers the reads. An odd path shifts that address by one byte, so a controller that follows CIP misreads the route. An odd path can only have worked with a device that ignores the path.
+
+If an odd path worked with your device, set `allowOddLengthPath: true`. The input then starts with the odd path and warns at startup while the setting is on and the path is odd. Set it back to `false` to restore the check.
+
+```yaml
+input:
+  ethernetip:
+    endpoint: '127.0.0.1:44818'
+    path: '1,0,1'
+    allowOddLengthPath: true
     tags:
       - name: "tagName"
         type: "bool"
@@ -141,3 +171,11 @@ This is not yet implemented and currently not set to a specific timeline.
 **MultiRead (not yet implemented)**
 
 This is not yet implemented and currently not set to a specific timeline, but will improve reading time out of your plc if it supports this service.
+
+**Connection handling**
+
+If the PLC refuses a connection, the input closes the TCP connection of that attempt, so no session stays open on the PLC. Benthos then retries. The delay between attempts grows by a factor of 1.5 from 100 ms to one second, and each delay varies randomly by up to 50 %.
+
+If the input loses a connection before it has delivered the values of a poll, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. The input reports the lost connection to Benthos before that wait, not after it. If the input has delivered at least one poll on the connection, it reconnects after Benthos's fixed delay of 100 ms. If none of the configured tags and attributes can be read, the input closes the connection, waits one `pollRate` and reconnects.
+
+The input reads the device information (vendor, device type, product code, serial and name) once, on its first successful connection, and logs it. If the PLC drops the connection while the input reads the device information, that connection attempt fails. The next attempt does not read the device information.

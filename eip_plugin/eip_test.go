@@ -16,7 +16,9 @@ package eip_plugin_test
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
+	"strconv"
 	"unsafe"
 
 	"github.com/danomagnum/gologix"
@@ -80,6 +82,167 @@ tags:
 			Expect(eipInput).NotTo(BeNil())
 
 			Expect(eipInput.Items).To(HaveLen(14))
+		})
+	})
+})
+
+// The spec above carries the old, permanently skipped ParseYAML harness.
+// Everything below is the live way to test config parsing: ParseYAML, then
+// NewEthernetIPInput, then the exported test hook to reach the input.
+
+// oneTagYAML is the smallest data block that parses: the specs around the
+// path field exercise only the path, so nothing else may distract.
+const oneTagYAML = `
+tags:
+  - name: bool
+    type: bool
+`
+
+// parseEthernetIPConfig runs a config the way a user's benthos.yaml reaches
+// the input: ParseYAML, then the constructor. A non-nil log lets a spec read
+// what the input said at startup.
+func parseEthernetIPConfig(confYAML string, log *service.Logger) (*EIPInput, error) {
+	env := service.NewEnvironment()
+	parsedConf, err := EthernetIPConfigSpec.ParseYAML(confYAML, env)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := []service.MockResourcesOptFn{}
+	if log != nil {
+		opts = append(opts, service.MockResourcesOptUseLogger(log))
+	}
+	mgr := service.MockResources(opts...)
+	input, err := NewEthernetIPInput(parsedConf, mgr)
+	if err != nil {
+		return nil, err
+	}
+	return GetUnderlyingEIPInputForTest(input), nil
+}
+
+var _ = Describe("EthernetIP config parsing", func() {
+	type pathRow struct {
+		path         string
+		expectedPath []byte
+		mustRefuse   bool
+	}
+
+	pathConf := func(path string) string {
+		return "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) + "\npollRate: 1000" + oneTagYAML
+	}
+
+	DescribeTable("the path field",
+		func(row pathRow) {
+			eipInput, err := parseEthernetIPConfig(pathConf(row.path), nil)
+			if row.mustRefuse {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(strconv.Quote(row.path)),
+					"the error must name the offending value")
+				Expect(err.Error()).To(ContainSubstring("allowOddLengthPath"),
+					"the refusal must name the escape hatch, or the user is stuck")
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput).NotTo(BeNil())
+			Expect(eipInput.Controller.Path).NotTo(BeNil())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal(row.expectedPath))
+		},
+		Entry("backplane port 1, slot 0", pathRow{
+			path:         "1,0",
+			expectedPath: []byte{0x01, 0x00},
+		}),
+		Entry("backplane port 1, slot 3", pathRow{
+			path:         "1,3",
+			expectedPath: []byte{0x01, 0x03},
+		}),
+		Entry("empty path is a zero-length route path", pathRow{
+			path:         "",
+			expectedPath: []byte{},
+		}),
+		Entry("one element is rejected at startup", pathRow{
+			path:       "1",
+			mustRefuse: true,
+		}),
+		Entry("three elements are rejected at startup", pathRow{
+			path:       "1,0,1",
+			mustRefuse: true,
+		}),
+	)
+
+	// benthos lint runs before startup, often in CI, so it must refuse what
+	// startup refuses: a green lint followed by a refused start is a bridge
+	// that fails only in production.
+	DescribeTable("benthos lint on the path field",
+		func(path string, allowOddLengthPath bool, mustRefuse bool) {
+			confYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  path: " + strconv.Quote(path) +
+				"\n  allowOddLengthPath: " + strconv.FormatBool(allowOddLengthPath) +
+				"\n  tags:\n    - name: bool\n      type: bool\n"
+			err := service.NewStreamBuilder().AddInputYAML(confYAML)
+			if mustRefuse {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(strconv.Quote(path)),
+					"the lint error must name the offending value")
+				Expect(err.Error()).To(ContainSubstring("allowOddLengthPath"),
+					"the lint error must name the escape hatch")
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+		},
+		Entry("an even path passes", "1,0", false, false),
+		Entry("the empty path passes", "", false, false),
+		Entry("one element is refused", "1", false, true),
+		Entry("three elements are refused", "1,0,1", false, true),
+		Entry("three elements pass with the escape hatch", "1,0,1", true, false),
+		Entry("spaces around the commas are counted like startup counts them", " 1 , 0 , 1 ", false, true),
+		// startup names the bad element; lint must not send the user to
+		// allowOddLengthPath for it
+		Entry("a trailing comma is left to startup", "1,0,", false, false),
+		Entry("an empty element is left to startup", "1,,0", false, false),
+		Entry("a number above 255 is left to startup", "1,0,300", false, false),
+	)
+
+	Describe("the allowOddLengthPath escape hatch", func() {
+		// capturedLogger returns a logger the spec can read, so it can see
+		// the startup warning the escape hatch owes the user.
+		capturedLogger := func() (*service.Logger, *logRecords) {
+			records := &logRecords{}
+			return service.NewLoggerFromSlog(slog.New(records)), records
+		}
+
+		It("lets the same odd-byte config through and warns that the guard is off", func() {
+			log, records := capturedLogger()
+			confYAML := "endpoint: 127.0.0.1\npath: \"1,0,1\"\nallowOddLengthPath: true\npollRate: 1000" + oneTagYAML
+
+			eipInput, err := parseEthernetIPConfig(confYAML, log)
+			Expect(err).NotTo(HaveOccurred(), "the escape hatch must let the config start")
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00, 0x01}))
+
+			warnings := records.messages(slog.LevelWarn)
+			Expect(warnings).NotTo(BeEmpty(), "using an escape hatch must be told, not silent")
+			Expect(warnings).To(ContainElement(ContainSubstring("allowOddLengthPath")),
+				"the warning must name the setting")
+			Expect(warnings).To(ContainElement(ContainSubstring(`"1,0,1"`)),
+				"the warning must name the odd path")
+			Expect(warnings).To(ContainElement(ContainSubstring("Set allowOddLengthPath back to false to restore the check.")),
+				"the warning must say how to switch the hatch back")
+		})
+
+		It("starts an even path with the hatch set and says nothing, because nothing odd is sent", func() {
+			log, records := capturedLogger()
+			confYAML := "endpoint: 127.0.0.1\npath: \"1,0\"\nallowOddLengthPath: true\npollRate: 1000" + oneTagYAML
+
+			eipInput, err := parseEthernetIPConfig(confYAML, log)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00}))
+			Expect(records.messages(slog.LevelWarn)).To(BeEmpty())
+		})
+
+		It("says nothing when the hatch is not set", func() {
+			log, records := capturedLogger()
+			eipInput, err := parseEthernetIPConfig(pathConf("1,0"), log)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00}))
+			Expect(records.messages(slog.LevelWarn)).To(BeEmpty())
 		})
 	})
 })

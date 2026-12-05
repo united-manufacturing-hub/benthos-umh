@@ -45,7 +45,20 @@ type EIPInput struct {
 
 	// EIP client for communicatino
 	CIP CIPReader
-	//	Client *gologix.Client
+
+	// set once the device properties were queried, see Connect
+	queriedDeviceProperties bool
+
+	// set once the current session delivered a read, see ReadBatch
+	sessionDelivered bool
+
+	// set by ReadBatch when it gives up a session; the next Connect waits a
+	// pollRate first, see ReadBatch
+	pauseBeforeConnect bool
+
+	// zero means socketTimeoutDefault; only tests set it
+	socketTimeout time.Duration
+
 	Log *service.Logger
 }
 
@@ -90,7 +103,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("").Default("1,0")).
+	Field(service.NewStringField("path").Description("CIP route path from the device at endpoint to the controller: comma-separated numbers from 0 to 255, in pairs of port and link address. Each number is sent as one byte, and the input checks only the 0 to 255 range, not what the byte means: a port byte from 1 to 14 is that port, and a larger port needs CIP's extended port form, which this syntax does not build. "+
+		"Port 1 is the backplane, where the link address is the chassis slot. "+
+		"'1,0' is backplane slot 0; '1,3' is slot 3; '1,2,2,5,1,0' goes over the backplane to a bridge in slot 2, out its port 2 to node 5, then to backplane slot 0. "+
+		"Leave it empty for a device that needs no routing, such as a Micro820. "+
+		"An Ethernet hop (IP address) cannot be written in this syntax. "+
+		"A path with an odd number of bytes is refused by benthos lint and at startup unless allowOddLengthPath is true.").
+		Default("1,0").
+		Examples("1,0", "1,3", "")).
+	Field(service.NewBoolField("allowOddLengthPath").
+		Description("Lets the input start with a path that has an odd number of bytes, which it otherwise refuses at startup. "+
+			"The input adds the controller's Message Router address right after the path, so with an odd path a controller that follows CIP misreads the route; set this only if such a path, e.g. '1,0,1', worked with your device before. "+
+			"While it is set and the path is odd, the input warns at startup; set it back to false to restore the check.").
+		Default(false).
+		Examples(true, false).
+		Advanced()).
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
@@ -104,7 +131,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
 		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
-		Description(""))
+		Description("")).
+	// The same even-byte guard as buildCIPPath, so that `benthos lint` refuses
+	// what startup refuses. One number is one byte, so counting the numbers
+	// counts the bytes. A path with an element that is not a number from 0 to
+	// 255 passes here: startup refuses it naming the element, and the
+	// escape hatch this message names would not help.
+	LintRule(`
+let path = this.path.or("1,0").string()
+let elements = $path.split(",").map_each(e -> e.trim())
+let numbers = $elements.all(e -> e.re_match("^[0-9]+$") && e.number().catch(256) <= 255)
+let odd = $path != "" && $numbers && $elements.length() % 2 != 0
+root = if this.allowOddLengthPath.or(false) != true && $odd {
+  "invalid CIP path %q: an odd count of numbers, but each number is one byte and a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway".format($path)
+}
+`)
 
 // NewEthernetIPInput is the constructor function for EthernetIPInput. It parses the plugin configuration,
 // establishes a connection with the Ethernet/IP device, and initializes the input plugin instance.
@@ -130,6 +171,11 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	}
 
 	useMultiRead, err := conf.FieldBool("useMultiRead")
+	if err != nil {
+		return nil, err
+	}
+
+	allowOddLengthPath, err := conf.FieldBool("allowOddLengthPath")
 	if err != nil {
 		return nil, err
 	}
@@ -171,9 +217,15 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		}
 	}
 
-	controller, err := parseController(endpoint, path)
+	controller, err := parseController(endpoint, path, allowOddLengthPath)
 	if err != nil {
 		return nil, err
+	}
+
+	if allowOddLengthPath && controller.Path.Len()%2 != 0 {
+		// The escape hatch of the even-byte guard is in use: the user is
+		// told here, once, at startup.
+		mgr.Logger().Warnf("allowOddLengthPath is set and path %q has an odd number of bytes: the input adds the Message Router address right after it, so a controller that follows CIP misreads the route. Set allowOddLengthPath back to false to restore the check.", path)
 	}
 
 	m := &EIPInput{
@@ -204,25 +256,34 @@ func init() {
 	}
 }
 
-// keep-alive stays off because the poll loop already holds the session open
-func (g *EIPInput) newCIPClient() *gologix.Client {
-	return &gologix.Client{
+// newCIPClient returns a client with keep-alive off, because the poll loop
+// already holds the session open, and with AutoConnect off, so that every
+// reconnect goes through Connect and gologixClient's cleanup. gologix's own
+// reconnect inside a read would skip that cleanup and leak the session of a
+// refused reconnect.
+func (g *EIPInput) newCIPClient() CIPReader {
+	timeout := g.socketTimeout
+	if timeout == 0 {
+		timeout = socketTimeoutDefault
+	}
+
+	return gologixClient{&gologix.Client{
 		Controller:         *g.Controller,
 		VendorId:           vendorIdDefault,
 		ConnectionSize:     connSizeLargeDefault,
-		AutoConnect:        true,
+		AutoConnect:        false,
 		KeepAliveAutoStart: false,
 		KeepAliveFrequency: keepAliveFreq,
 		KeepAliveProps:     []gologix.CIPAttribute{1, 2, 3, 4, 10},
 		// this is the Request Packet Interval
 		RPI:           g.PollRate,
-		SocketTimeout: socketTimeoutDefault,
+		SocketTimeout: timeout,
 		KnownTags:     make(map[string]gologix.KnownTag),
 		Logger:        cipLogger{log: g.Log},
-	}
+	}}
 }
 
-func (g *EIPInput) Connect(_ context.Context) error {
+func (g *EIPInput) Connect(ctx context.Context) error {
 	if g.CIP == nil {
 		g.CIP = g.newCIPClient()
 	}
@@ -231,16 +292,46 @@ func (g *EIPInput) Connect(_ context.Context) error {
 		return nil
 	}
 
-	err := g.CIP.Connect()
+	if g.pauseBeforeConnect {
+		g.pauseBeforeConnect = false
+
+		err := g.pause(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	// pause may pick its timer when the context ended at the same time, and
+	// gologix's Connect does not watch the context
+	err := ctx.Err()
 	if err != nil {
-		g.Log.Errorf("Failed to connect to EIP controller: %v", err)
 		return err
 	}
 
-	// just an example which works for WAGO maybe reproducible for other devices
-	err = g.logDeviceProperties()
+	g.sessionDelivered = false
+
+	// Benthos logs the returned error once per attempt
+	err = g.CIP.Connect()
 	if err != nil {
-		g.Log.Warnf("Unable to get device properties: %v", err)
+		return err
+	}
+
+	// query once per input: a device that drops the session on these
+	// queries would otherwise never get past Connect
+	if !g.queriedDeviceProperties {
+		g.queriedDeviceProperties = true
+
+		// just an example which works for WAGO maybe reproducible for other devices
+		err = g.logDeviceProperties()
+		if err != nil {
+			// gologix disconnects on a transport error; returning nil would
+			// report a connection that is gone
+			if !g.CIP.Connected() {
+				return fmt.Errorf("lost connection while reading device properties: %w", err)
+			}
+
+			g.Log.Warnf("Unable to get device properties: %v", err)
+		}
 	}
 
 	g.Log.Infof("EIP connection established at %s", g.Controller.IpAddress)
@@ -314,6 +405,17 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				g.Log.Errorf("Lost connection to EIP controller: %v", err)
 				g.disconnect()
 
+				// the next Connect usually succeeds, so Benthos waits only
+				// its fixed 100 ms, not its connect backoff: without a
+				// pause, a PLC that drops every read would get many new
+				// sessions per second, whatever the pollRate.
+				// A session that delivered may have hit an idle timeout
+				// behind a long pollRate, and pausing then would skip every
+				// other poll.
+				// The pause is in Connect, not here: Benthos reports the
+				// lost connection only once ReadBatch returns.
+				g.pauseBeforeConnect = !g.sessionDelivered
+
 				return nil, nil, service.ErrNotConnected
 			}
 
@@ -332,13 +434,13 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 	if len(msgs) == 0 && failed > 0 {
 		g.Log.Errorf("None of the %d configured items could be read, requesting reconnect", failed)
 		g.disconnect()
-
-		err := g.pause(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
+		g.pauseBeforeConnect = true
 
 		return nil, nil, service.ErrNotConnected
+	}
+
+	if len(msgs) > 0 {
+		g.sessionDelivered = true
 	}
 
 	err := g.pause(ctx)
