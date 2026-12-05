@@ -599,11 +599,12 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 
 var _ = Describe("ethernetip input in a running stream against a PLC that refuses every connection", func() {
 	// As in production, Benthos's own retry loop drives Connect, with a
-	// backoff that grows from 100 ms to about a second. Unlike the rows
-	// above, the earlier sockets are unreachable here once gologix overwrites its reference, and the GC
-	// would close them through their finalizers and hide a leak, so the GC is
-	// off for this row. An explicit runtime.GC() would still run; nothing on
-	// this path calls one.
+	// backoff that grows from 100 ms to about a second, on top of the
+	// input's own wait after a refusal. Unlike the rows above, the earlier
+	// sockets are unreachable here once gologix overwrites its reference, and
+	// the GC would close them through their finalizers and hide a leak, so
+	// the GC is off for this row. An explicit runtime.GC() would still run;
+	// nothing on this path calls one.
 	It("closes the session of every failed attempt while it retries", func(ctx SpecContext) {
 		DeferCleanup(debug.SetGCPercent, debug.SetGCPercent(-1))
 		DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
@@ -627,7 +628,10 @@ ethernetip:
 
 		stop := runStream(ctx, stream)
 
-		const retries = 4
+		// after each refusal the input waits two poll intervals, then four:
+		// on this row's 1 s pollRate attempts land at about 0 s, 2 s and 6 s,
+		// and three fit the window with margin for a loaded runner
+		const retries = 3
 		Eventually(func() int { return len(srv.Conns()) }).
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
@@ -1003,57 +1007,29 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	})
 })
 
-// controlPort is the TCP port gologix's ListenAndServe binds, the EtherNet/IP
-// default. It also binds UDP port 2222.
-const controlPort = 44818
-
-// controlReservation holds controlPort from the start of the suite until the
-// control binds it. The port lies in Linux's ephemeral range (32768-60999),
-// and the control is Serial, so it runs last: by then every faulteip
-// listener and client socket of the process has drawn a port from that
-// range, and one of them may hold 44818. The kernel hands out no ephemeral
-// port that a listener holds, so the reservation keeps it free.
-// controlReservationErr is why the reservation failed, for example a
-// simulator on the port; the control reports it instead of the suite.
-var (
-	controlReservation    net.Listener
-	controlReservationErr error
-)
-
-// Serial specs run on process 1 only, so only process 1 reserves the port.
-var _ = BeforeSuite(func() {
-	if GinkgoParallelProcess() != 1 {
-		return
-	}
-	controlReservation, controlReservationErr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
-	DeferCleanup(func() {
-		if controlReservation != nil {
-			_ = controlReservation.Close()
-		}
-	})
-})
-
-var startControl = sync.OnceValue(func() error {
-	// a simulator or a stale process on the port would answer in the
-	// control's place, so the port must be free before the server binds it;
-	// the reservation proves it was, and is released for the server
-	if controlReservationErr != nil {
-		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, controlReservationErr)
-	}
-	if controlReservation == nil {
-		return fmt.Errorf("could not set the test up: port %d was not reserved on parallel process %d", controlPort, GinkgoParallelProcess())
-	}
-	err := controlReservation.Close()
-	controlReservation = nil
+// startControl starts gologix's server once per test process and returns the
+// TCP port it listens on. The server is handed listeners on ports the kernel
+// picks: its ListenAndServe binds the fixed EtherNet/IP port 44818, which
+// lies inside Linux's ephemeral range (32768-60999), so any open client
+// socket of this suite, or of another package's suite running beside it, may
+// already hold it as its local port. Reserving 44818 up front cannot fix
+// that: the holder is in another process and may take it before this one
+// starts.
+var startControl = sync.OnceValues(func() (uint, error) {
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return fmt.Errorf("could not set the test up: %w", err)
+		return 0, fmt.Errorf("could not set the test up: %w", err)
+	}
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		return 0, errors.Join(fmt.Errorf("could not set the test up: %w", err), tcp.Close())
 	}
 
 	r := gologix.PathRouter{}
 	tags := gologix.MapTagProvider{}
 	path, err := gologix.ParsePath("1,0")
 	if err != nil {
-		return err
+		return 0, errors.Join(err, tcp.Close(), udp.Close())
 	}
 	r.Handle(path.Bytes(), &tags)
 	tags.TagWrite("Counter", int32(42))
@@ -1061,28 +1037,11 @@ var startControl = sync.OnceValue(func() error {
 	srv := gologix.NewServer(&r)
 	srv.Logger = slog.New(slog.DiscardHandler)
 	// The test never closes the server's listeners, so the server runs until
-	// the test process ends. ListenAndServe returns early only when it could
-	// not start, for example when its UDP port 2222 is taken.
-	served := make(chan error, 1)
-	go func() { served <- srv.ListenAndServe() }()
+	// the test process ends. The listeners are bound already, so the client
+	// can connect as soon as this returns.
+	go func() { _ = srv.Serve(tcp, udp) }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case err := <-served:
-			return fmt.Errorf("could not set the test up: gologix server stopped: %w", err)
-		default:
-		}
-
-		conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(controlPort)))
-		if err == nil {
-			return conn.Close()
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("could not set the test up: gologix server did not listen on %d: %w", controlPort, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	return uint(tcp.Addr().(*net.TCPAddr).Port), nil
 })
 
 // The control is gologix's own server, which answers every request a working
@@ -1091,14 +1050,12 @@ var startControl = sync.OnceValue(func() error {
 // our client; one that fails against both points at faulteip. The control
 // comes from the same project as the gologix client, so a protocol misreading
 // the two share passes both. ENG-8441 tracks a control built on another stack.
-//
-// It is Serial because the control is started with ListenAndServe, which binds
-// the fixed EtherNet/IP ports 44818 and 2222, so only one may run per machine.
-var _ = Describe("ethernetip input against gologix's server (control)", Serial, Label("control"), func() {
+var _ = Describe("ethernetip input against gologix's server (control)", Label("control"), func() {
 	It("connects, reads a tag, and connects again after Close", func(ctx SpecContext) {
-		Expect(startControl()).To(Succeed())
+		port, err := startControl()
+		Expect(err).NotTo(HaveOccurred())
 
-		input := inputFor(controllerAt("127.0.0.1", controlPort))
+		input := inputFor(controllerAt("127.0.0.1", port))
 		input.PollRate = 10 * time.Millisecond
 		input.Items = []*CIPReadItem{{TagName: "Counter", CIPDatatype: gologix.CIPTypeDINT}}
 
