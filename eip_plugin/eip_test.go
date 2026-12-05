@@ -169,6 +169,38 @@ var _ = Describe("EthernetIP config parsing", func() {
 		}),
 	)
 
+	// benthos lint runs before startup, often in CI, so it must refuse what
+	// startup refuses: a green lint followed by a refused start is a bridge
+	// that fails only in production.
+	DescribeTable("benthos lint on the path field",
+		func(path string, allowOddLengthPath bool, mustRefuse bool) {
+			confYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  path: " + strconv.Quote(path) +
+				"\n  allowOddLengthPath: " + strconv.FormatBool(allowOddLengthPath) +
+				"\n  tags:\n    - name: bool\n      type: bool\n"
+			err := service.NewStreamBuilder().AddInputYAML(confYAML)
+			if mustRefuse {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(strconv.Quote(path)),
+					"the lint error must name the offending value")
+				Expect(err.Error()).To(ContainSubstring("allowOddLengthPath"),
+					"the lint error must name the escape hatch")
+				return
+			}
+			Expect(err).NotTo(HaveOccurred())
+		},
+		Entry("an even path passes", "1,0", false, false),
+		Entry("the empty path passes", "", false, false),
+		Entry("one element is refused", "1", false, true),
+		Entry("three elements are refused", "1,0,1", false, true),
+		Entry("three elements pass with the escape hatch", "1,0,1", true, false),
+		Entry("spaces around the commas are counted like startup counts them", " 1 , 0 , 1 ", false, true),
+		// startup names the bad element; lint must not send the user to
+		// allowOddLengthPath for it
+		Entry("a trailing comma is left to startup", "1,0,", false, false),
+		Entry("an empty element is left to startup", "1,,0", false, false),
+		Entry("a number above 255 is left to startup", "1,0,300", false, false),
+	)
+
 	Describe("the allowOddLengthPath escape hatch", func() {
 		// capturedLogger returns a logger the spec can read, so it can see
 		// the startup warning the escape hatch owes the user.

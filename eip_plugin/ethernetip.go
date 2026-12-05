@@ -103,12 +103,12 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("CIP route path from the device at endpoint to the controller: comma-separated numbers from 0 to 255, in pairs of port and link address. Each number is sent as one byte, so only ports 1 to 14 can be written. "+
+	Field(service.NewStringField("path").Description("CIP route path from the device at endpoint to the controller: comma-separated numbers from 0 to 255, in pairs of port and link address. Each number is sent as one byte, and the input checks only the 0 to 255 range, not what the byte means: a port byte from 1 to 14 is that port, and a larger port needs CIP's extended port form, which this syntax does not build. "+
 		"Port 1 is the backplane, where the link address is the chassis slot. "+
 		"'1,0' is backplane slot 0; '1,3' is slot 3; '1,2,2,5,1,0' goes over the backplane to a bridge in slot 2, out its port 2 to node 5, then to backplane slot 0. "+
 		"Leave it empty for a device that needs no routing, such as a Micro820. "+
 		"An Ethernet hop (IP address) cannot be written in this syntax. "+
-		"A path with an odd number of bytes is refused at startup unless allowOddLengthPath is true.").
+		"A path with an odd number of bytes is refused by benthos lint and at startup unless allowOddLengthPath is true.").
 		Default("1,0").
 		Examples("1,0", "1,3", "")).
 	Field(service.NewBoolField("allowOddLengthPath").
@@ -131,7 +131,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
 		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
-		Description(""))
+		Description("")).
+	// The same even-byte guard as buildCIPPath, so that `benthos lint` refuses
+	// what startup refuses. One number is one byte, so counting the numbers
+	// counts the bytes. A path with an element that is not a number from 0 to
+	// 255 passes here: startup refuses it naming the element, and the
+	// escape hatch this message names would not help.
+	LintRule(`
+let path = this.path.or("1,0").string()
+let elements = $path.split(",").map_each(e -> e.trim())
+let numbers = $elements.all(e -> e.re_match("^[0-9]+$") && e.number().catch(256) <= 255)
+let odd = $path != "" && $numbers && $elements.length() % 2 != 0
+root = if this.allowOddLengthPath.or(false) != true && $odd {
+  "invalid CIP path %q: an odd count of numbers, but each number is one byte and a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway".format($path)
+}
+`)
 
 // NewEthernetIPInput is the constructor function for EthernetIPInput. It parses the plugin configuration,
 // establishes a connection with the Ethernet/IP device, and initializes the input plugin instance.
