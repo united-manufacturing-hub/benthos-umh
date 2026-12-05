@@ -1,0 +1,3 @@
+kind: fixes
+body: 'EtherNet/IP input (ethernetip): one failed attempt to open the CIP connection, such as a network blip while the bridge and the PLC started together, left the input on the small 511-byte connection instead of 4000 bytes until the bridge restarted, so each poll took more requests. The input now drops to 511 bytes only when the controller refuses the large connection size or does not support it. (ENG-8526)'
+time: 2026-12-04T15:22:27.000000000Z

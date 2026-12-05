@@ -15,10 +15,7 @@
 package eip_plugin
 
 import (
-	"errors"
-	"fmt"
 	"log/slog"
-	"net"
 	"time"
 
 	"github.com/danomagnum/gologix"
@@ -28,12 +25,13 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// These specs pin the two cases in which gologixClient must not close the
-// socket: a Connect on a connected client, and a failed dial. EIPInput never
-// reaches the first, because its Connect returns early on a connected
-// client, so the spec calls gologixClient directly.
+// These specs pin gologixClient's session-handle reset: a Connect on a
+// connected client must not clear the live session's handle, which every
+// later request on that session carries. EIPInput never reaches that case,
+// because its Connect returns early on a connected client, so the spec
+// calls gologixClient directly.
 var _ = Describe("gologixClient", func() {
-	It("keeps the live socket when Connect is refused because the client is already connected", func() {
+	It("keeps the live session's handle when Connect is refused because the client is already connected", func() {
 		srv := faulteip.New(GinkgoT())
 		path, err := gologix.ParsePath("1,0")
 		Expect(err).NotTo(HaveOccurred())
@@ -56,15 +54,4 @@ var _ = Describe("gologixClient", func() {
 		Expect(c.StaleHandleRequests()).To(BeZero(), "a request did not carry the live session's handle")
 		Eventually(c.ClosedByClient()).WithTimeout(2 * time.Second).Should(BeClosed())
 	})
-
-	DescribeTable("dialFailed tells a failed dial from other errors",
-		func(err error, want bool) {
-			Expect(dialFailed(err)).To(Equal(want))
-		},
-		Entry("gologix's wrapped dial error", fmt.Errorf("cannot connect to controller: %w",
-			&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), true),
-		Entry("a read error on an open socket", fmt.Errorf("problem reading header from socket: %w",
-			&net.OpError{Op: "read", Net: "tcp", Err: errors.New("i/o timeout")}), false),
-		Entry("a CIP status", errors.New("bad status on response status: Connection failure"), false),
-	)
 })
