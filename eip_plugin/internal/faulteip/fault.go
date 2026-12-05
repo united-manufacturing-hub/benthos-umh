@@ -195,10 +195,10 @@ func (f *Fault) tookEffect() {
 // fault that answers both makes the whole connect fail.
 
 // RefuseForwardOpen answers every Forward Open with the given CIP general
-// status, remaining path size, and additional status words in wire order,
-// echoing the request's connection triad, as a controller does. gologix logs
-// a 0x01 as "Connection failure". The session stays registered and its socket
-// open.
+// status, remaining path size (in 16-bit words of the Connection_Path, 0 if
+// none), and additional status words in wire order, echoing the request's
+// connection triad, as a controller does. gologix logs a 0x01 as "Connection
+// failure". The session stays registered and its socket open.
 func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
