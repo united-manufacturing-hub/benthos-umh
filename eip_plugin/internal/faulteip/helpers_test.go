@@ -399,6 +399,32 @@ func forwardOpen(service byte, to uint32, tr triad) []byte {
 	return rrCIP(forwardOpenCIP(service, to, tr))
 }
 
+// forwardOpenWithPath is the Forward Open request forwardOpen builds with
+// a connection path behind its fixed fields: a size in words, then the
+// path's bytes, the last field of the request. The fixed fields differ by
+// variant — the Large one's network connection parameters are four bytes
+// longer — so the variant decides where the size byte sits.
+func forwardOpenWithPath(service byte, to uint32, tr triad, path []byte) []byte {
+	const fixedStandard = 42
+	const fixedLarge = 46
+	fixed := fixedStandard
+	if service == serviceLargeFwdOpen {
+		fixed = fixedLarge
+	}
+
+	cip := make([]byte, fixed+len(path))
+	cip[0] = service
+	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
+	binary.LittleEndian.PutUint32(cip[12:], to)
+	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
+	cip[fixed-1] = byte(len(path) / 2)
+	copy(cip[fixed:], path)
+
+	return cpf(0x0000, nil, 0x00B2, cip)
+}
+
 // forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
 // to a CIP part of exactly size bytes starting at the service byte.
 func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {

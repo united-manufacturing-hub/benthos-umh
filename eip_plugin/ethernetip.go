@@ -17,6 +17,7 @@ package eip_plugin
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -47,6 +48,21 @@ const (
 // "may" because some refusals, such as a bad route path, fail an
 // Unconnected Send the same way.
 const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
+
+// newOriginatorSerial returns the originator serial number a client presents
+// in every Forward Open, which with the vendor id and the connection serial
+// number forms the connection triad. It is drawn per client because a target
+// refuses a Forward Open whose triad matches an open connection (CIP Vol 1
+// §3-5.5.2), and gologix seeds the connection serial from the clock, so two
+// inputs sharing a serial and connecting in the same millisecond collide. It
+// is never zero, because a controller may treat a zero one as invalid.
+func newOriginatorSerial() uint32 {
+	for {
+		if serial := rand.Uint32(); serial != 0 {
+			return serial
+		}
+	}
+}
 
 type EIPInput struct {
 	// IP address of the EIP plc
@@ -325,6 +341,7 @@ func (g *EIPInput) newCIPClient() CIPReader {
 	return gologixClient{&gologix.Client{
 		Controller:         *g.Controller,
 		VendorId:           vendorIdDefault,
+		SerialNumber:       newOriginatorSerial(),
 		ConnectionSize:     connSizeLargeDefault,
 		AutoConnect:        false,
 		KeepAliveAutoStart: false,
