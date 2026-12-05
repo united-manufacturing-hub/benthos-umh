@@ -901,17 +901,17 @@ tag_processor:
     return [42, 43];
 `})
 
-	// The counters one message bumps. One draw from the runtime pool, so the
-	// vm_pool counters are fixed: one miss, no hit. ENG-8281 will change these
-	// lines.
-	reportCase(t, probeCase{name: "nodered/metrics-vm-pool", counters: true, inputs: []any{1}, config: `
+	// The counters a stream run bumps for one message through a one-stage
+	// config, so the gate covers what a dashboard sees and not only messages
+	// and logs.
+	reportCase(t, probeCase{name: "nodered/metrics-one-message", counters: true, inputs: []any{1}, config: `
 nodered_js:
   code: |
     msg.payload = "ok";
     return msg;
 `})
 
-	reportCase(t, probeCase{name: "tagproc/metrics-vm-pool", counters: true, inputs: []any{1}, config: `
+	reportCase(t, probeCase{name: "tagproc/metrics-one-message", counters: true, inputs: []any{1}, config: `
 tag_processor:
   defaults: |
     ` + topicMeta + `
