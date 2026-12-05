@@ -551,4 +551,4 @@ replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 //
 // Drop this replace once upstream gologix carries the fork's changes in a release.
 // ENG-8722 tracks the upstream pull requests and the releases that would carry them.
-replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.3

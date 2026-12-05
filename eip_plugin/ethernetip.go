@@ -390,9 +390,9 @@ func init() {
 
 // newCIPClient returns a client with keep-alive off, because the poll loop
 // already holds the session open, and with AutoConnect off, so that every
-// reconnect goes through Connect and gologixClient's cleanup. gologix's own
-// reconnect inside a read would skip that cleanup and leak the session of a
-// refused reconnect.
+// reconnect goes through Connect and its session-handle reset. gologix's own
+// reconnect inside a read would skip that reset and register the next session
+// with the previous one's handle.
 func (g *EIPInput) newCIPClient() CIPReader {
 	timeout := g.socketTimeout
 	if timeout == 0 {
