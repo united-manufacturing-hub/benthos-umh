@@ -33,14 +33,14 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// These specs pin messagingMode (ENG-8530), the field that reads tags without
-// opening a CIP connection: an enum, so a typo is rejected at startup, and no
-// default, so an unset field stays distinguishable from a pinned one for
-// ENG-8531.
+// These specs pin messagingMode: values connected and unconnected,
+// lowercase, an enum so a typo is rejected at startup, and no default, so an
+// unset field, which walks the two transports, stays distinguishable from a
+// pinned one.
 //
-// The client is built once and never replaced, so a reconnect keeps the
-// transport: an unconnected input never sends a Forward Open, or the 1 Hz
-// refusal loop of ENG-8463 comes back on the first reconnect.
+// A pinned transport keeps its client across reconnects: an unconnected
+// input must never send a Forward Open, not on the first connect and not on
+// a reconnect after a transient read failure.
 
 var _ = Describe("the messagingMode field", func() {
 	DescribeTable("parses its values without collapsing an unset field into a pinned one",
@@ -48,7 +48,7 @@ var _ = Describe("the messagingMode field", func() {
 			input, err := parseItemsWithMode(mode, oneDintTagYAML)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(input.MessagingMode).To(Equal(want),
-				"an unset field and a pinned one must stay distinguishable, because ENG-8531 changes only what absence does")
+				"an unset field and a pinned one must stay distinguishable, because only an unset field walks")
 		},
 		Entry("absent is absence, not connected", "", ""),
 		Entry("connected pins the CIP connection", "connected", "connected"),
@@ -126,6 +126,22 @@ ethernetip:
 `)).To(Succeed())
 		Expect(builder.AddOutputYAML("drop: {}")).To(Succeed())
 	})
+
+	// The field's description is its user-facing documentation, and the
+	// size check cannot size four kinds of item: a user-defined type, an
+	// Add-On Instruction, a string and an attribute. The walk of an unset
+	// field refuses to descend for each of them, so a reader whose config
+	// carries a string — an ordinary tag — has to be able to expect from
+	// the description that the input never walks: naming only the first
+	// two left the docs promising less than the code refuses.
+	It("describes every kind of item the size check cannot size", func() {
+		for _, kind := range []string{
+			"user-defined type", "Add-On Instruction", "string", "attribute",
+		} {
+			Expect(MessagingModeDescription).To(ContainSubstring(kind),
+				"the description does not name a %s, which the size check cannot size and the walk refuses to switch for", kind)
+		}
+	})
 })
 
 var _ = Describe("the size check over the configured items", func() {
@@ -141,7 +157,7 @@ tags:
     length: 200
 `)
 		Expect(err).To(HaveOccurred())
-		Expect(err).To(MatchError(`messagingMode: unconnected reads about 500 bytes of data per tag, and "big" needs 800 bytes. Read it over a CIP connection (set messagingMode to connected or leave it unset), or remove it from the tag list`))
+		Expect(err).To(MatchError(`messagingMode: unconnected reads at most 498 bytes of data per tag, because an unconnected reply is at most 504 bytes including its headers, and "big" needs 800 bytes: read it over a CIP connection instead (leave messagingMode unset or set it to connected), or take it out of the list`))
 	})
 
 	It("keeps today's behavior for a connected configuration, big tags included", func() {
@@ -472,7 +488,7 @@ var _ = Describe("the error of a refused Forward Open", func() {
 			"the controller's own status must stay in the error")
 		Expect(err).To(MatchError(ContainSubstring("additional status 0x0100")),
 			"the controller's additional status says why it refused, so it must stay in the error too")
-		Expect(err).To(MatchError(HaveSuffix(". The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag).")),
+		Expect(err).To(MatchError(HaveSuffix(". The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most 498 bytes of data per tag (504 bytes including its headers).")),
 			"the hint must follow the controller's status, name the field and the budget it costs")
 		Expect(refuse.Count()).To(Equal(1), "the refusal never fired, so this spec proved nothing")
 

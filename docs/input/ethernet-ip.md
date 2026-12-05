@@ -57,7 +57,7 @@ input:
     path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; lint and startup refuse an odd number of bytes unless allowOddLengthPath is true
     allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
-    messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection)
+    messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection and switches to unconnected messaging if the controller refuses one)
     listAllTags: false | true # (currently not supported)
     useMultiRead: false | true # (currently not supported)
     attributes:
@@ -116,21 +116,42 @@ input:
 
 `messagingMode` decides how the input talks to the controller. Both modes first open a session: the EtherNet/IP registration on the TCP connection that every request travels in.
 
-* `connected` also opens a CIP connection with a Forward Open request, the way the input always read before. Today an unset field behaves the same way.
-* `unconnected` never opens a CIP connection. It reads every tag as its own Unconnected Send request. This works at controllers that refuse every Forward Open. When a controller refuses a Forward Open with a CIP status, the error says that it may still be readable without a connection and names this setting. A refused connection path is the exception; see Connection handling.
+* Unset (the default): the input opens a CIP connection. If the controller keeps refusing one, the input switches to unconnected messaging. See "When messagingMode is unset" below.
+* `connected`: the input always opens a CIP connection with a Forward Open request and never switches to unconnected messaging. This is how earlier versions of the input read.
+* `unconnected`: the input never opens a CIP connection. It reads every tag as its own Unconnected Send request. Use it for a controller that refuses every Forward Open.
 
-The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed. The field deliberately has no default. Today an unset field behaves like `connected`, but it is not the same as `connected`: a later version will give it its own meaning ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
+The values are case-insensitive. Anything else, including an empty string, is rejected when the configuration is parsed.
 
 **How much a tag can hold**
 
-In `connected` mode, or with `messagingMode` unset, the input first asks for a Large Forward Open connection, 4000 bytes. It drops to the standard Forward Open, 511 bytes, only when the controller refuses the large one for its size: extended status `0x0109` (invalid connection size), or general status `0x08` (service not supported) from a controller without Large Forward Open. It then stays at 511 bytes until the bridge restarts: an input that has already dropped to 511 bytes asks for 511 bytes again after every later refusal and every reconnect, and no refusal returns it to 4000 bytes. Any other refusal of the 4000-byte request is reported with the controller's status, and the next attempt asks for the large size again, after the wait described under Connection handling (once a minute for a refused connection path). The input does not drop to the standard size for such a refusal; to read a controller that only accepts the standard Forward Open but refuses the large one with another code, set `messagingMode: unconnected`.
+In `connected` mode, or with `messagingMode` unset, the input first asks for a Large Forward Open connection, 4000 bytes. It drops to the standard Forward Open, 511 bytes, only when the controller refuses the large one for its size: extended status `0x0109` (invalid connection size), or general status `0x08` (service not supported) from a controller without Large Forward Open. It then stays at 511 bytes until the bridge restarts, or, with `messagingMode` unset, until the input tries a CIP connection again after reading without one: an input that has already dropped to 511 bytes asks for 511 bytes again after every later refusal and every reconnect, and no refusal returns it to 4000 bytes. Any other refusal of the 4000-byte request is reported with the controller's status, and the next attempt asks for the large size again, after the wait described under Connection handling (once a minute for a refused connection path). The input does not drop to the standard size for such a refusal; to read a controller that only accepts the standard Forward Open but refuses the large one with another code, set `messagingMode: unconnected`.
 
-In `unconnected` mode the input reads about 500 bytes of data per tag. This is a limit of how this input reads: it sends one Read Tag request per tag and does not split a tag over several requests. It is not a limit of the tag itself. Because of that:
+In `unconnected` mode the input reads at most 498 bytes of data per tag, 504 bytes including the reply's headers. This is a limit of how this input reads: it sends one Read Tag request per tag and does not split a tag over several requests. It is not a limit of the tag itself. Because of that:
 
-* A tag of a fixed-size type that needs more, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the approximate limit.
+* A tag of a fixed-size type that needs more, such as a large array, is refused when the input starts. The error names the tag, the bytes it needs and the limit.
 * The input cannot size a user-defined type, an Add-On Instruction, a STRING or an attribute at startup. Their size is known only to the controller. The input starts anyway. If such an item is too big, its read fails every poll and the input logs it by name ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
 
 When a read does not fit, the controller sends only the bytes that fit and marks the reply with general status `0x06` (partial transfer). In `unconnected` mode the input never publishes such a tag. It logs the tag by name, with the bytes that did fit, and publishes the other tags of the same poll. The session stays open, even when this tag is the only one configured. In `connected` mode a user-defined type or an Add-On Instruction that does not fit is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)). A scalar or an array that does not fit fails with a decode error and is not published.
+
+**When messagingMode is unset**
+
+When the controller refuses a Forward Open, the error names its reason. If unconnected messaging could get past the refusal, the error also names `messagingMode`. A route-path refusal (`0x0311`, `0x0312`, `0x0315` or `0x0318`) is not one of them: an unconnected read is routed over the same route, so the error points at the route instead.
+
+The first refused connection attempt changes nothing. When the controller also refuses the second attempt, the input switches to unconnected messaging. It opens a new TCP connection and session for it.
+
+The input does not switch when the refusal cannot be fixed that way:
+
+* The controller says the route path is wrong (`0x0311`, `0x0312`, `0x0315` or `0x0318`). An unconnected read is routed over the same route, so the input retries the CIP connection once a minute, as Connection handling describes.
+* The controller refuses the connection size (`0x0109`) of the standard Forward Open. Its 511 bytes are the smallest size the input asks for, so a connection is not possible. The error names the controller's maximum size when the controller sends it.
+
+Before it switches, the input checks that every configured tag fits an unconnected reply:
+
+* If a tag needs more than 498 bytes of data, the input stays on the CIP connection and keeps retrying. The error names each such tag. Remove those tags from the list to let the input switch.
+* If the input cannot work out a tag's size, it also stays on the CIP connection. This applies to user-defined types, Add-On Instructions, STRINGs and attributes. To read these tags without a connection, set `messagingMode: unconnected`. The input then reads the tags that fit and logs the others by name on every read.
+
+The first switch is logged as a warning. The line names the controller's reason and the configured tags. Later switches are logged at debug level.
+
+While on unconnected messaging, the input tries a CIP connection again after 3 polls in which the controller answered. A poll counts even if some of its tags failed. A lost session starts the count again. The input also tries again after 3 polls in a row that returned nothing. If the controller refuses again, the input switches back to unconnected messaging and waits twice as long before the next try: 3, 6, 12 polls and so on, up to about one minute. When the try follows polls that returned data, this holds for every refusal, including a route-path refusal and a refused connection size: those unconnected reads used the same route and worked. When it follows polls that returned nothing, a route-path refusal or a refused connection size keeps the input on the CIP connection, retrying as for a first connect. Once the controller grants a connection, the input stays on it. A later refusal is then handled like the first one.
 
 **Attributes**
 
@@ -199,7 +220,9 @@ If the PLC refuses a connection, the input closes the TCP connection of that att
 
 The error of a refused Forward Open names the controller's own reason, for example `general status 0x01 (connection failure), additional status 0x031C`. The general status comes with its meaning, or `unknown` for a code the input has no meaning for. Every additional status word follows as a bare hex value, in the order the controller sent it, without an interpretation: look it up in the controller's documentation. `0x031C`, for example, is ODVA's code for a miscellaneous connection failure, so the controller gives no more specific reason. For a routing error the message also names the remaining path size, for example `remaining path size 2 words`.
 
-If the controller refuses the Forward Open with a CIP status, the input waits before the next attempt: twice the `pollRate` after the first refusal, doubling after each further refusal, up to one minute. A successful connection resets the wait. If the controller rejects the connection path (general status `0x01`, connection failure, with a first additional status word of `0x0311`, `0x0312` or `0x0315`; the same word under another general status is a parameter of that status, not a route-path refusal), the input retries once a minute and its error names the configured `path` and asks you to check it against the controller's configuration; `messagingMode: unconnected` does not help, because it sends the same path. Failures without a CIP status, such as an unreachable device, are retried at Benthos's pace only. A `pollRate` of 0 disables this wait.
+If the controller refuses the Forward Open with a CIP status, the input waits before the next attempt: twice the `pollRate` after the first refusal, doubling after each further refusal, up to one minute. A successful connection resets the wait. If the controller rejects the connection path (general status `0x01`, connection failure, with a first additional status word of `0x0311`, `0x0312`, `0x0315` or `0x0318`; the same word under another general status is a parameter of that status, not a route-path refusal), the input retries once a minute and its error names the configured `path` and asks you to check it against the controller's configuration; `messagingMode: unconnected` does not help, because it sends the same path. Failures without a CIP status, such as an unreachable device, are retried at Benthos's pace only. A `pollRate` of 0 disables this wait.
+
+With `messagingMode` unset, the second refused attempt in a row switches the input to unconnected messaging, unless the refusal names the route path or the connection size. [When messagingMode is unset](#when-messagingmode-is-unset) describes the switch and how the input tries a CIP connection again.
 
 If the input loses a connection before it has delivered the values of a poll, the input waits one `pollRate` before it reconnects. A PLC that drops every read therefore gets about one new connection per `pollRate`. The input reports the lost connection to Benthos before that wait, not after it. If the input has delivered at least one poll on the connection, it reconnects after Benthos's fixed delay of 100 ms. If none of the configured tags and attributes can be read, the input waits one `pollRate`. Whether it reconnects depends on why the reads failed:
 
@@ -208,7 +231,7 @@ If the input loses a connection before it has delivered the values of a poll, th
 
 The input reads the device information (vendor, device type, product code, serial and name) once, on its first successful connection, and logs it. If the PLC drops the connection while the input reads the device information, that connection attempt fails. The next attempt does not read the device information.
 
-In `unconnected` mode the input opens a session and logs `EIP unconnected session established`; it never sends a Forward Open, and `Close` closes the session's TCP connection without a Forward Close. `pollRate` still paces the reads and the reconnects in this mode, although there is no connection whose request packet interval it could set.
+On unconnected messaging, whether set with `messagingMode: unconnected` or switched to, the input opens a session and logs `EIP unconnected session established`; it never sends a Forward Open, and `Close` closes the session's TCP connection without a Forward Close. `pollRate` still paces the reads and the reconnects in this mode, although there is no connection whose request packet interval it could set.
 
 ## Delivery guarantees
 
@@ -218,7 +241,7 @@ The input polls the configured tags and attributes; a CIP read carries no acknow
 
 ### State
 
-The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, the connection size the input asks for, 4000 bytes until a size refusal demotes it to 511, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
+The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, the connection size the input asks for, 4000 bytes until a size refusal demotes it to 511, whether an unset `messagingMode` has switched to unconnected messaging, how many polls it has read since and how many polls it waits before it tries a CIP connection again, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
 
 ### Time
 
@@ -226,13 +249,13 @@ The input carries no timestamps of its own: a CIP read returns values, not the t
 
 ### Errors
 
-A tag whose read fails without losing the transport is skipped, logged by name and counted in the input's `messages_dropped` metric, and the other tags of the same poll are published. A read that loses the transport does not skip just that tag: it ends the poll and discards the values the poll already read, as the Delivery and acknowledgement section says. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect. The delay between attempts grows by a factor of 1.5 from 100 ms to one second. The Connection handling section describes the wait before a reconnect. The input waits one `pollRate` when the session has not delivered a poll yet. It also waits one `pollRate` when none of the configured items could be read. Otherwise it reconnects after Benthos's fixed delay of 100 ms. How long the input waits after a refused Forward Open is described under Connection handling.
+A tag whose read fails without losing the transport is skipped, logged by name and counted in the input's `messages_dropped` metric, and the other tags of the same poll are published. A read that loses the transport does not skip just that tag: it ends the poll and discards the values the poll already read, as the Delivery and acknowledgement section says. No per-tag failure is retried within a poll: a read that does not fit returns the same partial reply every time, so a retry would fail the same way. A failure of the transport — the TCP connection, the session, or a refused Forward Open — makes the input ask the pipeline to reconnect. The delay between attempts grows by a factor of 1.5 from 100 ms to one second. The Connection handling section describes the wait before a reconnect. The input waits one `pollRate` when the session has not delivered a poll yet. It also waits one `pollRate` when none of the configured items could be read. Otherwise it reconnects after Benthos's fixed delay of 100 ms. How long the input waits after a refused Forward Open is described under Connection handling. With `messagingMode` unset, a refused Forward Open can also switch the input to unconnected messaging, as "When messagingMode is unset" describes.
 
 ### Limits
 
 The first three limits are described under "How much a tag can hold" in the Messaging mode section.
 
-* In `unconnected` mode a tag gets about 500 bytes of data. The input does not switch to `unconnected` by itself when a controller refuses a Forward Open ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
+* In `unconnected` mode a tag gets at most 498 bytes of data, 504 including the reply's headers. With `messagingMode` unset, the input does not switch to unconnected messaging while a configured tag needs more or cannot be size-checked, so large tags do not start failing after a switch.
 * In `unconnected` mode a user-defined type, an Add-On Instruction, a STRING or an attribute cannot be size-checked at startup. Such an item is read if it fits and is logged by name on every read that does not ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
 * In `connected` mode a user-defined type or an Add-On Instruction that does not fit the connection is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)).
 * In `connected` mode the input ships no size check of the tags against the CIP connection: no tag is refused at startup for needing more bytes than the connection holds, so an input demoted to the standard 511 bytes starts with tags that do not fit it. Such a tag is then published truncated or fails with a decode error, as the "How much a tag can hold" section describes ([ENG-8526](https://linear.app/united-manufacturing-hub/issue/ENG-8526)).

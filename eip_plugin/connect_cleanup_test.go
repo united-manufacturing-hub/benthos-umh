@@ -211,10 +211,15 @@ func controllerAt(host string, port uint) *gologix.Controller {
 }
 
 func inputFor(controller *gologix.Controller) *EIPInput {
+	// These specs pin the connected transport's own behavior, so they pin
+	// it with the field: an unset messagingMode walks the transports, and a
+	// controller that keeps refusing below would take the
+	// walk off the subject the spec is about.
 	input := &EIPInput{
-		Controller: controller,
-		PollRate:   time.Second,
-		Log:        service.MockResources().Logger(),
+		Controller:    controller,
+		PollRate:      time.Second,
+		MessagingMode: "connected",
+		Log:           service.MockResources().Logger(),
 	}
 	input.SetSocketTimeout(socketTimeout)
 
