@@ -53,7 +53,7 @@ func (s *Server) PutTag(path []byte, typeWord uint16, value []byte) *Tag {
 		// for a TB whose Fatalf does. A fault armed on it is refused the way
 		// armFault refuses a tag the table does not hold, so it can never
 		// fire on a tag no reply can answer.
-		s.t.Fatalf("faulteip: PutTag: a value of %d bytes does not fit in a Read Tag reply, which carries the 16 bytes of SendRRData framing, a 4-byte reply header and the 2-byte type word beside the value under a 16-bit encapsulation length: %d bytes is the most that fits", len(tag.value), maxTagValueBytes)
+		s.t.Fatalf("faulteip: PutTag: a value of %d bytes does not fit in a Read Tag reply: %d bytes is the most that fits", len(tag.value), maxTagValueBytes)
 		return tag
 	}
 

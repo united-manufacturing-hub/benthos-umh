@@ -38,11 +38,8 @@ func readTagFragmentedRequest(path []byte, count uint16, offset uint32) []byte {
 // only the destination tells them apart. A send addresses the Connection
 // Manager (Vol. 1 Table 3-5.22); a fragmented read addresses a tag, and
 // carries its element count and byte offset where the send carries its tick
-// fields, embedded size and embedded request. Without the destination
-// checked, the offset of a read at zero was parsed as the embedded size, and
-// the request was reported as a malformed send, which closed the socket. The
-// read is answered as an unsupported service instead, and the session
-// survives it.
+// fields, embedded size and embedded request. A fragmented read is answered
+// as a service the server does not serve, and the session survives it.
 func TestAReadTagFragmentedToATagIsAnsweredNotReported(t *testing.T) {
 	srv := faulteip.New(t)
 	dintTag(srv, "dint")
@@ -58,7 +55,7 @@ func TestAReadTagFragmentedToATagIsAnsweredNotReported(t *testing.T) {
 			readTagFragmentedRequest(tagPath("dint"), 1, 0),
 		},
 		{
-			"one element at byte offset four, which the parse read as an embedded size",
+			"one element at byte offset four",
 			readTagFragmentedRequest(tagPath("dint"), 1, 4),
 		},
 	} {

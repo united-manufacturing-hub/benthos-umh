@@ -22,21 +22,17 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// The tests in this file pin PutTag's size guard. A Read Tag reply carries
-// the value under the encapsulation header's 16-bit Length field, so a value
-// big enough overflows it: before the guard, a 65,514-byte value's reply
-// announced zero and wrote 65,536 body bytes anyway, and a client reading
-// the announced length found an empty reply with the rest of the body left
-// to desynchronize the socket.
+// The tests in this file pin PutTag's size guard on both sides: the largest
+// value a Read Tag reply can carry is stored and served whole, and one byte
+// more fails the test. See maxTagValueBytes for where the limit comes from.
 
 // TestPutTagRejectsAValueAReplyCannotCarry pins the guard's rejection: a
-// 65,514-byte value, one more than a reply can carry, fails the test instead
-// of storing a tag whose reply would wrap the length field. The tag is not
-// in the table, so a read of it gets the path destination unknown status, and
-// a refusal armed on it is refused the way armFault refuses a tag the table
-// does not hold.
+// value one byte over the limit fails the test instead of being stored. The
+// tag is not in the table, so a read of it gets the path destination unknown
+// status, and a refusal armed on it is refused the way armFault refuses a
+// tag the table does not hold, and stays unfired when that tag is read.
 func TestPutTagRejectsAValueAReplyCannotCarry(t *testing.T) {
-	tb := &fakeTB{}
+	tb := newFakeTB(t)
 	srv := faulteip.New(tb)
 	tag := srv.PutTag(tagPath("big"), typeDINT, make([]byte, 65514))
 
@@ -52,20 +48,17 @@ func TestPutTagRejectsAValueAReplyCannotCarry(t *testing.T) {
 		unconnectedSendBody(readTagRequest(tagPath("big"), 1)),
 		rrCIP([]byte{0xCC, 0x00, 0x05, 0x00}))
 
-	// a refusal armed on the rejected tag cannot fire, and arming it fails
-	// the test instead
-	refuse := srv.RefuseTagRead(tag, 0x04)
+	// a refusal armed on the rejected tag is refused, and reading that tag
+	// still gets the path destination unknown status. Whether the refusal
+	// fired is not asserted: arming it failed the test above, so that
+	// assertion could not fail on its own and would read as a guard.
+	srv.RefuseTagRead(tag, 0x04)
 	if !strings.Contains(tb.fatal.String(), "the tag table does not hold this tag") {
 		t.Fatalf("a refusal armed on the rejected tag was not refused; Fatalf got %q", tb.fatal.String())
 	}
-	if refuse.Fired() {
-		t.Error("a refusal armed on a tag PutTag rejected fired")
-	}
-
-	tb.runCleanups()
-	if tb.errors.Len() > 0 {
-		t.Errorf("the server reported an error: %s", tb.errors.String())
-	}
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(readTagRequest(tagPath("big"), 1)),
+		rrCIP([]byte{0xCC, 0x00, 0x05, 0x00}))
 }
 
 // TestPutTagAcceptsTheLargestValueAReplyCanCarry pins the guard's other

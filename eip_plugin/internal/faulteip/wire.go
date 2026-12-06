@@ -217,9 +217,8 @@ func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
 			// but addresses a tag, not the Connection Manager: where the send
 			// carries its tick fields, embedded size and embedded request
 			// (Table 3-5.22), the read carries an element count and a byte
-			// offset. A 0x52 to a tag is not a send this server unwraps, so it
-			// is answered as an unsupported service instead of reported as a
-			// malformed send.
+			// offset. A 0x52 to a tag is not a send this server unwraps, so
+			// it is answered as a service the server does not serve.
 			return c.reply(hdr, 0, rrReply(routerReply(service, statusNotSupported, nil)))
 		}
 		return s.answerUnconnectedSend(c, hdr, cip)
