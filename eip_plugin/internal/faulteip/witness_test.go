@@ -293,6 +293,11 @@ func TestAForwardOpenWhosePathSizeLiesIsReported(t *testing.T) {
 func TestAForwardOpenWhosePathCannotBeReadClearsTheOneBeforeIt(t *testing.T) {
 	tb := &fakeTB{}
 	srv := faulteip.New(tb)
+	// the test checks tb.errors itself, so it cannot use newFakeTB, but a
+	// t.Fatal below would otherwise leave the listener and its accept
+	// goroutine running; runCleanups clears its list, so the explicit call
+	// at the end stays a no-op
+	t.Cleanup(tb.runCleanups)
 	conn, handle := dialSession(t, srv)
 
 	// an accepted Forward Open first, whose path a stale witness would keep

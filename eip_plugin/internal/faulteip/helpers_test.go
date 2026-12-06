@@ -429,13 +429,13 @@ func forwardOpenWithPath(service byte, to uint32, tr triad, path []byte) []byte 
 // path, an even number of bytes, where that one hardcodes gologix's 2 words.
 // Every field after the request path moves with its length, the connection
 // path included.
-func forwardOpenWithRequestPath(service byte, to uint32, tr triad, reqPath, connPath []byte) []byte {
-	fields := 36 // the bytes between the request path and the connection path
+func forwardOpenWithRequestPath(service byte, to uint32, tr triad, reqPath []byte, connPath []byte) []byte {
+	fieldBytes := 36 // the bytes between the request path and the connection path
 	if service == serviceLargeFwdOpen {
-		fields = 40 // the Large variant's network connection parameters are 4 bytes longer
+		fieldBytes = 40 // the Large variant's network connection parameters are 4 bytes longer
 	}
 	base := 2 + len(reqPath)
-	cip := make([]byte, base+fields+len(connPath))
+	cip := make([]byte, base+fieldBytes+len(connPath))
 	cip[0] = service
 	cip[1] = byte(len(reqPath) / 2)
 	copy(cip[2:], reqPath)
@@ -444,8 +444,8 @@ func forwardOpenWithRequestPath(service byte, to uint32, tr triad, reqPath, conn
 	binary.LittleEndian.PutUint16(cip[base+10:], tr.serial)
 	binary.LittleEndian.PutUint16(cip[base+12:], tr.vendor)
 	binary.LittleEndian.PutUint32(cip[base+14:], tr.originator)
-	cip[base+fields-1] = byte(len(connPath) / 2)
-	copy(cip[base+fields:], connPath)
+	cip[base+fieldBytes-1] = byte(len(connPath) / 2)
+	copy(cip[base+fieldBytes:], connPath)
 
 	return cpf(0x0000, nil, 0x00B2, cip)
 }
