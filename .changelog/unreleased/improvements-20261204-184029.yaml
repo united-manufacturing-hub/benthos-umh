@@ -1,3 +1,3 @@
 kind: improvements
-body: 'EtherNet/IP input (ethernetip): a tag read the controller refuses, such as the read of a misspelled tag, now fails with an error that names the controller''s status, e.g. `read of <tag> returned status Path segment error - …`, instead of an `unknown type` error. (ENG-8463)'
+body: 'EtherNet/IP input (ethernetip): a tag read the controller refuses with a reason of its own, such as a tag the connection may not reach, now fails with an error naming that reason, e.g. `read of <tag> returned status Connection failure - A connection related service failed along the connection path.`, instead of an `unknown type` error. A refusal the controller sends without a reason, such as the read of a misspelled tag, still reports a reply-parsing error; that is ENG-8653. (ENG-8463)'
 time: 2026-12-04T18:40:29.548715011Z
