@@ -497,10 +497,12 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 	// above it: a request that lies about its path size is reported through
 	// Err, not answered and read past its end
 	path, err := parseForwardOpenPath(service, cip)
+	// recorded before the error is returned, so an unreadable path clears
+	// the one an earlier request left
+	c.setForwardOpenPath(path)
 	if err != nil {
 		return err
 	}
-	c.setForwardOpenPath(path)
 
 	f := s.armed(slotForwardOpen, service)
 	if f == nil {
@@ -690,30 +692,37 @@ func parseForwardOpen(cip []byte) (forwardOpenRequest, error) {
 	}, nil
 }
 
-// The fixed fields of a Forward Open request before its connection path, in
-// the CIP part starting at the service byte. The two variants differ only in
-// their Network Connection Parameters, a DWORD in the Large one against a WORD
-// in the standard one, twice, so the Large one's fixed fields are four bytes
-// longer. The last of them is the connection path size in words, and the path
-// bytes follow it to the request's end. The layout is gologix's
-// cipForwardOpen, because Volume 1 was not read.
+// The fields of a Forward Open request between its request path and its
+// connection path, in the CIP part starting at the service byte. The two
+// variants differ only in their Network Connection Parameters, a DWORD in the
+// Large one against a WORD in the standard one, twice, so the Large one's
+// fields are four bytes longer. The last of them is the connection path size
+// in words, and the path's bytes follow it to the request's end. The layout is
+// gologix's cipForwardOpen, because Volume 1 was not read.
 const (
-	forwardOpenFixedStandard = 42
-	forwardOpenFixedLarge    = 46
+	forwardOpenFieldBytesStandard = 36
+	forwardOpenFieldBytesLarge    = 40
 )
 
 // parseForwardOpenPath reads the connection path out of a Forward Open
 // request, the CIP part starting at the service byte, where it is the last
-// field: a size in words, then the path's bytes, behind the variant's fixed
-// fields. A request too short to carry the fixed fields has no path and
-// parses as none; one whose declared path does not end with its bytes is an
-// error, so a parser reading the wrong offset cannot pass as one reading the
-// right one.
+// field: a size in words, then the path's bytes, behind the fields that
+// follow the request path. cip[1] declares the request path's size in words,
+// and the connection path moves with it, as the fields parseForwardOpen reads
+// do. A request too short to carry the fields has no path and parses as none;
+// one whose declared path does not end with its bytes is an error, so a
+// parser reading the wrong offset cannot pass as one reading the right one.
 func parseForwardOpenPath(service byte, cip []byte) ([]byte, error) {
-	fixed := forwardOpenFixedStandard
+	fieldBytes := forwardOpenFieldBytesStandard
 	if service == serviceLargeFwdOpen {
-		fixed = forwardOpenFixedLarge
+		fieldBytes = forwardOpenFieldBytesLarge
 	}
+	if len(cip) < 2 {
+		return nil, nil
+	}
+	// the service, the request path size in words, the request path, then the
+	// fields whose last byte is the connection path size
+	fixed := 2 + 2*int(cip[1]) + fieldBytes
 	if len(cip) < fixed {
 		return nil, nil
 	}

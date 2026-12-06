@@ -493,9 +493,11 @@ func (c *Conn) LastForwardOpenTriad() (uint16, uint16, uint32) {
 
 // LastForwardOpenPath returns the connection path bytes of the last Forward
 // Open request this connection carried, whichever variant, answered honestly
-// or by a fault, or nil when that request carried no path. A controller
-// echoes the request's connection triad in its reply but not its path, so the
-// route the client asked to connect along is witnessed only here.
+// or by a fault. It returns nil when that request carried no path, and nil
+// when its path could not be read, which [Server.Err] reports: the witness
+// never reports an earlier request's route. A controller echoes the request's
+// connection triad in its reply but not its path, so the route the client
+// asked to connect along is witnessed only here.
 func (c *Conn) LastForwardOpenPath() []byte {
 	c.pathMu.Lock()
 	defer c.pathMu.Unlock()

@@ -284,6 +284,100 @@ func TestAForwardOpenWhosePathSizeLiesIsReported(t *testing.T) {
 	}
 }
 
+// TestAForwardOpenWhosePathCannotBeReadClearsTheOneBeforeIt pins the path
+// witness against a stale route: a Forward Open whose triad parses but whose
+// declared connection path does not end with its bytes is reported through
+// Err and closes the socket. The path an earlier request carried is not left
+// behind for it: both witnesses then describe the same request, the triad it
+// carried and no path.
+func TestAForwardOpenWhosePathCannotBeReadClearsTheOneBeforeIt(t *testing.T) {
+	tb := &fakeTB{}
+	srv := faulteip.New(tb)
+	conn, handle := dialSession(t, srv)
+
+	// an accepted Forward Open first, whose path a stale witness would keep
+	// attributing to the request after it
+	first := []byte{0x01, 0x00, 0x20, 0x02, 0x24, 0x01}
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, first),
+	})
+	if _, _, ok := readReply(conn, within); !ok {
+		t.Fatal("no reply to the Forward Open with a path, so this test proved nothing")
+	}
+
+	// a Forward Open whose declared path size does not end with its bytes:
+	// its triad parses, its path does not
+	second := testTriad(serviceLargeFwdOpen)
+	body := forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, second, []byte{0x01, 0x00, 0x20, 0x02})
+	const cip = 16   // the CIP part starts after the two item headers
+	body[cip+45] = 3 // a path of two words behind a declared size of three
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
+
+	deadline := time.Now().Add(within)
+	for srv.Err() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the Forward Open whose path size lies was not reported by Err")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// the parse failure closed the socket, but the connection's witnesses
+	// stay readable, so a stale path would be taken for the latest request's
+	c := onlyConn(t, srv)
+	if got := lastTriad(c); got != second {
+		t.Errorf("LastForwardOpenTriad = %+v, want the request's %+v: its bytes did parse", got, second)
+	}
+	if got := c.LastForwardOpenPath(); got != nil {
+		t.Errorf("LastForwardOpenPath = % X, want none: the last request's path could not be read, not the earlier one's % X", got, first)
+	}
+
+	tb.runCleanups()
+	if !strings.Contains(tb.errors.String(), "does not end with") {
+		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+	}
+}
+
+// TestTheConnectionPathIsReadAfterARequestPathLongerThanGologixs pins the
+// other side of the request path's declared size: the connection path sits
+// behind the request path, so a Forward Open that sends more than gologix's
+// 2 words to the Connection Manager moves it, and the path parse must find
+// it where the request laid it, like the triad parse before it
+// (TestAForwardOpenIsReadAfterItsRequestPath), not where gologix's shorter
+// path would put it.
+func TestTheConnectionPathIsReadAfterARequestPathLongerThanGologixs(t *testing.T) {
+	for _, service := range []byte{serviceLargeFwdOpen, serviceForwardOpen} {
+		t.Run(fmt.Sprintf("service 0x%02X", service), func(t *testing.T) {
+			srv := faulteip.New(t)
+			conn, handle := dialSession(t, srv)
+
+			// a route through backplane port 1 to slot 2, then to the
+			// Message Router at instance 1, behind a 3-word request path
+			path := []byte{0x01, 0x02, 0x20, 0x02, 0x24, 0x01}
+			want := testTriad(service)
+			cip := forwardOpenWithRequestPath(service, 0x0BEEF000, want, threeWordPath, path)
+			send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: cip})
+
+			reply, body, ok := readReply(conn, within)
+			if !ok || reply.status != 0 {
+				t.Fatalf("no accepted reply to the Forward Open of CIP part % X, so this test proved nothing", cip[16:])
+			}
+			const cipReply = 16 // the CIP reply starts after the two item headers
+			if len(body) < cipReply+4 || body[cipReply] != service|0x80 || body[cipReply+2] != 0 {
+				t.Fatalf("the Forward Open was not accepted, so this test proved nothing: reply body % X", body)
+			}
+
+			c := onlyConn(t, srv)
+			if got := lastTriad(c); got != want {
+				t.Errorf("LastForwardOpenTriad = %+v, want the request's %+v", got, want)
+			}
+			if got := c.LastForwardOpenPath(); !bytes.Equal(got, path) {
+				t.Errorf("LastForwardOpenPath = % X, want the request's % X", got, path)
+			}
+		})
+	}
+}
+
 // TestCountHeldReadsTheKernelTable pins the kernel witness's parser on a
 // fixed table, so it is checked on every OS. Only a row whose remote port is
 // the server's, whose local port is an accepted client port, and whose state
