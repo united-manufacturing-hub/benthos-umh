@@ -114,9 +114,8 @@ func (i *unsBetaInput) ReadBatch(ctx context.Context) (service.MessageBatch, ser
 		kept := make(service.MessageBatch, 0, len(batch))
 		for _, msg := range batch {
 			key, ok := msg.MetaGet("kafka_key")
-			// Connect's key_pattern pre-filter keeps the last dropped record of
-			// a fetch as an empty placeholder without metadata, so its offset
-			// still commits. Drop it.
+			// Connect sets kafka_key on every message it builds, so this is
+			// only a guard against a message without one.
 			if !ok {
 				continue
 			}

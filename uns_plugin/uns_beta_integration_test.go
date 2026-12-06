@@ -567,7 +567,7 @@ uns:
 		Expect(err).NotTo(HaveOccurred())
 		defer startStream(GinkgoT(), stream)()
 
-		Eventually(func() int64 { return captureExporter.counterValue("key_omitted_records") }).
+		Eventually(func() int64 { return captureExporter.counterValue("redpanda_key_filtered_records_total") }).
 			WithTimeout(20*time.Second).WithPolling(100*time.Millisecond).
 			Should(Equal(int64(1)),
 				"a keyless record must be omitted by the pre-filter under a narrow pattern, whatever its headers say")
@@ -1204,11 +1204,11 @@ func registerCaptureExporter() {
 }
 
 // Connect's key_pattern pre-filter omits a record whose key fails the pattern
-// before it reaches ReadBatch, and counts it in key_omitted_records. uns_beta's
-// filtered_records counts only records that reach ReadBatch and fail its own
-// filter, so it stays 0 here.
+// before it reaches ReadBatch, and counts it in
+// redpanda_key_filtered_records_total. uns_beta's filtered_records counts only
+// records that reach ReadBatch and fail its own filter, so it stays 0 here.
 var _ = Describe("uns_beta filtered_records counter", Label("uns_beta"), func() {
-	It("counts records omitted by the connect pre-filter under key_omitted_records, leaving uns_beta's filtered_records at 0", func() {
+	It("counts records omitted by the connect pre-filter under redpanda_key_filtered_records_total, leaving uns_beta's filtered_records at 0", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
@@ -1243,20 +1243,21 @@ uns:
 		defer startStream(GinkgoT(), stream)()
 
 		Eventually(func() int64 {
-			return captureExporter.counterValue("key_omitted_records")
+			return captureExporter.counterValue("redpanda_key_filtered_records_total")
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(Equal(int64(wantOmitted)), "the connect pre-filter's key_omitted_records counter did not reach the omitted-record count on the outer stream's metrics registry — pre-filtered records are unobservable")
+			Should(Equal(int64(wantOmitted)), "the connect pre-filter's redpanda_key_filtered_records_total counter did not reach the omitted-record count on the outer stream's metrics registry — pre-filtered records are unobservable")
 
 		Expect(captureExporter.counterValue("filtered_records")).To(Equal(int64(0)),
 			"records omitted by the connect pre-filter must not reach uns_beta's filtered_records counter")
-		// The placeholder for the poll's last omitted record reaches ReadBatch
-		// without kafka_key and is dropped without being counted.
+		// Connect keeps the placeholder for the poll's last omitted record
+		// inside the reader, so it never reaches ReadBatch to be counted.
 		Expect(captureExporter.counterValue("dropped_keyless")).To(Equal(int64(0)),
-			"the connect high-water placeholder must not be miscounted as dropped_keyless")
+			"the connect high-water placeholder must not be counted as dropped_keyless")
 	})
 
-	// key_omitted_records counts each omitted record, not each batch or poll.
-	It("counts only the omitted records (M) under key_omitted_records, delivers the N matching records, and leaves uns_beta's per-reason counters at 0", func() {
+	// redpanda_key_filtered_records_total counts each omitted record, not each
+	// batch or poll.
+	It("counts only the omitted records (M) under redpanda_key_filtered_records_total, delivers the N matching records, and leaves uns_beta's per-reason counters at 0", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
@@ -1305,9 +1306,9 @@ uns:
 			Should(Equal(wantDelivered), "the matching records must be delivered")
 
 		Eventually(func() int64 {
-			return captureExporter.counterValue("key_omitted_records")
+			return captureExporter.counterValue("redpanda_key_filtered_records_total")
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(Equal(int64(wantOmitted)), "key_omitted_records must count only the M omitted records, not the whole batch")
+			Should(Equal(int64(wantOmitted)), "redpanda_key_filtered_records_total must count only the M omitted records, not the whole batch")
 
 		Expect(captureExporter.counterValue("filtered_records")).To(Equal(int64(0)),
 			"records omitted by the connect pre-filter must not reach uns_beta's filtered_records counter")

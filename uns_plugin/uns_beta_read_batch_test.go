@@ -83,7 +83,7 @@ var _ = Describe("uns_beta ReadBatch", func() {
 		Expect(hasHeaders).To(BeFalse())
 	})
 
-	It("drops the placeholder, keyless and non-matching records", func() {
+	It("drops messages without kafka_key, keyless and non-matching records", func() {
 		fake.batches = []service.MessageBatch{{
 			keyedMessage(""),
 			keyedMessage("umh.v1.other._raw.temp"),

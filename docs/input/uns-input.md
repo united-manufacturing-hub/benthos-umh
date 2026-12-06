@@ -239,13 +239,13 @@ metrics, including `redpanda_lag`, plus three counters of its own. Each counts r
 A counter that has not counted anything yet does not appear on the metrics endpoint at all, so an
 absent counter means zero:
 
-- `key_omitted_records` — a record whose key matched none of your `umh_topics` patterns, dropped
-  before a message is built for it. If it counts every record and nothing is delivered, check
-  your patterns.
+- `redpanda_key_filtered_records_total` — a record whose key matched none of your `umh_topics`
+  patterns, dropped before a message is built for it. If it counts every record and nothing is
+  delivered, check your patterns.
 - `dropped_keyless` — a record with an empty or absent Kafka key that your patterns would
   otherwise accept (for example under `.*`). Under narrower patterns, keyless records are counted
-  in `key_omitted_records` instead. A non-zero value means a producer is writing keyless records
-  to the topic.
+  in `redpanda_key_filtered_records_total` instead. A non-zero value means a producer is writing
+  keyless records to the topic.
 - `filtered_records` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
   overrides the record key in the metadata. Remove that header from the producer.
@@ -256,7 +256,7 @@ none of them.
 
 There is no `input_received` equivalent for a filtered record, because the engine never builds a
 message for one — so while a flow works through a backlog that matches none of your patterns,
-`key_omitted_records` is the only number that moves.
+`redpanda_key_filtered_records_total` is the only number that moves.
 
 For the standard consumer metrics (throughput, latency, connection state, and consumer-group
 lag), see the Redpanda Connect
