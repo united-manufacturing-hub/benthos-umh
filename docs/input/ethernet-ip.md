@@ -10,40 +10,46 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 In future versions, support for **browsing** and **listing available tags** directly from the controller may be added to improve usability and reduce manual configuration.
 **Datatypes**
 
-The plugin is being tested with multiple datatypes, therefore the following datatypes are verified for compatibility:
+The parser accepts the following strings for `type`. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front, and also need `length` set to the number of elements.
 
-* `Boolean`
-* `Byte`
-* `Int8`
-* `Int16`
-* `Int32`
-* `Int64`
-* `UInt16`
-* `UInt32`
-* `UInt64`
-* `Float32`
-* `Float64`
-* `String`
-* `Array of Byte`
-* `Array of Int8`
-* `Array of Int16`
-* `Array of Int32`
-* `Array of Int64`
-* `Array of Uint16`
-* `Array of Uint32`
-* `Array of Uint64`
-* `Array of Float32`
-* `Array of Float64`
-* `Array of String`
+* `bool`
+* `byte`
+* `int8`
+* `int16`
+* `int32`
+* `int64`
+* `uint8`
+* `uint16`
+* `uint32`
+* `uint64`
+* `float32` (also accepted: `real`, `float`)
+* `float64`
+* `string`
+* `arrayofbool`
+* `arrayofbyte`
+* `arrayofuint8`
+* `arrayofint8`
+* `arrayofint16`
+* `arrayofint32`
+* `arrayofint64`
+* `arrayofuint16`
+* `arrayofuint32`
+* `arrayofuint64`
+* `arrayoffloat32`
+* `arrayoffloat64`
+
+The parser also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where it reads the structure as the controller returns it.
+
+`arrayofstring` is accepted at startup and then fails on every read with `Failed to read tag for not supported CIPtype`. Earlier versions of this page listed it as supported. Read the strings one tag at a time instead.
 
 **Metadata outputs**
 
-The plugin provides metadata for each message, that can be used to create a topic for the output, as shown in the example above. The metadata can also be used to create a unique identifier for each message, which is useful for deduplication.
+Each message carries three metadata keys. All three have the same value on every message of a tag: they identify the tag, not the message, so they cannot tell two messages of the same tag apart. They can be used to route the output by tag.
 
 | Metadata       | Description                                                                                                          |
 | -------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `eip_tag_name` | The Name of the Tag that sent the message. If an alias was specified it will replace the original naming of the tag. |
-| `eip_tag_path` | A dot-separated path to the tag, which is usually used for TagSets and Tags.                                         |
+| `eip_tag_path` | The tag's name before the alias is applied; for an attribute, its `path` string, e.g. `1-1-1`.                      |
 | `eip_tag_type` | The data type of the node optimized for benthos, which can be either a number, string or bool.                       |
 
 **Configuration Options**
@@ -58,8 +64,8 @@ input:
     allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection and switches to unconnected messaging if the controller refuses one)
-    listAllTags: false | true # (currently not supported)
-    useMultiRead: false | true # (currently not supported)
+    listAllTags: false | true # optional (default: false) currently the only effect: the input starts even with no tags or attributes configured
+    useMultiRead: false | true # optional (default: true) currently has no effect on how tags are read
     attributes:
       - path: "1-1-1" # specify the path like `Class-Instance-Attribute`
         type: "int16"
@@ -73,7 +79,7 @@ input:
 
 **Endpoint**
 
-You can specify the endpoint in the configuration file. Node endpoints are automatically discovered and selected based on the authentication method.
+The `endpoint` is the address of the Ethernet/IP device: a host, or `host:port`. Without a port, the input connects to 44818.
 
 ```yaml
 input:
@@ -186,7 +192,7 @@ input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
     tags:
-      - name: "testInt16" # specify the path like `Class-Instance-Attribute`
+      - name: "testInt16" # the name of the tag to read
         type: "int16"
         alias: "counter" # optional (default: unset)
 ```
@@ -201,18 +207,18 @@ input:
 * **Description**: The `alias` is an option to store your data into a specific name, so you can later easilier access this tags data.
 * **Example**: `testAlias`
 * **Key**: `length` (only if you read from a `type` e.g. `arrayofint16`)
-* **Description**: The `length` is an option to set the length of the data you want to read. This is only needed when reading arrays. Otherwise you will receive an error here. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
+* **Description**: The `length` sets the number of elements read from an array type (`arrayof...`). It is ignored for every other type and defaults to 1. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
 * **Example**: 3
 
 **Important:** The functionality of reading tag-sets in specific is not yet implemented and will need further investigation.
 
-**List all tags (not yet implemented)**
+**listAllTags**
 
-This is not yet implemented and currently not set to a specific timeline.
+The input does not list a controller's tags. Setting `listAllTags: true` has one effect: the input starts even when no tags or attributes are configured, which it otherwise refuses.
 
-**MultiRead (not yet implemented)**
+**useMultiRead**
 
-This is not yet implemented and currently not set to a specific timeline, but will improve reading time out of your plc if it supports this service.
+The input reads every tag one at a time. Setting `useMultiRead: true` (the default) currently changes nothing: the map it collects the tags into is never read from.
 
 **Connection handling**
 
