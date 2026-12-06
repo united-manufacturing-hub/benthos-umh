@@ -1,3 +1,0 @@
-kind: fixes
-body: Updated the indirect Go dependency `github.com/moby/sys/user` to v0.5.1 ([CVE-2026-135844](https://github.com/moby/sys/security/advisories/GHSA-ffh6-8jcg-cjmw)). It is used through Historian integration-test tooling and was not linked into the checked Benthos release binary.
-time: 2026-12-06T00:13:37.089743312Z
