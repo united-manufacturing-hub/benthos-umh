@@ -95,7 +95,10 @@ func unconnectedAttempts(conns []*faulteip.Conn) int {
 }
 
 // landings returns the log lines the input wrote about landing below the
-// connected transport.
+// connected transport. It does not exclude descentRecordMarker, unlike
+// allLandings: the descent's record carries the same "unconnected
+// messaging" phrase, so a record logged at warn level or above would show
+// up here and fail the specs that expect only the landing warning.
 func landings(logs *logRecords) []string {
 	var found []string
 	for _, msg := range logs.messages(slog.LevelWarn) {
@@ -107,13 +110,35 @@ func landings(logs *logRecords) []string {
 	return found
 }
 
+// descentRecordMarker is the phrase every descent record carries and no
+// landing message does, so the two kinds of line can be told apart in a
+// captured log: the descent's record is said at the switch itself, before
+// any poll, while a landing message is said on one.
+const descentRecordMarker = "its next connect reads without a CIP connection"
+
+// descentRecords returns the log lines the input wrote at a descent, at
+// the moment of the switch itself (walkRefused), which no poll needs to
+// run, at level or above. See landingMessage for the lines a poll owes.
+func descentRecords(logs *logRecords, level slog.Level) []string {
+	var found []string
+	for _, msg := range logs.messages(level) {
+		if strings.Contains(msg, descentRecordMarker) {
+			found = append(found, msg)
+		}
+	}
+
+	return found
+}
+
 // allLandings returns the log lines the input wrote about landing below
 // the connected transport at any level: the first landing of a run of
-// refusals warns, and later ones are logged at debug level.
+// refusals warns, and later ones are logged at debug level. The descent's
+// own record of the switch (descentRecords) is not a landing message, so
+// it is not counted here.
 func allLandings(logs *logRecords) []string {
 	var found []string
 	for _, msg := range logs.messages(slog.LevelDebug) {
-		if strings.Contains(msg, "unconnected messaging") {
+		if strings.Contains(msg, "unconnected messaging") && !strings.Contains(msg, descentRecordMarker) {
 			found = append(found, msg)
 		}
 	}
@@ -839,6 +864,12 @@ tags:
 			// one landing per descent but the last, whose poll the loop
 			// stopped before
 			Expect(allLandings(logs)).To(HaveLen(climbs))
+			// the descent's own record follows the landing messages: said
+			// once at info for the run of refusals, and at debug on every
+			// refused climb after it
+			Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(1),
+				"the switch was said at info level more than once in one run of refusals")
+			Expect(descentRecords(logs, slog.LevelDebug)).To(HaveLen(climbs + 1))
 
 			Expect(input.Close(ctx)).To(Succeed())
 		})

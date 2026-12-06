@@ -62,6 +62,11 @@ type walk struct {
 	landingWarned bool
 	emptyWarned   bool
 
+	// descentRecorded records that this run of refusals already said the
+	// switch at info level; a refused climb says it again at debug, as the
+	// landing messages do.
+	descentRecorded bool
+
 	// descentRefusal is the refusal that drove the latest descent, which the
 	// landing messages name. It is nil until the first descent and again
 	// after a granted Forward Open.
@@ -127,6 +132,7 @@ func (g *EIPInput) walkGranted() {
 	g.walk.climbPolls = 0
 	g.walk.landingWarned = false
 	g.walk.emptyWarned = false
+	g.walk.descentRecorded = false
 	g.walk.descentRefusal = nil
 }
 
@@ -180,7 +186,26 @@ func (g *EIPInput) walkRefused(err error) error {
 	g.refusalPause = 0
 	g.CIP = nil
 
+	g.descentRecord(err)
+
 	return refusedForwardOpenError(err)
+}
+
+// descentRecord says that the walk switched to the unconnected transport.
+// The landing messages are owed to a poll, and a controller that keeps
+// refusing the unconnected transport's session registration never lets one
+// run, so the switch is said here, where it happens. Info, not a warning:
+// the landing warning stays the one warning per switch, and a refused climb
+// says this again at debug.
+func (g *EIPInput) descentRecord(err error) {
+	const record = "The controller refused to open a CIP connection (%v), so the input switched to unconnected messaging; its next connect reads without a CIP connection"
+	if g.walk.descentRecorded {
+		g.Log.Debugf(record, err)
+
+		return
+	}
+	g.walk.descentRecorded = true
+	g.Log.Infof(record, err)
 }
 
 // climbCeilingOrDefault is the longest wait the climb interval may grow
