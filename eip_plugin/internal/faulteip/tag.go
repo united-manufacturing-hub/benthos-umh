@@ -25,6 +25,14 @@ type Tag struct {
 	value    []byte
 }
 
+// maxTagValueBytes is the largest value PutTag stores. A Read Tag reply
+// carries the value after the 4-byte Message Router response header (Vol. 1
+// Table 2-4.2) and the 2-byte type word, inside the 16 bytes of SendRRData
+// common packet format framing, all announced by the encapsulation header's
+// 16-bit Length field (Vol. 2 Table 2-3.3), so 65,535 - 22 bytes is all that
+// fits. A Get Attribute Single reply, with no type word, leaves two more.
+const maxTagValueBytes = 65535 - 16 - 4 - 2
+
 // PutTag puts a tag in the server's tag table and returns it. An unconnected
 // Read Tag of path, a request path such as an ANSI Extended Symbol segment,
 // is answered with typeWord (0x00C4 for a DINT) and value, a Get Attribute
@@ -32,9 +40,22 @@ type Tag struct {
 // of any count gets value as PutTag stored it, so a test that reads more
 // than one element puts all of them in value. PutTag of a path the table
 // holds replaces that tag, and a refusal armed on the replaced one stops
-// firing.
+// firing. PutTag fails the test with a value a reply cannot carry, one
+// above maxTagValueBytes, instead of storing a tag whose reply would wrap
+// the encapsulation length field and misframe the socket.
 func (s *Server) PutTag(path []byte, typeWord uint16, value []byte) *Tag {
+	s.t.Helper()
+
 	tag := &Tag{path: slices.Clone(path), typeWord: typeWord, value: slices.Clone(value)}
+
+	if len(tag.value) > maxTagValueBytes {
+		// Fatalf does not return under testing or Ginkgo; the unstored Tag is
+		// for a TB whose Fatalf does. A fault armed on it is refused the way
+		// armFault refuses a tag the table does not hold, so it can never
+		// fire on a tag no reply can answer.
+		s.t.Fatalf("faulteip: PutTag: a value of %d bytes does not fit in a Read Tag reply, which carries the 16 bytes of SendRRData framing, a 4-byte reply header and the 2-byte type word beside the value under a 16-bit encapsulation length: %d bytes is the most that fits", len(tag.value), maxTagValueBytes)
+		return tag
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
