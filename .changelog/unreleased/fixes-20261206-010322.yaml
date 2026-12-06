@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Git input: updated the SHA-1 collision detection dependency to v0.8.0 ([GHSA-6qfv-cf29-c7pg](https://github.com/pjbgf/sha1cd/security/advisories/GHSA-6qfv-cf29-c7pg)). The fix applies to deployments using the Git input. Update to reduce your attack surface. (ENG-8646)'
+time: 2026-12-06T01:03:22.000000+01:00
