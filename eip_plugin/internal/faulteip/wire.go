@@ -212,6 +212,16 @@ func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
 		return c.reply(hdr, 0, rrReply(acceptForwardClose()))
 
 	case serviceUnconnectedSend:
+		if toTag(cip) {
+			// Read Tag Fragmented shares Unconnected Send's service code 0x52,
+			// but addresses a tag, not the Connection Manager: where the send
+			// carries its tick fields, embedded size and embedded request
+			// (Table 3-5.22), the read carries an element count and a byte
+			// offset. A 0x52 to a tag is not a send this server unwraps, so it
+			// is answered as an unsupported service instead of reported as a
+			// malformed send.
+			return c.reply(hdr, 0, rrReply(routerReply(service, statusNotSupported, nil)))
+		}
 		return s.answerUnconnectedSend(c, hdr, cip)
 
 	default:
@@ -296,6 +306,28 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 	default:
 		return c.reply(hdr, 0, rrReply(routerReply(u.service, statusNotSupported, nil)))
 	}
+}
+
+// ansiSymbolSegment is the first byte of an ANSI Extended Symbol segment,
+// the data segment that addresses a tag by name (Vol. 1 §C-1.4.5.2).
+const ansiSymbolSegment byte = 0x91
+
+// toTag reports whether the request path of cip, read the way Volume 1
+// Table 2-4.1 frames it, addresses a tag: its first segment is the ANSI
+// Extended Symbol one. Service 0x52 is both the Connection Manager's
+// Unconnected Send and a Read Tag Fragmented, and the destination tells
+// them apart. A request whose path is absent or stops short is the parse's
+// to report, so it returns false for those.
+func toTag(cip []byte) bool {
+	if len(cip) < 2 || cip[1] == 0 {
+		return false
+	}
+	size := int(cip[1])
+	if len(cip) < 2+2*size {
+		return false
+	}
+
+	return cip[2] == ansiSymbolSegment
 }
 
 // unconnectedSend is what the server reads out of an Unconnected Send: the
