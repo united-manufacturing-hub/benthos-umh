@@ -40,10 +40,18 @@ const pacedPollRate = 200 * time.Millisecond
 // one cannot hide in the measurement slack.
 const slowPollRate = 5 * time.Second
 
-// refusedText is what every refusal error says, whichever hint follows it.
-// The route-path error opens with it, and unconnectedHint is a sentence of
-// its own appended after gologix's text, so the specs match it case-blind.
-const refusedText = "ontroller refused to open a CIP connection"
+// The two refusal errors say the same thing in the two cases English and
+// Go put it in, so a spec that wants to catch a reworded message has to
+// name which one it expects. Matching both case-blind, as one constant
+// did, cannot: capitalising either opener left every spec green.
+const (
+	// refusedOpener opens a route-path refusal's error, so it is lowercase
+	// by Go's convention for an error string.
+	refusedOpener = "the controller refused to open a CIP connection"
+	// refusedSentence is unconnectedHint's first sentence, appended after
+	// gologix's own text, so it is capitalised.
+	refusedSentence = "The controller refused to open a CIP connection"
+)
 
 var _ = Describe("ethernetip input's retry loop against a controller that refuses", func() {
 	// 0x0113 and 0x0100 clear on their own, so the input keeps asking, but
@@ -63,7 +71,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 				err := input.Connect(ctx)
 				Expect(err).To(HaveOccurred())
 				if first {
-					Expect(err.Error()).To(ContainSubstring(refusedText),
+					Expect(err.Error()).To(ContainSubstring(refusedSentence),
 						"the controller's refusal must stay in the error")
 					Expect(err.Error()).To(ContainSubstring("messagingMode: unconnected"),
 						"the error must name unconnected messaging")
@@ -96,7 +104,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 			err := input.Connect(ctx)
 			Expect(err).To(HaveOccurred())
 			Expect(refuse.Count()).To(Equal(2), "the refusal did not answer both Forward Opens, so this spec proved nothing")
-			Expect(err.Error()).To(ContainSubstring(refusedText))
+			Expect(err.Error()).To(ContainSubstring(refusedOpener))
 			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("0x%04X", code)),
 				"the error must show the extended status")
 			Expect(err.Error()).To(ContainSubstring("It has refused 1 time in a row"),
@@ -160,8 +168,8 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 		input := inputAt(srv)
 		input.PollRate = pacedPollRate
 
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedText)))
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedText)))
+		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedSentence)))
+		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedSentence)))
 
 		refuse.Disarm()
 		Expect(input.Connect(ctx)).To(Succeed(), "the input did not connect to a controller that stopped refusing")
@@ -184,8 +192,8 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 		input := inputAt(srv)
 		input.PollRate = pacedPollRate
 
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedText)))
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedText)))
+		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedSentence)))
+		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedSentence)))
 		refuse.Disarm()
 
 		drop := srv.DropOnGetAttribute()
@@ -210,7 +218,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 		input := inputAt(srv)
 		input.PollRate = pacedPollRate
 
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedText)))
+		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(refusedSentence)))
 		Expect(input.Close(ctx)).To(Succeed())
 		refuse.Disarm()
 		srv.RefuseForwardOpen(0x01, 0, 0x0311)
