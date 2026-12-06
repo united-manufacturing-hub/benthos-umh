@@ -930,6 +930,12 @@ tags:
 		}
 		Expect(landings(logs)).To(HaveLen(2),
 			"the landing of a new run of refusals was not a warning")
+		// the switch of a new run is said at info again, as its landing is
+		// warned again: without the reset the second descent would be
+		// logged at debug and the operator would see a transport change
+		// with nothing at info to say so
+		Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(2),
+			"the switch of a new run of refusals was not said at info level")
 		_, _, err = input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected),
 			"the new run kept the grown interval instead of starting at three polls")
