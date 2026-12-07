@@ -39,6 +39,12 @@ func OnServeExit(s *Server, exit func()) {
 	s.serveExit = exit
 }
 
+// WithoutKernelWitness makes s's kernel witness unavailable, as it is off
+// Linux.
+func WithoutKernelWitness(s *Server) {
+	s.noKernelWitness.Store(true)
+}
+
 // CountHeld exposes countHeld, the parser of the kernel socket table.
 var CountHeld = countHeld
 

@@ -16,6 +16,7 @@ package faulteip_test
 
 import (
 	"bufio"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -98,6 +99,63 @@ func TestReleasedAsksBothWitnesses(t *testing.T) {
 	if err := releasedWithin(srv, within); err != nil {
 		t.Fatalf("Released after the client closed everything: %v", err)
 	}
+}
+
+// TestReleasedWithoutKernelWitness checks Released where the kernel witness
+// is unavailable, as off Linux. The server alone can tell only that the client
+// closed a connection, so a connection the server closed itself, by a drop
+// fault or after UnRegisterSession, must not count as released.
+func TestReleasedWithoutKernelWitness(t *testing.T) {
+	t.Run("the client closed every connection", func(t *testing.T) {
+		srv := faulteip.New(t)
+		faulteip.WithoutKernelWitness(srv)
+		conn := dialRegistered(t, srv)
+		_ = waitForConn(t, srv)
+
+		_ = conn.Close()
+		if err := releasedWithin(srv, within); err != nil {
+			t.Fatalf("Released after the client closed its only connection: %v", err)
+		}
+	})
+
+	t.Run("a drop fault closed a connection", func(t *testing.T) {
+		srv := faulteip.New(t)
+		faulteip.WithoutKernelWitness(srv)
+		conn, handle := dialSession(t, srv)
+		drop := srv.DropOnForwardOpen()
+		send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+		for deadline := time.Now().Add(within); !onlyConn(t, srv).Dropped(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("could not set the test up: the server did not drop the connection")
+			}
+		}
+		if !drop.Fired() {
+			t.Fatal("could not set the test up: the drop did not fire")
+		}
+
+		// the client closing its end does not help: the server cannot see it
+		_ = conn.Close()
+		if err := srv.Released(); !errors.Is(err, faulteip.ErrNoKernelWitness) {
+			t.Fatalf("Released after a drop, without the kernel witness = %v, want ErrNoKernelWitness", err)
+		}
+	})
+
+	t.Run("the server closed a connection after UnRegisterSession", func(t *testing.T) {
+		srv := faulteip.New(t)
+		faulteip.WithoutKernelWitness(srv)
+		conn, handle := dialSession(t, srv)
+		send(t, conn, request{cmd: cmdUnRegister, handle: handle})
+		for deadline := time.Now().Add(within); !onlyConn(t, srv).UnRegistered(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("could not set the test up: the server did not see UnRegisterSession")
+			}
+		}
+
+		if err := srv.Released(); !errors.Is(err, faulteip.ErrNoKernelWitness) {
+			t.Fatalf("Released after UnRegisterSession, without the kernel witness = %v, want ErrNoKernelWitness", err)
+		}
+		_ = conn.Close()
+	})
 }
 
 // releasedWithin polls Released until it passes or d passes, and returns its

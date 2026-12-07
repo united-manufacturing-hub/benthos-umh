@@ -49,8 +49,11 @@ type Server struct {
 	// closing is set first thing in Close, so a connection that ends while
 	// the server closes is not reported as closed by the client.
 	closing atomic.Bool
-	handles atomic.Uint32
-	wg      sync.WaitGroup
+	// noKernelWitness makes ClientSockets act as it does off Linux, so the
+	// tests check that path on Linux too.
+	noKernelWitness atomic.Bool
+	handles         atomic.Uint32
+	wg              sync.WaitGroup
 
 	// closeMu serializes Close, so every return means the server is closed.
 	closeMu sync.Mutex
@@ -135,6 +138,12 @@ func (s *Server) OpenTCPConnections() []*TCPConnection {
 // returns an error then too: a leak check that passes without a connection
 // proves nothing.
 //
+// Where the kernel witness is unavailable, Released passes only if the client
+// closed every connection itself. If the server closed one, by a drop fault or
+// after UnRegisterSession, Released returns an error wrapping
+// [ErrNoKernelWitness], since only the kernel can tell whether the client
+// still holds its end.
+//
 // Released does not wait; a test polls it, as with Gomega's
 // Eventually(srv.Released).Should(Succeed()).
 func (s *Server) Released() error {
@@ -144,9 +153,12 @@ func (s *Server) Released() error {
 	}
 
 	var open []string
+	serverClosed := 0
 	for i, c := range conns {
 		if c.Open() {
 			open = append(open, fmt.Sprintf("%d (session handle %d)", i+1, c.Handle()))
+		} else if !c.closedByTheClient() {
+			serverClosed++
 		}
 	}
 	if len(open) > 0 {
@@ -156,6 +168,12 @@ func (s *Server) Released() error {
 
 	held, err := s.ClientSockets()
 	if errors.Is(err, ErrNoKernelWitness) {
+		// the server saw the client close only the connections it did not
+		// close itself; for the rest, only the kernel can tell
+		if serverClosed > 0 {
+			return fmt.Errorf("faulteip: the server closed %d of %d TCP connection(s) itself, "+
+				"so it cannot tell whether the client closed its end: %w", serverClosed, len(conns), err)
+		}
 		return nil
 	}
 	if err != nil {
@@ -431,4 +449,13 @@ func (c *TCPConnection) Open() bool {
 // ClosedByClient is closed once the client closes its end of the socket.
 func (c *TCPConnection) ClosedByClient() <-chan struct{} {
 	return c.closedByClient
+}
+
+func (c *TCPConnection) closedByTheClient() bool {
+	select {
+	case <-c.closedByClient:
+		return true
+	default:
+		return false
+	}
 }

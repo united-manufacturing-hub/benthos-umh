@@ -50,7 +50,7 @@ var heldStates = map[string]bool{
 // client port of a connection this server accepted, so a stale socket left by
 // another test on a reused port is not counted.
 func (s *Server) ClientSockets() (int, error) {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" || s.noKernelWitness.Load() {
 		return 0, ErrNoKernelWitness
 	}
 

@@ -47,7 +47,9 @@
 // client's end of a socket the server dropped, as long as the kernel lists it.
 // [Server.Released] asks both witnesses at once: it returns nil once the
 // client has closed every connection it opened and the kernel lists none of
-// its sockets.
+// its sockets. Without the kernel witness it passes only if the server saw the
+// client close every connection; a connection the server closed itself makes
+// it return an error wrapping [ErrNoKernelWitness].
 //
 // # One goroutine per connection
 //
