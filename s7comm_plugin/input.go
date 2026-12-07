@@ -75,7 +75,7 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 				continue
 			}
 			if a.item.sameRead(b.item) {
-				return nil, fmt.Errorf("duplicate address %v", a)
+				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
 		}
 	}

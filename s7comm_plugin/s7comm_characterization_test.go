@@ -138,6 +138,12 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Entry("a bit number too large for an int", "DB1.X0.99999999999999999999", "invalid extra parameter"),
 	)
 
+	It("names a duplicate address as the user wrote it", func() {
+		_, err := parseAddresses([]string{"DB6.S86.9", "DB6.W0", "DB6.S86.9"})
+
+		Expect(err).To(MatchError(`duplicate address "DB6.S86.9"`))
+	})
+
 	DescribeTable("the bytes of a read become a value",
 		func(address, bytesHex string, want any) {
 			parsed, err := parseAddresses([]string{address})
