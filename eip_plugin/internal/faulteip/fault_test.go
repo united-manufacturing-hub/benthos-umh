@@ -98,8 +98,9 @@ var forwardOpenFaults = []forwardOpenFault{
 // parse, that it answers the one Forward Open a failed connect sends — none
 // of these refusals is about the connection size, so the client sends no
 // second one at the standard size — and that the server leaves the socket
-// open or drops it, as documented. Where the server keeps it open, it also
-// checks that gologix's Connect closes its socket after the failure.
+// open or drops it, as documented. The close of the failed connect is
+// gologix's own; the input's refused-connect specs witness it, and this row
+// leaves it to them.
 func TestForwardOpenFaultsReachGologix(t *testing.T) {
 	for _, tc := range forwardOpenFaults {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,18 +135,11 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 				return
 			}
 
-			// the fault must not close the socket; gologix's Connect closes
-			// it itself after the failure, so the close seen here is the
-			// client's own
+			// the fault must not close the socket. Whether the client's own
+			// close follows the failure is the client's business; the input's
+			// refused-connect specs witness it
 			if c.Dropped() || c.UnRegistered() {
 				t.Fatal("the server closed the connection: the fault must keep it open")
-			}
-
-			if !closedWithin(c.ClosedByClient(), within) {
-				t.Fatal("gologix's Connect did not close the connection after the failed connect")
-			}
-			if n := heldWithin(t, srv, 0, within); n != 0 {
-				t.Errorf("the kernel witness counts %d client sockets after the close, want 0", n)
 			}
 		})
 	}
@@ -183,89 +177,38 @@ func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 	}
 }
 
-// TestRefuseLargeForwardOpenOpensTheStandardOne pins that a PLC rejecting
-// only the Large Forward Open with a size refusal still gets gologix
-// connected through its fallback, so that fault alone does not make a
-// connect fail. A refusal with any other status ends the connect instead,
-// which TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect below pins.
+// TestRefuseLargeForwardOpenOpensTheStandardOne pins the fault server's own
+// half of the fallback: the fault answers the Large Forward Open with the
+// status it was armed with, and the standard one reaches the honest server
+// and opens the connection, as a PLC that supports only standard
+// connections would. Which statuses a client demotes on, and whether it
+// connects through the standard one, is the client's business;
+// connect_size_test.go pins it for this bridge's client, on this server, so
+// this row reads the replies on a raw socket instead of driving gologix.
 func TestRefuseLargeForwardOpenOpensTheStandardOne(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		arm  func(*faulteip.Server) *faulteip.Fault
-	}{
-		{
-			// maxConnectionSize is the word a real controller sends after
-			// extInvalidConnectionSize: the largest size it supports
-			"extended status 0x0109, invalid connection size",
-			func(s *faulteip.Server) *faulteip.Fault {
-				return s.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, extInvalidConnectionSize, maxConnectionSize)
-			},
-		},
-		{
-			"general status 0x08, service not supported",
-			func(s *faulteip.Server) *faulteip.Fault {
-				return s.RefuseLargeForwardOpen(statusServiceNotSupported, noRemainingPath)
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := faulteip.New(t)
-			fault := tc.arm(srv)
-			client := newClient(t, srv)
+	srv := faulteip.New(t)
+	// maxConnectionSize is the word a real controller sends after
+	// extInvalidConnectionSize: the largest size it supports
+	fault := srv.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, extInvalidConnectionSize, maxConnectionSize)
 
-			if err := client.Connect(); err != nil {
-				t.Fatalf("Connect: %v", err)
-			}
-			t.Cleanup(func() { _ = client.Disconnect() })
-
-			c := onlyConn(t, srv)
-			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 1 || fault.Count() != 1 {
-				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, Count = %d, want 1 each",
-					c.LargeForwardOpens(), c.ForwardOpens(), fault.Count())
-			}
-			if c.CIPConnections() != 1 {
-				t.Errorf("CIPConnections = %d, want 1", c.CIPConnections())
-			}
-		})
+	conn, handle := dialSession(t, srv)
+	want := testTriad(serviceLargeFwdOpen)
+	r := sendForwardOpen(t, conn, handle, serviceLargeFwdOpen, want)
+	if r.generalStatus != statusConnectionFailure || !slices.Equal(r.additional, []uint16{extInvalidConnectionSize, maxConnectionSize}) ||
+		r.remainingPath != noRemainingPath || r.triad != want {
+		t.Fatalf("the Large Forward Open was not refused with the armed answer; reply %+v", r)
 	}
-}
 
-// TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect pins the other
-// half of RefuseLargeForwardOpen's contract: armed with a status that is not
-// about the connection size, it fails the connect on the Large Forward Open,
-// and the standard one it would open is never sent. The second row puts
-// extInvalidConnectionSize in the second additional status word, where it is
-// a parameter, not the extended status, so it must not count as a size
-// refusal either.
-func TestRefuseLargeForwardOpenWithAnotherStatusEndsTheConnect(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		additional []uint16
-	}{
-		{"extended status 0x0100, connection in use", []uint16{extConnectionInUse}},
-		{"extended status 0x0100 with a parameter word of 0x0109", []uint16{extConnectionInUse, extInvalidConnectionSize}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := faulteip.New(t)
-			fault := srv.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, tc.additional...)
-			client := newClient(t, srv)
+	// the standard Forward Open on the same session reaches the honest
+	// server, so the fault leaves both the socket and the session working
+	openCIP(t, conn, handle, serviceForwardOpen, 1)
 
-			const want = "bad status on response status: Connection failure"
-			err := client.Connect()
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("Connect error = %v, want one containing %q", err, want)
-			}
-
-			c := onlyConn(t, srv)
-			if c.LargeForwardOpens() != 1 || c.ForwardOpens() != 0 || fault.Count() != 1 {
-				t.Errorf("LargeForwardOpens = %d, ForwardOpens = %d, Count = %d, want 1, 0 and 1: "+
-					"a refusal that is not about the size ends the connect",
-					c.LargeForwardOpens(), c.ForwardOpens(), fault.Count())
-			}
-			if c.CIPConnections() != 0 {
-				t.Errorf("CIPConnections = %d, want 0", c.CIPConnections())
-			}
-		})
+	c := onlyConn(t, srv)
+	if fault.Count() != 1 {
+		t.Errorf("Count = %d, want 1: the fault must answer the Large Forward Open and no other request", fault.Count())
+	}
+	if c.CIPConnections() != 1 {
+		t.Errorf("CIPConnections = %d, want 1: the standard Forward Open must open the connection", c.CIPConnections())
 	}
 }
 
