@@ -67,7 +67,7 @@ func TestReleasedAsksBothWitnesses(t *testing.T) {
 	first := dialRegistered(t, srv)
 	_ = waitForConn(t, srv)
 	second, handle := dialSession(t, srv)
-	if n := len(srv.TCPConnections()); n != 2 {
+	if n := len(srv.Conns()); n != 2 {
 		t.Fatalf("could not set the test up: %d connections, want 2", n)
 	}
 
@@ -79,8 +79,8 @@ func TestReleasedAsksBothWitnesses(t *testing.T) {
 
 	// the server drops connection 2, and the client still holds its end
 	drop := srv.DropOnForwardOpen()
-	send(t, second, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
-	for deadline := time.Now().Add(within); !srv.TCPConnections()[1].Dropped(); time.Sleep(time.Millisecond) {
+	send(t, second, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1, triad{})})
+	for deadline := time.Now().Add(within); !srv.Conns()[1].Dropped(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("could not set the test up: the server did not drop connection 2")
 		}
@@ -123,7 +123,7 @@ func TestReleasedWithoutKernelWitness(t *testing.T) {
 		faulteip.WithoutKernelWitness(srv)
 		conn, handle := dialSession(t, srv)
 		drop := srv.DropOnForwardOpen()
-		send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+		send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1, triad{})})
 		for deadline := time.Now().Add(within); !onlyConn(t, srv).Dropped(); time.Sleep(time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("could not set the test up: the server did not drop the connection")

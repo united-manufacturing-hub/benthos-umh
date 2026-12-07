@@ -105,10 +105,10 @@ func newClient(t *testing.T, srv *faulteip.Server) *gologix.Client {
 	return client
 }
 
-func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.Conn {
 	t.Helper()
 
-	conns := srv.TCPConnections()
+	conns := srv.Conns()
 	if len(conns) != 1 {
 		t.Fatalf("could not set the test up: got %d connections, want 1", len(conns))
 	}
@@ -245,11 +245,11 @@ func readReply(conn net.Conn, d time.Duration) (replyHeader, []byte, bool) {
 	}, body, true
 }
 
-func waitForConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+func waitForConn(t *testing.T, srv *faulteip.Server) *faulteip.Conn {
 	t.Helper()
 
 	deadline := time.Now().Add(within)
-	for len(srv.TCPConnections()) == 0 {
+	for len(srv.Conns()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("could not set the test up: the server never accepted the connection")
 		}
