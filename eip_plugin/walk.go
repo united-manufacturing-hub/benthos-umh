@@ -25,12 +25,12 @@ import (
 //
 // The switch is counted in refusals of the retry loop (pacing.go): the
 // first refusal of a run never switches, so a resource spike does not
-// change the transport. The input checks once, at startup, and stays where
-// it landed: after the switch every later Connect goes straight to the
-// unconnected transport and sends no Forward Open, so the switch happens
-// at most once per process. The fall from the Large to the standard
-// connection size stays inside one connect of the CIP connection, so it
-// is not a step of the walk.
+// change the transport. Until two refusals in a row switch it, the input
+// asks for a CIP connection on every connect: after the switch every
+// later Connect goes straight to the unconnected transport and sends no
+// Forward Open, so the switch happens at most once per process. The fall
+// from the Large to the standard connection size stays inside one connect
+// of the CIP connection, so it is not a step of the walk.
 type walk struct {
 	// onUnconnected is the transport the walk is on. It survives
 	// reconnects, as a pinned mode does, and once it is set it is never
@@ -135,9 +135,9 @@ func (g *EIPInput) descentGateError(refused error) error {
 		refused, wayOut.String())
 }
 
-// landingTagsShown is how many tag names the fallback warning lists before
+// fallbackTagsShown is how many tag names the fallback warning lists before
 // it counts the rest.
-const landingTagsShown = 10
+const fallbackTagsShown = 10
 
 // fallbackWarning is the one line the input writes when it falls back to
 // unconnected messaging, at the moment the switch happens: the
@@ -149,7 +149,7 @@ const landingTagsShown = 10
 // lets one. The input falls back at most once per process, so the line is
 // written at most once.
 func (g *EIPInput) fallbackWarning(refused error) {
-	shown := g.Items[:min(len(g.Items), landingTagsShown)]
+	shown := g.Items[:min(len(g.Items), fallbackTagsShown)]
 	names := make([]string, 0, len(shown))
 	for _, item := range shown {
 		names = append(names, item.name())
@@ -160,9 +160,9 @@ func (g *EIPInput) fallbackWarning(refused error) {
 	}
 
 	g.Log.Warnf(
-		"The controller refused to open a CIP connection (%v), so the input is reading over unconnected messaging, which carries at most %d bytes of data per tag (%d bytes including its headers). The tags now read without a connection: %s. "+
+		"The controller refused to open a CIP connection (%v), so the input has switched to unconnected messaging, which carries at most %d bytes of data per tag (%d bytes including its headers). The tags now read without a connection: %s. "+
 			"The input will not try a CIP connection again until the bridge is restarted. "+
-			"Whoever administers the controller has to make it accept connections again, and restart the bridge, for the input to return to a CIP connection; set messagingMode: unconnected to stay on unconnected messaging.",
+			"Whoever administers the controller has to make it accept connections again, and restart the bridge, for the input to return to a CIP connection; set messagingMode: unconnected to skip the two Forward Opens that will be refused at every start.",
 		refused, unconnectedDataBudget, unconnectedMessageLimit, tags)
 }
 

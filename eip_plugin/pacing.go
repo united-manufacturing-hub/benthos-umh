@@ -65,15 +65,14 @@ func refusalPause(pollRate time.Duration, refusals int) time.Duration {
 // An unconnected read is routed over the route path a Forward Open carries,
 // so switching to unconnected messaging cannot fix any of these, and the
 // walk an unset messagingMode takes never descends on one (walk.go).
-// 0x0315 is less exact: in a Forward Open it covers
-// the whole connection path, the route followed by the application path to
-// the Message Router (20 02 24 01). It is kept because every CIP device has
-// a Message Router at class 2, instance 1, so the segment the controller
-// cannot take is in all likelihood in the route, which both transports
-// share. 0x0103 and 0x0108 do not clear on their own either, but they
-// refuse a parameter of the Forward Open (a transport class and trigger, a
-// connection type) that an unconnected read never sends, so the walk
-// descends on them.
+// 0x0315 is less exact: in a Forward Open it covers the whole connection
+// path, the route followed by the application path to the Message Router
+// (20 02 24 01). It is kept because every CIP device has a Message Router
+// at class 2, instance 1, so the segment the controller cannot take is in
+// all likelihood in the route, which both transports share. 0x0103 and
+// 0x0108 do not clear on their own either, but they refuse a parameter of
+// the Forward Open (a transport class and trigger, a connection type) that
+// an unconnected read never sends, so the walk descends on them.
 //
 // The extended codes are defined only under 0x01, and only the first
 // additional word is the extended status; the words after it are

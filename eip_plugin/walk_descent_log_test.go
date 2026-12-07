@@ -26,7 +26,7 @@ import (
 // ceiling and the configured tags. It is written at the switch itself,
 // which no poll needs, and once per process: the input falls back at most
 // once, so no later line repeats it.
-var _ = Describe("the walk's warning of the switch itself", func() {
+var _ = Describe("the fallback warning at the switch itself", func() {
 	// The bot's own path, built with faulteip: two refused Forward Opens
 	// descend the walk, then the session registration the unconnected
 	// transport needs is refused forever. Ten poll intervals of the
@@ -61,7 +61,7 @@ var _ = Describe("the walk's warning of the switch itself", func() {
 
 		// the switch left its warning, with the controller's reason in it,
 		// though no poll ever ran
-		messages := landings(logs)
+		messages := fallbackWarnings(logs)
 		Expect(messages).To(HaveLen(1),
 			"no warning said the input switched to unconnected messaging, or it was said more than once")
 		Expect(messages[0]).To(ContainSubstring("0x031C"),
@@ -88,7 +88,7 @@ var _ = Describe("the walk's warning of the switch itself", func() {
 		for range 2 {
 			Expect(input.Connect(ctx)).To(HaveOccurred())
 		}
-		Expect(landings(logs)).To(HaveLen(1),
+		Expect(fallbackWarnings(logs)).To(HaveLen(1),
 			"the fallback warning was not written at the switch")
 		Expect(input.Connect(ctx)).To(Succeed(),
 			"the walk did not reach the unconnected transport on the third pass")
@@ -106,7 +106,7 @@ var _ = Describe("the walk's warning of the switch itself", func() {
 
 		// the one warning, said at the switch, is all the log carries about
 		// the transport, and it names the controller's reason and the tags
-		messages := landings(logs)
+		messages := fallbackWarnings(logs)
 		Expect(messages).To(HaveLen(1),
 			"the fallback warning was said more than once, or not at all")
 		Expect(messages[0]).To(ContainSubstring("0x031C"),

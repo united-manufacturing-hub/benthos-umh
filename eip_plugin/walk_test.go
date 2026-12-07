@@ -37,11 +37,12 @@ import (
 //
 // A descent is counted in refused connect attempts, called passes below,
 // counted only from a refusal that carried a CIP status and reset only by a
-// granted Forward Open. The input negotiates its transport once and stays
-// where it landed: after the descent every later connect goes straight to
-// the unconnected transport and sends no Forward Open, so each Forward Open
-// at a controller short of connections is a doomed request, and the
-// fallback warning is meant to make someone act.
+// granted Forward Open. Until two refusals in a row switch it, the input
+// asks for a CIP connection on every connect: after the descent every
+// later connect goes straight to the unconnected transport and sends no
+// Forward Open, so each Forward Open at a controller short of connections
+// is a doomed request, and the fallback warning is meant to make someone
+// act.
 
 // walkInputAt parses an ethernetip config with messagingMode left unset —
 // the walk — whose items come from itemsYAML and whose endpoint is the
@@ -94,11 +95,11 @@ func unconnectedAttempts(conns []*faulteip.Conn) int {
 	return attempts
 }
 
-// landings returns the log lines the input wrote at warn level about
+// fallbackWarnings returns the log lines the input wrote at warn level about
 // reading over unconnected messaging, which is the fallback warning
 // (fallbackWarning in walk.go): the one line the input owes when it falls
 // back, said at the switch itself.
-func landings(logs *logRecords) []string {
+func fallbackWarnings(logs *logRecords) []string {
 	var found []string
 	for _, msg := range logs.messages(slog.LevelWarn) {
 		if strings.Contains(msg, "unconnected messaging") {
@@ -141,7 +142,7 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 				"a read failure walked the input off the CIP connection that answers it")
 			Expect(c.UnconnectedReads()).To(BeZero(),
 				"a read failure descended the walk")
-			Expect(landings(logs)).To(BeEmpty(),
+			Expect(fallbackWarnings(logs)).To(BeEmpty(),
 				"a working bridge said something about transports")
 
 			Expect(input.Close(ctx)).To(Succeed())
@@ -179,12 +180,12 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 
 			// the fallback warning is said at the switch itself, before any
 			// poll ran, and it is the one thing the walk owes the operator
-			messages := landings(logs)
+			messages := fallbackWarnings(logs)
 			Expect(messages).To(HaveLen(1),
 				"the descent was silent, or the walk spoke about it more than once")
 			Expect(messages[0]).To(ContainSubstring("0x031C"),
 				"the fallback warning does not name the controller's status")
-			Expect(messages[0]).To(ContainSubstring("reading over unconnected messaging"),
+			Expect(messages[0]).To(ContainSubstring("has switched to unconnected messaging"),
 				"the fallback warning does not name the transport taken")
 			Expect(messages[0]).To(ContainSubstring("at most 498 bytes of data per tag (504 bytes including its headers)"),
 				"the fallback warning does not name the new ceiling")
@@ -216,7 +217,7 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			value, err := batch[0].AsBytes()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(value)).To(Equal("42"))
-			Expect(landings(logs)).To(HaveLen(1),
+			Expect(fallbackWarnings(logs)).To(HaveLen(1),
 				"a poll that delivers said the switch a second time")
 
 			// exactly two Forward Opens for the whole walk: one per refused
@@ -347,7 +348,7 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 		}
 
 		// the warning is said at the descent, before any poll
-		messages := landings(logs)
+		messages := fallbackWarnings(logs)
 		Expect(messages).To(HaveLen(1))
 		Expect(messages[0]).To(ContainSubstring("tag01, tag02"))
 		Expect(messages[0]).To(ContainSubstring("tag10 and 2 more"),
@@ -358,7 +359,7 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 		batch, _, err := input.ReadBatch(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(batch).To(HaveLen(12))
-		Expect(landings(logs)).To(HaveLen(1),
+		Expect(fallbackWarnings(logs)).To(HaveLen(1),
 			"a poll that delivers said the switch a second time")
 
 		Expect(input.Close(ctx)).To(Succeed())
@@ -619,13 +620,14 @@ tags:
 			Expect(input.Close(ctx)).To(Succeed())
 		})
 
-	// The input negotiates its transport once and stays where it landed:
-	// after the fallback, a later session loss — a network blip, a
-	// controller reboot, anything that makes Benthos call Connect again —
-	// goes straight to the unconnected transport with no Forward Open. One
-	// Forward Open per process, ever: a controller that refused because it
-	// was momentarily out of connection slots is not asked again until the
-	// bridge restarts, which is the price of predictable behavior.
+	// Until two refusals in a row switch it, the input asks for a CIP
+	// connection on every connect, and the switch is one way: after the
+	// fallback, a later session loss — a network blip, a controller
+	// reboot, anything that makes Benthos call Connect again — goes
+	// straight to the unconnected transport with no Forward Open. A
+	// controller that refused because it was momentarily out of connection
+	// slots is therefore not asked again until the bridge restarts, which
+	// is the price of predictable behavior.
 	It("sends no Forward Open on a connect after the fallback", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		serveDint(srv)
