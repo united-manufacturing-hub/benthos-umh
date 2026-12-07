@@ -50,17 +50,6 @@ var (
 	}
 )
 
-// readItem is one address to read: the string the user wrote, the item it
-// parses to and the decoder of its type.
-type readItem struct {
-	address string
-	decode  decoderFunc
-	item    Item
-}
-
-// decoderFunc turns the bytes read for an address into a value.
-type decoderFunc func([]byte) any
-
 // deprecatedAddressWarning returns a warning if the address uses the old format.
 // NOTE: when migrating configs the metadata address will change as well, keep that
 // in mind when enforcing deprecation.
@@ -83,50 +72,17 @@ func deprecatedAddressWarning(address string) string {
 		address, suggestion, groups[groupArea])
 }
 
-// parseAddresses parses the addresses of the config in order. The error names
-// the first address it refuses.
-func parseAddresses(addresses []string) ([]readItem, error) {
-	parsedAddresses := make([]readItem, 0, len(addresses))
-
-	for _, address := range addresses {
-		item, decode, err := parseAddress(address)
-		if err != nil {
-			return nil, fmt.Errorf("address %q: %w", address, err)
-		}
-
-		parsedAddresses = append(parsedAddresses, readItem{
-			address: address,
-			decode:  decode,
-			item:    *item,
-		})
-	}
-
-	// check for duplicates
-	for i, a := range parsedAddresses {
-		for j, b := range parsedAddresses {
-			if i == j {
-				continue
-			}
-			if a.item.sameRead(b.item) {
-				return nil, fmt.Errorf("duplicate address %v", a)
-			}
-		}
-	}
-
-	return parsedAddresses, nil
-}
-
-// parseAddress parses one address into the item to request and the decoder of
-// its type.
-func parseAddress(address string) (*Item, decoderFunc, error) {
+// parseAddress parses one address into the item to request and its type token,
+// which picks the codec of its value.
+func parseAddress(address string) (Item, typeToken, error) {
 	// Parse the address into the different parts
 	if !regexAddr.MatchString(address) {
-		return nil, nil, fmt.Errorf("invalid address %q", address)
+		return Item{}, "", fmt.Errorf("invalid address %q", address)
 	}
 	names := regexAddr.SubexpNames()[1:]
 	parts := regexAddr.FindStringSubmatch(address)[1:]
 	if len(names) != len(parts) {
-		return nil, nil, fmt.Errorf("names %v do not match parts %v", names, parts)
+		return Item{}, "", fmt.Errorf("names %v do not match parts %v", names, parts)
 	}
 	groups := make(map[string]string, len(names))
 	for i, n := range names {
@@ -135,25 +91,25 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 
 	// Check that we do have the required entries in the address
 	if _, found := groups[groupArea]; !found {
-		return nil, nil, errors.New("area is missing from address")
+		return Item{}, "", errors.New("area is missing from address")
 	}
 
 	if _, found := groups[groupType]; !found {
-		return nil, nil, errors.New("type is missing from address")
+		return Item{}, "", errors.New("type is missing from address")
 	}
 	if _, found := groups[groupStart]; !found {
-		return nil, nil, errors.New("start address is missing from address")
+		return Item{}, "", errors.New("start address is missing from address")
 	}
 	token := typeToken(groups[groupType])
 
 	// Lookup the item values from names and check the params
 	areaCode, found := areaCodes[areaToken(groups[groupArea])]
 	if !found {
-		return nil, nil, errors.New("invalid area")
+		return Item{}, "", errors.New("invalid area")
 	}
 	wordlen, found := typeCodes[token]
 	if !found {
-		return nil, nil, errors.New("unknown data type")
+		return Item{}, "", errors.New("unknown data type")
 	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
 	areaName := areaToken(groups[groupArea])
@@ -164,17 +120,17 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 	switch areaName {
 	case areaDataBlock:
 		if groups[groupNumber] == "" {
-			return nil, nil, errors.New("DB requires a block number (e.g., DB1.DW20)")
+			return Item{}, "", errors.New("DB requires a block number (e.g., DB1.DW20)")
 		}
 		areaidx, err = strconv.Atoi(groups[groupNumber])
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid DB number: %w", err)
+			return Item{}, "", fmt.Errorf("invalid DB number: %w", err)
 		}
 	default:
 	}
 	start, err := strconv.Atoi(groups[groupStart])
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid start address: %w", err)
+		return Item{}, "", fmt.Errorf("invalid start address: %w", err)
 	}
 
 	// Check the amount parameter if any
@@ -184,34 +140,34 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 		// We require an extra parameter
 		x := groups[groupExtra]
 		if x == "" {
-			return nil, nil, errors.New("extra parameter required")
+			return Item{}, "", errors.New("extra parameter required")
 		}
 
 		extra, err = strconv.Atoi(x)
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid extra parameter: %w", err)
+			return Item{}, "", fmt.Errorf("invalid extra parameter: %w", err)
 		}
 		if extra < 1 {
-			return nil, nil, fmt.Errorf("invalid extra parameter %d", extra)
+			return Item{}, "", fmt.Errorf("invalid extra parameter %d", extra)
 		}
 	case typeBit:
 		// We require an extra parameter
 		x := groups[groupExtra]
 		if x == "" {
-			return nil, nil, errors.New("extra parameter required")
+			return Item{}, "", errors.New("extra parameter required")
 		}
 
 		bit, err = strconv.Atoi(x)
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid extra parameter: %w", err)
+			return Item{}, "", fmt.Errorf("invalid extra parameter: %w", err)
 		}
 		if bit < 0 || bit > 7 {
 			// Ensure bit address is valid
-			return nil, nil, fmt.Errorf("invalid extra parameter: bit address %d out of range", bit)
+			return Item{}, "", fmt.Errorf("invalid extra parameter: bit address %d out of range", bit)
 		}
 	default:
 		if groups[groupExtra] != "" {
-			return nil, nil, errors.New("extra parameter specified but not used")
+			return Item{}, "", errors.New("extra parameter specified but not used")
 		}
 	}
 
@@ -233,11 +189,11 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 		buflen = extra + 2
 		amount = buflen
 	default:
-		return nil, nil, errors.New("invalid data type")
+		return Item{}, "", errors.New("invalid data type")
 	}
 
 	// Setup the data item
-	item := &Item{
+	item := Item{
 		AreaCode:   areaCode,
 		TypeCode:   wordlen,
 		Bit:        bit,
@@ -247,9 +203,7 @@ func parseAddress(address string) (*Item, decoderFunc, error) {
 		Data:       make([]byte, buflen),
 	}
 
-	// Determine the type decode function
-	f := decoderFor(token)
-	return item, f, nil
+	return item, token, nil
 }
 
 // sameRead reports whether two items read the same bytes: the same area, block,

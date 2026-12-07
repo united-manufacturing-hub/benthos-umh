@@ -21,6 +21,9 @@ import (
 	"time"
 )
 
+// decoderFunc turns the bytes read for an address into a value.
+type decoderFunc func([]byte) any
+
 // decoderFor returns the decoder for a type token: the function that turns the
 // bytes read for that type into a value.
 func decoderFor(token typeToken) decoderFunc {

@@ -40,6 +40,47 @@ type input struct {
 	newClient clientFactory
 }
 
+// readItem is one address to read: the string the user wrote, the item it
+// parses to and the decoder of its type.
+type readItem struct {
+	address string
+	decode  decoderFunc
+	item    Item
+}
+
+// parseAddresses parses the addresses of the config in order into the items
+// to read. The error names the first address it refuses.
+func parseAddresses(addresses []string) ([]readItem, error) {
+	parsedAddresses := make([]readItem, 0, len(addresses))
+
+	for _, address := range addresses {
+		item, token, err := parseAddress(address)
+		if err != nil {
+			return nil, fmt.Errorf("address %q: %w", address, err)
+		}
+
+		parsedAddresses = append(parsedAddresses, readItem{
+			address: address,
+			decode:  decoderFor(token),
+			item:    item,
+		})
+	}
+
+	// check for duplicates
+	for i, a := range parsedAddresses {
+		for j, b := range parsedAddresses {
+			if i == j {
+				continue
+			}
+			if a.item.sameRead(b.item) {
+				return nil, fmt.Errorf("duplicate address %v", a)
+			}
+		}
+	}
+
+	return parsedAddresses, nil
+}
+
 // configSpec defines the configuration options available for the input plugin.
 // It outlines the required information to establish a connection with the PLC and the data to be read.
 var configSpec = service.NewConfigSpec().
