@@ -549,5 +549,6 @@ replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 // The require line names the upstream release the fork tag is built on. The binary contains
 // the fork tag, so vulnerability triage reads the fork tag, not the require line.
 //
-// Drop this replace once upstream gologix carries the extended status (ENG-8463).
+// Drop this replace once upstream gologix carries the fork's changes in a release.
+// ENG-8722 tracks the upstream pull requests and the releases that would carry them.
 replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
