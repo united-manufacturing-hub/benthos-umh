@@ -397,7 +397,8 @@ func TestDropIsNotAClientClose(t *testing.T) {
 	}
 }
 
-// TestArmingAnArmedRequestFails pins that two faults never share a request.
+// TestArmingAnArmedRequestFails pins that two faults with the same precedence
+// cannot share a request.
 func TestArmingAnArmedRequestFails(t *testing.T) {
 	tb := newFakeTB(t)
 	srv := faulteip.New(tb)
