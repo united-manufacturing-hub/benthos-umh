@@ -111,4 +111,34 @@ var _ = Describe("S7Comm read", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(valuesOf(batch)).To(Equal(map[string]string{"DB1.S0.10": "Hello UMH!"}))
 	})
+
+	It("fails a read the PLC refused an address in, and keeps the connection", func() {
+		reader := &fakeReader{reads: [][]plcReply{
+			{{data: []byte{0xFD, 0xE8}}, {refusal: "CPU : Item not available"}},
+		}}
+		input := readingInput(reader, "DB6.W18", "DB99.W0")
+
+		batch, _, err := input.ReadBatch(context.Background())
+
+		Expect(err).To(MatchError(ContainSubstring("the PLC refused DB99.W0: CPU : Item not available")))
+		Expect(err).NotTo(MatchError(service.ErrNotConnected))
+		Expect(batch).To(BeEmpty())
+	})
+
+	It("does not repeat the last good value of an address the PLC refuses later", func() {
+		reader := &fakeReader{reads: [][]plcReply{
+			{{data: []byte{0xFD, 0xE8}}, {data: []byte{0x00, 0x2A}}},
+			{{data: []byte{0xFD, 0xE8}}, {refusal: "CPU : Item not available"}},
+		}}
+		input := readingInput(reader, "DB6.W18", "DB6.W20")
+
+		batch, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(valuesOf(batch)).To(Equal(map[string]string{"DB6.W18": "65000", "DB6.W20": "42"}))
+
+		batch, _, err = input.ReadBatch(context.Background())
+
+		Expect(err).To(MatchError(ContainSubstring("the PLC refused DB6.W20")))
+		Expect(batch).To(BeEmpty())
+	})
 })

@@ -404,6 +404,15 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 			return nil, nil, service.ErrNotConnected
 		}
 
+		// A refused item keeps the bytes of its last good read, or zeros. Failing
+		// the read keeps that made-up value from the user. The connection is
+		// fine, so this is no ErrNotConnected.
+		for index, item := range batchToRead {
+			if item.Error != "" {
+				return nil, nil, fmt.Errorf("the PLC refused %s: %s", b[index].Address, item.Error)
+			}
+		}
+
 		// Read the data from the batch and convert it using the converter function
 		for _, item := range b {
 			// Execute the converter function to get the converted data
