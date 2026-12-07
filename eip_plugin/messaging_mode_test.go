@@ -529,6 +529,76 @@ var _ = Describe("the error of a refused Forward Open", func() {
 	})
 })
 
+// A code review of the gologix fork asked for a spec that arms a tag-read
+// refusal with additional status 0x0100 on a connected session and asserts
+// "additional status 0x0100" in the read's error, as a spec that fails on
+// the upstream driver and passes on the fork. Measured, that spec fails on
+// both drivers identically, because neither fact it relies on holds:
+//
+//   - the fork (go.mod's replace, v0.44.0-umh.2) carries the additional
+//     status words only on a refused Forward Open, where gologix wraps the
+//     reply in a CIPError. A connected read's refusal error, "read of <tag>
+//     returned status <status>", is upstream's, byte for byte: the fork's
+//     read.go does not differ from v0.44.0-beta.
+//   - faulteip's RefuseTagRead answers only an unconnected Read Tag, and its
+//     connected handler answers every connected service with a stub status
+//     0x08 and no additional words, so the armed refusal never fires on a
+//     connected read, and the stub reply is shorter than the header gologix
+//     reads, so the read ends in a parse error before the driver sees a status.
+//
+// This spec pins what does happen instead, so the day either fact changes
+// - the fork carrying the words on a read, or faulteip refusing a connected
+// one - it fails and asks to be rewritten as the review's spec.
+var _ = Describe("a tag read the controller answers with an error on a connected session", func() {
+	It("skips the tag by name without any additional status, and asks to reconnect",
+		func(ctx SpecContext) {
+			srv := faulteip.New(GinkgoT())
+			dint := srv.PutTag(unconnectedTagPath("dint"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+			// armed exactly as the review proposes: a tag-read refusal with
+			// additional status 0x0100, on a session that Forward Open accepted
+			refuse := srv.RefuseTagRead(dint, 0x01, 0x0100)
+			logs := &logRecords{}
+			drops := &dropCounter{}
+
+			input, err := parseItemsWithMode("connected", oneDintTagYAML)
+			Expect(err).NotTo(HaveOccurred())
+			input.Controller.IpAddress = srv.Host()
+			input.Controller.Port = srv.Port()
+			input.Log = service.NewLoggerFromSlog(slog.New(logs))
+			input.Drops = drops
+
+			Expect(input.Connect(ctx)).To(Succeed())
+			c := newestConn(srv, 1)
+			Expect(c.CIPConnections()).To(Equal(1), "the session is a CIP connection, not an unconnected one")
+			requestsBefore := c.ConnectedRequests()
+
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).To(MatchError(service.ErrNotConnected),
+				"gologix's read error is text, so the input cannot tell a controller reply from a broken session and must ask Benthos to reconnect")
+			Expect(batch).To(BeEmpty())
+			// gologix queries the controller's firmware over the connection before
+			// the Read Tag itself, so more than the connect's requests arrive
+			Expect(c.ConnectedRequests()).To(BeNumerically(">", requestsBefore),
+				"the tag read went over the CIP connection")
+			Expect(refuse.Fired()).To(BeFalse(),
+				"faulteip refuses only an unconnected Read Tag; the day it refuses a connected one, rewrite this spec as the review asked")
+			Expect(drops.of("skipped_read")).To(Equal(int64(1)), "the skipped read was not counted under its own reason")
+
+			warns := logs.messages(slog.LevelWarn)
+			Expect(warns).To(ContainElement(And(
+				ContainSubstring("Skipping dint"),
+				// faulteip's connected stub reply is shorter than the header
+				// gologix reads, so the driver reports the reply it could not
+				// parse, and that text is what reaches the skip line
+				ContainSubstring("problem reading item 2's header"),
+			)), "the skip line must name the tag and carry the driver's error; got %v", warns)
+			for _, line := range logs.messages(slog.LevelDebug) {
+				Expect(line).NotTo(ContainSubstring("additional status"),
+					"the fork carries the additional status words only on a refused Forward Open, which the Forward Open spec above pins; they must not appear in a connected read")
+			}
+		})
+})
+
 // dropCounter records the drops the input counts, per reason, so a spec
 // can assert both the count and which branch of the input did the counting:
 // Benthos's own received counter counts only the messages a poll publishes,
