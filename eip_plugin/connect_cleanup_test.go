@@ -320,11 +320,26 @@ func runStream(ctx context.Context, stream *service.Stream) func() {
 }
 
 // expectReleased asserts that the input closed every connection it opened to
-// srv, as the server and, on Linux, the kernel see it.
+// srv, as the server and, on Linux, the kernel see it. Off Linux, Released
+// cannot confirm a connection the server closed itself; as in
+// expectClientSockets, the spec records that in its report and relies on the
+// server's witness that no connection is open.
 func expectReleased(srv *faulteip.Server, why string) {
 	GinkgoHelper()
 
-	Eventually(srv.Released).WithTimeout(closeWithin).Should(Succeed(), why)
+	Eventually(func() error {
+		// Released returns ErrNoKernelWitness only once no connection is open
+		err := srv.Released()
+		if errors.Is(err, faulteip.ErrNoKernelWitness) {
+			return nil
+		}
+		return err
+	}).WithTimeout(closeWithin).Should(Succeed(), why)
+
+	err := srv.Released()
+	if errors.Is(err, faulteip.ErrNoKernelWitness) {
+		AddReportEntry("kernel witness", "unavailable: "+err.Error()+"; only the server witnessed: "+why)
+	}
 }
 
 var _ = Describe("ethernetip input against a PLC that refuses every connection", func() {
