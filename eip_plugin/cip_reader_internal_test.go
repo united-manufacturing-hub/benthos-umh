@@ -57,6 +57,10 @@ var _ = Describe("gologixClient", func() {
 		Eventually(c.ClosedByClient()).WithTimeout(2 * time.Second).Should(BeClosed())
 	})
 
+	// The first entry builds gologix's dial error by hand. The spec "returns
+	// the dial error without panicking when nothing listens on the port"
+	// checks the error gologix really returns, and panics if dialFailed
+	// stops matching it.
 	DescribeTable("dialFailed tells a failed dial from other errors",
 		func(err error, want bool) {
 			Expect(dialFailed(err)).To(Equal(want))
