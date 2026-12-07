@@ -37,7 +37,7 @@ const (
 	typeDateTime typeToken = "DT"
 )
 
-// areaToken is the areaToken token of an address.
+// areaToken is the area token of an address, such as DB or MK.
 type areaToken string
 
 const (
@@ -68,7 +68,7 @@ const (
 	areaCodeTimer         = 0x1D
 )
 
-// The type codes of the S7 protocol (its word lengths), as they go into a request. A string is
+// The type codes of the S7 protocol, as they go into a request. A string is
 // read as a run of characters.
 const (
 	typeCodeBit      = 0x01

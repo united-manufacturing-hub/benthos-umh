@@ -46,7 +46,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 			expectedValue any
 		}
 
-		It("correctly parses addresses and converts input bytes", func() {
+		It("correctly parses addresses and decodes input bytes", func() {
 			tests := []testCase{
 				{"DB2.W0", "0000", uint16(0)},
 				{"DB2.W1", "0001", uint16(1)},
@@ -138,7 +138,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 
 	Describe("BuildBatches", func() {
 		DescribeTable("splits 30 addresses correctly for different PDU sizes",
-			func(pduSize, expectedBatches, expectedFirst, expectedLast int) {
+			func(pduLength, expectedBatches, expectedFirst, expectedLast int) {
 				// Create 30 WORD addresses
 				addresses := make([]string, 30)
 				for i := range 30 {
@@ -149,7 +149,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(parsed).To(HaveLen(30))
 
-				batches, err := buildReadBatches(parsed, pduSize)
+				batches, err := buildReadBatches(parsed, pduLength)
 				Expect(err).NotTo(HaveOccurred())
 
 				Expect(batches).To(HaveLen(expectedBatches))

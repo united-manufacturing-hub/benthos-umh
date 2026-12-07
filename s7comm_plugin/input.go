@@ -283,12 +283,10 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 
 		// Read the data from the batch and decode it with the decoder of its type
 		for _, item := range b {
-			// Run the decoder to get the value
-			convertedData := item.decode(item.item.Data)
+			value := item.decode(item.item.Data)
 
-			// Convert any type of convertedData to a string.
-			// The fmt.Sprintf function is used here for its ability to handle various types gracefully.
-			dataAsString := fmt.Sprintf("%v", convertedData)
+			// The message carries the value as text, whatever its type.
+			dataAsString := fmt.Sprintf("%v", value)
 
 			// Convert the string representation to a []byte
 			dataAsBytes := []byte(dataAsString)

@@ -103,26 +103,26 @@ func parseAddress(address string) (Item, typeToken, error) {
 	token := typeToken(groups[groupType])
 
 	// Lookup the item values from names and check the params
-	areaCode, found := areaCodes[areaToken(groups[groupArea])]
+	area := areaToken(groups[groupArea])
+	areaCode, found := areaCodes[area]
 	if !found {
 		return Item{}, "", errors.New("invalid area")
 	}
-	wordlen, found := typeCodes[token]
+	typeCode, found := typeCodes[token]
 	if !found {
 		return Item{}, "", errors.New("unknown data type")
 	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
-	areaName := areaToken(groups[groupArea])
 	var (
-		areaidx int
-		err     error
+		dbNumber int
+		err      error
 	)
-	switch areaName {
+	switch area {
 	case areaDataBlock:
 		if groups[groupNumber] == "" {
 			return Item{}, "", errors.New("DB requires a block number (e.g., DB1.DW20)")
 		}
-		areaidx, err = strconv.Atoi(groups[groupNumber])
+		dbNumber, err = strconv.Atoi(groups[groupNumber])
 		if err != nil {
 			return Item{}, "", fmt.Errorf("invalid DB number: %w", err)
 		}
@@ -195,9 +195,9 @@ func parseAddress(address string) (Item, typeToken, error) {
 	// Setup the data item
 	item := Item{
 		AreaCode:   areaCode,
-		TypeCode:   wordlen,
+		TypeCode:   typeCode,
 		Bit:        bit,
-		DBNumber:   areaidx,
+		DBNumber:   dbNumber,
 		ByteOffset: start,
 		Amount:     amount,
 		Data:       make([]byte, buflen),
@@ -207,7 +207,7 @@ func parseAddress(address string) (Item, typeToken, error) {
 }
 
 // sameRead reports whether two items read the same bytes: the same area, block,
-// offset, bit, word length, amount and buffer size.
+// offset, bit, type code, amount and buffer size.
 func (i Item) sameRead(other Item) bool {
 	return i.AreaCode == other.AreaCode &&
 		i.TypeCode == other.TypeCode &&

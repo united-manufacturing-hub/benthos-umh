@@ -94,7 +94,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 	})
 
 	type parsedItem struct {
-		area, wordLen, dbNumber, start, amount, bit, dataLength int
+		area, typeCode, dbNumber, start, amount, bit, dataLength int
 	}
 
 	DescribeTable("an address becomes the item that is read",
@@ -185,13 +185,13 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Entry("all zero bytes", "0000000000000000", time.Date(2000, time.Month(0), 0, 0, 0, 0, 0, time.UTC)),
 	)
 
-	Describe("the words of an address", func() {
+	Describe("the tokens of an address", func() {
 		It("keeps the expression that addresses are matched against", func() {
 			Expect(addressRegexp).To(Equal(
 				`^(?P<area>[A-Z]+)(?P<no>[0-9]*)\.(?P<type>[A-Z]+)(?P<start>[0-9]+)(?:\.(?P<extra>.*))?$`))
 		})
 
-		It("knows every type token: it parses, and its value converts", func() {
+		It("knows every type token: it parses, and its value decodes", func() {
 			tokens := tokensOf(typeCodes)
 			Expect(tokens).To(ConsistOf("X", "B", "C", "S", "W", "I", "DW", "DI", "R", "DT"))
 
@@ -534,11 +534,11 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 	// A request holds 19 bytes of header and 12 per item. A response holds 21
 	// bytes of header and 4 per item plus its data, rounded up to an even length.
 	DescribeTable("addresses are split into requests that fit the PDU",
-		func(addresses []string, pduSize int, want []int) {
+		func(addresses []string, pduLength int, want []int) {
 			parsed, err := parseAddresses(addresses)
 			Expect(err).NotTo(HaveOccurred())
 
-			batches, err := buildReadBatches(parsed, pduSize)
+			batches, err := buildReadBatches(parsed, pduLength)
 			Expect(err).NotTo(HaveOccurred())
 
 			got := make([]int, 0, len(batches))
@@ -558,11 +558,11 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 	)
 
 	DescribeTable("an address that cannot fit one PDU is refused",
-		func(addresses []string, pduSize int) {
+		func(addresses []string, pduLength int) {
 			parsed, err := parseAddresses(addresses)
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = buildReadBatches(parsed, pduSize)
+			_, err = buildReadBatches(parsed, pduLength)
 
 			Expect(err).To(MatchError(ContainSubstring("exceeds PDU size")))
 		},
@@ -659,7 +659,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 })
 
 type parsedEdge struct {
-	wordLen, bit, amount, dataLength int
+	typeCode, bit, amount, dataLength int
 }
 
 // fakeClient is a connected Client that records how it is used.

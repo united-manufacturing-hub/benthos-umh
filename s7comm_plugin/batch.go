@@ -33,7 +33,7 @@ const (
 )
 
 // buildReadBatches splits S7 addresses into batches that respect protocol limits.
-func buildReadBatches(items []readItem, pduSize int) ([][]readItem, error) {
+func buildReadBatches(items []readItem, pduLength int) ([][]readItem, error) {
 	var batches [][]readItem
 	var batch []readItem
 
@@ -51,15 +51,15 @@ func buildReadBatches(items []readItem, pduSize int) ([][]readItem, error) {
 		// Check if single item exceeds PDU size
 		singleItemReqSize := reqHeaderSize + itemReqBytes
 		singleItemRespSize := respHeaderSize + itemRespBytes
-		if singleItemReqSize > pduSize || singleItemRespSize > pduSize {
+		if singleItemReqSize > pduLength || singleItemRespSize > pduLength {
 			return nil, fmt.Errorf("address %q exceeds PDU size %d (request: %d bytes, response: %d bytes)",
-				item.address, pduSize, singleItemReqSize, singleItemRespSize)
+				item.address, pduLength, singleItemReqSize, singleItemRespSize)
 		}
 
 		// Check all three constraints
 		batchFilled := len(batch) >= maxItemsPerBatch
-		reqFilled := reqBytes+itemReqBytes > pduSize
-		respFilled := respBytes+itemRespBytes > pduSize
+		reqFilled := reqBytes+itemReqBytes > pduLength
+		respFilled := respBytes+itemRespBytes > pduLength
 
 		// Start new batch if any limit is reached
 		if len(batch) > 0 && (batchFilled || reqFilled || respFilled) {
