@@ -25,8 +25,15 @@ const refusalPauseMax = time.Minute
 
 // refusalPause is the wait before the next connect attempt after the given
 // number of refusals in a row: two poll intervals after the first, doubling
-// per further refusal up to refusalPauseMax. A pollRate of zero disables it.
+// per further refusal up to refusalPauseMax. A pollRate of zero or less
+// disables it.
 func refusalPause(pollRate time.Duration, refusals int) time.Duration {
+	// every value up to zero disables the wait: a negative poll rate would
+	// otherwise double into a positive one, wrapping past the cap
+	if pollRate <= 0 {
+		return 0
+	}
+
 	pause := pollRate
 	for range refusals {
 		// checked before doubling, so a long run of refusals cannot overflow
@@ -83,9 +90,9 @@ func routePathHint(path string) string {
 
 // routePathPause is the wait after a route-path refusal: refusalPauseMax
 // at once, because retrying sooner cannot change the answer. A pollRate of
-// zero disables it, as it does refusalPause.
+// zero or less disables it, as it does refusalPause.
 func routePathPause(pollRate time.Duration) time.Duration {
-	if pollRate == 0 {
+	if pollRate <= 0 {
 		return 0
 	}
 

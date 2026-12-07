@@ -116,10 +116,14 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 				"unconnected messaging sends the same path, so the error must not suggest it")
 
 			// the next attempt sits out the minute, so a short window sees
-			// no further connection
+			// no further connection, and the wait must end with the
+			// context instead of holding a shutdown for the minute
 			attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
+			start := time.Now()
 			Expect(input.Connect(attemptCtx)).To(MatchError(context.DeadlineExceeded))
+			Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second),
+				"the refusal wait ignored the context")
 			Expect(srv.Conns()).To(HaveLen(1),
 				"the input asked the controller again within a minute of a route-path refusal")
 

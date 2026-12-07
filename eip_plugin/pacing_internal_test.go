@@ -56,10 +56,14 @@ var _ = Describe("refusalPause", func() {
 			"a wait below the cap must keep doubling")
 	})
 
-	// a pollRate of zero disables every pause of this input
-	It("waits nothing when the poll rate is zero", func() {
+	// a pollRate of zero or less disables every pause of this input
+	It("waits nothing when the poll rate is zero or less", func() {
 		Expect(refusalPause(0, 25)).To(BeZero())
 		Expect(routePathPause(0)).To(BeZero())
+		// a negative rate doubles into a positive wait at 34 refusals,
+		// so it must be stopped before the doubling
+		Expect(refusalPause(-time.Second, 34)).To(BeZero())
+		Expect(routePathPause(-time.Second)).To(BeZero())
 	})
 
 	It("waits the cap at once after a route-path refusal", func() {
