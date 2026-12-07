@@ -83,22 +83,22 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		}
 		Expect(err).NotTo(HaveOccurred())
 	},
-		Entry("same DBNumber but different Item.Start",
+		Entry("same DBNumber but different dataItem.Start",
 			S7Addresses{
 				addresses:      []string{"DB2.W0", "DB2.W2"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same DBNumber but different Item.Bit",
+		Entry("same DBNumber but different dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB2.X0.1"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same Bit but different Item.DBNumber",
+		Entry("same Bit but different dataItem.DBNumber",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB3.X0.0"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same Area but different Item.Bit",
+		Entry("same Area but different dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"PE.X0.0", "PE.X0.1"},
 				expectedErrMsg: nil,
@@ -108,12 +108,12 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				addresses:      []string{"PE2.X0.0"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same DBNumber and same Item.Area",
+		Entry("same DBNumber and same dataItem.Area",
 			S7Addresses{
 				addresses:      []string{"DB2.W0", "DB2.W2", "DB2.W0"},
 				expectedErrMsg: []string{"duplicate address", "DB2.W0"},
 			}),
-		Entry("same DBNumber and same Item.Bit",
+		Entry("same DBNumber and same dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB2.W2", "DB2.X0.0"},
 				expectedErrMsg: []string{"duplicate address", "DB2.X0.0"},

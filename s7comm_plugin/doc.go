@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package s7comm_plugin reads from Siemens S7 PLCs over the S7comm protocol
-// and registers the s7comm input. The input reads through the Client
+// and registers the s7comm input. The input reads through the plcClient
 // interface, so the S7 library is imported in one file only. Each file names
 // its role in a comment at its top.
 package s7comm_plugin

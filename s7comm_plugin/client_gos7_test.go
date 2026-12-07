@@ -54,7 +54,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 	It("sends every field of an item to gos7 and takes the bytes it filled in", func() {
 		stub := &gos7Stub{}
 		client := &gos7Client{session: stub, pduLength: 240, close: noClose}
-		items := []Item{{AreaCode: 0x84, TypeCode: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
+		items := []dataItem{{AreaCode: 0x84, TypeCode: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
 
 		Expect(client.ReadItems(context.Background(), items)).To(Succeed())
 
@@ -68,7 +68,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 	It("reports an item the PLC refused in that item and not as an error", func() {
 		stub := &gos7Stub{refused: map[int]string{1: "Item not available"}}
 		client := &gos7Client{session: stub, pduLength: 240, close: noClose}
-		items := []Item{
+		items := []dataItem{
 			{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)},
 			{AreaCode: 0x84, TypeCode: 0x04, DBNumber: 99, Amount: 1, Data: make([]byte, 2)},
 		}
@@ -83,7 +83,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 		reset := errors.New("connection reset by peer")
 		client := &gos7Client{session: &gos7Stub{readErr: reset}, pduLength: 240, close: noClose}
 
-		err := client.ReadItems(context.Background(), []Item{{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)}})
+		err := client.ReadItems(context.Background(), []dataItem{{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)}})
 
 		Expect(err).To(MatchError(reset))
 	})

@@ -33,7 +33,7 @@ type input struct {
 	conn             connectionConfig
 	timeBetweenReads time.Duration
 	disableCPUInfo   bool
-	client           Client
+	client           plcClient
 	log              *service.Logger
 	addresses        []readItem   // All parsed addresses (before batching)
 	batches          [][]readItem // Batches calculated after connect with actual PDU
@@ -47,7 +47,7 @@ type input struct {
 type readItem struct {
 	address string
 	decode  decoderFunc
-	item    Item
+	item    dataItem
 }
 
 // parseAddresses parses the addresses of the config in order into the items
@@ -254,7 +254,7 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 	msgs := make(service.MessageBatch, 0)
 	for i, b := range s.batches {
 		// Create a new batch to read
-		batchToRead := make([]Item, len(b))
+		batchToRead := make([]dataItem, len(b))
 		for i, item := range b {
 			batchToRead[i] = item.item
 		}

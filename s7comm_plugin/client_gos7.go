@@ -39,7 +39,7 @@ type gos7Client struct {
 
 // newGos7Client opens an ISO-on-TCP session. It does not pass ctx on: the
 // handler timeout bounds the connect.
-func newGos7Client(_ context.Context, conn connectionConfig) (Client, error) {
+func newGos7Client(_ context.Context, conn connectionConfig) (plcClient, error) {
 	handler := gos7.NewTCPClientHandler(conn.tcpDevice, conn.rack, conn.slot)
 	handler.Timeout = conn.timeout
 	handler.IdleTimeout = conn.timeout
@@ -52,7 +52,7 @@ func newGos7Client(_ context.Context, conn connectionConfig) (Client, error) {
 
 // ReadItems sends the items to gos7 field for field. gos7 fills the items' Data
 // in place and reports a refused item in the item, not as an error.
-func (c *gos7Client) ReadItems(_ context.Context, items []Item) error {
+func (c *gos7Client) ReadItems(_ context.Context, items []dataItem) error {
 	gosItems := make([]gos7.S7DataItem, len(items))
 	for index, item := range items {
 		gosItems[index] = gos7.S7DataItem{

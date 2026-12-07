@@ -652,7 +652,7 @@ type parsedEdge struct {
 	typeCode, bit, amount, dataLength int
 }
 
-// fakeClient is a connected Client that records how it is used.
+// fakeClient is a connected plcClient that records how it is used.
 type fakeClient struct {
 	pduLength int
 	cpuInfo   string
@@ -661,8 +661,8 @@ type fakeClient struct {
 	closed    int
 }
 
-func (c *fakeClient) ReadItems(context.Context, []Item) error { return nil }
-func (c *fakeClient) PDULength() int                          { return c.pduLength }
+func (c *fakeClient) ReadItems(context.Context, []dataItem) error { return nil }
+func (c *fakeClient) PDULength() int                              { return c.pduLength }
 func (c *fakeClient) Close() error {
 	c.closed++
 	return nil
@@ -678,7 +678,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 		input := newTestInput(addresses, 0)
 		input.conn = connectionConfig{tcpDevice: "plc.local:102", rack: 2, slot: 3, timeout: 7 * time.Second}
 		input.timeBetweenReads = time.Millisecond
-		input.newClient = func(context.Context, connectionConfig) (Client, error) { return client, nil }
+		input.newClient = func(context.Context, connectionConfig) (plcClient, error) { return client, nil }
 
 		return input
 	}
@@ -691,7 +691,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 			factoryCalls int
 		}
 		input := newInput([]string{"DB1.W0"}, &fakeClient{pduLength: 240})
-		input.newClient = func(_ context.Context, conn connectionConfig) (Client, error) {
+		input.newClient = func(_ context.Context, conn connectionConfig) (plcClient, error) {
 			got.device, got.rack, got.slot, got.timeout = conn.tcpDevice, conn.rack, conn.slot, conn.timeout
 			got.factoryCalls++
 			return &fakeClient{pduLength: 240}, nil
@@ -719,7 +719,7 @@ var _ = Describe("S7Comm input connection that must not change", func() {
 	It("returns the error of a failed connect unchanged and stays unconnected", func() {
 		refused := errors.New("dial tcp: connection refused")
 		input := newInput([]string{"DB1.W0"}, nil)
-		input.newClient = func(context.Context, connectionConfig) (Client, error) { return nil, refused }
+		input.newClient = func(context.Context, connectionConfig) (plcClient, error) { return nil, refused }
 
 		err := input.Connect(context.Background())
 

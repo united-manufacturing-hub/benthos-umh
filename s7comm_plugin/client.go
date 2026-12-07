@@ -16,16 +16,16 @@ package s7comm_plugin
 
 import "context"
 
-// The boundary to the S7 library: Client, Item and clientFactory.
+// The boundary to the S7 library: plcClient, dataItem and clientFactory.
 
-// Client is everything the plugin needs from an S7 library to reach a PLC.
-// The plugin uses its own Item, so swapping the library means writing one new
+// plcClient is everything the plugin needs from an S7 library to reach a PLC.
+// The plugin uses its own dataItem, so swapping the library means writing one new
 // adapter file (client_<library>.go) and nothing else.
-type Client interface {
+type plcClient interface {
 	// ReadItems reads all items in one request. It fills each item's Data and
 	// sets Err on an item the PLC refused. It returns an error when the request
 	// itself fails.
-	ReadItems(ctx context.Context, items []Item) error
+	ReadItems(ctx context.Context, items []dataItem) error
 	// PDULength is the PDU size negotiated on connect, for batching.
 	PDULength() int
 	// CPUInfo describes the CPU, for the log.
@@ -34,9 +34,9 @@ type Client interface {
 	Close() error
 }
 
-// Item is one S7 memory access in protocol terms. AreaCode and TypeCode are S7
+// dataItem is one S7 memory access in protocol terms. AreaCode and TypeCode are S7
 // protocol codes (areaCodes, typeCodes), not library types.
-type Item struct {
+type dataItem struct {
 	AreaCode int
 	TypeCode int
 	DBNumber int
@@ -52,5 +52,5 @@ type Item struct {
 	Err error
 }
 
-// clientFactory opens a connected Client.
-type clientFactory func(ctx context.Context, conn connectionConfig) (Client, error)
+// clientFactory opens a connected plcClient.
+type clientFactory func(ctx context.Context, conn connectionConfig) (plcClient, error)
