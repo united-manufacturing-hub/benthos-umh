@@ -17,8 +17,10 @@ package eip_plugin_test
 import (
 	"context"
 	"log/slog"
+	"math/rand"
 	"reflect"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/danomagnum/gologix"
@@ -131,6 +133,10 @@ var _ = Describe("EthernetIP config parsing", func() {
 		return "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) + "\npollRate: 1000" + oneTagYAML
 	}
 
+	// faulteip's Forward Open handler reads only the T→O connection id, so
+	// there is no end-to-end witness for the even-byte guard: it is catchable
+	// at config level only.
+
 	DescribeTable("the path field",
 		func(row pathRow) {
 			eipInput, err := parseEthernetIPConfig(pathConf(row.path), nil)
@@ -147,10 +153,9 @@ var _ = Describe("EthernetIP config parsing", func() {
 			Expect(eipInput.Controller.Path).NotTo(BeNil())
 			Expect(eipInput.Controller.Path.Bytes()).To(Equal(row.expectedPath))
 		},
-		Entry("backplane port 1, slot 0", pathRow{
-			path:         "1,0",
-			expectedPath: []byte{0x01, 0x00},
-		}),
+		// the ordinary '1,0' is covered by the allowOddLengthPath spec
+		// "says nothing when the hatch is not set", which parses the same
+		// config and asserts the same bytes
 		Entry("backplane port 1, slot 3", pathRow{
 			path:         "1,3",
 			expectedPath: []byte{0x01, 0x03},
@@ -169,10 +174,22 @@ var _ = Describe("EthernetIP config parsing", func() {
 		}),
 	)
 
+	It("reads a null path as no route, not as the default", func() {
+		// benthos hands the input the same "" for `path: ~` and for a blank
+		// `path:` as for an explicit `path: ''`, so the input cannot tell a
+		// null path from the documented empty one and must not read it as
+		// the default: only a path left out is "1,0".
+		eipInput, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npath: ~\npollRate: 1000"+oneTagYAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(eipInput.Controller.Path.Bytes()).To(BeEmpty())
+	})
+
 	// benthos lint runs before startup, often in CI, so it must refuse what
 	// startup refuses: a green lint followed by a refused start is a bridge
-	// that fails only in production.
-	DescribeTable("benthos lint on the path field",
+	// that fails only in production. The two tables below pin the two lint
+	// messages; the specs after them hold the verdicts of lint and startup
+	// equal over generated paths.
+	DescribeTable("benthos lint refuses an odd count of numbers, naming the escape hatch",
 		func(path string, allowOddLengthPath bool, mustRefuse bool) {
 			confYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  path: " + strconv.Quote(path) +
 				"\n  allowOddLengthPath: " + strconv.FormatBool(allowOddLengthPath) +
@@ -189,17 +206,79 @@ var _ = Describe("EthernetIP config parsing", func() {
 			Expect(err).NotTo(HaveOccurred())
 		},
 		Entry("an even path passes", "1,0", false, false),
-		Entry("the empty path passes", "", false, false),
 		Entry("one element is refused", "1", false, true),
-		Entry("three elements are refused", "1,0,1", false, true),
 		Entry("three elements pass with the escape hatch", "1,0,1", true, false),
 		Entry("spaces around the commas are counted like startup counts them", " 1 , 0 , 1 ", false, true),
-		// startup names the bad element; lint must not send the user to
-		// allowOddLengthPath for it
-		Entry("a trailing comma is left to startup", "1,0,", false, false),
-		Entry("an empty element is left to startup", "1,,0", false, false),
-		Entry("a number above 255 is left to startup", "1,0,300", false, false),
 	)
+
+	// startup names the bad element; lint must not send the user to
+	// allowOddLengthPath for it, because the hatch does not help there
+	DescribeTable("benthos lint refuses an element that is not a number from 0 to 255",
+		func(path string) {
+			confYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  path: " + strconv.Quote(path) +
+				"\n  tags:\n    - name: bool\n      type: bool\n"
+			err := service.NewStreamBuilder().AddInputYAML(confYAML)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(strconv.Quote(path)),
+				"the lint error must name the offending value")
+			Expect(err.Error()).To(ContainSubstring("from 0 to 255"),
+				"the lint error must say what an element must be")
+			Expect(err.Error()).NotTo(ContainSubstring("allowOddLengthPath"),
+				"the escape hatch does not help a bad element, so the lint error must not name it")
+		},
+		Entry("a trailing comma is refused", "1,0,"),
+		Entry("a number above 255 is refused", "1,0,300"),
+	)
+
+	It("reads a path left out as the default 1,0, at lint and at startup", func() {
+		// benthos applies the field default before the lint rule runs and
+		// before the constructor sees the config, so both read "1,0" here;
+		// this catches a broken default, which no other spec reaches.
+		confYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  tags:\n    - name: bool\n      type: bool\n"
+		Expect(service.NewStreamBuilder().AddInputYAML(confYAML)).NotTo(HaveOccurred())
+
+		eipInput, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npollRate: 1000"+oneTagYAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(eipInput.Controller.Path.Bytes()).To(Equal([]byte{0x01, 0x00}))
+	})
+
+	It("refuses at lint exactly what it refuses at startup, over generated paths", func() {
+		// The tables above pin the two messages; this walks the grammar a
+		// path can be written in, with and without the escape hatch, and
+		// holds the verdicts equal. The seed is fixed, so a failure names
+		// its path.
+		rng := rand.New(rand.NewSource(1))
+		tokens := []string{"0", "1", "2", "255", "256", "-1", "+1", "300", "a", "", "01", "1.5", " 1", "1 ", "99999999999999999999"}
+		paths := []string{"", " ", ",", "1", "1,0", "1,0,1", "1,,0", "1,0,", "1,0,300", "1,0,256", " 1 , 0 ", "+1,0", "01,0"}
+		for i := 0; i < 150; i++ {
+			elementCount := rng.Intn(5)
+			var b strings.Builder
+			for j := 0; j < elementCount; j++ {
+				if j > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(tokens[rng.Intn(len(tokens))])
+			}
+			paths = append(paths, b.String())
+		}
+
+		for _, path := range paths {
+			for _, allowOddLengthPath := range []bool{false, true} {
+				lintYAML := "ethernetip:\n  endpoint: 127.0.0.1\n  path: " + strconv.Quote(path) +
+					"\n  allowOddLengthPath: " + strconv.FormatBool(allowOddLengthPath) +
+					"\n  tags:\n    - name: bool\n      type: bool\n"
+				lintErr := service.NewStreamBuilder().AddInputYAML(lintYAML)
+
+				startYAML := "endpoint: 127.0.0.1\npath: " + strconv.Quote(path) +
+					"\nallowOddLengthPath: " + strconv.FormatBool(allowOddLengthPath) +
+					"\npollRate: 1000" + oneTagYAML
+				_, startErr := parseEthernetIPConfig(startYAML, nil)
+
+				Expect(lintErr != nil).To(Equal(startErr != nil),
+					"lint and startup must agree on path %q with allowOddLengthPath %v", path, allowOddLengthPath)
+			}
+		}
+	})
 
 	Describe("the allowOddLengthPath escape hatch", func() {
 		// capturedLogger returns a logger the spec can read, so it can see

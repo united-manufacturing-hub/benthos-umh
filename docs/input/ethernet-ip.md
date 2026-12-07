@@ -87,14 +87,14 @@ input:
 
 The `path` is the CIP route path from the device at `endpoint` to the controller. It is a list of numbers from 0 to 255, separated by commas; spaces around the commas are allowed. The numbers come in pairs: a port, then the link address on that port. On the backplane (port 1) the link address is the chassis slot.
 
-* `1,0`: the backplane, slot 0. This is the default.
+* `1,0`: the backplane, slot 0. This is the default when the `path` field is left out.
 * `1,3`: the backplane, slot 3.
 * `1,2,2,5,1,0`: the backplane to the bridge module in slot 2, out of its port 2 to node 5, then that chassis's backplane to slot 0.
-* `path: ''`: no route, for a device that needs no routing, such as a Micro820.
+* `path: ''`: no route, for a device that needs no routing, such as a Micro820. A blank `path:` line, or `path: ~`, is read as `''` too, not as the default.
 
-An Ethernet hop, whose link address is an IP address, cannot be written in this syntax. The input checks only that each number is from 0 to 255, not what it means: a port from 1 to 14 is written as its number, and a larger port needs CIP's extended port form, which this syntax does not build.
+An Ethernet hop cannot be written as an IP address; its link address is the bytes of the address, so enter it byte by byte. The input checks only that each number is from 0 to 255, not what it means: a port from 1 to 14 is written as its number, and a larger port needs CIP's extended port form, which this syntax does not build.
 
-`benthos lint` and the input at startup refuse a path with an odd number of bytes, such as `1,0,1`. If your path is refused, first check the path for a missing slot number.
+The input at startup refuses a path with an element that is not a number from 0 to 255, and `benthos lint` refuses it too. Both refuse a path with an odd number of bytes, such as `1,0,1`. If your path is refused, first check the path for a missing slot number.
 
 The connection request counts the size of the path in 16-bit words. Right after the path, the input adds the address of the controller's Message Router, which answers the reads. An odd path shifts that address by one byte, so a controller that follows CIP misreads the route. An odd path can only have worked with a device that ignores the path.
 

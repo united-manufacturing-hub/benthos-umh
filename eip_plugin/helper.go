@@ -31,9 +31,10 @@ import (
 // into a *gologix.Controller struct, which is needed for connection
 // - `endpoint` consists of the ip-address and if provided the port
 // otherwise it will just use the default-port 44818
-// - `allowOddLengthPath` is the escape hatch of the even-byte guard in
-// buildCIPPath
-func parseController(endpoint string, pathStr string, allowOddLengthPath bool) (*gologix.Controller, error) {
+//
+// The even-byte guard of the path is not here: NewEthernetIPInput refuses
+// an odd path, or warns while allowOddLengthPath is set.
+func parseController(endpoint string, pathStr string) (*gologix.Controller, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		host = endpoint
@@ -45,7 +46,7 @@ func parseController(endpoint string, pathStr string, allowOddLengthPath bool) (
 		return nil, err
 	}
 
-	path, err := buildCIPPath(pathStr, allowOddLengthPath)
+	path, err := buildCIPPath(pathStr)
 	if err != nil {
 		return nil, err
 	}
@@ -64,8 +65,10 @@ func parseController(endpoint string, pathStr string, allowOddLengthPath bool) (
 // own Micro820 example, so it returns an empty buffer instead of failing.
 // Only the exact empty string is that path: " " is an element "" and fails.
 //
-// allowOddLengthPath is the escape hatch of the even-byte guard below.
-func buildCIPPath(pathStr string, allowOddLengthPath bool) (*bytes.Buffer, error) {
+// It only parses: the even-byte guard, with its allowOddLengthPath escape
+// hatch, lives in NewEthernetIPInput, which refuses an odd path or warns
+// while the hatch is set.
+func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
 	if pathStr == "" {
 		// gologix substitutes a default backplane path when Path is nil, so a
 		// device that needs no route path must reach Controller.Path as a
@@ -82,29 +85,6 @@ func buildCIPPath(pathStr string, allowOddLengthPath bool) (*bytes.Buffer, error
 			return nil, fmt.Errorf("invalid CIP path %q: element %q is not a number from 0 to 255", pathStr, element)
 		}
 		path.WriteByte(byte(val))
-	}
-
-	// Connection_Path and Route_Path are Padded EPATHs (CIP Volume 1,
-	// Edition 3.3, Tables 3-5.16 and 3-5.22), whose sizes are counted in
-	// 16-bit words, and Appendix C-1.3 says "Each segment of a Padded Path
-	// shall be 16-bit word aligned". C-1.4.1 (Port Segment) pads a
-	// multi-byte link address "so that the length of the entire port
-	// segment is an even number of bytes". In this syntax one element is
-	// one byte, so a well-formed path never has an odd element count.
-	//
-	// gologix appends the Message Router path 20 02 24 01 after the route
-	// path and declares the size as bytes ÷ 2. For "1,0,1" the wire reads
-	// 01 00 | 01 20 | 02 24 | 01: a controller that follows CIP reads the
-	// trailing 1 as a new port segment and refuses or misroutes the route.
-	// Only a device that ignores the connection path ever accepted such a
-	// path; allowOddLengthPath keeps that config running, and the caller
-	// warns while it is in use.
-	if size := path.Len(); size%2 != 0 && !allowOddLengthPath {
-		sizeWord := "bytes"
-		if size == 1 {
-			sizeWord = "byte"
-		}
-		return nil, fmt.Errorf("invalid CIP path %q: %d %s, but a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway", pathStr, size, sizeWord)
 	}
 
 	return path, nil
