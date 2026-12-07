@@ -10,7 +10,7 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 In future versions, support for **browsing** and **listing available tags** directly from the controller may be added to improve usability and reduce manual configuration.
 **Datatypes**
 
-The parser accepts the following strings for `type`. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front, and also need `length` set to the number of elements.
+`type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front, and also need `length` set to the number of elements.
 
 * `bool`
 * `byte`
@@ -25,7 +25,7 @@ The parser accepts the following strings for `type`. A tag's `type` is lowercase
 * `float32` (also accepted: `real`, `float`)
 * `float64`
 * `string`
-* `arrayofbool`
+* `arrayofbool` (`length` must be a multiple of 32, because a BOOL array is read in whole 32-bit words)
 * `arrayofbyte`
 * `arrayofuint8`
 * `arrayofint8`
@@ -37,10 +37,9 @@ The parser accepts the following strings for `type`. A tag's `type` is lowercase
 * `arrayofuint64`
 * `arrayoffloat32`
 * `arrayoffloat64`
+* `arrayofstring`
 
-The parser also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where it reads the structure as the controller returns it.
-
-`arrayofstring` is accepted at startup and then fails on every read with `Failed to read tag for not supported CIPtype`. Earlier versions of this page listed it as supported. Read the strings one tag at a time instead.
+The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where it reads the structure as the controller returns it. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
 
 **Metadata outputs**
 
@@ -65,7 +64,7 @@ input:
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection and switches to unconnected messaging if the controller refuses one)
     listAllTags: false | true # optional (default: false) currently the only effect: the input starts even with no tags or attributes configured
-    useMultiRead: false | true # optional (default: true) currently has no effect on how tags are read
+    useMultiRead: false | true # optional (default: true) currently the only effect: a tag whose type is word or dword fails at startup; the input reads every tag one at a time whatever this is set to
     attributes:
       - path: "1-1-1" # specify the path like `Class-Instance-Attribute`
         type: "int16"
@@ -218,7 +217,7 @@ The input does not list a controller's tags. Setting `listAllTags: true` has one
 
 **useMultiRead**
 
-The input reads every tag one at a time. Setting `useMultiRead: true` (the default) currently changes nothing: the map it collects the tags into is never read from.
+The input reads every tag one at a time, whatever `useMultiRead` is set to. The setting's one effect is at startup: with `useMultiRead: true` (the default), a tag whose `type` is `word` or `dword` fails there with `Failed to resolve CIP-Itemtype for variable creation: 0xD2 - WORD`. With `useMultiRead: false` the same configuration starts; the tag then fails on every read instead.
 
 **Connection handling**
 
