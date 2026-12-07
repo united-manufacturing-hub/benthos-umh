@@ -68,7 +68,7 @@ func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 
 func readingInput(reader *fakeReader, addresses ...string) *input {
 	input := newTestInput(addresses, 240)
-	input.client = &gos7Client{session: reader, pduLength: 240}
+	input.client = &gos7Client{session: reader, pduLength: 240, close: noClose}
 
 	return input
 }

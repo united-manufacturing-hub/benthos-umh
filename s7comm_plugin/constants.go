@@ -68,6 +68,10 @@ const (
 	areaCodeTimer         = 0x1D
 )
 
+// stringHeaderLength is the two bytes in front of the text of an S7 string:
+// its declared length, then its actual length.
+const stringHeaderLength = 2
+
 // The type codes of the S7 protocol, as they go into a request. A string is
 // read as a run of characters.
 const (

@@ -79,7 +79,7 @@ func mustHex(text string) []byte {
 
 func newCharacterizedInput(addresses []string, recorder *readRecorder) *input {
 	input := newTestInput(addresses, 240)
-	input.client = &gos7Client{session: recorder, pduLength: 240}
+	input.client = &gos7Client{session: recorder, pduLength: 240, close: noClose}
 	input.timeBetweenReads = time.Millisecond
 
 	return input

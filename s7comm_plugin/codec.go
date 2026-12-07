@@ -17,6 +17,7 @@ package s7comm_plugin
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"time"
 )
@@ -44,17 +45,17 @@ func decoderFor(token typeToken) decoderFunc {
 		}
 	case typeString:
 		return func(buf []byte) any {
-			if len(buf) <= 2 {
+			if len(buf) <= stringHeaderLength {
 				return ""
 			}
 			// Get the length of the encoded string
 			length := int(buf[1])
 			// Clip the string if we do not fill the whole buffer
 			var result []byte
-			if length < len(buf)-2 {
-				result = buf[2 : 2+length]
+			if length < len(buf)-stringHeaderLength {
+				result = buf[stringHeaderLength : stringHeaderLength+length]
 			} else {
-				result = buf[2:]
+				result = buf[stringHeaderLength:]
 			}
 			// trim the null bytes
 			result = bytes.TrimRight(result, "\x00")
@@ -87,7 +88,7 @@ func decoderFor(token typeToken) decoderFunc {
 		}
 	}
 
-	panic("Unknown type!")
+	panic(fmt.Sprintf("s7comm: no decoder for type token %q", token))
 }
 
 // dateTimeAt decodes the 8 bytes of an S7 DATE_AND_TIME: year, month, day,

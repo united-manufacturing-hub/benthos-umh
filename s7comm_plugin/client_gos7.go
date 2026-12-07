@@ -90,9 +90,5 @@ func (c *gos7Client) CPUInfo() (string, error) {
 }
 
 func (c *gos7Client) Close() error {
-	if c.close == nil {
-		return nil
-	}
-
 	return c.close()
 }

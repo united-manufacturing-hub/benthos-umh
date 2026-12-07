@@ -38,7 +38,7 @@ type input struct {
 	addresses        []readItem   // All parsed addresses (before batching)
 	batches          [][]readItem // Batches calculated after connect with actual PDU
 
-	// newClient opens the connection. It is the gos7 adapter unless a test sets another.
+	// newClient opens the connection: the gos7 adapter, or a fake in a test.
 	newClient clientFactory
 }
 
@@ -179,6 +179,7 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 		log:              mgr.Logger(),
 		addresses:        parsedAddresses,
 		disableCPUInfo:   disableCPUInfo,
+		newClient:        newGos7Client,
 	}
 
 	return service.AutoRetryNacksBatched(m), nil
@@ -204,12 +205,7 @@ func (s *input) Connect(ctx context.Context) error {
 	// Close, and a PLC may allow only one connection.
 	s.closeConnection()
 
-	newClient := s.newClient
-	if newClient == nil {
-		newClient = newGos7Client
-	}
-
-	client, err := newClient(ctx, s.conn)
+	client, err := s.newClient(ctx, s.conn)
 	if err != nil {
 		s.log.Errorf("Failed to connect to S7 PLC at %s: %v", s.conn.tcpDevice, err)
 		return err

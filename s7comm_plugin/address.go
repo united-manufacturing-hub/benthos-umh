@@ -186,9 +186,7 @@ func parseAddress(address string) (Item, typeToken, error) {
 	case typeDateTime: // 8-byte
 		buflen = 8
 	case typeString:
-		// The first byte of a string is its declared length and the second its
-		// actual length, so the request asks for two bytes more than the text.
-		buflen = extra + 2
+		buflen = extra + stringHeaderLength
 		amount = buflen
 	default:
 		return Item{}, "", errors.New("invalid data type")

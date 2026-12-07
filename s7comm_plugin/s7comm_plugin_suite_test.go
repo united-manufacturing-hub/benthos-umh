@@ -33,7 +33,7 @@ func TestS7commPlugin(t *testing.T) {
 func newTestInput(addresses []string, pduLength int) *input {
 	parsed, err := parseAddresses(addresses)
 	Expect(err).NotTo(HaveOccurred())
-	in := &input{addresses: parsed, log: service.MockResources().Logger()}
+	in := &input{addresses: parsed, log: service.MockResources().Logger(), newClient: newGos7Client}
 	if pduLength > 0 {
 		in.batches, err = buildReadBatches(parsed, pduLength)
 		Expect(err).NotTo(HaveOccurred())
@@ -41,6 +41,9 @@ func newTestInput(addresses []string, pduLength int) *input {
 
 	return in
 }
+
+// noClose stands in for the close function of a gos7 connection a test does not open.
+func noClose() error { return nil }
 
 // tokensOf lists the tokens of a token-to-code map.
 func tokensOf[T ~string](codes map[T]int) []string {
