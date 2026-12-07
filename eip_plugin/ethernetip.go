@@ -343,7 +343,7 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 
 		// one count per read a poll drops on purpose, whatever Benthos's
 		// own received counter then says
-		Drops: mgr.Metrics().NewCounter("messages_dropped"),
+		Drops: mgr.Metrics().NewCounter("messages_dropped", "reason"),
 	}
 
 	return service.AutoRetryNacksBatched(m), nil
@@ -536,7 +536,6 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 	for _, item := range g.Items {
 		err := ctx.Err()
 		if err != nil {
-			// the shutdown discards the values this poll already read
 			g.countDiscarded(msgs)
 			return nil, nil, err
 		}
@@ -558,8 +557,6 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				// lost connection only once ReadBatch returns.
 				g.pauseBeforeConnect = !g.sessionDelivered
 
-				// the poll ends here, and the values it already read are
-				// discarded with it
 				g.countDiscarded(msgs)
 
 				return nil, nil, service.ErrNotConnected
@@ -567,7 +564,7 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 
 			g.Log.Warnf("Skipping %s: %v", item.name(), err)
 			if g.Drops != nil {
-				g.Drops.Incr(1)
+				g.Drops.Incr(1, "skipped_read")
 			}
 			failed++
 			if !isControllerReply(err) {
@@ -612,8 +609,6 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 
 	err := g.pause(ctx)
 	if err != nil {
-		// the shutdown reached the pause, and the values this poll read
-		// are discarded with it
 		g.countDiscarded(msgs)
 		return nil, nil, err
 	}
@@ -630,7 +625,7 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 // value that was never read never reaches msgs and is never counted here.
 func (g *EIPInput) countDiscarded(msgs service.MessageBatch) {
 	if len(msgs) > 0 && g.Drops != nil {
-		g.Drops.Incr(int64(len(msgs)))
+		g.Drops.Incr(int64(len(msgs)), "poll_interrupted")
 	}
 }
 

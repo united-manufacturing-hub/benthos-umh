@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -321,8 +322,8 @@ tags:
 			// one dropped read per poll, in a poll that published the other
 			// tag: Benthos's received counter counts only the published
 			// messages, so the count here is the only metric that says a
-			// read failed
-			Expect(drops.n.Load()).To(Equal(int64(2)),
+			// read failed. The reason says the input counted the skip itself.
+			Expect(drops.of("skipped_read")).To(Equal(int64(2)),
 				"the input did not count one dropped read per poll")
 
 			Expect(input.Close(ctx)).To(Succeed())
@@ -375,7 +376,7 @@ tags:
 		// the poll returns an empty batch as a success, so Benthos counts
 		// neither a received message nor a lost connection: the drops the
 		// input counts are the only metric that says data was left out
-		Expect(drops.n.Load()).To(Equal(int64(polls)),
+		Expect(drops.of("skipped_read")).To(Equal(int64(polls)),
 			"the input did not count one dropped read per poll")
 
 		Expect(input.Close(ctx)).To(Succeed())
@@ -492,13 +493,40 @@ var _ = Describe("the error of a refused Forward Open", func() {
 	})
 })
 
-// dropCounter records the drops the input counts, so a spec can assert
-// them: Benthos's own received counter counts only the messages a poll
-// publishes, so without the input's counter no metric says a read was
-// dropped.
-type dropCounter struct{ n atomic.Int64 }
+// dropCounter records the drops the input counts, per reason, so a spec
+// can assert both the count and which branch of the input did the counting:
+// Benthos's own received counter counts only the messages a poll publishes,
+// so without the input's counter no metric says a read was dropped.
+type dropCounter struct {
+	n atomic.Int64
 
-func (c *dropCounter) Incr(count int64, _ ...string) { c.n.Add(count) }
+	mu        sync.Mutex
+	perReason map[string]int64
+}
+
+func (c *dropCounter) Incr(count int64, labelValues ...string) {
+	c.n.Add(count)
+
+	reason := ""
+	if len(labelValues) > 0 {
+		reason = labelValues[0]
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.perReason == nil {
+		c.perReason = make(map[string]int64)
+	}
+	c.perReason[reason] += count
+}
+
+// of returns the drops counted with the given reason.
+func (c *dropCounter) of(reason string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.perReason[reason]
+}
 
 // oneDintTagYAML is one int32 tag: the smallest item list the input accepts.
 const oneDintTagYAML = `
