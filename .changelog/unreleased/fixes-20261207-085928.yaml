@@ -1,0 +1,3 @@
+kind: fixes
+body: 'S7 input (s7comm): a string address such as DB1.S0.10 now returns up to 10 characters. It returned at most 8, so the last two characters of a string that filled its length were missing. (ENG-8604)'
+time: 2026-12-07T08:59:28.505058+01:00

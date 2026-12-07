@@ -1,0 +1,114 @@
+// Copyright 2025 UMH Systems GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package s7comm_plugin_test
+
+import (
+	"context"
+	"os"
+	"strings"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/robinson/gos7"
+
+	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
+)
+
+// plcReply is what the PLC sends for one item of a read: its bytes, or the
+// text of its refusal.
+type plcReply struct {
+	data    []byte
+	refusal string
+}
+
+// fakeReader stands in for the gos7 client. Each read takes the next entry of
+// reads, one reply per item, and fills in the items the way gos7 does: the
+// bytes of an accepted item, cut to what it asked for, or the refusal text.
+// A refused item keeps the bytes it had.
+type fakeReader struct {
+	gos7.Client // the input calls only AGReadMulti here
+	reads       [][]plcReply
+}
+
+func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
+	Expect(f.reads).NotTo(BeEmpty(), "more reads than the test expects")
+	replies := f.reads[0]
+	f.reads = f.reads[1:]
+	Expect(replies).To(HaveLen(count))
+
+	for index := range items[:count] {
+		item := &items[index]
+		item.Error = replies[index].refusal
+		if item.Error != "" {
+			continue
+		}
+		data := replies[index].data
+		if item.WordLen == 0x03 { // characters: one byte each, as many as asked for
+			data = data[:min(len(data), item.Amount)]
+		}
+		copy(item.Data, data)
+	}
+
+	return nil
+}
+
+func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.S7CommInput {
+	parsed, err := s7comm_plugin.ParseAddresses(addresses)
+	Expect(err).NotTo(HaveOccurred())
+	batches, err := s7comm_plugin.BuildBatches(parsed, 240)
+	Expect(err).NotTo(HaveOccurred())
+
+	return &s7comm_plugin.S7CommInput{
+		Client:          reader,
+		Log:             service.MockResources().Logger(),
+		ParsedAddresses: parsed,
+		Batches:         batches,
+	}
+}
+
+func valuesOf(batch service.MessageBatch) map[string]string {
+	values := map[string]string{}
+	for _, msg := range batch {
+		address, _ := msg.MetaGet("s7_address")
+		value, err := msg.AsBytes()
+		Expect(err).NotTo(HaveOccurred())
+		values[address] = string(value)
+	}
+
+	return values
+}
+
+var _ = Describe("S7Comm read", func() {
+	BeforeEach(func() {
+		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
+		if !ok || strings.ToLower(testActive) == "false" {
+			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
+		}
+	})
+
+	It("reads a string that fills the length in its address", func() {
+		// An S7 string is its declared length, its actual length, then the text.
+		reader := &fakeReader{reads: [][]plcReply{
+			{{data: append([]byte{10, 10}, "Hello UMH!"...)}},
+		}}
+		input := readingInput(reader, "DB1.S0.10")
+
+		batch, _, err := input.ReadBatch(context.Background())
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(valuesOf(batch)).To(Equal(map[string]string{"DB1.S0.10": "Hello UMH!"}))
+	})
+})
