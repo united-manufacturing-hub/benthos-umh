@@ -36,11 +36,19 @@ type tagPath struct {
 
 // parseTagPath builds the requested path for tag as gologix's ioi.go does:
 // one ANSI Extended Symbol Segment per lowercased "."-separated part, an
-// element segment per array index, and nothing for a bit number up to 31.
+// element segment per array index, and nothing for a bit number up to 31 —
+// of which a tag asks for at most one, and only at its end.
 func parseTagPath(tag string) (tagPath, error) {
 	parsed := tagPath{path: make([]byte, 0, 64)}
 
 	for _, part := range strings.Split(strings.ToLower(tag), ".") {
+		// a bit selector is the end of the tag: nothing can follow it, not a
+		// member, an index, nor a second selector, whose number would
+		// otherwise silently win
+		if parsed.bitAccess {
+			return tagPath{}, fmt.Errorf("parsing tag path %q: part %q follows the bit selector %d; a tag asks for at most one bit, and only at its end", tag, part, parsed.bitPosition)
+		}
+
 		if strings.HasSuffix(part, "]") {
 			start := strings.Index(part, "[")
 			if start < 0 {
@@ -54,11 +62,14 @@ func parseTagPath(tag string) (tagPath, error) {
 			parsed.path = append(parsed.path, segment...)
 
 			for _, index := range strings.Split(part[start+1:len(part)-1], ",") {
-				n, err := strconv.Atoi(index)
-				if err != nil || n < 0 {
+				// the element segments carry the index in 8, 16 or 32 bits, so
+				// an index that does not fit 32 bits is refused rather than
+				// sent as its truncated low half
+				n, err := strconv.ParseUint(index, 10, 32)
+				if err != nil {
 					return tagPath{}, fmt.Errorf("parsing tag path %q: %q is not an array index", tag, index)
 				}
-				parsed.path = append(parsed.path, elementSegment(n)...)
+				parsed.path = append(parsed.path, elementSegment(uint32(n))...)
 			}
 
 			continue
@@ -110,13 +121,15 @@ func symbolicSegment(name string) ([]byte, error) {
 // of Volume 1 §C-1.4.2, in a Padded EPATH. 0x2A, a 32-bit Member ID, is
 // beyond the spec, which allows the 32-bit format only for Instance ID and
 // Connection Point; it follows Logix practice, as gologix's ioi.go does.
-func elementSegment(index int) []byte {
+// The index is a uint32 because that is the widest segment, so an index
+// that does not fit is refused by the caller, not truncated here.
+func elementSegment(index uint32) []byte {
 	switch {
 	case index < 256:
 		return []byte{0x28, byte(index)}
 	case index < 65536:
 		return binary.LittleEndian.AppendUint16([]byte{0x29, 0x00}, uint16(index))
 	default:
-		return binary.LittleEndian.AppendUint32([]byte{0x2A, 0x00}, uint32(index))
+		return binary.LittleEndian.AppendUint32([]byte{0x2A, 0x00}, index)
 	}
 }
