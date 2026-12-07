@@ -335,26 +335,32 @@ func init() {
 }
 
 func (s *S7CommInput) Connect(_ context.Context) error {
-	s.Handler = gos7.NewTCPClientHandler(s.TcpDevice, s.Rack, s.Slot)
-	s.Handler.Timeout = s.Timeout
-	s.Handler.IdleTimeout = s.Timeout
+	// Benthos calls Connect again after a lost connection without calling
+	// Close, and a PLC may allow only one connection.
+	s.closeConnection()
 
-	err := s.Handler.Connect()
+	handler := gos7.NewTCPClientHandler(s.TcpDevice, s.Rack, s.Slot)
+	handler.Timeout = s.Timeout
+	handler.IdleTimeout = s.Timeout
+
+	err := handler.Connect()
 	if err != nil {
 		s.Log.Errorf("Failed to connect to S7 PLC at %s: %v", s.TcpDevice, err)
 		return err
 	}
 
-	s.Client = gos7.NewClient(s.Handler)
-	s.Log.Infof("Successfully connected to S7 PLC at %s", s.TcpDevice)
-
 	// Build batches using the PDU size negotiated with the PLC
-	batches, err := BuildBatches(s.ParsedAddresses, s.Handler.PDULength)
+	batches, err := BuildBatches(s.ParsedAddresses, handler.PDULength)
 	if err != nil {
+		_ = handler.Close()
 		return fmt.Errorf("failed to build batches: %w", err)
 	}
+
+	s.Handler = handler
+	s.Client = gos7.NewClient(handler)
+	s.Log.Infof("Successfully connected to S7 PLC at %s", s.TcpDevice)
 	s.Batches = batches
-	s.Log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.Batches), len(s.ParsedAddresses), s.Handler.PDULength)
+	s.Log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.Batches), len(s.ParsedAddresses), handler.PDULength)
 
 	// Fetch and show CPU information, but only if the user has not disabled it
 	if !s.DisableCPUInfo {
@@ -436,13 +442,17 @@ func (s *S7CommInput) pause(ctx context.Context) error {
 }
 
 func (s *S7CommInput) Close(_ context.Context) error {
+	s.closeConnection()
+
+	return nil
+}
+
+func (s *S7CommInput) closeConnection() {
 	if s.Handler != nil {
-		s.Handler.Close()
+		_ = s.Handler.Close()
 		s.Handler = nil
 		s.Client = nil
 	}
-
-	return nil
 }
 
 func handleFieldAddress(address string) (*gos7.S7DataItem, converterFunc, error) {
