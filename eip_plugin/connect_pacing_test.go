@@ -40,17 +40,18 @@ const pacedPollRate = 200 * time.Millisecond
 // one cannot hide in the measurement slack.
 const slowPollRate = 5 * time.Second
 
-// The two refusal errors say the same thing in the two cases English and
-// Go put it in, so a spec that wants to catch a reworded message has to
-// name which one it expects. Matching both case-blind, as one constant
-// did, cannot: capitalising either opener left every spec green.
+// The route-path hint and the unconnected hint follow the refused
+// Forward Open's own sentence with different advice, so a spec that
+// wants to catch a reworded message has to name which advice it expects.
+// One constant, matching only the opener they share, cannot tell them
+// apart.
 const (
-	// refusedOpener opens a route-path refusal's error, so it is lowercase
-	// by Go's convention for an error string.
+	// refusedOpener opens both refusal errors, so it is lowercase by Go's
+	// convention for an error string.
 	refusedOpener = "the controller refused to open a CIP connection"
 	// refusedSentence is unconnectedHint's first sentence, appended after
-	// gologix's own text, so it is capitalised.
-	refusedSentence = "The controller refused to open a CIP connection"
+	// the refused Forward Open's own text, so it is capitalised.
+	refusedSentence = "If it refuses every connection, it may still be readable without one: set messagingMode: unconnected"
 )
 
 var _ = Describe("ethernetip input's retry loop against a controller that refuses", func() {

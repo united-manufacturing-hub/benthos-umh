@@ -488,7 +488,7 @@ var _ = Describe("the error of a refused Forward Open", func() {
 			"the controller's own status must stay in the error")
 		Expect(err).To(MatchError(ContainSubstring("additional status 0x0100")),
 			"the controller's additional status says why it refused, so it must stay in the error too")
-		Expect(err).To(MatchError(HaveSuffix(". The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most 498 bytes of data per tag (504 bytes including its headers).")),
+		Expect(err).To(MatchError(HaveSuffix(". If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most 498 bytes of data per tag (504 bytes including its headers).")),
 			"the hint must follow the controller's status, name the field and the budget it costs")
 		Expect(refuse.Count()).To(Equal(1), "the refusal never fired, so this spec proved nothing")
 

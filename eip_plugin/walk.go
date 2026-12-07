@@ -160,10 +160,10 @@ func (g *EIPInput) fallbackWarning(refused error) {
 	}
 
 	g.Log.Warnf(
-		"The controller refused to open a CIP connection (%v), so the input has switched to unconnected messaging, which carries at most %d bytes of data per tag (%d bytes including its headers). The tags now read without a connection: %s. "+
+		"The controller refused to open a CIP connection (%s), so the input has switched to unconnected messaging, which carries at most %d bytes of data per tag (%d bytes including its headers). The input will read the tags without a connection: %s. "+
 			"The input will not try a CIP connection again until the bridge is restarted. "+
 			"Whoever administers the controller has to make it accept connections again, and restart the bridge, for the input to return to a CIP connection; set messagingMode: unconnected to skip the two Forward Opens that will be refused at every start.",
-		refused, unconnectedDataBudget, unconnectedMessageLimit, tags)
+		refusalReason(refused), unconnectedDataBudget, unconnectedMessageLimit, tags)
 }
 
 // sizeRefusal reports whether err carries extended status 0x0109, invalid

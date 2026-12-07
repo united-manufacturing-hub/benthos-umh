@@ -53,13 +53,14 @@ var messagingModeDescription = fmt.Sprintf("How the input talks to the controlle
 	"It does not switch while a tag may need more than %d bytes, or while the size of a user-defined type, an Add-On Instruction, a string or an attribute cannot be checked.",
 	unconnectedDataBudget, unconnectedMessageLimit, unconnectedDataBudget)
 
-// unconnectedHint follows the error of a refused Forward Open: it names the
-// field that reads the controller without a CIP connection, and what that
-// mode costs. A route-path refusal gets routePathHint instead, because the
-// unconnected transport sends the same route path. Its two verbs take the
-// data ceiling and the reply ceiling of size.go, so the hint and
+// unconnectedHint follows the error of a refused Forward Open, whose text
+// has already said the refusal, so the hint does not say it again: it names
+// the field that reads the controller without a CIP connection, and what
+// that mode costs. A route-path refusal gets routePathHint instead, because
+// the unconnected transport sends the same route path. Its two verbs take
+// the data ceiling and the reply ceiling of size.go, so the hint and
 // messagingModeDescription cannot drift apart.
-const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most %d bytes of data per tag (%d bytes including its headers)."
+const unconnectedHint = "If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most %d bytes of data per tag (%d bytes including its headers)."
 
 // newOriginatorSerial returns the originator serial number a client presents
 // in every Forward Open, which with the vendor id and the connection serial

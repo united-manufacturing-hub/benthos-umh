@@ -16,6 +16,7 @@ package eip_plugin
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/danomagnum/gologix"
 
@@ -74,4 +75,24 @@ func refusalStatusOf(err error) (refusalStatus, bool) {
 	}
 
 	return refusalStatus{}, false
+}
+
+// refusalReason words the controller's reason for a refusal: the CIP
+// status the error carries, in gologix's own rendering of one, which says
+// the fact once. Rendering the error itself with %v would say it three
+// times — gologix's wrap text, the CIP enum's long description and the
+// status's own rendering — with a stray period before a colon along the
+// way. An error without a status keeps its %v, because a reason is better
+// than no reason.
+func refusalReason(refused error) string {
+	status, ok := refusalStatusOf(refused)
+	if !ok {
+		return fmt.Sprintf("%v", refused)
+	}
+
+	return (&gologix.CIPError{
+		Code:          status.General,
+		Extended:      status.Additional,
+		RemainingPath: status.RemainingPath,
+	}).Error()
 }
