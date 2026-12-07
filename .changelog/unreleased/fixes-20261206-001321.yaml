@@ -1,0 +1,7 @@
+kind: fixes
+body: |-
+    Updated dependencies with known vulnerabilities:
+      - OpenTelemetry OTLP trace and metrics exporters (gRPC and HTTP), now v1.48.0 — reachable only through the OpenTelemetry Collector tracer and metrics exporter (open_telemetry_collector) (GHSA-fjhj-hvgg-j937, GHSA-49pp-h3pg-v763, GHSA-g3pw-h497-xqr9)
+
+      Update to reduce your attack surface. (ENG-8638)
+time: 2026-12-06T00:13:21.066337544Z
