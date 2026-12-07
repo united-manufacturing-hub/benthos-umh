@@ -147,6 +147,19 @@ func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any
 		return nil, fmt.Errorf("reading tag %q: %w", tag, err)
 	}
 
+	// a bit-selected tag asks for one bit of one element, and only a
+	// BOOL read comes back as a bit: read as any other type, the value
+	// comes back whole and the bit is silently dropped. Both are per-tag
+	// errors, said before anything is sent. The element count is checked
+	// first: a slice destination fails both checks, and its length is the
+	// setting that has to change.
+	if path.bitAccess && elements != 1 {
+		return nil, fmt.Errorf("reading tag %q: a bit-selected tag reads one element, not %d; check the tag's length setting", tag, elements)
+	}
+	if path.bitAccess && ct != gologix.CIPTypeBOOL {
+		return nil, fmt.Errorf("reading tag %q: a bit-selected tag reads one bool, not the configured %s; check the tag's type setting", tag, ct)
+	}
+
 	request := append([]byte{byte(gologix.CIPService_Read), byte(len(path.path) / 2)}, path.path...)
 	request = binary.LittleEndian.AppendUint16(request, elements)
 
@@ -165,8 +178,11 @@ func (c *Client) readTag(tag string, ct gologix.CIPType, elements uint16) ([]any
 }
 
 // decodeReadTag decodes the data of a successful Read Tag reply: the type
-// word, then the value. Its errors are about the reply's body, not its
-// frame, and keep the session.
+// word, then the value. A reply carries exactly the elements the read
+// asked for and no more — nothing in the Read Tag service pads what
+// follows them — so bytes the configured count leaves unconsumed are a
+// misfit, not extra values to ignore. Its errors are about the reply's
+// body, not its frame, and keep the session.
 func decodeReadTag(data []byte, ct gologix.CIPType, path tagPath, elements uint16) ([]any, error) {
 	if len(data) < 2 {
 		return nil, misfit(fmt.Errorf("the reply of %d bytes carries no type word", len(data)))
@@ -177,6 +193,22 @@ func decodeReadTag(data []byte, ct gologix.CIPType, path tagPath, elements uint1
 	data = data[2:]
 
 	switch {
+	case path.bitAccess && elements == 1:
+		// a bit of a value: CIP sends no bit on the wire, so the value
+		// comes back whole and the bit is taken from it, as gologix's
+		// Read_single does. Every bit-selected read takes this path,
+		// whatever the reply holds, so a reply that cannot supply the
+		// bit is a per-tag error from bitOf: a type with no bits — a
+		// BOOL, a REAL, a string, a struct — a bit beyond the type's
+		// width, or a value the reply cut short or padded with bytes
+		// that are not the read's to ignore.
+		bit, err := bitOf(typ, data, path.bitPosition)
+		if err != nil {
+			return nil, err
+		}
+
+		return []any{bit}, nil
+
 	case ct == gologix.CIPTypeSTRING:
 		// a Logix STRING is a structure, which carries a two-byte
 		// structure handle behind the type word
@@ -193,20 +225,6 @@ func decodeReadTag(data []byte, ct gologix.CIPType, path tagPath, elements uint1
 
 		return []any{data[2:]}, nil
 
-	case ct == gologix.CIPTypeBOOL && path.bitAccess && typ != gologix.CIPTypeBOOL && elements == 1:
-		// a bit of a wider value: CIP sends no bit on the wire, so the
-		// value comes back whole and the bit is taken from it, as gologix's
-		// Read_single does
-		if _, err := readCIPValue(typ, bytes.NewReader(data)); err != nil {
-			return nil, err
-		}
-		bit, err := bitOf(typ, data, path.bitPosition)
-		if err != nil {
-			return nil, err
-		}
-
-		return []any{bit}, nil
-
 	default:
 		// a struct read of an atomic tag lands here too and returns the
 		// value, as gologix's Read_single does
@@ -218,6 +236,9 @@ func decodeReadTag(data []byte, ct gologix.CIPType, path tagPath, elements uint1
 				return nil, fmt.Errorf("element %d: %w", i, err)
 			}
 			values = append(values, value)
+		}
+		if reader.Len() > 0 {
+			return nil, misfit(fmt.Errorf("the reply carries %d bytes after its %d values", reader.Len(), elements))
 		}
 
 		return values, nil
@@ -295,7 +316,13 @@ func readSlice[T gologix.GoLogixTypes](c *Client, tag string, data []T) error {
 // gologix's Read_single parses: each string is a two-byte structure handle
 // and a uint32 length, followed by the bytes. A single string carries
 // exactly its length; each element of an array carries the fixed 82 bytes
-// of a Logix STRING's data.
+// of a Logix STRING's data. A structure handle names a structure's type
+// on the wire, but a handle a read did not ask about cannot be checked —
+// a UDT answers a misconfigured read with a struct too — so what the
+// decoder holds a string to is the string shape itself: the strings the
+// read asked for must account for every byte of the reply, and any byte
+// they leave behind belongs to a structure that is not the string it
+// announced, a misfit.
 func readStringValues(data []byte, elements uint16) ([]any, error) {
 	values := make([]any, 0, elements)
 	reader := bytes.NewReader(data)
@@ -332,6 +359,9 @@ func readStringValues(data []byte, elements uint16) ([]any, error) {
 			return nil, misfit(fmt.Errorf("string %d announces %d bytes in an 82-byte element", i, header.Length))
 		}
 		values = append(values, string(str[:header.Length]))
+	}
+	if reader.Len() > 0 {
+		return nil, misfit(fmt.Errorf("the reply carries %d bytes after its %d strings", reader.Len(), elements))
 	}
 
 	return values, nil
@@ -424,7 +454,11 @@ var bitWidths = map[gologix.CIPType]int{
 }
 
 // bitOf returns bit n of the little-endian value of CIP type t at the start
-// of data, which holds at least the value's bytes.
+// of data. It is the one place a bit-selected read is answered, so it
+// refuses, as per-tag errors, every reply that cannot supply the bit: a
+// type with no bits to take, a bit beyond the type's width, and a value the
+// reply cut short — or padded with bytes that are not the read's to
+// ignore, for no Read Tag reply pads what follows the value.
 func bitOf(t gologix.CIPType, data []byte, n int) (bool, error) {
 	width, ok := bitWidths[t]
 	if !ok {
@@ -433,6 +467,12 @@ func bitOf(t gologix.CIPType, data []byte, n int) (bool, error) {
 	if n >= width {
 		_, name, _ := strings.Cut(t.String(), " - ")
 		return false, fmt.Errorf("bit %d is outside the %d bits of a %s; check the bit number in the tag name", n, width, name)
+	}
+	if len(data) < width/8 {
+		return false, misfit(fmt.Errorf("the reply ends inside its %s value", t))
+	}
+	if len(data) > width/8 {
+		return false, misfit(fmt.Errorf("the reply carries %d bytes after its %s value", len(data)-width/8, t))
 	}
 
 	var value [8]byte

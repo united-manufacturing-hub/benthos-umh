@@ -592,6 +592,18 @@ var _ = Describe("Client against scripted replies", func() {
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02},
 			"element 1",
 			func(c *Client) error { return c.Read("arr", make([]int32, 2)) }),
+		// a reply that carries two DINTs to a read of one: the extra value
+		// is not the read's to ignore — the first DINT would be published
+		// as the tag's value — so bytes past the requested elements are a
+		// misfit, for no Read Tag reply pads what follows them
+		Entry("a reply with more values than the read asked for",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00},
+				binary.LittleEndian.AppendUint32(nil, 12345),
+				binary.LittleEndian.AppendUint32(nil, 6789),
+			),
+			"the reply carries 4 bytes after its 1 values",
+			func(c *Client) error { var v int32; return c.Read("dint", &v) }),
 		Entry("a string cut short of its header",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F, 0x05},
 			"string 0",
@@ -609,6 +621,17 @@ var _ = Describe("Client against scripted replies", func() {
 		Entry("the value of a bit access cut short",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
 			"ends inside its",
+			func(c *Client) error { var b bool; return c.Read("dint.5", &b) }),
+		// the same reply that carries two DINTs, read for its bit: the
+		// extra value is not the read's to ignore either, so a bit access
+		// takes the value whole and refuses what follows it
+		Entry("a bit access whose reply carries more than the value",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00},
+				binary.LittleEndian.AppendUint32(nil, 12345),
+				binary.LittleEndian.AppendUint32(nil, 6789),
+			),
+			"the reply carries 4 bytes after its 0xC4 - DINT value",
 			func(c *Client) error { var b bool; return c.Read("dint.5", &b) }),
 		Entry("a bit outside the value's width",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC2, 0x00, 0x01},
@@ -634,6 +657,19 @@ var _ = Describe("Client against scripted replies", func() {
 				binary.LittleEndian.AppendUint32(nil, math.Float32bits(1.5)),
 			),
 			"announces 42 bytes",
+			func(c *Client) error { var s string; return c.Read("udt", &s) }),
+		// the same UDT with its DINT 1: the DINT reads as LEN 1, the first
+		// byte of the REAL would come back as a one-byte string, and the
+		// REAL's other three bytes are left over — which no string leaves —
+		// so a length the reply carries past must fail the read, not
+		// publish the wrong string
+		Entry("a UDT whose first field reads as length 1",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0x34, 0x12},
+				binary.LittleEndian.AppendUint32(nil, 1),
+				binary.LittleEndian.AppendUint32(nil, math.Float32bits(1.5)),
+			),
+			"the reply carries 3 bytes after its 1 strings",
 			func(c *Client) error { var s string; return c.Read("udt", &s) }),
 		Entry("a DINT read as a STRING",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x39, 0x30, 0x00, 0x00},
