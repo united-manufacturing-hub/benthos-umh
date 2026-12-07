@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -285,6 +286,8 @@ tags:
 `)
 			Expect(err).NotTo(HaveOccurred())
 			input.Log = service.NewLoggerFromSlog(slog.New(logs))
+			drops := &dropCounter{}
+			input.Drops = drops
 
 			Expect(input.Connect(ctx)).To(Succeed())
 
@@ -315,6 +318,13 @@ tags:
 			Expect(name).To(Equal("good"), "the second poll did not publish the good tag")
 			Expect(partialFault.Count()).To(Equal(2))
 
+			// one dropped read per poll, in a poll that published the other
+			// tag: Benthos's received counter counts only the published
+			// messages, so the count here is the only metric that says a
+			// read failed
+			Expect(drops.n.Load()).To(Equal(int64(2)),
+				"the input did not count one dropped read per poll")
+
 			Expect(input.Close(ctx)).To(Succeed())
 		})
 
@@ -336,6 +346,8 @@ tags:
 `)
 		Expect(err).NotTo(HaveOccurred())
 		input.Log = service.NewLoggerFromSlog(slog.New(logs))
+		drops := &dropCounter{}
+		input.Drops = drops
 		Expect(input.Connect(ctx)).To(Succeed())
 
 		const polls = 3
@@ -359,6 +371,12 @@ tags:
 		}
 		Expect(skips).To(Equal(polls), "the tag was not skipped by name on every poll")
 		Expect(logs.messages(slog.LevelWarn)).NotTo(ContainElement(ContainSubstring("requesting reconnect")))
+
+		// the poll returns an empty batch as a success, so Benthos counts
+		// neither a received message nor a lost connection: the drops the
+		// input counts are the only metric that says data was left out
+		Expect(drops.n.Load()).To(Equal(int64(polls)),
+			"the input did not count one dropped read per poll")
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})
@@ -473,6 +491,14 @@ var _ = Describe("the error of a refused Forward Open", func() {
 			"a bridge that is still booting does not need advice about messaging modes")
 	})
 })
+
+// dropCounter records the drops the input counts, so a spec can assert
+// them: Benthos's own received counter counts only the messages a poll
+// publishes, so without the input's counter no metric says a read was
+// dropped.
+type dropCounter struct{ n atomic.Int64 }
+
+func (c *dropCounter) Incr(count int64, _ ...string) { c.n.Add(count) }
 
 // oneDintTagYAML is one int32 tag: the smallest item list the input accepts.
 const oneDintTagYAML = `

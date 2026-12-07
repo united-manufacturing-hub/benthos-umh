@@ -82,6 +82,20 @@ type EIPInput struct {
 	socketTimeout time.Duration
 
 	Log *service.Logger
+
+	// Drops counts one drop for every read a poll skips on purpose: the
+	// value that read would have published is dropped, and the Engineering
+	// Handbook requires every intentional drop to be counted. Benthos
+	// counts a poll that publishes nothing as no messages received, not as
+	// data lost, so the input counts its own drops. A nil counter counts
+	// nothing, which inputs built by hand in tests are.
+	Drops DropCounter
+}
+
+// DropCounter is the counting part of *service.MetricCounter, as an
+// interface so a test can supply its own.
+type DropCounter interface {
+	Incr(count int64, labelValues ...string)
 }
 
 // This struct should unify the Attributes and Tags to have 1 Struct
@@ -325,6 +339,10 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		// addresses to read data
 		Items:   allItems,
 		ItemMap: itemMap,
+
+		// one count per read a poll drops on purpose, whatever Benthos's
+		// own received counter then says
+		Drops: mgr.Metrics().NewCounter("messages_dropped"),
 	}
 
 	return service.AutoRetryNacksBatched(m), nil
@@ -541,6 +559,9 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 			}
 
 			g.Log.Warnf("Skipping %s: %v", item.name(), err)
+			if g.Drops != nil {
+				g.Drops.Incr(1)
+			}
 			failed++
 			if !isControllerReply(err) {
 				unexplained = true
