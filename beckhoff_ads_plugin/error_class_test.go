@@ -61,7 +61,7 @@ func goADSRecord(level slog.Level, msg string, args ...any) capturedLog {
 func haveKind(kind *errclass.Kind) OmegaMatcher {
 	return HaveField("Attrs", SatisfyAll(
 		HaveKeyWithValue("error_kind", kind.String()),
-		HaveKeyWithValue("error_owner", kind.Owner()),
+		HaveKeyWithValue("error_owner", string(kind.Owner())),
 	))
 }
 
@@ -75,7 +75,7 @@ var _ = Describe("classifier", func() {
 	DescribeTable("pins every Kind and its owner",
 		func(kind *errclass.Kind, name, owner string) {
 			Expect(kind.String()).To(Equal("ads::" + name))
-			Expect(kind.Owner()).To(Equal(owner))
+			Expect(kind.Owner()).To(BeEquivalentTo(owner))
 		},
 		Entry(nil, kindConnectionDropped, "connection_dropped", "user"),
 		Entry(nil, kindSessionDisconnected, "session_disconnected", "user"),

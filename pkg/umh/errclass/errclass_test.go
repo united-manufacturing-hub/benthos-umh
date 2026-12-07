@@ -568,9 +568,9 @@ var _ = Describe("Component", func() {
 
 var _ = Describe("Kind.Owner", func() {
 	It("returns the owner the Kind was declared with", func() {
-		Expect(kindClosed.Owner()).To(Equal("user"))
-		Expect(kindDataLoss.Owner()).To(Equal("umh"))
-		Expect(component.Unclassified().Owner()).To(Equal("unknown"))
+		Expect(kindClosed.Owner()).To(BeEquivalentTo("user"))
+		Expect(kindDataLoss.Owner()).To(BeEquivalentTo("umh"))
+		Expect(component.Unclassified().Owner()).To(BeEquivalentTo("unknown"))
 	})
 })
 

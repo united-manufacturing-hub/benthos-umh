@@ -29,15 +29,14 @@ import (
 // Kinds are the same.
 type Kind struct {
 	name  string
-	owner owner
+	owner errfield.Owner
 }
 
 // String returns the name of k, e.g. "ads::route_fault".
 func (k *Kind) String() string { return k.name }
 
-// Owner returns the owner of k, as logged in error_owner: "user", "umh" or
-// "unknown".
-func (k *Kind) Owner() string { return string(k.owner) }
+// Owner returns the owner of k, as logged in error_owner.
+func (k *Kind) Owner() errfield.Owner { return k.owner }
 
 // Errorf returns fmt.Errorf(format, args...), tagged with k. Use it for an
 // error the component creates itself. Classifier.Classify returns k for the
@@ -95,7 +94,7 @@ func NewComponent(name string) *Component {
 		panic(fmt.Sprintf("errclass: component name %q is declared twice", name))
 	}
 	componentNames.seen[name] = true
-	unclassified := &Kind{name: errfield.Unclassified(name), owner: ownerUnknown}
+	unclassified := &Kind{name: errfield.Unclassified(name), owner: errfield.OwnerUnknown}
 	return &Component{
 		name:         name,
 		kinds:        map[string]*Kind{unclassified.name: unclassified},
@@ -107,12 +106,12 @@ func NewComponent(name string) *Component {
 // cause outside UMH's code. The user can fix such a cause, or it recovers by
 // itself. UserKind panics if name is not lowercase snake_case or if c already
 // has a Kind with that name.
-func (c *Component) UserKind(name string) *Kind { return c.declare(name, ownerUser) }
+func (c *Component) UserKind(name string) *Kind { return c.declare(name, errfield.OwnerUser) }
 
 // UMHKind declares the Kind "<component>::<name>" with the owner umh, for a
 // cause only UMH can fix. UMHKind panics if name is not lowercase snake_case
 // or if c already has a Kind with that name.
-func (c *Component) UMHKind(name string) *Kind { return c.declare(name, ownerUMH) }
+func (c *Component) UMHKind(name string) *Kind { return c.declare(name, errfield.OwnerUMH) }
 
 // Unclassified returns the Kind "<component>::unclassified", with the owner
 // unknown. Classifier.Classify returns it for an error that no rule matches.
@@ -121,7 +120,7 @@ func (c *Component) Unclassified() *Kind { return c.unclassified }
 // owns reports whether k is one of c's Kinds.
 func (c *Component) owns(k *Kind) bool { return k != nil && c.kinds[k.name] == k }
 
-func (c *Component) declare(name string, o owner) *Kind {
+func (c *Component) declare(name string, o errfield.Owner) *Kind {
 	if !namePattern.MatchString(name) {
 		panic(fmt.Sprintf("errclass: kind name %q in component %q is not lowercase snake_case", name, c.name))
 	}

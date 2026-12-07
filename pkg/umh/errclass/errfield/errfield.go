@@ -45,16 +45,18 @@ const (
 	OwnerKey = "error_owner"
 )
 
-// The values of error_owner: who has to act on the cause.
+// Owner is the value of error_owner: who has to act on the cause.
+type Owner string
+
 const (
 	// OwnerUser: the cause is outside UMH's code, such as the configuration,
 	// the device or the network, or it recovers by itself, such as a dropped
 	// connection.
-	OwnerUser = "user"
+	OwnerUser Owner = "user"
 	// OwnerUMH: only UMH can fix the cause, also when a ticket for it exists.
-	OwnerUMH = "umh"
+	OwnerUMH Owner = "umh"
 	// OwnerUnknown: no rule matched, so the kind is Unclassified.
-	OwnerUnknown = "unknown"
+	OwnerUnknown Owner = "unknown"
 )
 
 // NamePattern matches a component name, such as "ads", and a kind's name
@@ -71,7 +73,7 @@ func Unclassified(component string) string { return KindName(component, "unclass
 
 // Prefix returns the text errclass puts in front of an error returned to
 // Benthos, e.g. "[error_kind=ads::route_fault error_owner=user] ".
-func Prefix(kind string, owner string) string {
+func Prefix(kind string, owner Owner) string {
 	return fmt.Sprintf("[%s=%s %s=%s] ", KindKey, kind, OwnerKey, owner)
 }
 
@@ -80,7 +82,7 @@ const msgKey = "msg"
 
 var (
 	kindPattern  = NamePattern + `(?:::` + NamePattern + `)+`
-	ownerPattern = OwnerUser + `|` + OwnerUMH + `|` + OwnerUnknown
+	ownerPattern = string(OwnerUser + `|` + OwnerUMH + `|` + OwnerUnknown)
 
 	kindRe   = regexp.MustCompile(`^` + kindPattern + `$`)
 	prefixRe = regexp.MustCompile(regexp.QuoteMeta("["+KindKey+"=") + `(` + kindPattern + `) ` +
@@ -91,7 +93,7 @@ var (
 // line's own fields or, if it has no valid error_kind field, from a Prefix in
 // its msg field. A missing or invalid error_owner field reads as OwnerUnknown.
 // Parse returns two empty strings if neither form is valid.
-func Parse(line string) (string, string) {
+func Parse(line string) (string, Owner) {
 	// Most lines carry neither form; skip the scan for them.
 	if !strings.Contains(line, KindKey+"=") {
 		return "", ""
@@ -108,14 +110,14 @@ func Parse(line string) (string, string) {
 		}
 	}
 	if kindRe.MatchString(kind) {
-		switch owner {
+		switch o := Owner(owner); o {
 		case OwnerUser, OwnerUMH, OwnerUnknown:
-			return kind, owner
+			return kind, o
 		}
 		return kind, OwnerUnknown
 	}
 	if m := prefixRe.FindStringSubmatch(msg); m != nil {
-		return m[1], m[2]
+		return m[1], Owner(m[2])
 	}
 	return "", ""
 }

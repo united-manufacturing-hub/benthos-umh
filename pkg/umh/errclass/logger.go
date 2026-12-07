@@ -113,7 +113,7 @@ func (l *Logger) nilError(method string) {
 }
 
 func (l *Logger) tagged(kind *Kind) *service.Logger {
-	return l.out.With(errfield.KindKey, kind.name, errfield.OwnerKey, kind.Owner())
+	return l.out.With(errfield.KindKey, kind.name, errfield.OwnerKey, string(kind.Owner()))
 }
 
 // With returns a Logger that adds the given key-value pairs as fields to
@@ -214,7 +214,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	}
 	if r.Level >= slog.LevelWarn {
 		kind := h.c.ClassifyMessage(r.Message, firstError(attrs))
-		kvs = append(kvs, errfield.KindKey, kind.name, errfield.OwnerKey, kind.Owner())
+		kvs = append(kvs, errfield.KindKey, kind.name, errfield.OwnerKey, string(kind.Owner()))
 	}
 	l := h.out.With(kvs...)
 	switch {

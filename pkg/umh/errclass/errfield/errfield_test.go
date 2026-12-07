@@ -22,7 +22,7 @@ import (
 )
 
 var _ = DescribeTable("Parse",
-	func(line, wantKind, wantOwner string) {
+	func(line string, wantKind string, wantOwner errfield.Owner) {
 		kind, owner := errfield.Parse(line)
 		Expect(kind).To(Equal(wantKind))
 		Expect(owner).To(Equal(wantOwner))
@@ -37,10 +37,10 @@ var _ = DescribeTable("Parse",
 		`level=error msg="x" error_kind=opcua::session::closed error_owner=unknown`, "opcua::session::closed", errfield.OwnerUnknown),
 	Entry("no owner", `level=warning msg="x" error_kind=ads::read_gap`, "ads::read_gap", errfield.OwnerUnknown),
 	Entry("an invalid owner", `level=warning msg="x" error_kind=ads::read_gap error_owner=bug`, "ads::read_gap", errfield.OwnerUnknown),
-	Entry("an invalid kind", `level=warning msg="x" error_kind=ads::foo-bar error_owner=user`, "", ""),
+	Entry("an invalid kind", `level=warning msg="x" error_kind=ads::foo-bar error_owner=user`, "", errfield.Owner("")),
 	Entry("keys that only end in the field keys",
-		`level=warning msg="x" previous_error_kind=ads::read_gap previous_error_owner=user`, "", ""),
-	Entry("an owner without a kind", `level=warning msg="failed to read" error_owner=umh`, "", ""),
+		`level=warning msg="x" previous_error_kind=ads::read_gap previous_error_owner=user`, "", errfield.Owner("")),
+	Entry("an owner without a kind", `level=warning msg="failed to read" error_owner=umh`, "", errfield.Owner("")),
 
 	// A Prefix in msg.
 	Entry("a Benthos connect error",
@@ -50,13 +50,13 @@ var _ = DescribeTable("Parse",
 		`level=warning msg="retry after [error_kind=ads::route_fault error_owner=user] refused" error_kind="ads::data_loss" error_owner=umh`,
 		"ads::data_loss", errfield.OwnerUMH),
 	Entry("a Prefix outside msg",
-		`level=error msg="read failed" error="[error_kind=ads::route_fault error_owner=user] refused"`, "", ""),
+		`level=error msg="read failed" error="[error_kind=ads::route_fault error_owner=user] refused"`, "", errfield.Owner("")),
 	Entry("a Prefix with an invalid owner",
-		`level=error msg="Failed to connect to ads: [error_kind=ads::route_fault error_owner=bug] refused"`, "", ""),
+		`level=error msg="Failed to connect to ads: [error_kind=ads::route_fault error_owner=bug] refused"`, "", errfield.Owner("")),
 
 	// Text inside a quoted value.
 	Entry("fields inside msg only",
-		`level=error msg="failed at path=root.input error_kind=ads::phantom_kind error_owner=umh" path=root.pipeline.processors.0`, "", ""),
+		`level=error msg="failed at path=root.input error_kind=ads::phantom_kind error_owner=umh" path=root.pipeline.processors.0`, "", errfield.Owner("")),
 	Entry("an owner inside msg",
 		`level=warning msg="device said error_owner=umh" error_kind=ads::read_gap`, "ads::read_gap", errfield.OwnerUnknown),
 	Entry("a quoted value that is not valid Go syntax",
