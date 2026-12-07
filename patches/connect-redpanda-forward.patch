@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/input_redpanda.go b/internal/impl/kafka/input_redpanda.go
-index 786cf22..9178830 100644
+index 5ac6a4d..b65870a 100644
 --- a/internal/impl/kafka/input_redpanda.go
 +++ b/internal/impl/kafka/input_redpanda.go
 @@ -11,6 +11,9 @@
@@ -12,7 +12,7 @@ index 786cf22..9178830 100644
  
  package kafka
  
-@@ -164,72 +167,80 @@ To change strategies on a running group, first roll out a list with the old stra
+@@ -170,72 +173,80 @@ To change strategies on a running group, first roll out a list with the old stra
  	)
  }
  
@@ -122,10 +122,10 @@ index 786cf22..9178830 100644
 +		}
 +	}
  
--			if rdr, err = service.AutoRetryNacksBatchedToggled(conf, rdr); err != nil {
+-			if rdr, err = WrapBatchInputNackWarnings(conf, mgr, NackMetricNameRedpanda, rdr); err != nil {
 -				return nil, err
 -			}
-+	if rdr, err = service.AutoRetryNacksBatchedToggled(conf, rdr); err != nil {
++	if rdr, err = WrapBatchInputNackWarnings(conf, mgr, NackMetricNameRedpanda, rdr); err != nil {
 +		return nil, err
 +	}
  

@@ -438,9 +438,9 @@ index 0000000..9b23a32
 +}
 +
 +func TestUMHPatchRecordsToBatchNoKeyFilterSetsLag(t *testing.T) {
-+	lagCache := new(sync.Map)
-+	lagCache.Store("t_0", int64(7))
-+	consumerLag := &ConsumerLag{topicLagCache: lagCache}
++	snap := &lagSnapshot{byPartition: map[partitionKey]int64{{topic: "t", partition: 0}: 7}}
++	consumerLag := &ConsumerLag{}
++	consumerLag.snapshot.Store(snap)
 +
 +	batch := recordsToBatch(keyFilterTestRecords(0, "a", "b"), consumerLag, nil, nil)
 +
