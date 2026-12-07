@@ -19,8 +19,6 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"os"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -121,13 +119,6 @@ func inputFor(plc *fakePLC, addresses ...string) *input {
 }
 
 var _ = Describe("S7Comm connection", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	It("closes the connection when the PLC refuses the PDU negotiation", func() {
 		plc := startFakePLC(true)
 		input := inputFor(plc, "DB1.W0")

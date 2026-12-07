@@ -22,9 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -86,13 +84,6 @@ func newCharacterizedInput(addresses []string, recorder *readRecorder) *input {
 }
 
 var _ = Describe("S7Comm input behavior that must not change", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	type parsedItem struct {
 		area, typeCode, dbNumber, start, amount, bit, dataLength int
 	}
@@ -524,13 +515,6 @@ func stringAddresses(count int, length int) []string {
 }
 
 var _ = Describe("S7Comm input limits and warnings that must not change", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	// A request holds 19 bytes of header and 12 per item. A response holds 21
 	// bytes of header and 4 per item plus its data, rounded up to an even length.
 	DescribeTable("addresses are split into requests that fit the PDU",
@@ -684,13 +668,6 @@ func (c *fakeClient) CPUInfo() (string, error) {
 }
 
 var _ = Describe("S7Comm input connection that must not change", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	newInput := func(addresses []string, client *fakeClient) *input {
 		input := newTestInput(addresses, 0)
 		input.conn = connectionConfig{tcpDevice: "plc.local:102", rack: 2, slot: 3, timeout: 7 * time.Second}

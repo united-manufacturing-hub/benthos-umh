@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,16 +28,6 @@ import (
 )
 
 var _ = Describe("S7Comm Plugin Unittests", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-
-		// Check if unit test variable is set
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-			return
-		}
-	})
-
 	Describe("Parsing Addresses", func() {
 		type testCase struct {
 			address       string

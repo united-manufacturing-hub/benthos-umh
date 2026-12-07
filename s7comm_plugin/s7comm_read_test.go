@@ -17,8 +17,6 @@ package s7comm_plugin
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -86,13 +84,6 @@ func valuesOf(batch service.MessageBatch) map[string]string {
 }
 
 var _ = Describe("S7Comm read", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	It("reads a string that fills the length in its address", func() {
 		// An S7 string is its declared length, its actual length, then the text.
 		reader := &fakeReader{reads: [][]plcReply{

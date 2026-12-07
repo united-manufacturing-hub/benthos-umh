@@ -18,8 +18,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -53,13 +51,6 @@ func (g *gos7Stub) AGReadMulti(items []gos7.S7DataItem, count int) error {
 func (g *gos7Stub) GetCPUInfo() (gos7.S7CpuInfo, error) { return g.cpuInfo, g.cpuErr }
 
 var _ = Describe("S7Comm gos7 adapter", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	It("sends every field of an item to gos7 and takes the bytes it filled in", func() {
 		stub := &gos7Stub{}
 		client := &gos7Client{session: stub, pduLength: 240, close: noClose}
