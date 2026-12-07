@@ -22,9 +22,11 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// The tests in this file pin PutTag's size guard on both sides: the largest
-// value a Read Tag reply can carry is stored and served whole, and one byte
-// more fails the test. See maxTagValueBytes for where the limit comes from.
+// The tests in this file pin PutTag's guards on both sides: the largest
+// value a Read Tag reply can carry and the longest request path a read can
+// carry are stored and served whole, and a value one byte over, or a path
+// no request can frame, fails the test. See maxTagValueBytes for where the
+// value limit comes from.
 
 // TestPutTagRejectsAValueAReplyCannotCarry pins the guard's rejection: a
 // value one byte over the limit fails the test instead of being stored. The
@@ -95,6 +97,74 @@ func TestPutTagAcceptsTheLargestValueAReplyCanCarry(t *testing.T) {
 	if !slices.Equal(body, want) {
 		t.Fatal("the reply does not carry the value whole: it is not byte for byte a Read Tag reply of it")
 	}
+
+	if c.UnconnectedReads() != 1 {
+		t.Errorf("UnconnectedReads = %d, want 1", c.UnconnectedReads())
+	}
+}
+
+// TestPutTagRejectsAPathNoReadCanCarry pins the path guard's rejection: a
+// request path is announced in Request Path Size, one byte of words, so a
+// path that is not whole words, or longer than 255 of them, is not stored.
+// A refusal armed on the tag PutTag hands back is refused the way armFault
+// refuses a tag the table does not hold, so it can never sit armed on a
+// tag no read can match.
+func TestPutTagRejectsAPathNoReadCanCarry(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path []byte
+	}{
+		{
+			// 0x91, 1 and 'x': a segment cut short, one byte over a word
+			"a path of three bytes",
+			[]byte{0x91, 0x01, 'x'},
+		},
+		{
+			// two ANSI Extended Symbol segments, 258 and 254 bytes, because
+			// one segment's length byte cannot carry a name past 255 bytes
+			"a path of 512 bytes",
+			slices.Concat(tagPath(strings.Repeat("a", 255)), tagPath(strings.Repeat("b", 252))),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := newFakeTB(t)
+			srv := faulteip.New(tb)
+			tag := srv.PutTag(tt.path, typeDINT, dint12345())
+
+			if !strings.Contains(tb.fatal.String(), "a request path is whole words, at most 255 of them") {
+				t.Fatalf("PutTag of a %d-byte path did not fail the test with the path guard; Fatalf got %q", len(tt.path), tb.fatal.String())
+			}
+
+			// the tag was not stored: a refusal armed on it is refused, so
+			// it can never fire on a tag no read can match
+			srv.RefuseTagRead(tag, 0x04)
+			if !strings.Contains(tb.fatal.String(), "the tag table does not hold this tag") {
+				t.Fatalf("a refusal armed on the rejected tag was not refused; Fatalf got %q", tb.fatal.String())
+			}
+		})
+	}
+}
+
+// TestPutTagAcceptsTheLongestPathAReadCanCarry pins the path guard's other
+// side: a path of 510 bytes, 255 words, the most a request path size byte
+// can announce, is stored and served whole. The read carries it in a
+// request path size byte of 255, so the boundary is on the wire too.
+func TestPutTagAcceptsTheLongestPathAReadCanCarry(t *testing.T) {
+	srv := faulteip.New(t)
+	// two ANSI Extended Symbol segments, 258 and 252 bytes, because one
+	// segment's length byte cannot carry a name past 255 bytes
+	path := slices.Concat(tagPath(strings.Repeat("a", 255)), tagPath(strings.Repeat("b", 250)))
+	if len(path) != 510 {
+		t.Fatalf("the test built a path of %d bytes, not 510", len(path))
+	}
+	srv.PutTag(path, typeDINT, dint12345())
+
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(readTagRequest(path, 1)),
+		dint12345ReadReply())
 
 	if c.UnconnectedReads() != 1 {
 		t.Errorf("UnconnectedReads = %d, want 1", c.UnconnectedReads())

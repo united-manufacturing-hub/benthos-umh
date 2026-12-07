@@ -41,8 +41,12 @@ const maxTagValueBytes = 65535 - 16 - 4 - 2
 // than one element puts all of them in value. PutTag of a path the table
 // holds replaces that tag, and a refusal armed on the replaced one stops
 // firing. PutTag fails the test with a value a reply cannot carry, one
-// above maxTagValueBytes, instead of storing a tag whose reply would wrap
-// the encapsulation length field and misframe the socket.
+// above 65,513 bytes, instead of storing a tag whose reply would wrap
+// the encapsulation length field and misframe the socket. It fails the
+// test with a path a request cannot carry as well, one that is not whole
+// words or longer than the 255 of them a request path size announces,
+// instead of storing a tag no read can match, on which a refusal armed
+// could never fire.
 func (s *Server) PutTag(path []byte, typeWord uint16, value []byte) *Tag {
 	s.t.Helper()
 
@@ -54,6 +58,15 @@ func (s *Server) PutTag(path []byte, typeWord uint16, value []byte) *Tag {
 		// armFault refuses a tag the table does not hold, so it can never
 		// fire on a tag no reply can answer.
 		s.t.Fatalf("faulteip: PutTag: a value of %d bytes does not fit in a Read Tag reply: %d bytes is the most that fits", len(tag.value), maxTagValueBytes)
+		return tag
+	}
+
+	if len(tag.path)%2 == 1 || len(tag.path) > 2*255 {
+		// Request Path Size is one byte of words (Vol. 1 Table 2-4.1), so
+		// no read can carry this path, and a fault armed on the tag could
+		// never fire. The unstored Tag is for the same TB as the value
+		// check's.
+		s.t.Fatalf("faulteip: PutTag: a request path is whole words, at most 255 of them, not %d bytes", len(tag.path))
 		return tag
 	}
 

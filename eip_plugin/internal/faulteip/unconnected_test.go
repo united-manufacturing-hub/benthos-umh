@@ -274,7 +274,11 @@ func TestATruncatedUnconnectedSendIsReported(t *testing.T) {
 // TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces sends,
 // for each length guard of the Unconnected Send parse, a request one byte
 // shorter than the guard requires. The last case instead carries more route
-// path than its size announces.
+// path than its size announces. The request path and embedded size guards
+// each get a second row, of one word and of 258 bytes, sizes no other row
+// carries: a parse that fixes the request path size at the Connection
+// Manager's two words, or reads Message_Request_Size as one byte, cannot
+// echo those rows' sizes and pass as one reading the wire.
 func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testing.T) {
 	// an Unconnected Send of a read, without the route path size, Reserved
 	// byte and route path
@@ -297,6 +301,11 @@ func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testin
 			"no request path of 2 words",
 		},
 		{
+			"a request path of one word announced in three bytes",
+			[]byte{serviceUnconnectedSend, 0x01, 0x20},
+			"no request path of 1 words",
+		},
+		{
 			"tick fields and an embedded size announced in three bytes",
 			[]byte{serviceUnconnectedSend, 0x01, 0x20, 0x06, 0x0A, 0x22, 0x05},
 			"no tick fields and embedded size",
@@ -309,6 +318,17 @@ func TestEveryUnconnectedSendFieldIsCheckedAgainstTheLengthItAnnounces(t *testin
 				[]byte{0x4C, 0x01, 0x20, 0x64}, // the four bytes the size of five announces over
 			),
 			"has no embedded request of 5 bytes",
+		},
+		{
+			"an embedded size of 258 bytes announced over 257",
+			slices.Concat(
+				unconnectedSendHeader(),
+				binary.LittleEndian.AppendUint16(nil, 258),
+				// the 258-byte read, one byte short: a 252-char name, the
+				// most one ANSI Extended Symbol segment's length byte carries
+				readTagRequest(tagPath(strings.Repeat("a", 252)), 1)[:257],
+			),
+			"has no embedded request of 258 bytes",
 		},
 		{
 			"an odd embedded request with no pad after it",
