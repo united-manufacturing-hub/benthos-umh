@@ -1,0 +1,3 @@
+kind: fixes
+body: Updated the dependency used by the SFTP input and output to v1.13.13. The upgrade clears [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), a server-side issue not reachable through these client connectors. No configuration changes are needed.
+time: 2026-12-07T14:21:58.479604005Z
