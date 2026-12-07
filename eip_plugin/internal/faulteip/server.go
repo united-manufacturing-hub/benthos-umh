@@ -17,8 +17,10 @@ package faulteip
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -57,7 +59,7 @@ type Server struct {
 	// mu guards the fields below.
 	mu     sync.Mutex
 	faults map[slot]*Fault
-	conns  []*Conn
+	conns  []*TCPConnection
 	errs   []error
 	// cipCount counts the CIP connections opened on any TCP connection,
 	// and toIDs maps each one's O->T network connection id to its T->O id.
@@ -104,26 +106,66 @@ func (s *Server) Port() uint {
 	return uint(s.ln.Addr().(*net.TCPAddr).Port)
 }
 
-// Conns returns every TCP connection accepted so far, oldest first.
-func (s *Server) Conns() []*Conn {
+// TCPConnections returns every TCP connection accepted so far, oldest first.
+func (s *Server) TCPConnections() []*TCPConnection {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return append([]*Conn(nil), s.conns...)
+	return append([]*TCPConnection(nil), s.conns...)
 }
 
-// OpenConns returns the connections that neither the client closed nor a drop
-// fault closed, oldest first. After Close it still lists the connections that
-// were open when Close ran.
-func (s *Server) OpenConns() []*Conn {
-	var open []*Conn
-	for _, c := range s.Conns() {
+// OpenTCPConnections returns the connections that neither the client closed
+// nor a drop fault closed, oldest first. After Close it still lists the
+// connections that were open when Close ran.
+func (s *Server) OpenTCPConnections() []*TCPConnection {
+	var open []*TCPConnection
+	for _, c := range s.TCPConnections() {
 		if c.Open() {
 			open = append(open, c)
 		}
 	}
 
 	return open
+}
+
+// Released returns nil once the client has closed every TCP connection it
+// opened to the server and, on Linux, the kernel holds none of its sockets
+// ([Server.ClientSockets]). Otherwise it returns an error naming what is still
+// open. A client that never connected has released nothing, so Released
+// returns an error then too: a leak check that passes without a connection
+// proves nothing.
+//
+// Released does not wait; a test polls it, as with Gomega's
+// Eventually(srv.Released).Should(Succeed()).
+func (s *Server) Released() error {
+	conns := s.TCPConnections()
+	if len(conns) == 0 {
+		return errors.New("faulteip: the client never connected")
+	}
+
+	var open []string
+	for i, c := range conns {
+		if c.Open() {
+			open = append(open, fmt.Sprintf("%d (session handle %d)", i+1, c.Handle()))
+		}
+	}
+	if len(open) > 0 {
+		return fmt.Errorf("faulteip: the client has not closed TCP connection %s of %d",
+			strings.Join(open, ", "), len(conns))
+	}
+
+	held, err := s.ClientSockets()
+	if errors.Is(err, ErrNoKernelWitness) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if held > 0 {
+		return fmt.Errorf("faulteip: the kernel still lists %d client socket(s) to the server", held)
+	}
+
+	return nil
 }
 
 // Err returns the first error the server ran into while serving, such as a
@@ -154,8 +196,8 @@ func (s *Server) Close() error {
 	s.closing.Store(true)
 
 	err := s.ln.Close()
-	for _, c := range s.Conns() {
-		_ = c.conn.Close()
+	for _, c := range s.TCPConnections() {
+		_ = c.socket.Close()
 	}
 	s.wg.Wait()
 
@@ -181,7 +223,7 @@ func (s *Server) accept() {
 			return
 		}
 
-		c := &Conn{conn: conn, closedByClient: make(chan struct{})}
+		c := &TCPConnection{socket: conn, closedByClient: make(chan struct{})}
 		s.mu.Lock()
 		s.conns = append(s.conns, c)
 		s.mu.Unlock()
@@ -198,11 +240,11 @@ func (s *Server) accept() {
 	}
 }
 
-func (s *Server) serve(c *Conn) {
+func (s *Server) serve(c *TCPConnection) {
 	defer s.wg.Done()
 	// runs after ended has recorded who closed the connection, and releases
 	// a socket the client closed or the server could not parse
-	defer func() { _ = c.conn.Close() }()
+	defer func() { _ = c.socket.Close() }()
 	defer func() {
 		s.mu.Lock()
 		exit := s.serveExit
@@ -214,14 +256,14 @@ func (s *Server) serve(c *Conn) {
 
 	for {
 		var hdr header
-		err := binary.Read(c.conn, binary.LittleEndian, &hdr)
+		err := binary.Read(c.socket, binary.LittleEndian, &hdr)
 		if err != nil {
 			s.ended(c, err)
 			return
 		}
 
 		body := make([]byte, hdr.Length)
-		_, err = io.ReadFull(c.conn, body)
+		_, err = io.ReadFull(c.socket, body)
 		if err != nil {
 			s.ended(c, err)
 			return
@@ -238,7 +280,7 @@ func (s *Server) serve(c *Conn) {
 // ended records why a connection's loop stopped. The server closes a socket
 // only in Close, on UnRegisterSession and in a drop fault, so outside those an
 // EOF or a reset is the client's doing. Anything else is the server's own error.
-func (s *Server) ended(c *Conn, err error) {
+func (s *Server) ended(c *TCPConnection, err error) {
 	// the server closed the socket itself
 	if s.closing.Load() || c.Dropped() || c.UnRegistered() {
 		return
@@ -253,17 +295,19 @@ func (s *Server) ended(c *Conn, err error) {
 	s.fail(err)
 }
 
-// Conn is one TCP connection the client opened to the server. EtherNet/IP
-// layers three things on it, and Conn reports each on its own, so a test can
-// say which one leaked:
+// TCPConnection is one TCP connection the client opened to the server.
+// EtherNet/IP layers three things on it, and TCPConnection reports each on its
+// own, so a test can say which one leaked:
 //
-//   - the TCP connection: [Conn.ClosedByClient], [Conn.Dropped], [Conn.Open];
-//   - the encapsulation session registered on it: [Conn.Handle],
-//     [Conn.UnRegistered];
-//   - the CIP connections opened through it: [Conn.LargeForwardOpens],
-//     [Conn.ForwardOpens], [Conn.CIPConnections], [Conn.ForwardCloses].
-type Conn struct {
-	conn net.Conn
+//   - the TCP connection itself: [TCPConnection.ClosedByClient],
+//     [TCPConnection.Dropped], [TCPConnection.Open];
+//   - the encapsulation session registered on it: [TCPConnection.Handle],
+//     [TCPConnection.UnRegistered];
+//   - the CIP connections opened through it:
+//     [TCPConnection.LargeForwardOpens], [TCPConnection.ForwardOpens],
+//     [TCPConnection.CIPConnections], [TCPConnection.ForwardCloses].
+type TCPConnection struct {
+	socket net.Conn
 
 	handle          atomic.Uint32
 	registerHandle  atomic.Uint32
@@ -284,27 +328,27 @@ type Conn struct {
 
 // Handle returns the session handle the server gave the client, or 0 when
 // the client never registered a session.
-func (c *Conn) Handle() uint32 {
+func (c *TCPConnection) Handle() uint32 {
 	return c.handle.Load()
 }
 
 // UnRegistered reports whether the client sent UnRegisterSession, after
 // which the server closed the socket, as Vol. 2 §2-4.5 has the receiver do.
-func (c *Conn) UnRegistered() bool {
+func (c *TCPConnection) UnRegistered() bool {
 	return c.unregistered.Load()
 }
 
 // RegisterRequestHandle returns the Session Handle the client put in its last
 // RegisterSession request on this connection. Vol. 2 Table 2-4.7 gives it as
 // 0: a session handle is "generated by the target" (§2-3.4).
-func (c *Conn) RegisterRequestHandle() uint32 {
+func (c *TCPConnection) RegisterRequestHandle() uint32 {
 	return c.registerHandle.Load()
 }
 
 // RegisterOptionFlags returns the Options flags field of the client's last
 // RegisterSession request on this connection. Vol. 2 Table 2-4.7: "Session
 // options shall be set to 0".
-func (c *Conn) RegisterOptionFlags() uint16 {
+func (c *TCPConnection) RegisterOptionFlags() uint16 {
 	return uint16(c.registerOptions.Load())
 }
 
@@ -312,7 +356,7 @@ func (c *Conn) RegisterOptionFlags() uint16 {
 // Status or Options field was not zero. Vol. 2 §2-3.5: "In all requests
 // issued by the sender, the Status field shall contain zero." §2-3.7: "The
 // sender of an encapsulated packet shall set the options field to zero."
-func (c *Conn) IgnoredRequests() int {
+func (c *TCPConnection) IgnoredRequests() int {
 	return int(c.ignored.Load())
 }
 
@@ -321,26 +365,26 @@ func (c *Conn) IgnoredRequests() int {
 // encapsulation status 0x0064 ("invalid session handle", Vol. 2 Table
 // 2-3.3); a SendUnitData or UnRegisterSession, which take no reply, is
 // ignored.
-func (c *Conn) StaleHandleRequests() int {
+func (c *TCPConnection) StaleHandleRequests() int {
 	return int(c.staleHandles.Load())
 }
 
 // UnsupportedCommands counts the requests with an encapsulation command the
 // server does not implement, answered with status 0x0001 as Vol. 2 §2-3.2
 // requires.
-func (c *Conn) UnsupportedCommands() int {
+func (c *TCPConnection) UnsupportedCommands() int {
 	return int(c.unsupported.Load())
 }
 
 // LargeForwardOpens counts the Large Forward Open requests (service 0x5B) the
 // client sent, answered honestly or by a fault.
-func (c *Conn) LargeForwardOpens() int {
+func (c *TCPConnection) LargeForwardOpens() int {
 	return int(c.largeForwardOpens.Load())
 }
 
 // ForwardOpens counts the standard Forward Open requests (service 0x54) the
 // client sent, answered honestly or by a fault.
-func (c *Conn) ForwardOpens() int {
+func (c *TCPConnection) ForwardOpens() int {
 	return int(c.forwardOpens.Load())
 }
 
@@ -350,8 +394,8 @@ func (c *Conn) ForwardOpens() int {
 // A closed TCP connection has none: Vol. 2 §3-3.3, "Targets and originators
 // shall close any CIP transport class 2 or 3 connections when the
 // corresponding originating TCP connection is closed." Whether the client
-// sent a Forward Close first is [Conn.ForwardCloses].
-func (c *Conn) CIPConnections() int {
+// sent a Forward Close first is [TCPConnection.ForwardCloses].
+func (c *TCPConnection) CIPConnections() int {
 	if !c.Open() {
 		return 0
 	}
@@ -363,19 +407,19 @@ func (c *Conn) CIPConnections() int {
 }
 
 // ForwardCloses counts the Forward Close requests the server answered.
-func (c *Conn) ForwardCloses() int {
+func (c *TCPConnection) ForwardCloses() int {
 	return int(c.forwardCloses.Load())
 }
 
 // Dropped reports whether a drop fault closed this connection's socket.
-func (c *Conn) Dropped() bool {
+func (c *TCPConnection) Dropped() bool {
 	return c.dropped.Load()
 }
 
 // Open reports whether the socket is open: neither the client, a drop fault
 // nor an UnRegisterSession has closed it. A connection that [Server.Close]
 // closed still reports Open.
-func (c *Conn) Open() bool {
+func (c *TCPConnection) Open() bool {
 	select {
 	case <-c.closedByClient:
 		return false
@@ -385,6 +429,6 @@ func (c *Conn) Open() bool {
 }
 
 // ClosedByClient is closed once the client closes its end of the socket.
-func (c *Conn) ClosedByClient() <-chan struct{} {
+func (c *TCPConnection) ClosedByClient() <-chan struct{} {
 	return c.closedByClient
 }

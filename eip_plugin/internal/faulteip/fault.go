@@ -205,8 +205,8 @@ func (s *Server) NeverAnswerForwardOpen() *Fault {
 
 // DropOnForwardOpen closes the socket instead of answering a Forward Open, as a
 // PLC that restarts mid-handshake would. A connection it closed reports
-// [Conn.Dropped]. The server cannot see whether the client later closes its
-// own end; [Server.ClientSockets] can.
+// [TCPConnection.Dropped]. The server cannot see whether the client later
+// closes its own end; [Server.ClientSockets] can.
 func (s *Server) DropOnForwardOpen() *Fault {
 	s.t.Helper()
 
@@ -238,7 +238,7 @@ func (s *Server) RefuseRegisterSession() *Fault {
 // DropOnGetAttribute closes the socket instead of answering a connected Get
 // Attribute Single, as a PLC that restarts or resets its connections would.
 // Requests other than Get Attribute Single are answered honestly. A
-// connection it closed reports [Conn.Dropped].
+// connection it closed reports [TCPConnection.Dropped].
 func (s *Server) DropOnGetAttribute() *Fault {
 	s.t.Helper()
 

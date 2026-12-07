@@ -302,8 +302,8 @@ func TestDropIsNotAClientClose(t *testing.T) {
 	if closedWithin(c.ClosedByClient(), openFor) {
 		t.Fatal("the server's own drop was reported as a client close")
 	}
-	if len(srv.OpenConns()) != 0 {
-		t.Errorf("OpenConns lists %d connections after the drop, want 0", len(srv.OpenConns()))
+	if len(srv.OpenTCPConnections()) != 0 {
+		t.Errorf("OpenTCPConnections lists %d connections after the drop, want 0", len(srv.OpenTCPConnections()))
 	}
 }
 

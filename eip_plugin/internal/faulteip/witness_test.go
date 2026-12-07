@@ -16,8 +16,10 @@ package faulteip_test
 
 import (
 	"bufio"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
@@ -48,6 +50,66 @@ func TestClientCloseIsReported(t *testing.T) {
 	}
 	if n := heldWithin(t, srv, 0, within); n != 0 {
 		t.Errorf("the kernel witness counts %d client sockets after the client closed, want 0", n)
+	}
+}
+
+// TestReleasedAsksBothWitnesses pins Released: it fails while the client has
+// not connected, while a connection is open on the server's side, and, on
+// Linux, while the server dropped a connection whose socket the client still
+// holds. It passes once the client closed everything.
+func TestReleasedAsksBothWitnesses(t *testing.T) {
+	srv := faulteip.New(t)
+	if err := srv.Released(); err == nil {
+		t.Fatal("Released passed before the client connected")
+	}
+
+	first := dialRegistered(t, srv)
+	_ = waitForConn(t, srv)
+	second, handle := dialSession(t, srv)
+	if n := len(srv.TCPConnections()); n != 2 {
+		t.Fatalf("could not set the test up: %d connections, want 2", n)
+	}
+
+	_ = first.Close()
+	err := releasedWithin(srv, within)
+	if err == nil || !strings.Contains(err.Error(), "TCP connection 2 ") || strings.Contains(err.Error(), "TCP connection 1 ") {
+		t.Fatalf("Released with only connection 2 open = %v, want an error naming connection 2 alone", err)
+	}
+
+	// the server drops connection 2, and the client still holds its end
+	drop := srv.DropOnForwardOpen()
+	send(t, second, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	for deadline := time.Now().Add(within); !srv.TCPConnections()[1].Dropped(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("could not set the test up: the server did not drop connection 2")
+		}
+	}
+	if !drop.Fired() {
+		t.Fatal("could not set the test up: the drop did not fire")
+	}
+	if runtime.GOOS == "linux" {
+		err := releasedWithin(srv, openFor)
+		if err == nil || !strings.Contains(err.Error(), "kernel") {
+			t.Fatalf("Released while the client holds a dropped socket = %v, want the kernel's error", err)
+		}
+	}
+
+	_ = second.Close()
+	if err := releasedWithin(srv, within); err != nil {
+		t.Fatalf("Released after the client closed everything: %v", err)
+	}
+}
+
+// releasedWithin polls Released until it passes or d passes, and returns its
+// last result.
+func releasedWithin(srv *faulteip.Server, d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for {
+		err := srv.Released()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

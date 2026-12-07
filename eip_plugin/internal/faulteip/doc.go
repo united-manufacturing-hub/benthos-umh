@@ -31,18 +31,23 @@
 //
 // EtherNet/IP layers an encapsulation session on a TCP connection, and CIP
 // connections on the session. A leak on one layer is not a leak on another,
-// so a [Conn], one TCP connection the client opened, reports each on its own:
-// whether the socket is open, which session handle was registered on it, and
-// how many CIP connections Forward Open opened and Forward Close closed.
+// so a [TCPConnection], one TCP connection the client opened, reports each on
+// its own: whether the socket is open, which session handle was registered on
+// it, and how many CIP connections Forward Open opened and Forward Close
+// closed.
 //
 // The server closes a socket only in [Server.Close], on UnRegisterSession and
-// in a drop fault, which [Conn.Dropped] reports. So a connection whose
-// [Conn.ClosedByClient] channel is closed was closed by the client. The
-// cleanup [New] registers fails the test if [Server.Err] is not nil.
+// in a drop fault, which [TCPConnection.Dropped] reports. So a connection
+// whose [TCPConnection.ClosedByClient] channel is closed was closed by the
+// client. The cleanup [New] registers fails the test if [Server.Err] is not
+// nil.
 //
 // [Server.ClientSockets] is a second witness, independent of the server: the
 // kernel's count of client sockets connected to the server. It also sees the
 // client's end of a socket the server dropped, as long as the kernel lists it.
+// [Server.Released] asks both witnesses at once: it returns nil once the
+// client has closed every connection it opened and the kernel lists none of
+// its sockets.
 //
 // # One goroutine per connection
 //
@@ -93,7 +98,7 @@
 //			t.Fatal("the refusal never reached the client")
 //		}
 //		select {
-//		case <-srv.Conns()[0].ClosedByClient():
+//		case <-srv.TCPConnections()[0].ClosedByClient():
 //		case <-time.After(2 * time.Second):
 //			t.Fatal("the client left its connection open on the PLC")
 //		}
@@ -132,8 +137,9 @@
 //   - EIP-CNX-01, T, §3-3.3: "Targets and originators shall close any CIP
 //     transport class 2 or 3 connections when the corresponding originating
 //     TCP connection is closed." TestSpec_3_3_3_TCPCloseClosesClass3Connections;
-//     [Conn.CIPConnections] follows it. The server does not check that a
-//     connected request's id belongs to the TCP connection it arrives on.
+//     [TCPConnection.CIPConnections] follows it. The server does not check
+//     that a connected request's id belongs to the TCP connection it arrives
+//     on.
 //   - EIP-CNX-02, T, Table 3-3.2 and §3-3.7.1.1: in a point-to-point
 //     connection the originator chooses the T->O network connection id and
 //     the target the O->T id; "The Network Connection ID shall not be reused

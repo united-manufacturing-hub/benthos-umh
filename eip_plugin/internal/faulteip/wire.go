@@ -73,7 +73,7 @@ type header struct {
 	Options       uint32
 }
 
-func (s *Server) answer(c *Conn, hdr header, body []byte) error {
+func (s *Server) answer(c *TCPConnection, hdr header, body []byte) error {
 	// Vol. 2 §2-3.5: "If the receiver receives a request with a non-zero
 	// Status field, the request shall be ignored and no reply shall be
 	// generated." §2-3.7: "The receiver shall discard encapsulated packets
@@ -103,7 +103,7 @@ func (s *Server) answer(c *Conn, hdr header, body []byte) error {
 		// There shall be no reply to this command." UnRegistered is set
 		// first, so the close is not taken for the client's.
 		c.unregistered.Store(true)
-		return c.conn.Close()
+		return c.socket.Close()
 
 	case cmdSendRRData:
 		if !c.inSession(hdr) {
@@ -135,7 +135,7 @@ func (s *Server) answer(c *Conn, hdr header, body []byte) error {
 	}
 }
 
-func (s *Server) answerRegisterSession(c *Conn, hdr header, body []byte) error {
+func (s *Server) answerRegisterSession(c *TCPConnection, hdr header, body []byte) error {
 	c.registerHandle.Store(hdr.SessionHandle)
 	if len(body) >= 4 {
 		c.registerOptions.Store(uint32(binary.LittleEndian.Uint16(body[2:])))
@@ -188,13 +188,13 @@ func versionBody(version uint16) []byte {
 // inSession reports whether a request carries the session handle this
 // connection registered. Vol. 2 §2-3.4: "The originator shall insert it in
 // all subsequent encapsulated packets [...] to that particular target."
-func (c *Conn) inSession(hdr header) bool {
+func (c *TCPConnection) inSession(hdr header) bool {
 	h := c.handle.Load()
 
 	return h != 0 && hdr.SessionHandle == h
 }
 
-func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
+func (s *Server) answerUnconnected(c *TCPConnection, hdr header, body []byte) error {
 	// interface handle, timeout, item count, a null address item, then the
 	// unconnected data item whose first byte is the service
 	const serviceOffset = 4 + 2 + 2 + 4 + 4
@@ -218,7 +218,7 @@ func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
 	}
 }
 
-func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte) error {
+func (s *Server) answerForwardOpen(c *TCPConnection, hdr header, service byte, cip []byte) error {
 	if service == serviceLargeFwdOpen {
 		c.largeForwardOpens.Add(1)
 	} else {
@@ -288,7 +288,7 @@ func (s *Server) toID(ot uint32) uint32 {
 
 // answerConnected answers every connected request with "service not
 // supported", except a Get Attribute Single while DropOnGetAttribute is armed.
-func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
+func (s *Server) answerConnected(c *TCPConnection, hdr header, body []byte) error {
 	// interface handle, timeout, item count, address item (type, length, id),
 	// data item (type, length), then the sequence count and the service
 	const (
@@ -331,12 +331,12 @@ func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
 
 // drop closes the socket as a drop fault. Dropped is set first, so the read
 // error the close causes in the serve loop is not taken for a client close.
-func (c *Conn) drop() error {
+func (c *TCPConnection) drop() error {
 	c.dropped.Store(true)
-	return c.conn.Close()
+	return c.socket.Close()
 }
 
-func (c *Conn) reply(req header, status uint32, body []byte) error {
+func (c *TCPConnection) reply(req header, status uint32, body []byte) error {
 	hdr := header{
 		Command:       req.Command,
 		Length:        uint16(len(body)),
@@ -349,7 +349,7 @@ func (c *Conn) reply(req header, status uint32, body []byte) error {
 	_ = binary.Write(out, binary.LittleEndian, hdr)
 	out.Write(body)
 
-	_, err := c.conn.Write(out.Bytes())
+	_, err := c.socket.Write(out.Bytes())
 	return err
 }
 
