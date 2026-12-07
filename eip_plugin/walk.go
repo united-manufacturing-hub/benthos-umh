@@ -87,9 +87,20 @@ func (g *EIPInput) walkRefused(err error) error {
 	g.refusalPause = 0
 	g.CIP = nil
 
-	g.fallbackWarning(err)
+	// the error carries a CIP status: Connect reaches the switch only
+	// through forwardOpenRefused, which has already read it off
+	status, _ := refusalStatusOf(err)
+	g.fallbackWarning(status)
 
-	return refusedForwardOpenError(err)
+	// The pass itself still fails, and Benthos logs this error at error
+	// level right under the switch warning, so it says what the next
+	// attempt does instead of appending the hint: the hint would tell the
+	// operator to set messagingMode: unconnected, the road the input has
+	// just taken on its own.
+	return fmt.Errorf(
+		"the controller refused to open a CIP connection: %w. "+
+			"The input will read the tags without a connection on the next attempt",
+		err)
 }
 
 // descentGateError returns the error that keeps the input on the CIP
@@ -147,8 +158,9 @@ const fallbackTagsShown = 10
 // poll, because a poll is not guaranteed to ever run: a controller that
 // also refuses the unconnected transport's session registration never
 // lets one. The input falls back at most once per process, so the line is
-// written at most once.
-func (g *EIPInput) fallbackWarning(refused error) {
+// written at most once. It takes the status the refused error carried,
+// which the walk has already read off it.
+func (g *EIPInput) fallbackWarning(status refusalStatus) {
 	shown := g.Items[:min(len(g.Items), fallbackTagsShown)]
 	names := make([]string, 0, len(shown))
 	for _, item := range shown {
@@ -163,7 +175,7 @@ func (g *EIPInput) fallbackWarning(refused error) {
 		"The controller refused to open a CIP connection (%s), so the input has switched to unconnected messaging, which carries at most %d bytes of data per tag (%d bytes including its headers). The input will read the tags without a connection: %s. "+
 			"The input will not try a CIP connection again until the bridge is restarted. "+
 			"Whoever administers the controller has to make it accept connections again, and restart the bridge, for the input to return to a CIP connection; set messagingMode: unconnected to skip the two Forward Opens that will be refused at every start.",
-		refusalReason(refused), unconnectedDataBudget, unconnectedMessageLimit, tags)
+		refusalReason(status), unconnectedDataBudget, unconnectedMessageLimit, tags)
 }
 
 // sizeRefusal reports whether err carries extended status 0x0109, invalid

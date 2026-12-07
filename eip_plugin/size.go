@@ -123,19 +123,19 @@ func unconnectedSize(item *CIPReadItem) (sizeVerdict, int) {
 	if item.CIPDatatype == gologix.CIPTypeBOOL {
 		// CIP packs BOOL arrays 32 bits to a word, and the read requests one
 		// word per 32 elements, so the reply carries four bytes per 32
-		// elements. The count is bounded before the word arithmetic, so a
-		// configured length near the int limit cannot wrap into a fits.
-		if item.ArrayLength > ceiling*32 {
-			// more elements than even the packed form could fit: one word per
-			// 32 of them, four bytes to the word, saturated past any arithmetic
-			return sizeTooBig, dataBytes(item.ArrayLength/32+1, 4)
+		// elements. The words are rounded up without adding to the length, so
+		// a configured length near the int limit cannot wrap, and the product
+		// saturates in dataBytes instead of overflowing into a fits.
+		words := item.ArrayLength / 32
+		if item.ArrayLength%32 != 0 {
+			words++
 		}
-		words := (item.ArrayLength + 31) / 32
-		if words*4 > ceiling {
-			return sizeTooBig, words * 4
+		bytes := dataBytes(words, 4)
+		if bytes > ceiling {
+			return sizeTooBig, bytes
 		}
 
-		return sizeFits, words * 4
+		return sizeFits, bytes
 	}
 
 	bytes := dataBytes(item.ArrayLength, elem)

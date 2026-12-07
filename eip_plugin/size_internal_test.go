@@ -99,6 +99,16 @@ var _ = Describe("the unconnected size check", func() {
 			want:  sizeTooBig,
 			bytes: 500,
 		}),
+		Entry("16000 BOOLs are exactly 500 words", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 16000, CIPDatatype: gologix.CIPTypeBOOL},
+			want:  sizeTooBig,
+			bytes: 2000,
+		}),
+		Entry("16001 BOOLs start a 501st word", row{
+			item:  &CIPReadItem{TagName: "bits", IsArray: true, ArrayLength: 16001, CIPDatatype: gologix.CIPTypeBOOL},
+			want:  sizeTooBig,
+			bytes: 2004,
+		}),
 		Entry("a UDT's size lives in the controller", row{
 			item:  &CIPReadItem{TagName: "udt", CIPDatatype: gologix.CIPTypeStruct},
 			want:  sizeUnknown,

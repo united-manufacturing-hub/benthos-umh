@@ -173,8 +173,14 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 
 			// pass two: the second refusal descends, and the pass itself
 			// still fails — the descent is between passes, not inside one
-			Expect(input.Connect(ctx)).To(MatchError(
+			passTwo := input.Connect(ctx)
+			Expect(passTwo).To(MatchError(
 				ContainSubstring("the controller refused to open a CIP connection")))
+			Expect(passTwo).To(MatchError(ContainSubstring(
+				"will read the tags without a connection on the next attempt")),
+				"the pass that switches says what the next attempt does, not the startup hint")
+			Expect(passTwo).NotTo(MatchError(ContainSubstring("messagingMode: unconnected")),
+				"the input has already switched, so advising the field it took on its own says nothing")
 			Expect(refuse.Count()).To(Equal(2),
 				"the second pass sent more than its one Forward Open, so this spec proved nothing")
 
@@ -183,8 +189,11 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			messages := fallbackWarnings(logs)
 			Expect(messages).To(HaveLen(1),
 				"the descent was silent, or the walk spoke about it more than once")
-			Expect(messages[0]).To(ContainSubstring("0x031C"),
-				"the fallback warning does not name the controller's status")
+			Expect(messages[0]).To(ContainSubstring(
+				"(general status 0x01 (connection failure), additional status 0x031C)"),
+				"the fallback warning does not name the controller's status in gologix's own rendering of it")
+			Expect(messages[0]).NotTo(ContainSubstring("bad status on response"),
+				"the fallback warning quoted the wrap text around the status instead of the status itself")
 			Expect(messages[0]).To(ContainSubstring("has switched to unconnected messaging"),
 				"the fallback warning does not name the transport taken")
 			Expect(messages[0]).To(ContainSubstring("at most 498 bytes of data per tag (504 bytes including its headers)"),
@@ -208,6 +217,15 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 				"the descent sent a Forward Open over the unconnected transport")
 			Expect(c.UnconnectedReads()).To(Equal(5),
 				"the unconnected transport was accepted on its socket, not on the identity reads over it")
+
+			// the landing's own line says a session, not a CIP connection:
+			// the controller refused every connection this input asked for
+			Expect(logs.messages(slog.LevelInfo)).To(ContainElement(
+				ContainSubstring("EIP unconnected session established")),
+				"the landing connect said a CIP connection was established")
+			Expect(logs.messages(slog.LevelInfo)).NotTo(ContainElement(
+				ContainSubstring("EIP connection established")),
+				"the controller refused every CIP connection, so the connected line would claim one it never granted")
 
 			// the first read over the new transport delivers, and the switch
 			// said nothing more: the warning was said at the descent
@@ -769,6 +787,30 @@ tags:
 			"six dial failures counted as passes, so a single refusal descended the walk "+
 				"before the controller had refused anything")
 		Expect(refuse.Count()).To(Equal(1))
+
+		// the dial failures counted for nothing, so the second connect is
+		// the walk's second refusal, not its seventh: it still asks for a CIP
+		// connection, and the switch shows on the connect after it
+		Expect(input.Connect(ctx)).To(MatchError(
+			ContainSubstring("the controller refused to open a CIP connection")))
+		c = newestConn(srv, 2)
+		Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeNumerically(">=", 1),
+			"the dial failures counted as refusals, so the second connect sent no Forward Open of its own")
+		Expect(c.UnconnectedReads()).To(BeZero(),
+			"the dial failures counted as refusals, so the second connect went straight to the unconnected transport")
+
+		// and the connect after that lands on the unconnected transport, as
+		// any refusal run does
+		Expect(input.Connect(ctx)).To(Succeed(),
+			"the walk did not reach the unconnected transport after its second refusal")
+		c = newestConn(srv, 3)
+		Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeZero(),
+			"the landing transport sent a Forward Open")
+		batch, _, err := input.ReadBatch(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(1),
+			"the landing after the dial failures delivered no read, so this spec proved nothing")
+		Expect(refuse.Count()).To(Equal(2))
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})

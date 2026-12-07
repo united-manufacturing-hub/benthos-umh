@@ -137,7 +137,7 @@ When a read does not fit, the controller sends only the bytes that fit and marks
 
 When the controller refuses a Forward Open, the error names its reason. If unconnected messaging could get past the refusal, the error also names `messagingMode`. A route-path refusal (`0x0311`, `0x0312`, `0x0315` or `0x0318`) is not one of them: an unconnected read is routed over the same route, so the error points at the route instead.
 
-The first refused connection attempt changes nothing. When the controller also refuses the second attempt, the input switches to unconnected messaging. It opens a new TCP connection and session for it.
+The first refused connection attempt changes nothing. When the controller also refuses the second attempt, the input switches to unconnected messaging. It opens a new TCP connection and session for it. The refused attempt's own error says that the next attempt reads the tags without a connection.
 
 The input does not switch when the refusal cannot be fixed that way:
 
@@ -255,7 +255,7 @@ A tag whose read fails without losing the transport is skipped, logged by name a
 
 The first three limits are described under "How much a tag can hold" in the Messaging mode section.
 
-* In `unconnected` mode a tag gets at most 498 bytes of data, 504 including the reply's headers. With `messagingMode` unset, the input does not switch to unconnected messaging while a configured tag needs more or cannot be size-checked, so large tags do not start failing after a switch.
+* In `unconnected` mode a tag gets at most 498 bytes of data, 504 including the reply's headers ([ENG-8530](https://linear.app/united-manufacturing-hub/issue/ENG-8530)). With `messagingMode` unset, the input does not switch to unconnected messaging while a configured tag needs more or cannot be size-checked, so large tags do not start failing after a switch ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
 * In `unconnected` mode a user-defined type, an Add-On Instruction, a STRING or an attribute cannot be size-checked at startup. Such an item is read if it fits and is logged by name on every read that does not ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
 * In `connected` mode a user-defined type or an Add-On Instruction that does not fit the connection is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)).
 * In `connected` mode the input ships no size check of the tags against the CIP connection: no tag is refused at startup for needing more bytes than the connection holds, so an input demoted to the standard 511 bytes starts with tags that do not fit it. Such a tag is then published truncated or fails with a decode error, as the "How much a tag can hold" section describes ([ENG-8526](https://linear.app/united-manufacturing-hub/issue/ENG-8526)).
