@@ -64,10 +64,8 @@ func refusalPause(pollRate time.Duration, refusals int) time.Duration {
 //
 // An unconnected read is routed over the route path a Forward Open carries,
 // so switching to unconnected messaging cannot fix any of these, and the
-// walk an unset messagingMode takes never descends on one (walk.go). The
-// exception is a climb from unconnected reads that delivered: they were
-// routed over the same route, so a refusal here switches back to them
-// (climbAfterDelivery). 0x0315 is less exact: in a Forward Open it covers
+// walk an unset messagingMode takes never descends on one (walk.go).
+// 0x0315 is less exact: in a Forward Open it covers
 // the whole connection path, the route followed by the application path to
 // the Message Router (20 02 24 01). It is kept because every CIP device has
 // a Message Router at class 2, instance 1, so the segment the controller

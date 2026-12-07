@@ -41,13 +41,6 @@ var RefusalStatusOf = refusalStatusOf
 // Forward Open from the connect path's other failures.
 var ForwardOpenRefused = forwardOpenRefused
 
-// SetClimbCeiling caps how far the walk's climb interval grows, so a spec
-// can drive many climbs at a pollRate of zero without thousands of polls
-// per climb.
-func (g *EIPInput) SetClimbCeiling(d time.Duration) {
-	g.climbCeiling = d
-}
-
 // MessagingModeDescription is the messagingMode field's user-facing
 // description, handed to the docs spec: the description is the field's
 // documentation, and the spec pins that it names every kind of tag the size

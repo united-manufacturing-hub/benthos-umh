@@ -37,11 +37,11 @@ import (
 //
 // A descent is counted in refused connect attempts, called passes below,
 // counted only from a refusal that carried a CIP status and reset only by a
-// granted Forward Open. The climb back is counted in polls on the
-// unconnected transport, an interval that doubles after each refused climb
-// (walk.go). Each Forward Open at a
-// controller short of connections is a doomed request, and each landing
-// message is meant to make someone act.
+// granted Forward Open. The input negotiates its transport once and stays
+// where it landed: after the descent every later connect goes straight to
+// the unconnected transport and sends no Forward Open, so each Forward Open
+// at a controller short of connections is a doomed request, and the
+// fallback warning is meant to make someone act.
 
 // walkInputAt parses an ethernetip config with messagingMode left unset —
 // the walk — whose items come from itemsYAML and whose endpoint is the
@@ -94,11 +94,10 @@ func unconnectedAttempts(conns []*faulteip.Conn) int {
 	return attempts
 }
 
-// landings returns the log lines the input wrote about landing below the
-// connected transport. It does not exclude descentRecordMarker, unlike
-// allLandings: the descent's record carries the same "unconnected
-// messaging" phrase, so a record logged at warn level or above would show
-// up here and fail the specs that expect only the landing warning.
+// landings returns the log lines the input wrote at warn level about
+// reading over unconnected messaging, which is the fallback warning
+// (fallbackWarning in walk.go): the one line the input owes when it falls
+// back, said at the switch itself.
 func landings(logs *logRecords) []string {
 	var found []string
 	for _, msg := range logs.messages(slog.LevelWarn) {
@@ -109,66 +108,6 @@ func landings(logs *logRecords) []string {
 
 	return found
 }
-
-// descentRecordMarker is the phrase every descent record carries and no
-// landing message does, so the two kinds of line can be told apart in a
-// captured log: the descent's record is said at the switch itself, before
-// any poll, while a landing message is said on one.
-const descentRecordMarker = "its next connect reads without a CIP connection"
-
-// descentRecords returns the log lines the input wrote at a descent, at
-// the moment of the switch itself (walkRefused), which no poll needs to
-// run, at level or above. See landingMessage for the lines a poll owes.
-func descentRecords(logs *logRecords, level slog.Level) []string {
-	var found []string
-	for _, msg := range logs.messages(level) {
-		if strings.Contains(msg, descentRecordMarker) {
-			found = append(found, msg)
-		}
-	}
-
-	return found
-}
-
-// allLandings returns the log lines the input wrote about landing below
-// the connected transport at any level: the first landing of a run of
-// refusals warns, and later ones are logged at debug level. The descent's
-// own record of the switch (descentRecords) is not a landing message, so
-// it is not counted here.
-func allLandings(logs *logRecords) []string {
-	var found []string
-	for _, msg := range logs.messages(slog.LevelDebug) {
-		if strings.Contains(msg, "unconnected messaging") && !strings.Contains(msg, descentRecordMarker) {
-			found = append(found, msg)
-		}
-	}
-
-	return found
-}
-
-// pollStep is one poll of a counter spec: what the poll meets.
-type pollStep int
-
-const (
-	// deliver reads every tag
-	deliver pollStep = iota
-	// partial reads one tag and meets a CIP path error for the other
-	partial
-	// empty meets a CIP path error for every tag
-	empty
-	// drop finds the session gone
-	drop
-)
-
-// twoDintTagsYAML is two int32 tags, so a poll can deliver one and fail the
-// other.
-const twoDintTagsYAML = `
-tags:
-  - name: dint
-    type: int32
-  - name: other
-    type: int32
-`
 
 var _ = Describe("the walk of an unset messagingMode", func() {
 	// A controller that answers the Forward Open is the ordinary customer,
@@ -238,6 +177,24 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			Expect(refuse.Count()).To(Equal(2),
 				"the second pass sent more than its one Forward Open, so this spec proved nothing")
 
+			// the fallback warning is said at the switch itself, before any
+			// poll ran, and it is the one thing the walk owes the operator
+			messages := landings(logs)
+			Expect(messages).To(HaveLen(1),
+				"the descent was silent, or the walk spoke about it more than once")
+			Expect(messages[0]).To(ContainSubstring("0x031C"),
+				"the fallback warning does not name the controller's status")
+			Expect(messages[0]).To(ContainSubstring("reading over unconnected messaging"),
+				"the fallback warning does not name the transport taken")
+			Expect(messages[0]).To(ContainSubstring("at most 498 bytes of data per tag (504 bytes including its headers)"),
+				"the fallback warning does not name the new ceiling")
+			Expect(messages[0]).To(ContainSubstring("dint"),
+				"the fallback warning does not name the affected tags")
+			Expect(messages[0]).To(ContainSubstring("will not try a CIP connection again until the bridge is restarted"),
+				"the fallback warning does not say that the input stays where it landed")
+			Expect(messages[0]).To(ContainSubstring("Whoever administers the controller"),
+				"the fallback warning does not say who has to act")
+
 			// pass three: the unconnected transport is attempted. The
 			// session alone proves nothing — connecting unconnected is TCP
 			// plus RegisterSession and succeeds against almost anything —
@@ -251,28 +208,16 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			Expect(c.UnconnectedReads()).To(Equal(5),
 				"the unconnected transport was accepted on its socket, not on the identity reads over it")
 
-			// the first read over the new transport delivers, and the
-			// landing says the one thing the walk owes the operator
+			// the first read over the new transport delivers, and the switch
+			// said nothing more: the warning was said at the descent
 			batch, _, err := input.ReadBatch(ctx)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(batch).To(HaveLen(1))
 			value, err := batch[0].AsBytes()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(value)).To(Equal("42"))
-
-			messages := landings(logs)
-			Expect(messages).To(HaveLen(1),
-				"the descent was silent, or the walk spoke about it more than once")
-			Expect(messages[0]).To(ContainSubstring("0x031C"),
-				"the landing does not name the controller's status")
-			Expect(messages[0]).To(ContainSubstring("unconnected messaging"),
-				"the landing does not name the transport taken")
-			Expect(messages[0]).To(ContainSubstring("at most 498 bytes of data per tag (504 bytes including its headers)"),
-				"the landing does not name the new ceiling")
-			Expect(messages[0]).To(ContainSubstring("dint"),
-				"the landing does not name the affected tags")
-			Expect(messages[0]).To(ContainSubstring("Whoever administers the controller"),
-				"the landing does not say who has to act")
+			Expect(landings(logs)).To(HaveLen(1),
+				"a poll that delivers said the switch a second time")
 
 			// exactly two Forward Opens for the whole walk: one per refused
 			// pass, and none from the transport below
@@ -360,9 +305,7 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 
 	// The wait a refused pass commits paces Forward Opens, and the pass
 	// after a descent sends none, so the descent does not make the input
-	// wait before it reads. The refusal run is kept across landings, so the
-	// committed wait grows toward a minute, and waiting it on each landing
-	// would cost that much data per refused climb.
+	// wait before it reads.
 	It("reads over the new transport without waiting the pause that paces Forward Opens",
 		func(ctx SpecContext) {
 			srv := faulteip.New(GinkgoT())
@@ -383,9 +326,9 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			Expect(input.Close(ctx)).To(Succeed())
 		})
 
-	// A config of hundreds of tags must not make the landing one unreadable
-	// line: it names the first ten and counts the rest.
-	It("names at most ten tags in the landing message", func(ctx SpecContext) {
+	// A config of hundreds of tags must not make the fallback warning one
+	// unreadable line: it names the first ten and counts the rest.
+	It("names at most ten tags in the fallback warning", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		putIdentityAttributes(srv)
 		var yaml strings.Builder
@@ -402,17 +345,21 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 		for range 2 {
 			Expect(input.Connect(ctx)).To(HaveOccurred())
 		}
-		Expect(input.Connect(ctx)).To(Succeed())
-		batch, _, err := input.ReadBatch(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(batch).To(HaveLen(12))
 
+		// the warning is said at the descent, before any poll
 		messages := landings(logs)
 		Expect(messages).To(HaveLen(1))
 		Expect(messages[0]).To(ContainSubstring("tag01, tag02"))
 		Expect(messages[0]).To(ContainSubstring("tag10 and 2 more"),
-			"the landing listed more than ten tags, or did not count the rest")
+			"the fallback warning listed more than ten tags, or did not count the rest")
 		Expect(messages[0]).NotTo(ContainSubstring("tag11"))
+
+		Expect(input.Connect(ctx)).To(Succeed())
+		batch, _, err := input.ReadBatch(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(12))
+		Expect(landings(logs)).To(HaveLen(1),
+			"a poll that delivers said the switch a second time")
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})
@@ -672,488 +619,53 @@ tags:
 			Expect(input.Close(ctx)).To(Succeed())
 		})
 
-	// The climb back fires after three polls that deliver on the unconnected
-	// transport, so a controller that stopped refusing gets its CIP
-	// connection back, at the 4000-byte connection size gologix requests by
-	// default in a Large Forward Open.
-	It("climbs back to the CIP connection after three polls that deliver", func(ctx SpecContext) {
+	// The input negotiates its transport once and stays where it landed:
+	// after the fallback, a later session loss — a network blip, a
+	// controller reboot, anything that makes Benthos call Connect again —
+	// goes straight to the unconnected transport with no Forward Open. One
+	// Forward Open per process, ever: a controller that refused because it
+	// was momentarily out of connection slots is not asked again until the
+	// bridge restarts, which is the price of predictable behavior.
+	It("sends no Forward Open on a connect after the fallback", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		serveDint(srv)
-		refuse := srv.RefuseForwardOpen(0x01, 0, 0x031C)
-		logs := &logRecords{}
-		input := walkInputAt(srv, oneDintTagYAML, logs)
+		refuse := srv.RefuseForwardOpen(0x01, 0, 0x0113)
+		input := walkInputAt(srv, oneDintTagYAML, nil)
 
-		// descend and land
+		// two refusals descend, and the third pass lands on the unconnected
+		// transport
 		for range 2 {
 			Expect(input.Connect(ctx)).To(HaveOccurred())
 		}
 		Expect(input.Connect(ctx)).To(Succeed())
+		opens := forwardOpens(srv.Conns())
 		batch, _, err := input.ReadBatch(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(batch).To(HaveLen(1), "the session read nothing, so this spec proved nothing")
-		Expect(landings(logs)).To(HaveLen(1))
 
-		// two more delivering polls complete the three the climb counts, and
-		// the next read asks the pipeline to reconnect
-		for range 2 {
-			batch, _, err = input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(batch).To(HaveLen(1))
-		}
-		_, _, err = input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected),
-			"the walk stayed on the unconnected transport forever, so a recovered controller never got its connection back")
-
-		// the climb offers the CIP connection again, and the controller
-		// that stopped refusing grants it
-		refuse.Disarm()
+		// a later session loss makes Benthos call Connect again, and the
+		// reconnect goes straight to the unconnected transport
+		Expect(input.CIP.Disconnect()).To(Succeed())
 		Expect(input.Connect(ctx)).To(Succeed(),
-			"the climb did not re-offer the CIP connection")
+			"the reconnect did not go straight to the unconnected transport")
 		c := newestConn(srv, 4)
-		Expect(c.LargeForwardOpens()).To(Equal(1),
-			"the climb did not ask for the CIP connection, or asked at the standard size")
-		Expect(c.UnconnectedReads()).To(BeZero(),
-			"the climb connected the unconnected transport again")
+		Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeZero(),
+			"a reconnect after the fallback sent a Forward Open")
+		Expect(refuse.Count()).To(Equal(2),
+			"a reconnect after the fallback asked the controller for a CIP connection again")
 
-		// faulteip serves no connected read, so the poll fails per tag and
-		// the input asks to reconnect — and stays on the CIP connection
-		// the controller keeps granting: the walk re-descends only on
-		// refused Forward Opens, never on read failures
-		_, _, err = input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(input.Connect(ctx)).To(Succeed())
-		c = newestConn(srv, 5)
-		Expect(c.LargeForwardOpens()).To(Equal(1),
-			"a failed read walked the input off the CIP connection the controller grants again")
-		Expect(c.UnconnectedReads()).To(BeZero())
-		Expect(landings(logs)).To(HaveLen(1),
-			"a climb that was answered said something about transports")
+		// the reads go over unconnected messaging, not over a connection
+		// the controller never granted
+		batch, _, err = input.ReadBatch(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(1))
+		Expect(c.UnconnectedReads()).To(BeNumerically(">=", 1),
+			"the reconnect did not read over unconnected messaging")
+		Expect(forwardOpens(srv.Conns())).To(Equal(opens),
+			"a poll after the fallback sent a Forward Open of its own")
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})
-
-	// A controller that still refuses costs a climb one Forward Open: the
-	// run of refused passes survives the landing, so the refused climb is
-	// the run's third refusal and descends at once, where the first descent
-	// waited for a second refusal. The re-landing is the same run, so its
-	// message is logged at debug level: the warning was already said.
-	It("re-lands after the single Forward Open of a refused climb, and warns only once",
-		func(ctx SpecContext) {
-			srv := faulteip.New(GinkgoT())
-			serveDint(srv)
-			srv.RefuseForwardOpen(0x01, 0, 0x031C)
-			logs := &logRecords{}
-			input := walkInputAt(srv, oneDintTagYAML, logs)
-
-			// descend and land, then read three polls that deliver
-			for range 2 {
-				Expect(input.Connect(ctx)).To(HaveOccurred())
-			}
-			Expect(input.Connect(ctx)).To(Succeed())
-			for range 3 {
-				batch, _, err := input.ReadBatch(ctx)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(batch).To(HaveLen(1))
-			}
-			_, _, err := input.ReadBatch(ctx)
-			Expect(err).To(MatchError(service.ErrNotConnected),
-				"the climb never asked the pipeline to reconnect")
-
-			// the climb: one refused pass, a descent, and a re-landing
-			Expect(input.Connect(ctx)).To(MatchError(
-				ContainSubstring("the controller refused to open a CIP connection")))
-			Expect(forwardOpens(srv.Conns())).To(Equal(3),
-				"the refused climb sent more than its one Forward Open")
-			Expect(input.Connect(ctx)).To(Succeed(),
-				"the refused climb did not descend on its single Forward Open")
-			c := newestConn(srv, 5)
-			Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeZero(),
-				"the re-landing sent a Forward Open")
-
-			// the re-landing's acceptance is the read of the next poll: the
-			// device-properties queries run once per input, so this transport
-			// has no probe read of its own left
-			batch, _, err := input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(batch).To(HaveLen(1))
-			Expect(c.UnconnectedReads()).To(Equal(1),
-				"the re-landing was accepted without a read proving the transport")
-			Expect(landings(logs)).To(HaveLen(1),
-				"the re-landing warned again, so the warning becomes noise at a controller that keeps refusing")
-			Expect(allLandings(logs)).To(HaveLen(2),
-				"the re-landing was not logged at all, or more than once")
-
-			Expect(input.Close(ctx)).To(Succeed())
-		})
-
-	// A route-path refusal and the size refusal never descend on the first
-	// connect, because nothing has shown that the route works. A climb from
-	// unconnected reads that delivered has shown it: those reads were
-	// routed over the same route. So a climb refused for a route-path code,
-	// or for 0x0109 at both connection sizes, switches back to unconnected
-	// messaging like any other refused climb, instead of stopping the reads
-	// that worked or staying on a connection the controller will not open.
-	DescribeTable("returns to unconnected messaging when a climb from delivering reads is refused for a route-path or size reason",
-		func(ctx SpecContext, code uint16) {
-			srv := faulteip.New(GinkgoT())
-			serveDint(srv)
-			first := srv.RefuseForwardOpen(0x01, 0, 0x031C)
-			input := walkInputAt(srv, oneDintTagYAML, nil)
-
-			// descend and land, then read three polls that deliver
-			for range 2 {
-				Expect(input.Connect(ctx)).To(HaveOccurred())
-			}
-			Expect(input.Connect(ctx)).To(Succeed())
-			for range 3 {
-				batch, _, err := input.ReadBatch(ctx)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(batch).To(HaveLen(1))
-			}
-			_, _, err := input.ReadBatch(ctx)
-			Expect(err).To(MatchError(service.ErrNotConnected),
-				"the climb never asked the pipeline to reconnect")
-
-			// the climb's Forward Open is refused for a reason the first
-			// connect never descends on
-			first.Disarm()
-			refuse := srv.RefuseForwardOpen(0x01, 0, code)
-			err = input.Connect(ctx)
-			Expect(err).To(MatchError(ContainSubstring("the controller refused to open a CIP connection")))
-			Expect(refuse.Fired()).To(BeTrue(), "the climb's refusal never fired, so this spec proved nothing")
-			Expect(err).NotTo(MatchError(ContainSubstring("rejects the connection path")),
-				"a refused climb from delivering reads was retried over the CIP connection instead of the reads that worked")
-
-			Expect(input.Connect(ctx)).To(Succeed(),
-				"the refused climb did not return to unconnected messaging")
-			c := newestConn(srv, 5)
-			Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeZero(),
-				"the return to unconnected messaging sent a Forward Open")
-			batch, _, err := input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(batch).To(HaveLen(1))
-
-			Expect(input.Close(ctx)).To(Succeed())
-		},
-		Entry("0x0311, port not available", uint16(0x0311)),
-		Entry("0x0312, link address not valid", uint16(0x0312)),
-		Entry("0x0315, invalid segment in connection path", uint16(0x0315)),
-		Entry("0x0318, link address to self invalid", uint16(0x0318)),
-		Entry("0x0109, invalid connection size, at both sizes", uint16(0x0109)),
-	)
-
-	// The cost of a controller that never grants a connection again: each
-	// refused climb doubles the polls before the next one, up to about a
-	// minute of polls, so the Forward Opens grow with the logarithm of the
-	// polls until the ceiling and then once per ceiling, never once every
-	// few polls. The spec caps the ceiling at 24 polls so twenty climbs stay
-	// quick at a pollRate of zero.
-	It("doubles the polls between climbs a controller keeps refusing, up to the ceiling, and warns once",
-		func(ctx SpecContext) {
-			srv := faulteip.New(GinkgoT())
-			serveDint(srv)
-			srv.RefuseForwardOpen(0x01, 0, 0x031C)
-			logs := &logRecords{}
-			input := walkInputAt(srv, oneDintTagYAML, logs)
-			input.SetClimbCeiling(24 * time.Millisecond)
-
-			const climbs = 22
-			var between []int
-			polls, values := 0, 0
-			opens := 0
-			for range 5000 {
-				if len(between) == climbs {
-					break
-				}
-				if input.CIP == nil || !input.CIP.Connected() {
-					_ = input.Connect(ctx)
-					if now := forwardOpens(srv.Conns()); now != opens {
-						if opens >= 2 {
-							between = append(between, polls)
-						}
-						opens = now
-						polls = 0
-					}
-
-					continue
-				}
-				batch, _, err := input.ReadBatch(ctx)
-				if err == nil {
-					polls++
-					values += len(batch)
-				}
-			}
-
-			Expect(between).To(HaveLen(climbs), "the walk stopped climbing, so this spec proved nothing")
-			want := []int{3, 6, 12, 24}
-			for len(want) < climbs {
-				want = append(want, 24)
-			}
-			Expect(between).To(Equal(want),
-				"the polls between two refused climbs did not double up to the ceiling")
-			Expect(forwardOpens(srv.Conns())).To(Equal(2+climbs),
-				"a refused climb sent more than its one Forward Open")
-			Expect(values).To(BeNumerically(">=", 3+6+12+24*(climbs-4)),
-				"polls between climbs were lost")
-			Expect(landings(logs)).To(HaveLen(1),
-				"a controller that keeps refusing got a warning per climb")
-			// one landing per descent but the last, whose poll the loop
-			// stopped before
-			Expect(allLandings(logs)).To(HaveLen(climbs))
-			// the descent's own record follows the landing messages: said
-			// once at info for the run of refusals, and at debug on every
-			// refused climb after it
-			Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(1),
-				"the switch was said at info level more than once in one run of refusals")
-			Expect(descentRecords(logs, slog.LevelDebug)).To(HaveLen(climbs + 1))
-
-			Expect(input.Close(ctx)).To(Succeed())
-		})
-
-	// A granted Forward Open ends the run of refusals: a later refusal run
-	// starts from scratch, with the first refusal not descending, the first
-	// interval of three polls, and a warning on landing.
-	It("starts over when a climb's Forward Open is granted", func(ctx SpecContext) {
-		srv := faulteip.New(GinkgoT())
-		serveDint(srv)
-		refuse := srv.RefuseForwardOpen(0x01, 0, 0x031C)
-		logs := &logRecords{}
-		input := walkInputAt(srv, oneDintTagYAML, logs)
-
-		// descend, land, and climb once into a refusal, so the run has grown
-		// its interval to six polls and has said its warning
-		for range 2 {
-			Expect(input.Connect(ctx)).To(HaveOccurred())
-		}
-		Expect(input.Connect(ctx)).To(Succeed())
-		for range 3 {
-			_, _, err := input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred())
-		}
-		_, _, err := input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(input.Connect(ctx)).To(HaveOccurred())
-		Expect(input.Connect(ctx)).To(Succeed())
-		for range 6 {
-			_, _, err = input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred(),
-				"the interval after a refused climb did not grow to six polls")
-		}
-		Expect(landings(logs)).To(HaveLen(1))
-
-		// the controller grants the next climb
-		refuse.Disarm()
-		_, _, err = input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(input.Connect(ctx)).To(Succeed(), "the granted climb did not connect")
-		opens := forwardOpens(srv.Conns())
-
-		// and refuses again later: faulteip serves no connected read, so the
-		// poll asks for a reconnect, which meets the new refusal
-		srv.RefuseForwardOpen(0x01, 0, 0x031C)
-		_, _, err = input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(input.Connect(ctx)).To(HaveOccurred())
-		Expect(input.Connect(ctx)).To(HaveOccurred(),
-			"the first refusal after a granted Forward Open descended: the granted connect did not end the run")
-		Expect(forwardOpens(srv.Conns())).To(Equal(opens + 2))
-		Expect(input.Connect(ctx)).To(Succeed())
-
-		// the new run warns on landing, and climbs after three polls again
-		for range 3 {
-			_, _, err = input.ReadBatch(ctx)
-			Expect(err).NotTo(HaveOccurred())
-		}
-		Expect(landings(logs)).To(HaveLen(2),
-			"the landing of a new run of refusals was not a warning")
-		// the switch of a new run is said at info again, as its landing is
-		// warned again: without the reset the second descent would be
-		// logged at debug and the operator would see a transport change
-		// with nothing at info to say so
-		Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(2),
-			"the switch of a new run of refusals was not said at info level")
-		_, _, err = input.ReadBatch(ctx)
-		Expect(err).To(MatchError(service.ErrNotConnected),
-			"the new run kept the grown interval instead of starting at three polls")
-
-		Expect(input.Close(ctx)).To(Succeed())
-	})
-
-	// The corner the walk's acceptance leaves: the reads that gate the
-	// first landing are the connect's own identity queries, not reads of the
-	// configured tags, so a controller can answer those and fail every
-	// read of the tags. The walk lands, every poll fails, and no delivering poll
-	// ever comes to climb on: without the empty-poll climb the input would
-	// stick on the unconnected transport for the life of the process, the
-	// landing's one message would never be said — saying it needs a read
-	// that succeeds — and a controller that starts granting Forward Opens
-	// would never be offered one again, where the behavior the walk
-	// replaced kept probing and recovered on its own.
-	It("says so and offers the CIP connection again when the transport it landed on delivers nothing",
-		func(ctx SpecContext) {
-			srv := faulteip.New(GinkgoT())
-			putIdentityAttributes(srv)
-			dint := srv.PutTag(unconnectedTagPath("dint"), 0xC4,
-				binary.LittleEndian.AppendUint32(nil, 42))
-			refuse := srv.RefuseForwardOpen(0x01, 0, 0x031C)
-			// the controller answers the identity reads and fails every read
-			// of the configured tag, persistently
-			srv.RefuseTagRead(dint, 0x04, 0x0312)
-			logs := &logRecords{}
-			input := walkInputAt(srv, oneDintTagYAML, logs)
-
-			// two refused passes, then the descent: the identity reads answer,
-			// so the unconnected transport is accepted although the tag cannot
-			// be read over it
-			for range 2 {
-				Expect(input.Connect(ctx)).To(HaveOccurred())
-			}
-			Expect(input.Connect(ctx)).To(Succeed(),
-				"the identity reads answer, so the descent must accept the transport")
-			c := newestConn(srv, 3)
-			Expect(c.UnconnectedReads()).To(Equal(5),
-				"the reads that gated acceptance were not the connect's identity queries")
-
-			// three polls deliver nothing: the controller answers every
-			// read with a status, so each poll comes back empty and keeps its
-			// session, and no delivering read ever comes to climb on
-			for range 3 {
-				batch, _, err := input.ReadBatch(ctx)
-				Expect(err).NotTo(HaveOccurred(),
-					"the controller answered every read, so the poll must not ask for a reconnect")
-				Expect(batch).To(BeEmpty(),
-					"a tag the controller refused by name was published")
-			}
-			Expect(forwardOpens(srv.Conns())).To(Equal(2),
-				"a poll that delivered nothing sent a Forward Open of its own")
-
-			// the third empty poll makes the climb due, and the next poll
-			// gives up the session for it
-			_, _, err := input.ReadBatch(ctx)
-			Expect(err).To(MatchError(service.ErrNotConnected),
-				"the climb never fell due, so the input stays on a transport that delivers nothing")
-
-			// the walk said the one thing a landing owes: the input is on the
-			// unconnected transport and that transport delivers nothing — a
-			// stuck input must not be silent
-			messages := landings(logs)
-			Expect(messages).To(HaveLen(1),
-				"the input was stuck on a transport that delivers nothing, and nothing said so")
-			Expect(messages[0]).To(ContainSubstring("0x031C"),
-				"the message does not name the controller's status")
-			Expect(messages[0]).To(ContainSubstring("delivered nothing"),
-				"the message does not say that the transport delivers nothing")
-
-			// the controller starts granting Forward Opens: the walk, which
-			// re-offers the CIP connection after three empty polls, recovers —
-			// the behavior the walk replaced would have
-			refuse.Disarm()
-			Expect(input.Connect(ctx)).To(Succeed(),
-				"the walk never offered the CIP connection again, so a recovered controller never got its connection back")
-			c = newestConn(srv, 4)
-			Expect(c.LargeForwardOpens()).To(Equal(1),
-				"the climb did not ask for the CIP connection, or asked at the standard size")
-			Expect(c.UnconnectedReads()).To(BeZero(),
-				"the climb connected the unconnected transport again")
-
-			Expect(input.Close(ctx)).To(Succeed())
-		})
-
-	// The Node-RED at this site dropped once in a twenty-second window, so a
-	// bridge living on the unconnected transport reconnects often, and a
-	// drop is not a reason to climb. A tag the controller refuses by name is
-	// not a reason to stay below the connection either: the controller
-	// answered, and one misspelled tag must not pin the input there for
-	// good. Each row is a run of polls after the landing; the probe after it
-	// is one more poll, which either climbs or reads.
-	DescribeTable("counts the polls toward the climb that the controller answered on a live session",
-		func(ctx SpecContext, steps []pollStep, climbs bool) {
-			srv := faulteip.New(GinkgoT())
-			putIdentityAttributes(srv)
-			other := srv.PutTag(unconnectedTagPath("other"), 0xC4, binary.LittleEndian.AppendUint32(nil, 7))
-			dint := srv.PutTag(unconnectedTagPath("dint"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
-			srv.RefuseForwardOpen(0x01, 0, 0x031C)
-			input := walkInputAt(srv, twoDintTagsYAML, nil)
-
-			for range 2 {
-				Expect(input.Connect(ctx)).To(HaveOccurred())
-			}
-			Expect(input.Connect(ctx)).To(Succeed())
-			opens := forwardOpens(srv.Conns())
-
-			for i, step := range steps {
-				if !input.CIP.Connected() {
-					Expect(input.Connect(ctx)).To(Succeed(),
-						"step %d: the reconnect left the unconnected transport", i+1)
-				}
-				switch step {
-				case deliver:
-					batch, _, err := input.ReadBatch(ctx)
-					Expect(err).NotTo(HaveOccurred(), "step %d", i+1)
-					Expect(batch).To(HaveLen(2), "step %d", i+1)
-				case partial:
-					// a CIP path error: the controller answered for the tag
-					refusal := srv.RefuseTagRead(other, 0x04)
-					batch, _, err := input.ReadBatch(ctx)
-					refusal.Disarm()
-					Expect(err).NotTo(HaveOccurred(), "step %d", i+1)
-					Expect(batch).To(HaveLen(1), "step %d", i+1)
-				case empty:
-					refusals := []*faulteip.Fault{
-						srv.RefuseTagRead(other, 0x04),
-						srv.RefuseTagRead(dint, 0x04),
-					}
-					batch, _, err := input.ReadBatch(ctx)
-					for _, r := range refusals {
-						r.Disarm()
-					}
-					// the controller answered every read with a status, so
-					// the session works and the poll comes back empty rather
-					// than asking for a reconnect
-					Expect(err).NotTo(HaveOccurred(), "step %d", i+1)
-					Expect(batch).To(BeEmpty(), "step %d", i+1)
-				case drop:
-					// the session is gone, as a transport error leaves it
-					Expect(input.CIP.Disconnect()).To(Succeed())
-					_, _, err := input.ReadBatch(ctx)
-					Expect(err).To(MatchError(service.ErrNotConnected), "step %d", i+1)
-				}
-				Expect(forwardOpens(srv.Conns())).To(Equal(opens),
-					"step %d climbed before the run was complete", i+1)
-			}
-
-			// the probe: a reconnect, if the last step lost the session, and
-			// one more poll
-			if input.CIP.Connected() {
-				_, _, _ = input.ReadBatch(ctx)
-			}
-			if input.CIP == nil || !input.CIP.Connected() {
-				_ = input.Connect(ctx)
-			}
-			climbed := forwardOpens(srv.Conns()) > opens
-			if climbs {
-				Expect(climbed).To(BeTrue(),
-					"the run did not make the climb due, so the input stays below the connection")
-			} else {
-				Expect(climbed).To(BeFalse(),
-					"the run made the climb due, so a hiccup cost a doomed Forward Open")
-			}
-
-			Expect(input.Close(ctx)).To(Succeed())
-		},
-		Entry("three polls that deliver climb",
-			[]pollStep{deliver, deliver, deliver}, true),
-		Entry("a tag the controller refuses by name does not break the run",
-			[]pollStep{deliver, deliver, partial}, true),
-		Entry("a drop breaks the run of delivering polls",
-			[]pollStep{deliver, deliver, drop, deliver, deliver}, false),
-		Entry("a poll that delivers nothing breaks the run of delivering polls",
-			[]pollStep{deliver, deliver, empty, deliver, deliver}, false),
-		Entry("three drops in a row climb, because the transport delivers nothing",
-			[]pollStep{drop, drop, drop}, true),
-		Entry("a poll that delivers breaks the run of drops",
-			[]pollStep{drop, deliver, drop, drop}, false),
-	)
 
 	// The scenario the pass counter exists for: an ordinary plant restart,
 	// where the bridge and the PLC boot together. The failures such a

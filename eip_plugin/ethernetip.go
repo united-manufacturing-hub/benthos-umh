@@ -49,7 +49,7 @@ const (
 // schema. It names every kind of tag the size check cannot size, because
 // the walk does not switch for any of them.
 var messagingModeDescription = fmt.Sprintf("How the input talks to the controller. 'connected' always opens a CIP connection with a Forward Open request. 'unconnected' reads every tag as its own Unconnected Send request without opening a CIP connection, for controllers that refuse every Forward Open; it returns at most %d bytes of data per tag (%d bytes including its headers). "+
-	"Unset, the input opens a CIP connection and switches to unconnected messaging when the controller keeps refusing one, logs the switch, and tries a CIP connection again from time to time. "+
+	"Unset, the input opens a CIP connection and switches to unconnected messaging, once, when the controller keeps refusing one, logs the switch, and keeps that transport until the bridge is restarted. "+
 	"It does not switch while a tag may need more than %d bytes, or while the size of a user-defined type, an Add-On Instruction, a string or an attribute cannot be checked.",
 	unconnectedDataBudget, unconnectedMessageLimit, unconnectedDataBudget)
 
@@ -118,12 +118,9 @@ type EIPInput struct {
 	// it first. Zero when none is set.
 	refusalPause time.Duration
 
-	// walk is the state of an unset messagingMode's walk between the two
-	// transports (walk.go); unused while messagingMode is set.
+	// walk is the state of an unset messagingMode's transport (walk.go);
+	// unused while messagingMode is set.
 	walk walk
-
-	// zero means refusalPauseMax, see nextClimbPolls; only tests set it
-	climbCeiling time.Duration
 
 	// zero means socketTimeoutDefault; only tests set it
 	socketTimeout time.Duration
@@ -456,12 +453,6 @@ func (g *EIPInput) newCIPClient() CIPReader {
 }
 
 func (g *EIPInput) Connect(ctx context.Context) error {
-	// ReadBatch gave up the unconnected session when the climb fell due, or
-	// the poll that made it due dropped the session on its own way out.
-	if g.climbDue() && (g.CIP == nil || !g.CIP.Connected()) {
-		g.climbBack()
-	}
-
 	if g.CIP == nil {
 		g.CIP = g.newCIPClient()
 	}
@@ -516,11 +507,8 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 			// a route-path refusal is a persistent transient error: it clears
 			// only once someone changes the path or the PLC's configuration,
 			// so it waits the cap at once, and unconnected messaging would
-			// send the same path, so the walk never descends on it. The
-			// exception is a climb from unconnected reads that delivered:
-			// they show the route works for them, so the walk switches back
-			// to them (see climbAfterDelivery in walk.go).
-			if routePathRefusal(err) && !g.walk.climbAfterDelivery {
+			// send the same path, so the walk never descends on it.
+			if routePathRefusal(err) {
 				g.refusalPause = routePathPause(g.PollRate)
 
 				return routePathRefusalError(err, g.refusals, g.refusalPause, g.Path)
@@ -542,12 +530,12 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 	// The transport granted the connect: any wait is spent. A granted
 	// Forward Open also ends the run of refusals, even if the
 	// device-properties read below drops the session, because the
-	// controller did not refuse. An unconnected session the walk landed on
-	// grants no Forward Open, so the run survives it (see walk).
+	// controller did not refuse. An unconnected session grants no Forward
+	// Open, so the run survives it: the switch onto that transport is for
+	// the life of the input.
 	g.refusalPause = 0
 	if !g.walk.onUnconnected {
 		g.refusals = 0
-		g.walkGranted()
 	}
 
 	// query once per input: a device that drops the session on these
@@ -647,14 +635,6 @@ func (g *EIPInput) logDeviceProperties() error {
 }
 
 func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
-	// The poll this replaces reads nothing, so no value is lost: polls
-	// sample, they do not subscribe.
-	if g.climbDue() {
-		g.disconnect()
-
-		return nil, nil, service.ErrNotConnected
-	}
-
 	var msgs service.MessageBatch
 	failed := 0
 	// set when a failure was not a CIP status the controller answered with,
@@ -673,7 +653,6 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 			if !g.CIP.Connected() || isTransportError(err) {
 				g.Log.Errorf("Lost connection to EIP controller: %v", err)
 				g.disconnect()
-				g.emptyPoll()
 
 				// the next Connect usually succeeds, so Benthos waits only
 				// its fixed 100 ms, not its connect backoff: without a
@@ -716,7 +695,6 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 			// not the end of the input: Benthos calls ReadBatch again after
 			// its read backoff.
 			g.Log.Warnf("No configured tag or attribute could be read: the controller answered every read with an error status, see the warning for each one above")
-			g.emptyPoll()
 
 			err := g.pause(ctx)
 			if err != nil {
@@ -729,14 +707,12 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 		g.Log.Errorf("None of the %d configured items could be read, requesting reconnect", failed)
 		g.disconnect()
 		g.pauseBeforeConnect = true
-		g.emptyPoll()
 
 		return nil, nil, service.ErrNotConnected
 	}
 
 	if len(msgs) > 0 {
 		g.sessionDelivered = true
-		g.deliveredPoll()
 	}
 
 	err := g.pause(ctx)

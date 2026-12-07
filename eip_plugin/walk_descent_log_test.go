@@ -15,33 +15,24 @@
 package eip_plugin_test
 
 import (
-	"log/slog"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
 )
 
-// The landing messages are owed to a poll: the first that delivers
-// (landingMessage) or a whole climb interval of polls that deliver nothing
-// (emptyLandingMessage). These specs pin the record of the switch itself,
-// which the walk writes at the descent, because a poll is not guaranteed to
-// ever run: a controller that refuses Forward Open twice has already
-// descended the walk, and if it then refuses the session registration on
-// the unconnected transport forever — a failure without a CIP status, so it
-// neither counts as a refusal nor paces the loop — no poll completes and
-// neither landing message ever fires. Without the descent's own line, the
-// transport changed and nothing in the log, in the returned error or in a
-// metric said so.
-var _ = Describe("the walk's record of the switch itself", func() {
+// The fallback warning is the one line the input owes when it falls back to
+// unconnected messaging: the controller's reason, the new transport, its
+// ceiling and the configured tags. It is written at the switch itself,
+// which no poll needs, and once per process: the input falls back at most
+// once, so no later line repeats it.
+var _ = Describe("the walk's warning of the switch itself", func() {
 	// The bot's own path, built with faulteip: two refused Forward Opens
 	// descend the walk, then the session registration the unconnected
 	// transport needs is refused forever. Ten poll intervals of the
 	// connect loop pass without a single poll, and the switch must have
-	// left a record anyway — at any level, since the landing warnings are
-	// owed to a poll that never comes.
-	It("says the switch when the unconnected session cannot register and no poll ever runs", func(ctx SpecContext) {
+	// left its record anyway.
+	It("warns of the switch when the unconnected session cannot register and no poll ever runs", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		serveDint(srv)
 		forward := srv.RefuseForwardOpen(0x01, 0, 0x031C)
@@ -68,54 +59,60 @@ var _ = Describe("the walk's record of the switch itself", func() {
 		Expect(register.Count()).To(Equal(10),
 			"the session registration was not refused on every pass after the descent, so this spec proved nothing")
 
-		// the switch left a record, with the controller's reason in it,
-		// though no poll ever ran; the landing warnings, which need a
-		// poll, stay silent in this path
-		Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(1),
-			"no log line of any level said the input switched to unconnected messaging")
-		Expect(descentRecords(logs, slog.LevelInfo)[0]).To(ContainSubstring("0x031C"),
-			"the record of the switch does not name the controller's status")
-		Expect(landings(logs)).To(BeEmpty(),
-			"a landing warning fired without a poll delivering or a climb interval passing")
+		// the switch left its warning, with the controller's reason in it,
+		// though no poll ever ran
+		messages := landings(logs)
+		Expect(messages).To(HaveLen(1),
+			"no warning said the input switched to unconnected messaging, or it was said more than once")
+		Expect(messages[0]).To(ContainSubstring("0x031C"),
+			"the warning does not name the controller's status")
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})
 
-	// The record is written at the descent, before any poll, and it is not
-	// a warning: the landing warning stays the one warning per switch,
-	// said on the first poll that delivers (the PR's own wording). The
-	// descent's line says only that the transport changed and what the
-	// next connect does.
-	It("says the switch as soon as it happens, and leaves the landing warning to the first poll that delivers", func(ctx SpecContext) {
+	// The warning is written once per process, not once per descent: after
+	// the fallback the input never tries a CIP connection again, so there
+	// is no second descent — but a session loss makes Benthos call Connect
+	// again, and each reconnect is another chance to say the switch. A
+	// controller that keeps its refusals up must not turn the one warning
+	// into one per reconnect.
+	It("warns of the fallback exactly once, naming the reason and the tags, across several reconnects", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
 		serveDint(srv)
 		srv.RefuseForwardOpen(0x01, 0, 0x031C)
 		logs := &logRecords{}
 		input := walkInputAt(srv, oneDintTagYAML, logs)
 
+		// two refusals descend the walk, and the warning is on record
+		// before any poll ran
 		for range 2 {
 			Expect(input.Connect(ctx)).To(HaveOccurred())
 		}
-
-		// the switch is on record before any poll runs, with the
-		// controller's reason in it
-		Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(1),
-			"the descent said nothing about the switch, or said it more than once")
-		Expect(descentRecords(logs, slog.LevelInfo)[0]).To(ContainSubstring("0x031C"),
-			"the record of the switch does not name the controller's status")
-
-		// the landing warning is still owed, and fires on the first poll
-		// that delivers, exactly once, as before
-		Expect(input.Connect(ctx)).To(Succeed())
-		batch, _, err := input.ReadBatch(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(batch).To(HaveLen(1))
 		Expect(landings(logs)).To(HaveLen(1),
-			"the landing warning did not fire once on the first poll that delivers")
-		Expect(landings(logs)[0]).To(ContainSubstring("reading over unconnected messaging"),
-			"the landing warning's own wording changed")
-		Expect(descentRecords(logs, slog.LevelInfo)).To(HaveLen(1),
-			"a poll that delivers said the switch a second time")
+			"the fallback warning was not written at the switch")
+		Expect(input.Connect(ctx)).To(Succeed(),
+			"the walk did not reach the unconnected transport on the third pass")
+
+		// several session losses, each followed by a reconnect and a poll
+		// that delivers
+		for range 3 {
+			Expect(input.CIP.Disconnect()).To(Succeed())
+			Expect(input.Connect(ctx)).To(Succeed(),
+				"a reconnect after the fallback did not go straight to the unconnected transport")
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(batch).To(HaveLen(1), "the session read nothing, so this spec proved nothing")
+		}
+
+		// the one warning, said at the switch, is all the log carries about
+		// the transport, and it names the controller's reason and the tags
+		messages := landings(logs)
+		Expect(messages).To(HaveLen(1),
+			"the fallback warning was said more than once, or not at all")
+		Expect(messages[0]).To(ContainSubstring("0x031C"),
+			"the warning does not name the controller's reason")
+		Expect(messages[0]).To(ContainSubstring("dint"),
+			"the warning does not name the configured tags")
 
 		Expect(input.Close(ctx)).To(Succeed())
 	})
