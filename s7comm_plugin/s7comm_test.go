@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
@@ -26,8 +26,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 var _ = Describe("S7Comm Plugin Unittests", func() {
@@ -63,11 +61,11 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				By("Testing address "+tc.address+" with bytes "+tc.inputBytesHex, func() {
 					addresses := []string{tc.address}
 
-					parsedAddresses, err := s7comm_plugin.ParseAddressesForTest(addresses)
+					parsedAddresses, err := parseAddresses(addresses)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(parsedAddresses).To(HaveLen(1))
 
-					decode := parsedAddresses[0].Decode
+					decode := parsedAddresses[0].decode
 
 					inputBytes, err := hex.DecodeString(tc.inputBytesHex)
 					Expect(err).NotTo(HaveOccurred())
@@ -85,7 +83,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 	}
 
 	DescribeTable("Parsing duplicate Addresses", func(entries S7Addresses) {
-		_, err := s7comm_plugin.ParseAddressesForTest(entries.addresses)
+		_, err := parseAddresses(entries.addresses)
 
 		if entries.expectedErrMsg != nil {
 			Expect(err).To(HaveOccurred())
@@ -147,11 +145,11 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 					addresses[i] = fmt.Sprintf("DB1.W%d", i*2)
 				}
 
-				parsed, err := s7comm_plugin.ParseAddressesForTest(addresses)
+				parsed, err := parseAddresses(addresses)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(parsed).To(HaveLen(30))
 
-				batches, err := s7comm_plugin.BuildBatchesForTest(parsed, pduSize)
+				batches, err := buildReadBatches(parsed, pduSize)
 				Expect(err).NotTo(HaveOccurred())
 
 				Expect(batches).To(HaveLen(expectedBatches))
@@ -164,10 +162,10 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		)
 
 		It("returns error when single item exceeds PDU size", func() {
-			parsed, err := s7comm_plugin.ParseAddressesForTest([]string{"DB1.S0.250"})
+			parsed, err := parseAddresses([]string{"DB1.S0.250"})
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = s7comm_plugin.BuildBatchesForTest(parsed, 240)
+			_, err = buildReadBatches(parsed, 240)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds PDU size"))
 		})
@@ -181,7 +179,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 			rack     int
 			slot     int
 			ctx      context.Context
-			input    *s7comm_plugin.InputForTest
+			input    *input
 			cancel   context.CancelFunc
 		)
 
@@ -203,14 +201,8 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 
 			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 
-			var err2 error
-			input, err2 = s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
-				Addresses: []string{"DB2.W0"},
-				TCPDevice: endpoint,
-				Rack:      rack,
-				Slot:      slot,
-			})
-			Expect(err2).NotTo(HaveOccurred())
+			input = newTestInput([]string{"DB2.W0"}, 0)
+			input.conn = connectionConfig{tcpDevice: endpoint, rack: rack, slot: slot}
 		})
 
 		AfterEach(func() {
@@ -249,7 +241,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 		// NOTE: as we don't exactly have time response-time by the plcs + they
 		// differ on each device, we only check that the time between the reads work
 		It("waits the configured timeBetweenReads before every read", func() {
-			input.SetTimeBetweenReadsForTest(500 * time.Millisecond)
+			input.timeBetweenReads = 500 * time.Millisecond
 
 			By("Connecting to the remote instance", func() {
 				err := input.Connect(ctx)
@@ -268,7 +260,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 					Expect(wasFound).To(BeTrue())
 					Expect(s7Address).To(Equal("DB2.W0"))
 
-					Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReadsForTest()))
+					Expect(time.Since(start)).To(BeNumerically(">=", input.timeBetweenReads))
 				}
 			})
 		})

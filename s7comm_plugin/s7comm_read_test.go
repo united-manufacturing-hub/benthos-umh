@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
@@ -24,8 +24,6 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/robinson/gos7"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 // plcReply is what the PLC sends for one item of a read: its bytes, or the
@@ -68,14 +66,9 @@ func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	return nil
 }
 
-func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.InputForTest {
-	input, err := s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
-		Addresses: addresses,
-		PDULength: 240,
-		Client:    s7comm_plugin.NewGos7ClientForTest(reader, 240),
-		Log:       service.MockResources().Logger(),
-	})
-	Expect(err).NotTo(HaveOccurred())
+func readingInput(reader *fakeReader, addresses ...string) *input {
+	input := newTestInput(addresses, 240)
+	input.client = &gos7Client{session: reader, pduLength: 240}
 
 	return input
 }
@@ -150,9 +143,9 @@ var _ = Describe("S7Comm read", func() {
 		}
 		reader := &fakeReader{}
 		input := readingInput(reader, addresses...)
-		Expect(input.BatchesForTest()).To(HaveLen(3), "the test needs three requests")
+		Expect(input.batches).To(HaveLen(3), "the test needs three requests")
 
-		for index, request := range input.BatchesForTest() {
+		for index, request := range input.batches {
 			replies := make([]plcReply, len(request))
 			for item := range replies {
 				replies[item] = plcReply{data: []byte{0x00, 0x2A}}
@@ -162,7 +155,7 @@ var _ = Describe("S7Comm read", func() {
 			}
 			reader.reads = append(reader.reads, replies)
 		}
-		refused := input.BatchesForTest()[1][0].Address
+		refused := input.batches[1][0].address
 
 		batch, _, err := input.ReadBatch(context.Background())
 

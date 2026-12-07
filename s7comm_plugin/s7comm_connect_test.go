@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
@@ -25,9 +25,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/redpanda-data/benthos/v4/public/service"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 // fakePLC accepts S7 connections on a local port. It confirms the ISO
@@ -113,19 +110,12 @@ func (p *fakePLC) handle(conn net.Conn) {
 	}
 }
 
-func inputFor(plc *fakePLC, addresses ...string) *s7comm_plugin.InputForTest {
-	input, err := s7comm_plugin.NewInputForTest(s7comm_plugin.InputOptionsForTest{
-		Addresses: addresses,
-		TCPDevice: plc.address(),
-		Rack:      0,
-		Slot:      1,
-		// gos7 closes an idle connection after this timeout as well, so it is
-		// long and the waits below are short: only an explicit close passes.
-		Timeout: 30 * time.Second,
-		Log:     service.MockResources().Logger(),
-	})
-	Expect(err).NotTo(HaveOccurred())
-	input.SetDisableCPUInfoForTest(true)
+func inputFor(plc *fakePLC, addresses ...string) *input {
+	input := newTestInput(addresses, 0)
+	// gos7 closes an idle connection after the timeout as well, so it is long
+	// and the waits below are short: only an explicit close passes.
+	input.conn = connectionConfig{tcpDevice: plc.address(), rack: 0, slot: 1, timeout: 30 * time.Second}
+	input.disableCPUInfo = true
 
 	return input
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
@@ -24,8 +24,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/robinson/gos7"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 // gos7Stub stands in for the gos7 client behind the adapter.
@@ -63,8 +61,8 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 
 	It("sends every field of an item to gos7 and takes the bytes it filled in", func() {
 		stub := &gos7Stub{}
-		client := s7comm_plugin.NewGos7ClientForTest(stub, 240)
-		items := []s7comm_plugin.Item{{AreaCode: 0x84, TypeCode: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
+		client := &gos7Client{session: stub, pduLength: 240}
+		items := []Item{{AreaCode: 0x84, TypeCode: 0x01, DBNumber: 7, ByteOffset: 3, Bit: 5, Amount: 1, Data: make([]byte, 1)}}
 
 		Expect(client.ReadItems(context.Background(), items)).To(Succeed())
 
@@ -77,8 +75,8 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 
 	It("reports an item the PLC refused in that item and not as an error", func() {
 		stub := &gos7Stub{refused: map[int]string{1: "Item not available"}}
-		client := s7comm_plugin.NewGos7ClientForTest(stub, 240)
-		items := []s7comm_plugin.Item{
+		client := &gos7Client{session: stub, pduLength: 240}
+		items := []Item{
 			{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)},
 			{AreaCode: 0x84, TypeCode: 0x04, DBNumber: 99, Amount: 1, Data: make([]byte, 2)},
 		}
@@ -91,21 +89,21 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 
 	It("returns the error of a failed request unchanged", func() {
 		reset := errors.New("connection reset by peer")
-		client := s7comm_plugin.NewGos7ClientForTest(&gos7Stub{readErr: reset}, 240)
+		client := &gos7Client{session: &gos7Stub{readErr: reset}, pduLength: 240}
 
-		err := client.ReadItems(context.Background(), []s7comm_plugin.Item{{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)}})
+		err := client.ReadItems(context.Background(), []Item{{AreaCode: 0x84, TypeCode: 0x04, Amount: 1, Data: make([]byte, 2)}})
 
 		Expect(err).To(MatchError(reset))
 	})
 
 	It("reports the PDU size it negotiated", func() {
-		Expect(s7comm_plugin.NewGos7ClientForTest(&gos7Stub{}, 480).PDULength()).To(Equal(480))
+		Expect((&gos7Client{session: &gos7Stub{}, pduLength: 480}).PDULength()).To(Equal(480))
 	})
 
 	It("describes the CPU the way the log has always shown it", func() {
 		stub := &gos7Stub{cpuInfo: gos7.S7CpuInfo{ModuleTypeName: "CPU 1211C", SerialNumber: "S1", ASName: "PLC_1", Copyright: "Siemens", ModuleName: "CPU"}}
 
-		info, err := s7comm_plugin.NewGos7ClientForTest(stub, 240).CPUInfo()
+		info, err := (&gos7Client{session: stub, pduLength: 240}).CPUInfo()
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(info).To(Equal("{CPU 1211C S1 PLC_1 Siemens CPU}"))
@@ -114,26 +112,26 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 	It("returns the error of a CPU information request", func() {
 		refused := errors.New("function refused by CPU")
 
-		_, err := s7comm_plugin.NewGos7ClientForTest(&gos7Stub{cpuErr: refused}, 240).CPUInfo()
+		_, err := (&gos7Client{session: &gos7Stub{cpuErr: refused}, pduLength: 240}).CPUInfo()
 
 		Expect(err).To(MatchError(refused))
 	})
 
 	It("closes through the function it was given, and closing without one is fine", func() {
 		closed := 0
-		client := s7comm_plugin.NewGos7ClientWithCloseForTest(&gos7Stub{}, 240, func() error {
+		client := &gos7Client{session: &gos7Stub{}, pduLength: 240, close: func() error {
 			closed++
 			return nil
-		})
+		}}
 
 		Expect(client.Close()).To(Succeed())
 
 		Expect(closed).To(Equal(1))
-		Expect(s7comm_plugin.NewGos7ClientForTest(&gos7Stub{}, 240).Close()).To(Succeed())
+		Expect((&gos7Client{session: &gos7Stub{}, pduLength: 240}).Close()).To(Succeed())
 	})
 
 	It("returns the error of a connection that cannot be opened unchanged", func() {
-		_, err := s7comm_plugin.ConnectGos7ForTest(context.Background(), "127.0.0.1:1", 0, 1, time.Second)
+		_, err := newGos7Client(context.Background(), connectionConfig{tcpDevice: "127.0.0.1:1", rack: 0, slot: 1, timeout: time.Second})
 
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).NotTo(ContainSubstring("connecting to S7 PLC"))
