@@ -16,6 +16,8 @@ package s7comm_plugin
 
 import "context"
 
+// The boundary to the S7 library: Client, Item and clientFactory.
+
 // Client is everything the plugin needs from an S7 library to reach a PLC.
 // The plugin uses its own Item, so swapping the library means writing one new
 // adapter file (client_<library>.go) and nothing else.

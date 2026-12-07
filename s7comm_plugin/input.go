@@ -22,6 +22,8 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
+// The s7comm input: its config spec, the address list and the read loop.
+
 const defaultTimeBetweenReads = time.Second
 
 //------------------------------------------------------------------------------
@@ -128,8 +130,7 @@ var configSpec = service.NewConfigSpec().
 			"For bits (X), add bit number 0-7. For strings (S), add max length.").
 		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"}))
 
-// newInput is the constructor function for input. It parses the plugin configuration,
-// establishes a connection with the S7 PLC, and initializes the input plugin instance.
+// newInput parses the config into an input. It does not connect; Connect does.
 func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
 	connection, err := parseConnectionConfig(conf)
 	if err != nil {

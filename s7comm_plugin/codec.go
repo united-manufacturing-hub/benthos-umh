@@ -21,6 +21,8 @@ import (
 	"time"
 )
 
+// The codec: decoding the bytes of a read into a value.
+
 // decoderFunc turns the bytes read for an address into a value.
 type decoderFunc func([]byte) any
 

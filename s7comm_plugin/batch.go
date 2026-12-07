@@ -18,6 +18,8 @@ import (
 	"fmt"
 )
 
+// Batching: splitting the items into requests that fit the protocol limits.
+
 // S7 protocol limits for AGReadMulti
 // Values are coming from telegram.go / multi.go from gos7 library
 // also they're reproducible via wireshark

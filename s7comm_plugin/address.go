@@ -21,6 +21,8 @@ import (
 	"strconv"
 )
 
+// The address grammar: from the string a user types to an Item and its type token.
+
 const (
 	addressRegexp = `^(?P<` + groupArea + `>[A-Z]+)(?P<` + groupNumber + `>[0-9]*)\.(?P<` + groupType + `>[A-Z]+)(?P<` +
 		groupStart + `>[0-9]+)(?:\.(?P<` + groupExtra + `>.*))?$`

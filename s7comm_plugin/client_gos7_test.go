@@ -100,7 +100,7 @@ var _ = Describe("S7Comm gos7 adapter", func() {
 		Expect((&gos7Client{session: &gos7Stub{}, pduLength: 480}).PDULength()).To(Equal(480))
 	})
 
-	It("describes the CPU the way the log has always shown it", func() {
+	It("describes the CPU by every field gos7 reports", func() {
 		stub := &gos7Stub{cpuInfo: gos7.S7CpuInfo{ModuleTypeName: "CPU 1211C", SerialNumber: "S1", ASName: "PLC_1", Copyright: "Siemens", ModuleName: "CPU"}}
 
 		info, err := (&gos7Client{session: stub, pduLength: 240}).CPUInfo()

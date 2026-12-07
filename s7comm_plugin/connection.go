@@ -20,6 +20,8 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
+// The connection settings of the PLC.
+
 // connectionConfig holds the fields every S7 component needs to reach a PLC.
 type connectionConfig struct {
 	tcpDevice string

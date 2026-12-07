@@ -37,8 +37,8 @@ type gos7Client struct {
 	close     func() error
 }
 
-// newGos7Client opens an ISO-on-TCP session. gos7 does not take a context, so
-// the handler timeout bounds the connect.
+// newGos7Client opens an ISO-on-TCP session. It does not pass ctx on: the
+// handler timeout bounds the connect.
 func newGos7Client(_ context.Context, conn connectionConfig) (Client, error) {
 	handler := gos7.NewTCPClientHandler(conn.tcpDevice, conn.rack, conn.slot)
 	handler.Timeout = conn.timeout
@@ -50,9 +50,8 @@ func newGos7Client(_ context.Context, conn connectionConfig) (Client, error) {
 	return &gos7Client{session: gos7.NewClient(handler), pduLength: handler.PDULength, close: handler.Close}, nil
 }
 
-// ReadItems sends the items to gos7 exactly as they are, so the request on the
-// wire is the one the input has always sent. gos7 fills the items' Data in
-// place and reports a refused item in the item, not as an error.
+// ReadItems sends the items to gos7 field for field. gos7 fills the items' Data
+// in place and reports a refused item in the item, not as an error.
 func (c *gos7Client) ReadItems(_ context.Context, items []Item) error {
 	gosItems := make([]gos7.S7DataItem, len(items))
 	for index, item := range items {
