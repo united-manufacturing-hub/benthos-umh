@@ -500,6 +500,42 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 			Expect(input.Close(ctx)).To(Succeed())
 		})
 
+	// 0x0109 means invalid connection size only under general status 0x01,
+	// the rule routePathRefusal states (pacing.go); under any other general
+	// status the additional words mean something else, so a Forward Open
+	// answered with 0x0F is not a connection-size refusal however its first
+	// additional word reads, and the walk descends on it like on any other
+	// refusal the unconnected transport may get past.
+	It("descends on a 0x0109 word under a general status that is not 0x01",
+		func(ctx SpecContext) {
+			srv := faulteip.New(GinkgoT())
+			serveDint(srv)
+			srv.RefuseForwardOpen(0x0F, 0, 0x0109)
+			input := walkInputAt(srv, oneDintTagYAML, nil)
+
+			for pass := 1; pass <= 2; pass++ {
+				err := input.Connect(ctx)
+				Expect(err).To(HaveOccurred(),
+					"pass %d: a controller that refuses every Forward Open was connected with", pass)
+				Expect(err.Error()).NotTo(ContainSubstring("connection size is the problem"),
+					"pass %d: a 0x0109 word under general status 0x0F was read as a connection-size refusal", pass)
+			}
+
+			Expect(input.Connect(ctx)).To(Succeed(),
+				"a controller whose refusals the unconnected transport may get past was left without a mode")
+			c := newestConn(srv, 3)
+			Expect(c.LargeForwardOpens()+c.ForwardOpens()).To(BeZero(),
+				"the landing transport sent a Forward Open")
+			Expect(c.UnconnectedReads()).To(Equal(5),
+				"the landing transport did not read over Unconnected Send")
+
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(batch).To(HaveLen(1), "the session read nothing, so this spec proved nothing")
+
+			Expect(input.Close(ctx)).To(Succeed())
+		})
+
 	// The size check runs again before the unconnected transport is
 	// accepted, and an item that is too big refuses the descent: the bridge
 	// stays on the connected transport and the error names the remedy,

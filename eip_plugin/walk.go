@@ -337,10 +337,12 @@ func (g *EIPInput) emptyPoll() {
 // gologix falls to the standard size on it too: a device without Forward
 // Open answers 0x08 to both sizes and may still serve unconnected reads, so
 // the walk descends on it, and emptyLandingMessage speaks if those reads
-// deliver nothing.
+// deliver nothing. The general status has to be 0x01, because the
+// extended codes are defined only under it (pacing.go): under another
+// general status the additional words mean something else.
 func sizeRefusal(err error) bool {
 	status, ok := refusalStatusOf(err)
-	if !ok || len(status.Additional) == 0 {
+	if !ok || status.General != 0x01 || len(status.Additional) == 0 {
 		return false
 	}
 
