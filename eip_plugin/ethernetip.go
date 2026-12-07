@@ -83,12 +83,13 @@ type EIPInput struct {
 
 	Log *service.Logger
 
-	// Drops counts one drop for every read a poll skips on purpose: the
-	// value that read would have published is dropped, and the Engineering
-	// Handbook requires every intentional drop to be counted. Benthos
-	// counts a poll that publishes nothing as no messages received, not as
-	// data lost, so the input counts its own drops. A nil counter counts
-	// nothing, which inputs built by hand in tests are.
+	// Drops counts one drop for every value a poll does not hand to the
+	// pipeline: one for every read it skips on purpose, and one for every
+	// value it read and then discarded when the poll was interrupted. The
+	// Engineering Handbook requires every intentional drop to be counted,
+	// and Benthos counts a poll that publishes nothing as no messages
+	// received, not as data lost, so the input counts its own drops. A nil
+	// counter counts nothing, which inputs built by hand in tests are.
 	Drops DropCounter
 }
 
@@ -535,6 +536,8 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 	for _, item := range g.Items {
 		err := ctx.Err()
 		if err != nil {
+			// the shutdown discards the values this poll already read
+			g.countDiscarded(msgs)
 			return nil, nil, err
 		}
 
@@ -554,6 +557,10 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 				// The pause is in Connect, not here: Benthos reports the
 				// lost connection only once ReadBatch returns.
 				g.pauseBeforeConnect = !g.sessionDelivered
+
+				// the poll ends here, and the values it already read are
+				// discarded with it
+				g.countDiscarded(msgs)
 
 				return nil, nil, service.ErrNotConnected
 			}
@@ -605,12 +612,26 @@ func (g *EIPInput) ReadBatch(ctx context.Context) (service.MessageBatch, service
 
 	err := g.pause(ctx)
 	if err != nil {
+		// the shutdown reached the pause, and the values this poll read
+		// are discarded with it
+		g.countDiscarded(msgs)
 		return nil, nil, err
 	}
 
 	return msgs, func(_ context.Context, _ error) error {
 		return nil
 	}, nil
+}
+
+// countDiscarded counts the values a poll read and then did not hand to
+// the pipeline, because the poll was interrupted: Benthos counts such a
+// poll as no messages received, not as data lost, so the input counts its
+// own drops. The per-item skip branch counts a skipped read itself, so a
+// value that was never read never reaches msgs and is never counted here.
+func (g *EIPInput) countDiscarded(msgs service.MessageBatch) {
+	if len(msgs) > 0 && g.Drops != nil {
+		g.Drops.Incr(int64(len(msgs)))
+	}
 }
 
 // pause spaces out polls without holding a shutdown for the whole interval

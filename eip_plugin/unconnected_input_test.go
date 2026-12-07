@@ -217,4 +217,59 @@ var _ = Describe("ethernetip input over the unconnected transport", func() {
 			Expect(input.CIP.Connected()).To(BeFalse(),
 				"the transport kept a session on a socket the target closed")
 		})
+
+	// The same fault one item later: a poll that has already read one
+	// value and then loses the transport discards that value with the
+	// poll. It was read from the controller and never handed to the
+	// pipeline, so it is data lost exactly like a skipped read is, and
+	// the handbook's rule that every intentional drop is counted reaches
+	// it: the drop counter must count it.
+	It("counts the values a poll already read when the target drops the session mid-read",
+		func(ctx SpecContext) {
+			srv := faulteip.New(GinkgoT())
+			putIdentityAttributes(srv)
+			srv.PutTag(unconnectedTagPath("good"), 0xC4, binary.LittleEndian.AppendUint32(nil, 42))
+			// class 33, instance 1, attribute 1: the path the attribute
+			// item's Get Attribute Single asks for
+			srv.PutTag([]byte{0x20, 0x21, 0x24, 0x01, 0x30, 0x01}, 0xC4,
+				binary.LittleEndian.AppendUint32(nil, 7))
+
+			// the tag is read before the attribute, so a fault on the
+			// attribute's read interrupts the poll only after the tag's
+			// value was read
+			input := unconnectedInput(srv, []*CIPReadItem{
+				{TagName: "good", CIPDatatype: gologix.CIPTypeDINT},
+				{
+					IsAttribute:   true,
+					CIPClass:      33,
+					CIPInstance:   1,
+					CIPAttribute:  1,
+					AttributeName: "33-1-1",
+					ConverterFunc: func(*gologix.CIPItem) (any, error) { return 7, nil },
+				},
+			}, nil)
+			drops := &dropCounter{}
+			input.Drops = drops
+
+			Expect(input.Connect(ctx)).To(Succeed())
+			batch, _, err := input.ReadBatch(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(batch).To(HaveLen(2), "the session read nothing, so this spec proved nothing")
+
+			// the target drops the socket on the attribute's read; the tag
+			// before it was read already
+			drop := srv.DropOnGetAttribute()
+			_, _, err = input.ReadBatch(ctx)
+			Expect(err).To(MatchError(service.ErrNotConnected),
+				"a dropped socket did not end the poll")
+			Expect(input.CIP.Connected()).To(BeFalse(),
+				"the transport kept a session on a socket the target closed")
+			Expect(drop.Count()).To(Equal(1), "the drop never fired, so this spec proved nothing")
+
+			// the value the poll read before the transport was lost was
+			// discarded with the poll, and must be counted: it is data lost,
+			// not data never read
+			Expect(drops.n.Load()).To(Equal(int64(1)),
+				"the input did not count the value the poll read and then discarded")
+		})
 })
