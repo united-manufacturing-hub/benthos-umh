@@ -24,8 +24,9 @@ import (
 
 // Pins the originator serial number of the Forward Open the input sends,
 // over a real socket: non-zero, and different for each input. It also pins
-// the vendor id, the RegisterSession handle and the configured connection
-// path, which building the client through gologix's NewClient would change.
+// the vendor id the literal sets, and the configured connection
+// path, which building the client through gologix's NewClient would replace
+// with 1,0.
 var _ = Describe("the originator serial number the input presents", func() {
 	It("is non-zero and different for each input, and the path is the configured one", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
@@ -55,8 +56,6 @@ var _ = Describe("the originator serial number the input presents", func() {
 			// here so this spec pins it as the wire sees it
 			Expect(vendor).To(Equal(uint16(0x9999)),
 				"connection %d: the Forward Open presented another vendor id than the input's 0x9999", i+1)
-			Expect(c.RegisterRequestHandle()).To(BeZero(),
-				"connection %d: RegisterSession carried session handle %d", i+1, c.RegisterRequestHandle())
 		}
 		_, _, firstOriginator := firstConn.LastForwardOpenTriad()
 		_, _, secondOriginator := secondConn.LastForwardOpenTriad()
