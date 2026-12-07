@@ -107,6 +107,28 @@ var _ = Describe("Client reads against faulteip", func() {
 			Expect(s).To(Equal("Hello"))
 		})
 
+		// Pins the whole structure a controller sends for a single STRING:
+		// the structure handle, LEN, the string, the rest of the 82-byte
+		// buffer and the 2 pad bytes, zero past the string. The reply a
+		// controller sends for a STRING tag carries the structure whole, so
+		// a decoder that takes only the string's own bytes refuses it.
+		It("reads a STRING the controller sends as its whole structure", func() {
+			srv := faulteip.New(GinkgoT())
+			srv.PutTag(tagPathBytes("str"), 0x0FA0,
+				slices.Concat(
+					binary.LittleEndian.AppendUint16(nil, 0x0FCE),
+					binary.LittleEndian.AppendUint32(nil, 5),
+					[]byte("Hello"),
+					make([]byte, 77),
+					[]byte{0, 0},
+				))
+			client := connectedClient(srv)
+
+			var s string
+			Expect(client.Read("str", &s)).To(Succeed(), "Read string")
+			Expect(s).To(Equal("Hello"))
+		})
+
 		// Pins the bit access: a tag name like "dint.5" sends only the
 		// tag's segment — CIP carries no bit on the wire — and the bit is
 		// taken from the value the reply carries, so the target's table
@@ -182,6 +204,35 @@ var _ = Describe("Client reads against faulteip", func() {
 				return slices.Concat(make([]byte, 2), binary.LittleEndian.AppendUint32(nil, uint32(len(s))), padded)
 			}
 			srv.PutTag(tagPathBytes("strs"), 0x0FA0, slices.Concat(element("one"), element("two")))
+			client := connectedClient(srv)
+
+			arr := make([]string, 2)
+			Expect(client.Read("strs", arr)).To(Succeed(), "Read strs")
+			Expect(arr).To(Equal([]string{"one", "two"}))
+		})
+
+		// Pins the array shape a controller sends: one structure handle,
+		// then each element as LEN, its 82 bytes of data and the 2 pad
+		// bytes the structure aligns with, so the last element's padding
+		// ends the reply.
+		It("reads a STRING array the controller sends whole", func() {
+			srv := faulteip.New(GinkgoT())
+			element := func(s string) []byte {
+				padded := make([]byte, 82)
+				copy(padded, s)
+
+				return slices.Concat(
+					binary.LittleEndian.AppendUint32(nil, uint32(len(s))),
+					padded,
+					[]byte{0, 0},
+				)
+			}
+			srv.PutTag(tagPathBytes("strs"), 0x0FA0,
+				slices.Concat(
+					binary.LittleEndian.AppendUint16(nil, 0x0FCE),
+					element("one"),
+					element("two"),
+				))
 			client := connectedClient(srv)
 
 			arr := make([]string, 2)

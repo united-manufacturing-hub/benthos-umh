@@ -316,13 +316,17 @@ func readSlice[T gologix.GoLogixTypes](c *Client, tag string, data []T) error {
 // gologix's Read_single parses: each string is a two-byte structure handle
 // and a uint32 length, followed by the bytes. A single string carries
 // exactly its length; each element of an array carries the fixed 82 bytes
-// of a Logix STRING's data. A structure handle names a structure's type
-// on the wire, but a handle a read did not ask about cannot be checked —
-// a UDT answers a misconfigured read with a struct too — so what the
-// decoder holds a string to is the string shape itself: the strings the
-// read asked for must account for every byte of the reply, and any byte
-// they leave behind belongs to a structure that is not the string it
-// announced, a misfit.
+// of a Logix STRING's data. A controller sends the structure's padding
+// too — the rest of the 82-byte buffer and the 2 pad bytes behind a
+// single string, the 2 pad bytes behind an array's last element, zero —
+// so a reply may carry the padding or not. A structure handle names a
+// structure's type on the wire, but a handle a read did not ask about
+// cannot be checked — a UDT answers a misconfigured read with a struct
+// too — so what the decoder holds a string to is the string shape
+// itself: the strings the read asked for, and the structure's padding,
+// must account for every byte of the reply, and any byte they leave
+// behind belongs to a structure that is not the string it announced, a
+// misfit.
 func readStringValues(data []byte, elements uint16) ([]any, error) {
 	values := make([]any, 0, elements)
 	reader := bytes.NewReader(data)
@@ -353,6 +357,12 @@ func readStringValues(data []byte, elements uint16) ([]any, error) {
 		if elements == 1 {
 			values = append(values, string(str))
 
+			// the structure may follow the string: the rest of its
+			// 82-byte buffer and its 2 pad bytes
+			if err := readStringPadding(reader, 82+2-len(str), elements); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
 		if int(header.Length) > len(str) {
@@ -360,11 +370,38 @@ func readStringValues(data []byte, elements uint16) ([]any, error) {
 		}
 		values = append(values, string(str[:header.Length]))
 	}
-	if reader.Len() > 0 {
-		return nil, misfit(fmt.Errorf("the reply carries %d bytes after its %d strings", reader.Len(), elements))
+	// the structure's 2 pad bytes may follow the array's last element
+	if err := readStringPadding(reader, 2, elements); err != nil {
+		return nil, err
 	}
 
 	return values, nil
+}
+
+// readStringPadding takes the padding of the STRING structure behind the
+// strings of a reply: the rest of the structure's 82-byte buffer and its
+// 2 pad bytes behind a single string, the 2 pad bytes behind an array's
+// last element, which a controller sends zero. A reply that carries only
+// the strings' bytes carries none of it, and either is accepted;
+// anything else the reply carries behind its strings belongs to a
+// structure that is not the string it announced, a misfit.
+func readStringPadding(reader *bytes.Reader, pad int, elements uint16) error {
+	rest := reader.Len()
+	if rest == 0 {
+		return nil
+	}
+	if rest != pad {
+		return misfit(fmt.Errorf("the reply carries %d bytes after its %d strings", rest, elements))
+	}
+	padding := make([]byte, pad)
+	if _, err := io.ReadFull(reader, padding); err != nil {
+		return misfit(fmt.Errorf("the strings' padding: %w", err))
+	}
+	if slices.ContainsFunc(padding, func(b byte) bool { return b != 0 }) {
+		return misfit(fmt.Errorf("the reply carries %d bytes of the STRING structure's padding, and a controller sends that padding zero", pad))
+	}
+
+	return nil
 }
 
 // readCIPValue reads one value of CIP type t, in the mapping gologix's

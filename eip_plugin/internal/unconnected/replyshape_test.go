@@ -17,6 +17,7 @@ package unconnected
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -24,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/danomagnum/gologix"
@@ -80,6 +82,10 @@ type fakeTarget struct {
 	register registerScript
 	requests int
 	accepts  int
+	// clientClosed is closed once the client closed a connection it
+	// opened: the scripted target closes a socket only when the spec ends,
+	// so the end of a connection is the client's doing.
+	clientClosed chan struct{}
 }
 
 // newFakeTarget starts a scripted target that stops when the spec ends.
@@ -89,7 +95,7 @@ func newFakeTarget() *fakeTarget {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred(), "could not set the test up")
 
-	target := &fakeTarget{ln: ln}
+	target := &fakeTarget{ln: ln, clientClosed: make(chan struct{})}
 	go target.serve()
 	DeferCleanup(func() { _ = ln.Close() })
 
@@ -140,6 +146,28 @@ func (f *fakeTarget) acceptedConns() int {
 	return f.accepts
 }
 
+// closedByClient is closed once the client closed a connection it opened.
+func (f *fakeTarget) closedByClient() <-chan struct{} {
+	return f.clientClosed
+}
+
+// recordClientClose closes the client-closed witness when the connection
+// the client opened ended with err: the scripted target closes a socket
+// only when the spec ends, so an end of the socket is the client's doing.
+func (f *fakeTarget) recordClientClose(err error) {
+	if !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	select {
+	case <-f.clientClosed:
+	default:
+		close(f.clientClosed)
+	}
+}
+
 func (f *fakeTarget) serve() {
 	for {
 		conn, err := f.ln.Accept()
@@ -159,6 +187,7 @@ func (f *fakeTarget) serveConn(conn net.Conn) {
 	for {
 		hdr, body, err := readRawFrame(conn)
 		if err != nil {
+			f.recordClientClose(err)
 			return
 		}
 
@@ -290,6 +319,15 @@ func answerAlways(cip []byte) func(rawHeader, []byte) fakeReply {
 	}
 }
 
+// expectTargetClosedByClient waits until the scripted target sees the
+// client close its socket. A session the client dropped must close its
+// socket too, or the target holds a connection the client abandoned.
+func expectTargetClosedByClient(target *fakeTarget, description string) {
+	GinkgoHelper()
+
+	Eventually(target.closedByClient()).WithTimeout(within).Should(BeClosed(), description)
+}
+
 var _ = Describe("Client against scripted replies", func() {
 	// Pins that a reply with general status 0x06 carries data and is never
 	// a value. An over-budget Read Tag comes back as an error whose status
@@ -395,6 +433,7 @@ var _ = Describe("Client against scripted replies", func() {
 			"a reply with an illegal service byte was accepted, or the error does not name the service")
 		Expect(v).To(BeZero(), "the illegal reply wrote into the destination, want it untouched")
 		Expect(client.Connected()).To(BeFalse(), "a reply the client cannot trust left the session up")
+		expectTargetClosedByClient(target, "the dropped session left its socket open on the target")
 	})
 
 	Describe("sender context matching", func() {
@@ -424,6 +463,7 @@ var _ = Describe("Client against scripted replies", func() {
 			Expect(v).To(BeZero(), "the stale reply wrote into the destination, want it untouched")
 			Expect(client.Connected()).To(BeFalse(),
 				"a desynchronized reply left the session up, so the next read would consume it")
+			expectTargetClosedByClient(target, "the dropped session left its socket open on the target")
 		})
 
 		// Pins the context match at full width: a reply whose context
@@ -453,6 +493,7 @@ var _ = Describe("Client against scripted replies", func() {
 			Expect(v).To(BeZero(), "the stale reply wrote into the destination, want it untouched")
 			Expect(client.Connected()).To(BeFalse(),
 				"a reply that is not the answer left the session up, so the next read would consume it")
+			expectTargetClosedByClient(target, "the dropped session left its socket open on the target")
 		})
 
 		// Pins the reply matching on Connect's own request: a
@@ -618,6 +659,26 @@ var _ = Describe("Client against scripted replies", func() {
 			),
 			"announces 6 bytes and the reply carries 5",
 			func(c *Client) error { var s string; return c.Read("str", &s) }),
+		// a STRING array element whose LEN is above the 82 bytes every
+		// element carries: without the guard the announced length would cut
+		// the value out of the element past its end and take the spec down
+		Entry("a STRING array element that announces more than 82 bytes",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
+				binary.LittleEndian.AppendUint32(nil, 83), make([]byte, 82),
+				binary.LittleEndian.AppendUint32(nil, 3), []byte("two"), make([]byte, 79),
+			),
+			"announces 83 bytes in an 82-byte element",
+			func(c *Client) error { return c.Read("strs", make([]string, 2)) }),
+		// a single string whose reply carries the structure's padding, and
+		// one padding byte is not the zero a controller sends
+		Entry("a string whose structure padding is not zero",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
+				binary.LittleEndian.AppendUint32(nil, 1), []byte("H"), make([]byte, 81), []byte{0, 1},
+			),
+			"sends that padding zero",
+			func(c *Client) error { var s string; return c.Read("str", &s) }),
 		Entry("the value of a bit access cut short",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
 			"ends inside its",
@@ -750,6 +811,7 @@ var _ = Describe("Client against scripted replies", func() {
 			Expect(client.Read("dint", &v)).To(MatchError(ContainSubstring("invalid session handle")),
 				"an invalid-session reply was taken as an answer, or the error does not name the invalid session")
 			Expect(client.Connected()).To(BeFalse(), "an invalid session left the client connected")
+			expectTargetClosedByClient(target, "the dropped session left its socket open on the target")
 		})
 
 		// Pins the encapsulation refusals that are about the request, not
@@ -791,6 +853,7 @@ var _ = Describe("Client against scripted replies", func() {
 				"a reply with options was taken as the answer, or the error does not name the options")
 			Expect(v).To(BeZero(), "the discarded reply wrote into the destination, want it untouched")
 			Expect(client.Connected()).To(BeFalse(), "a reply with options left the session up")
+			expectTargetClosedByClient(target, "the dropped session left its socket open on the target")
 		})
 	})
 
