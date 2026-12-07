@@ -1,0 +1,333 @@
+// Copyright 2026 UMH Systems GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package faulteip_test
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danomagnum/gologix"
+	"github.com/onsi/ginkgo/v2"
+
+	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/faulteip"
+)
+
+// A client's tests rest on what this server reports, so this package's tests
+// pin each claim the package doc makes about it.
+
+// A Ginkgo spec builds its server with GinkgoT(), so the interface New takes
+// must be one GinkgoT() satisfies, beside *testing.T.
+var (
+	_ faulteip.TB = (*testing.T)(nil)
+	_ faulteip.TB = ginkgo.FullGinkgoTInterface(nil)
+)
+
+const (
+	// within bounds how long the server may take to see something the
+	// client already did. A loopback FIN arrives in microseconds; the rest is
+	// slack for a loaded CI runner under -race.
+	within = 2 * time.Second
+	// openFor is an absence window: how long a socket that must stay open is
+	// watched.
+	openFor = 200 * time.Millisecond
+	// socketTimeout is the client's socket timeout, short so a fault that
+	// never answers costs little.
+	socketTimeout = 300 * time.Millisecond
+
+	cmdRegister     = 0x65
+	cmdUnRegister   = 0x66
+	cmdSendRRData   = 0x6F
+	cmdSendUnitData = 0x70
+
+	serviceForwardOpen = 0x54
+
+	// probeContext marks the probe request, so its reply cannot be taken for
+	// a reply to anything sent before it.
+	probeContext = 0x600D600D600D600D
+)
+
+func newClient(t *testing.T, srv *faulteip.Server) *gologix.Client {
+	t.Helper()
+
+	path, err := gologix.ParsePath("1,0")
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+
+	client := gologix.NewClient(srv.Host())
+	client.Controller = gologix.Controller{IpAddress: srv.Host(), Port: srv.Port(), Path: path}
+	client.Logger = slog.New(slog.DiscardHandler)
+	client.SocketTimeout = socketTimeout
+
+	return client
+}
+
+func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+	t.Helper()
+
+	conns := srv.TCPConnections()
+	if len(conns) != 1 {
+		t.Fatalf("could not set the test up: got %d connections, want 1", len(conns))
+	}
+
+	return conns[0]
+}
+
+func closedWithin(ch <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// heldWithin polls the kernel witness until it reports want sockets or d
+// passes, and returns the last count. Off Linux it skips the test.
+func heldWithin(t *testing.T, srv *faulteip.Server, want int, d time.Duration) int {
+	t.Helper()
+
+	deadline := time.Now().Add(d)
+	for {
+		n, err := srv.ClientSockets()
+		if errors.Is(err, faulteip.ErrNoKernelWitness) {
+			t.Skip(err)
+		}
+		if err != nil {
+			t.Fatalf("could not set the test up: %v", err)
+		}
+		if n == want || time.Now().After(deadline) {
+			return n
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// dialRegistered opens a raw socket and registers a session on it.
+func dialRegistered(t *testing.T, srv *faulteip.Server) net.Conn {
+	t.Helper()
+
+	conn, _ := dialSession(t, srv)
+
+	return conn
+}
+
+// dialSession opens a raw socket, registers a session on it, and returns the
+// socket and the session handle.
+func dialSession(t *testing.T, srv *faulteip.Server) (net.Conn, uint32) {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))))
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	sendCommand(t, conn, cmdRegister, []byte{0x01, 0x00, 0x00, 0x00})
+	reply, _, ok := readReply(conn, within)
+	if !ok {
+		t.Fatal("could not set the test up: no RegisterSession reply")
+	}
+	if reply.handle == 0 {
+		t.Fatal("could not set the test up: RegisterSession reply carries session handle 0")
+	}
+
+	return conn, reply.handle
+}
+
+// request is an encapsulation header and body, written as is.
+type request struct {
+	cmd     uint16
+	handle  uint32
+	status  uint32
+	context uint64
+	options uint32
+	body    []byte
+}
+
+func send(t *testing.T, conn net.Conn, r request) {
+	t.Helper()
+
+	hdr := make([]byte, 24)
+	binary.LittleEndian.PutUint16(hdr[0:], r.cmd)
+	binary.LittleEndian.PutUint16(hdr[2:], uint16(len(r.body)))
+	binary.LittleEndian.PutUint32(hdr[4:], r.handle)
+	binary.LittleEndian.PutUint32(hdr[8:], r.status)
+	binary.LittleEndian.PutUint64(hdr[12:], r.context)
+	binary.LittleEndian.PutUint32(hdr[20:], r.options)
+	_, err := conn.Write(slices.Concat(hdr, r.body))
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+}
+
+func sendCommand(t *testing.T, conn net.Conn, cmd uint16, body []byte) {
+	t.Helper()
+
+	send(t, conn, request{cmd: cmd, body: body})
+}
+
+// replyHeader is the part of a reply header the tests check.
+type replyHeader struct {
+	cmd     uint16
+	handle  uint32
+	status  uint32
+	context uint64
+	options uint32
+}
+
+// readReply reads one reply within d. ok is false when none arrived, or the
+// socket closed, within d.
+func readReply(conn net.Conn, d time.Duration) (replyHeader, []byte, bool) {
+	_ = conn.SetReadDeadline(time.Now().Add(d))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	hdr := make([]byte, 24)
+	_, err := io.ReadFull(conn, hdr)
+	if err != nil {
+		return replyHeader{}, nil, false
+	}
+	body := make([]byte, binary.LittleEndian.Uint16(hdr[2:]))
+	_, err = io.ReadFull(conn, body)
+	if err != nil {
+		return replyHeader{}, nil, false
+	}
+
+	return replyHeader{
+		cmd:     binary.LittleEndian.Uint16(hdr[0:]),
+		handle:  binary.LittleEndian.Uint32(hdr[4:]),
+		status:  binary.LittleEndian.Uint32(hdr[8:]),
+		context: binary.LittleEndian.Uint64(hdr[12:]),
+		options: binary.LittleEndian.Uint32(hdr[20:]),
+	}, body, true
+}
+
+func waitForConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+	t.Helper()
+
+	deadline := time.Now().Add(within)
+	for len(srv.TCPConnections()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("could not set the test up: the server never accepted the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	return onlyConn(t, srv)
+}
+
+// fakeTB is a TB that records Errorf and Fatalf instead of stopping the
+// test, so a test can check what the server reported.
+type fakeTB struct {
+	errors   strings.Builder
+	fatal    strings.Builder
+	cleanups []func()
+}
+
+func (f *fakeTB) Helper()                           {}
+func (f *fakeTB) Cleanup(fn func())                 { f.cleanups = append(f.cleanups, fn) }
+func (f *fakeTB) Errorf(format string, args ...any) { fmt.Fprintf(&f.errors, format, args...) }
+func (f *fakeTB) Fatalf(format string, args ...any) { fmt.Fprintf(&f.fatal, format, args...) }
+
+func (f *fakeTB) runCleanups() {
+	for _, fn := range slices.Backward(f.cleanups) {
+		fn()
+	}
+}
+
+func dialRaw(srv *faulteip.Server) (net.Conn, error) {
+	return net.Dial("tcp", net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))))
+}
+
+// expectProbeIsNextReply sends a request the server answers, with
+// probeContext, and fails the test unless the next reply on conn answers it.
+// TCP keeps the replies in order, so a reply to anything sent before the
+// probe would arrive first.
+func expectProbeIsNextReply(t *testing.T, conn net.Conn, handle uint32) {
+	t.Helper()
+
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, context: probeContext, body: make([]byte, 20)})
+	reply, _, ok := readReply(conn, within)
+	if !ok {
+		t.Fatal("no reply to the probe")
+	}
+	if reply.cmd != cmdSendRRData || reply.context != probeContext {
+		t.Fatalf("next reply has command 0x%02X and context 0x%016X, want the probe's 0x%02X and 0x%016X",
+			reply.cmd, reply.context, cmdSendRRData, uint64(probeContext))
+	}
+}
+
+// forwardOpen is a SendRRData body that carries a Forward Open (service 0x54)
+// or Large Forward Open (0x5B) with T->O network connection id to, in the
+// layout gologix sends.
+func forwardOpen(service byte, to uint32) []byte {
+	cip := make([]byte, 36)
+	cip[0] = service
+	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
+	binary.LittleEndian.PutUint32(cip[12:], to)
+
+	return cpf(0x0000, nil, 0x00B2, cip)
+}
+
+// unitData is a SendUnitData body that sends service on the CIP connection
+// with O->T network connection id ot.
+func unitData(ot uint32, service byte) []byte {
+	id := binary.LittleEndian.AppendUint32(nil, ot)
+
+	return cpf(0x00A1, id, 0x00B1, []byte{0x01, 0x00, service, 0x00})
+}
+
+// cpf is a common packet format body with an address item and a data item.
+func cpf(addrType uint16, addr []byte, dataType uint16, data []byte) []byte {
+	// interface handle, timeout, then the item count
+	out := binary.LittleEndian.AppendUint32(nil, 0)
+	out = binary.LittleEndian.AppendUint16(out, 0)
+	out = binary.LittleEndian.AppendUint16(out, 2)
+	out = binary.LittleEndian.AppendUint16(out, addrType)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(addr)))
+	out = append(out, addr...)
+	out = binary.LittleEndian.AppendUint16(out, dataType)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(data)))
+
+	return append(out, data...)
+}
+
+// openCIP sends a Forward Open with T->O id to and returns the O->T and T->O
+// ids the reply carries, failing the test unless the reply accepts the
+// connection.
+func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32) (uint32, uint32) {
+	t.Helper()
+
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to)})
+	reply, body, ok := readReply(conn, within)
+	// the CIP reply starts after the two item headers: service, reserved,
+	// general status, extended status size, then the O->T and T->O ids
+	const cip = 16
+	if !ok || reply.status != 0 || len(body) < cip+12 || body[cip] != service|0x80 || body[cip+2] != 0 {
+		t.Fatalf("could not set the test up: Forward Open 0x%02X: reply ok = %v, status 0x%04X, body % X; want an accepted Forward Open",
+			service, ok, reply.status, body)
+	}
+
+	return binary.LittleEndian.Uint32(body[cip+4:]), binary.LittleEndian.Uint32(body[cip+8:])
+}
