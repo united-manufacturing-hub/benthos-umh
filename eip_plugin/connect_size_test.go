@@ -34,7 +34,7 @@ import (
 
 var _ = Describe("ethernetip input against a PLC whose refusal is not about the connection size", func() {
 	DescribeTable("sends one Large Forward Open per refused connect, on every reconnect, and reports the controller's own reason",
-		func(ctx SpecContext, arm func(*faulteip.Server) *faulteip.Fault) {
+		func(ctx SpecContext, arm func(*faulteip.Server) *faulteip.Fault, shown string) {
 			srv := faulteip.New(GinkgoT())
 			refuse := arm(srv)
 			input := inputAt(srv)
@@ -44,7 +44,7 @@ var _ = Describe("ethernetip input against a PLC whose refusal is not about the 
 
 			for attempt := 1; attempt <= 3; attempt++ {
 				err := input.Connect(ctx)
-				Expect(err).To(MatchError(And(ContainSubstring(cipRefusal.err), ContainSubstring("0x0100"))),
+				Expect(err).To(MatchError(ContainSubstring(shown)),
 					"attempt %d: the input did not report the controller's own reason", attempt)
 
 				c := lastConn(srv, attempt)
@@ -69,8 +69,6 @@ var _ = Describe("ethernetip input against a PLC whose refusal is not about the 
 
 			Expect(input.Close(ctx)).To(Succeed())
 		},
-		Entry("every Forward Open refused with extended status 0x0100, connection in use",
-			func(s *faulteip.Server) *faulteip.Fault { return s.RefuseForwardOpen(0x01, 0, 0x0100) }),
 		// The extended status is the first additional status word; the words
 		// after it are its parameters (CIP Volume 1, Connection Manager
 		// error codes), so a 0x0109 in the second word is a parameter value,
@@ -78,7 +76,16 @@ var _ = Describe("ethernetip input against a PLC whose refusal is not about the 
 		// Open, so a client that demoted on the second word would connect
 		// and fail this row.
 		Entry("the Large Forward Open refused with 0x0100 and a parameter word of 0x0109",
-			func(s *faulteip.Server) *faulteip.Fault { return s.RefuseLargeForwardOpen(0x01, 0, 0x0100, 0x0109) }),
+			func(s *faulteip.Server) *faulteip.Fault { return s.RefuseLargeForwardOpen(0x01, 0, 0x0100, 0x0109) },
+			"general status 0x01 (connection failure), additional status 0x0100 0x0109"),
+		// A controller can refuse with a general status alone and no
+		// additional status word. The client reads the first additional
+		// word only when the reply carried one, so such a refusal is an
+		// error like any other; a client that read the word regardless
+		// would panic on the empty list.
+		Entry("the Large Forward Open refused with general status 0x16, no additional status word",
+			func(s *faulteip.Server) *faulteip.Fault { return s.RefuseLargeForwardOpen(0x16, 0) },
+			"general status 0x16 (object does not exist)"),
 	)
 })
 

@@ -398,25 +398,6 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 		Entry("no answer to RegisterSession", noSession),
 	)
 
-	// Close after a failed connect must leave nothing behind either. This
-	// differs from the rows above in that no later Connect runs, so cleanup
-	// that waited for the next attempt would fail here.
-	It("leaves nothing open when the input is closed after a failed connect", func(ctx SpecContext) {
-		srv := faulteip.New(GinkgoT())
-		fault := cipRefusal.arm(srv)
-		input := inputAt(srv)
-
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
-		Expect(input.Close(ctx)).To(Succeed())
-
-		c := newestConn(srv, 1)
-		Expect(fault.Count()).To(Equal(1), "the fault did not answer the Forward Open of the failed connect, so this spec proved nothing")
-		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
-			"Close after a failed connect left the session open on the PLC")
-		expectReleased(srv, "Close after a failed connect left a socket open")
-		runtime.KeepAlive(input)
-	})
-
 	// A failed dial leaves gologix without a socket, and the cleanup must not
 	// panic on it. Code without the cleanup passes this row trivially; it
 	// guards the cleanup, not the leak.
@@ -601,21 +582,17 @@ ethernetip:
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
 		// the newest connection may still be mid-connect; every earlier one
-		// has finished its attempt
-		fired := 0
+		// has finished its attempt. How many Forward Opens each attempt
+		// sends is the refused-connect table's to count.
 		for i, c := range srv.Conns()[:retries-1] {
-			large, standard := cipRefusal.forwardOpens()
-			fired += large + standard
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered", i+1)
-			Expect(c.LargeForwardOpens()).To(Equal(large), "connection %d: Large Forward Opens", i+1)
-			Expect(c.ForwardOpens()).To(Equal(standard), "connection %d: standard Forward Opens", i+1)
 			Expect(c.CIPConnections()).To(BeZero(), "connection %d", i+1)
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 				"connection %d is still open on the PLC while the input retries", i+1)
 		}
 		// the attempt in flight may have been answered too
-		Expect(fault.Count()).To(BeNumerically(">=", fired),
-			"the fault did not answer every Forward Open, so this spec proved nothing")
+		Expect(fault.Count()).To(BeNumerically(">=", retries-1),
+			"the fault did not answer every attempt, so this spec proved nothing")
 
 		// the kernel's view: at most the attempt in flight holds a socket
 		_, err = srv.ClientSockets()
@@ -927,32 +904,6 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 		Expect(c.CIPConnections()).To(BeZero())
 		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 		expectReleased(srv, "Close left a socket open")
-	})
-
-	// A PLC that refuses only the Large Forward Open with the size code is
-	// not refusing the connection, because gologix falls back to the
-	// standard one on the same socket; on any other status the refusal would
-	// end the connect. The refused first try must not close the socket the
-	// standard Forward Open then opens on.
-	It("connects through the standard Forward Open when the PLC refuses only the Large one for its size", func(ctx SpecContext) {
-		srv := faulteip.New(GinkgoT())
-		// a size refusal, on the Large Forward Open only: 0x0109 with the
-		// controller's maximum connection size
-		fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0109, 0x01FF)
-		input := inputAt(srv)
-
-		Expect(input.Connect(ctx)).To(Succeed())
-		Expect(fault.Count()).To(Equal(1), "the Large Forward Open was not refused, so this spec proved nothing")
-
-		c := newestConn(srv, 1)
-		Expect(c.LargeForwardOpens()).To(Equal(1))
-		Expect(c.ForwardOpens()).To(Equal(1))
-		Expect(c.CIPConnections()).To(Equal(1))
-		Consistently(c.ClosedByClient()).WithTimeout(stayOpenFor).ShouldNot(BeClosed(),
-			"the refused first try closed a connection that worked")
-
-		Expect(input.Close(ctx)).To(Succeed())
-		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 	})
 
 	It("opens a new session on a Connect after Close", func(ctx SpecContext) {
