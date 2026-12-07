@@ -327,13 +327,19 @@ func (s *Server) DropOnGetAttribute() *Fault {
 
 // RefuseTagRead answers every unconnected Read Tag and Get Attribute Single
 // of tag with the given CIP general status, its additional status words in
-// wire order, and no data. Reads of other tags are served from the tag table,
+// wire order, and no data. General status 0x06 is refused: it is returned
+// along with the bytes of the value that fit the reply, which
+// [Server.PartialTagRead] sends, so a refusal carrying it and no data is one
+// no controller sends. Reads of other tags are served from the tag table,
 // and the session stays registered and its socket open.
 func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
 	if tag == nil {
 		return s.refuse(faultRefuseTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+	if status == 0x06 {
+		return s.refuse(faultRefuseTagRead, "general status 0x06 is returned along with the bytes of the value that fit the reply, and a refusal sends none, so it is a reply no controller sends: arm PartialTagRead, which sends those bytes")
 	}
 
 	return s.armRefusal(&Fault{kind: faultRefuseTagRead, tag: tag}, refusal{status: status, additional: additional})

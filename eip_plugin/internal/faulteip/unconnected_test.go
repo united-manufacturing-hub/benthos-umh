@@ -640,8 +640,10 @@ func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 
 // TestTagRefusalGuards pins the arm-time guards of the tag read refusal. A
 // nil tag, a replaced tag and another server's tag can never fire. A success
-// status accepts the read it is armed to refuse. More than 255 additional
-// words overflow the reply's one-byte count of them. Two refusals on one tag
+// status accepts the read it is armed to refuse. A partial-transfer status
+// is one no refusal can carry: 0x06 travels with the bytes that fit the
+// reply, and PartialTagRead sends those. More than 255 additional words
+// overflow the reply's one-byte count of them. Two refusals on one tag
 // would answer the same request. Each such arming fails the test and leaves
 // the server honest. The full 255 words arm and reach the wire.
 func TestTagRefusalGuards(t *testing.T) {
@@ -659,6 +661,11 @@ func TestTagRefusalGuards(t *testing.T) {
 			"a success status",
 			func(_ *testing.T, srv *faulteip.Server, tag *faulteip.Tag) { srv.RefuseTagRead(tag, 0x00) },
 			[]string{"0x00", "success"},
+		},
+		{
+			"a partial-transfer status",
+			func(_ *testing.T, srv *faulteip.Server, tag *faulteip.Tag) { srv.RefuseTagRead(tag, 0x06) },
+			[]string{"0x06", "PartialTagRead"},
 		},
 		{
 			"256 additional words",

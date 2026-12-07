@@ -83,13 +83,13 @@ type EIPInput struct {
 
 	Log *service.Logger
 
-	// Drops counts one drop for every value a poll does not hand to the
-	// pipeline: one for every read it skips on purpose, and one for every
-	// value it read and then discarded when the poll was interrupted. The
-	// Engineering Handbook requires every intentional drop to be counted,
-	// and Benthos counts a poll that publishes nothing as no messages
-	// received, not as data lost, so the input counts its own drops. A nil
-	// counter counts nothing, which inputs built by hand in tests are.
+	// Drops counts one drop for each read that fails without losing the
+	// transport, and one for each value an interrupted poll had already
+	// read. The Engineering Handbook requires every intentional drop to be
+	// counted, and Benthos counts a poll that publishes nothing as no
+	// messages received, not as data lost, so the input counts its own
+	// drops. A nil counter counts nothing, which inputs built by hand in
+	// tests are.
 	Drops DropCounter
 }
 

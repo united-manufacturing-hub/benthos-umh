@@ -382,6 +382,40 @@ tags:
 		Expect(input.Close(ctx)).To(Succeed())
 	})
 
+	// The empty batch is a success, so Benthos calls ReadBatch again after
+	// its read backoff: the input's own pause is what paces a controller that
+	// refuses every read at the configured pollRate. Two polls in a row keep
+	// the spec valid when ENG-8665 moves the pause to the start of a poll:
+	// one pollRate passes before the second returns either way.
+	It("waits one pollRate before it returns the empty batch of a poll whose every read failed",
+		func(ctx SpecContext) {
+			srv := faulteip.New(GinkgoT())
+			putIdentityAttributes(srv)
+			partial := srv.PutTag(unconnectedTagPath("partial"), 0xC4, binary.LittleEndian.AppendUint32(nil, 12345))
+			partialFault := srv.PartialTagRead(partial, 2)
+
+			input, err := parseUnconnectedItemsAt(srv, `
+tags:
+  - name: partial
+    type: int32
+`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(input.Connect(ctx)).To(Succeed())
+
+			input.PollRate = 200 * time.Millisecond
+			start := time.Now()
+			for range 2 {
+				batch, _, err := input.ReadBatch(ctx)
+				Expect(err).NotTo(HaveOccurred(), "a refused poll asked Benthos to reconnect")
+				Expect(batch).To(BeEmpty(), "a refused poll published a message")
+			}
+			Expect(time.Since(start)).To(BeNumerically(">=", input.PollRate),
+				"two refused polls ran inside one pollRate, so the input does not pace them")
+			Expect(partialFault.Count()).To(Equal(2), "the partial transfer never fired, so this spec proved nothing")
+
+			Expect(input.Close(ctx)).To(Succeed())
+		})
+
 	// A user-defined type is not sized at startup, so one that does not fit
 	// starts and fails each read by name, while the other tags publish.
 	It("starts an unsizeable struct tag and skips it by name when it does not fit", func(ctx SpecContext) {
@@ -567,6 +601,10 @@ func parseItemsWithMode(mode string, itemsYAML string) (*EIPInput, error) {
 	}
 
 	eip := GetUnderlyingEIPInputForTest(input)
+	// the counter the nil guards count through: the drop specs assign
+	// their own Drops, so without this check nothing pins the constructor
+	// to register messages_dropped
+	Expect(eip.Drops).NotTo(BeNil(), "NewEthernetIPInput did not register messages_dropped")
 	eip.SetSocketTimeout(socketTimeout)
 	eip.PollRate = 0
 
