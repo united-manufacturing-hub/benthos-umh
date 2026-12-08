@@ -155,8 +155,8 @@ func (f *fakeTarget) closedByClient() <-chan struct{} {
 // the client opened ended with err: the scripted target closes a socket
 // only when the spec ends, so an end of the socket is the client's doing.
 func (f *fakeTarget) recordClientClose(err error) {
-	if !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+		!errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.EPIPE) {
 		return
 	}
 	f.mu.Lock()
