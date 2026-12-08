@@ -16,7 +16,9 @@ package faulteip_test
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -168,6 +170,216 @@ func releasedWithin(srv *faulteip.Server, d time.Duration) error {
 			return err
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestForwardOpenPathIsRecorded pins the witness a client's test of its
+// connection path rests on: LastForwardOpenPath reports the connection path
+// bytes of the last Forward Open the client sent, whichever variant, answered
+// honestly or by a fault. A controller echoes the request's connection triad
+// in its reply but not its path, so the route the client asked to connect
+// along has no other witness. The path's slot differs per variant, so a parse
+// reading the wrong offset reports the other variant's path.
+func TestForwardOpenPathIsRecorded(t *testing.T) {
+	for _, service := range []byte{serviceLargeFwdOpen, serviceForwardOpen} {
+		t.Run(fmt.Sprintf("service 0x%02X", service), func(t *testing.T) {
+			srv := faulteip.New(t)
+			conn, handle := dialSession(t, srv)
+
+			// a route through backplane port 1 to slot 1 (the Large variant)
+			// or slot 2 (the standard one), then to the Message Router at
+			// instance 1: the bytes gologix serializes for the path "1,1"
+			slot := byte(1)
+			if service == serviceForwardOpen {
+				slot = 2
+			}
+			path := []byte{0x01, slot, 0x20, 0x02, 0x24, 0x01}
+			send(t, conn, request{
+				cmd: cmdSendRRData, handle: handle,
+				body: forwardOpenWithPath(service, 0x0BEEF000, testTriad(service), path),
+			})
+
+			reply, body, ok := readReply(conn, within)
+			if !ok || reply.status != 0 {
+				t.Fatal("no accepted reply to the Forward Open, so this test proved nothing")
+			}
+			const cip = 16 // the CIP reply starts after the two item headers
+			if len(body) < cip+4 || body[cip+2] != 0 {
+				t.Fatalf("the Forward Open was not accepted, so this test proved nothing: reply body % X", body)
+			}
+
+			if got := onlyConn(t, srv).LastForwardOpenPath(); !bytes.Equal(got, path) {
+				t.Errorf("LastForwardOpenPath = % X, want the request's % X", got, path)
+			}
+		})
+	}
+}
+
+// TestAForwardOpenWithNoPathIsRecordedAsNone pins the other side of the
+// witness: a Forward Open too short to carry a connection path reports none,
+// instead of reading past the request's end, and a later request without one
+// clears the path an earlier one carried, because the witness reports the
+// last request, not the first.
+func TestAForwardOpenWithNoPathIsRecordedAsNone(t *testing.T) {
+	srv := faulteip.New(t)
+	conn, handle := dialSession(t, srv)
+
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, []byte{0x01, 0x00, 0x20, 0x02, 0x24, 0x01}),
+	})
+	if _, _, ok := readReply(conn, within); !ok {
+		t.Fatal("no reply to the Forward Open with a path, so this test proved nothing")
+	}
+
+	// forwardOpen's request carries no path: its CIP part ends at +36, short
+	// of the fixed fields
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpen(serviceForwardOpen, 0x0BEEF000, triad{}),
+	})
+	if _, _, ok := readReply(conn, within); !ok {
+		t.Fatal("no reply to the Forward Open without a path, so this test proved nothing")
+	}
+
+	if got := onlyConn(t, srv).LastForwardOpenPath(); got != nil {
+		t.Errorf("LastForwardOpenPath = % X, want none: the last request carried no path", got)
+	}
+}
+
+// TestAForwardOpenWhosePathSizeLiesIsReported pins the length guard of the
+// path parse, which the fault lookup never hides: a Forward Open whose
+// declared path size does not end with its bytes is reported through Err
+// even when a refusal is armed to answer every request, instead of being
+// counted as answered, or read past its end.
+func TestAForwardOpenWhosePathSizeLiesIsReported(t *testing.T) {
+	tb := &fakeTB{}
+	srv := faulteip.New(tb)
+	refuse := srv.RefuseForwardOpen(0x01, 0, 0x0100)
+	conn, handle := dialSession(t, srv)
+
+	// a path of two words behind a declared size of three
+	body := forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, []byte{0x01, 0x00, 0x20, 0x02})
+	const cip = 16 // the CIP part starts after the two item headers
+	body[cip+45] = 3
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
+
+	deadline := time.Now().Add(within)
+	for srv.Err() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a Forward Open whose path size lies was not reported by Err")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !strings.Contains(srv.Err().Error(), "does not end with") {
+		t.Fatalf("Err = %v, want the path size error", srv.Err())
+	}
+	if refuse.Fired() {
+		t.Error("a request that lied about its path size was counted as answered by the refusal")
+	}
+
+	tb.runCleanups()
+	if !strings.Contains(tb.errors.String(), "does not end with") {
+		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+	}
+}
+
+// TestAForwardOpenWhosePathCannotBeReadClearsTheOneBeforeIt pins the path
+// witness against a stale route: a Forward Open whose triad parses but whose
+// declared connection path does not end with its bytes is reported through
+// Err and closes the socket. The path an earlier request carried is not left
+// behind for it: both witnesses then describe the same request, the triad it
+// carried and no path.
+func TestAForwardOpenWhosePathCannotBeReadClearsTheOneBeforeIt(t *testing.T) {
+	tb := &fakeTB{}
+	srv := faulteip.New(tb)
+	// the test checks tb.errors itself, so it cannot use newFakeTB, but a
+	// t.Fatal below would otherwise leave the listener and its accept
+	// goroutine running; runCleanups clears its list, so the explicit call
+	// at the end stays a no-op
+	t.Cleanup(tb.runCleanups)
+	conn, handle := dialSession(t, srv)
+
+	// an accepted Forward Open first, whose path a stale witness would keep
+	// attributing to the request after it
+	first := []byte{0x01, 0x00, 0x20, 0x02, 0x24, 0x01}
+	send(t, conn, request{
+		cmd: cmdSendRRData, handle: handle,
+		body: forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, triad{}, first),
+	})
+	if _, _, ok := readReply(conn, within); !ok {
+		t.Fatal("no reply to the Forward Open with a path, so this test proved nothing")
+	}
+
+	// a Forward Open whose declared path size does not end with its bytes:
+	// its triad parses, its path does not
+	second := testTriad(serviceLargeFwdOpen)
+	body := forwardOpenWithPath(serviceLargeFwdOpen, 0x0BEEF000, second, []byte{0x01, 0x00, 0x20, 0x02})
+	const cip = 16   // the CIP part starts after the two item headers
+	body[cip+45] = 3 // a path of two words behind a declared size of three
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: body})
+
+	deadline := time.Now().Add(within)
+	for srv.Err() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the Forward Open whose path size lies was not reported by Err")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// the parse failure closed the socket, but the connection's witnesses
+	// stay readable, so a stale path would be taken for the latest request's
+	c := onlyConn(t, srv)
+	if got := lastTriad(c); got != second {
+		t.Errorf("LastForwardOpenTriad = %+v, want the request's %+v: its bytes did parse", got, second)
+	}
+	if got := c.LastForwardOpenPath(); got != nil {
+		t.Errorf("LastForwardOpenPath = % X, want none: the last request's path could not be read, not the earlier one's % X", got, first)
+	}
+
+	tb.runCleanups()
+	if !strings.Contains(tb.errors.String(), "does not end with") {
+		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
+	}
+}
+
+// TestTheConnectionPathIsReadAfterARequestPathLongerThanGologixs pins the
+// other side of the request path's declared size: the connection path sits
+// behind the request path, so a Forward Open that sends more than gologix's
+// 2 words to the Connection Manager moves it, and the path parse must find
+// it where the request laid it, like the triad parse before it
+// (TestAForwardOpenIsReadAfterItsRequestPath), not where gologix's shorter
+// path would put it.
+func TestTheConnectionPathIsReadAfterARequestPathLongerThanGologixs(t *testing.T) {
+	for _, service := range []byte{serviceLargeFwdOpen, serviceForwardOpen} {
+		t.Run(fmt.Sprintf("service 0x%02X", service), func(t *testing.T) {
+			srv := faulteip.New(t)
+			conn, handle := dialSession(t, srv)
+
+			// a route through backplane port 1 to slot 2, then to the
+			// Message Router at instance 1, behind a 3-word request path
+			path := []byte{0x01, 0x02, 0x20, 0x02, 0x24, 0x01}
+			want := testTriad(service)
+			cip := forwardOpenWithRequestPath(service, 0x0BEEF000, want, threeWordPath, path)
+			send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: cip})
+
+			reply, body, ok := readReply(conn, within)
+			if !ok || reply.status != 0 {
+				t.Fatalf("no accepted reply to the Forward Open of CIP part % X, so this test proved nothing", cip[16:])
+			}
+			const cipReply = 16 // the CIP reply starts after the two item headers
+			if len(body) < cipReply+4 || body[cipReply] != service|0x80 || body[cipReply+2] != 0 {
+				t.Fatalf("the Forward Open was not accepted, so this test proved nothing: reply body % X", body)
+			}
+
+			c := onlyConn(t, srv)
+			if got := lastTriad(c); got != want {
+				t.Errorf("LastForwardOpenTriad = %+v, want the request's %+v", got, want)
+			}
+			if got := c.LastForwardOpenPath(); !bytes.Equal(got, path) {
+				t.Errorf("LastForwardOpenPath = % X, want the request's % X", got, path)
+			}
+		})
 	}
 }
 

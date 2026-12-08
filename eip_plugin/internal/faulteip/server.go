@@ -357,8 +357,23 @@ type Conn struct {
 	// fields of two requests
 	lastTriad atomic.Pointer[forwardOpenTriad]
 
+	// the connection path bytes of the last Forward Open request, whichever
+	// variant, answered honestly or by a fault, behind a mutex because no
+	// atomic type carries a slice
+	pathMu   sync.Mutex
+	lastPath []byte
+
 	dropped        atomic.Bool
 	closedByClient chan struct{}
+}
+
+// setForwardOpenPath records the connection path bytes of the last Forward
+// Open request, copying them off the request's buffer.
+func (c *Conn) setForwardOpenPath(path []byte) {
+	c.pathMu.Lock()
+	defer c.pathMu.Unlock()
+
+	c.lastPath = append([]byte(nil), path...)
 }
 
 // Handle returns the session handle the server gave the client, or 0 when
@@ -474,6 +489,20 @@ func (c *Conn) LastForwardOpenTriad() (uint16, uint16, uint32) {
 	}
 
 	return t.serial, t.vendor, t.originator
+}
+
+// LastForwardOpenPath returns the connection path bytes of the last Forward
+// Open request this connection carried, whichever variant, answered honestly
+// or by a fault. It returns nil when that request carried no path, and nil
+// when its path could not be read, which [Server.Err] reports: the witness
+// never reports an earlier request's route. A controller echoes the request's
+// connection triad in its reply but not its path, so the route the client
+// asked to connect along is witnessed only here.
+func (c *Conn) LastForwardOpenPath() []byte {
+	c.pathMu.Lock()
+	defer c.pathMu.Unlock()
+
+	return append([]byte(nil), c.lastPath...)
 }
 
 // Dropped reports whether a drop fault closed this connection's socket.
