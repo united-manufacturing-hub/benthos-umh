@@ -105,7 +105,7 @@ func benchTerminalKey(n int) string {
 
 // benchProduce writes the whole corpus to testTopic in chunks (one ProduceSync
 // per chunk keeps a large corpus from outrunning the client's record buffer).
-func benchProduce(b testing.TB, addr string, recs []*kgo.Record) {
+func benchProduce(b testingT, addr string, recs []*kgo.Record) {
 	b.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(addr))
 	if err != nil {
@@ -127,7 +127,7 @@ func benchProduce(b testing.TB, addr string, recs []*kgo.Record) {
 }
 
 // ensureTopic creates testTopic with one partition if it does not exist.
-func ensureTopic(b testing.TB, addr string) {
+func ensureTopic(b testingT, addr string) {
 	b.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(addr))
 	if err != nil {
@@ -210,7 +210,7 @@ func runDrainMatrix(b *testing.B, addr string) {
 // startRedpandaBroker starts a redpanda container and returns its Kafka seed
 // broker address. It skips the test or benchmark when Docker is unavailable,
 // and fails it when Docker runs but the container does not start.
-func startRedpandaBroker(b testing.TB) string {
+func startRedpandaBroker(b dockerT) string {
 	b.Helper()
 	skipWithoutDocker(b)
 	ctx := context.Background()
@@ -230,17 +230,27 @@ func startRedpandaBroker(b testing.TB) string {
 	return addr
 }
 
+// dockerT is testingT plus Skipf, so a spec or benchmark without Docker skips
+// rather than fails. *testing.B and ginkgo.GinkgoT() both satisfy it.
+type dockerT interface {
+	testingT
+	Skipf(format string, args ...any)
+}
+
 // skipWithoutDocker skips when no healthy Docker provider is reachable. It is
-// testcontainers.SkipIfProviderIsNotHealthy for testing.TB.
-func skipWithoutDocker(b testing.TB) {
+// testcontainers.SkipIfProviderIsNotHealthy for dockerT.
+func skipWithoutDocker(b dockerT) {
 	b.Helper()
-	defer func() {
-		// GetProvider panics on some hosts without Docker.
-		if r := recover(); r != nil {
-			b.Skipf("redpanda container needs Docker: %v", r)
-		}
+	// GetProvider panics on some hosts without Docker. The recover covers only
+	// that call: GinkgoT's Skipf panics too, and must reach Ginkgo.
+	provider, err := func() (p testcontainers.GenericProvider, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("%v", r)
+			}
+		}()
+		return testcontainers.ProviderDefault.GetProvider()
 	}()
-	provider, err := testcontainers.ProviderDefault.GetProvider()
 	if err != nil {
 		b.Skipf("redpanda container needs Docker: %v", err)
 	}
@@ -255,7 +265,7 @@ func skipWithoutDocker(b testing.TB) {
 // which point the corpus is fully consumed. It then stops the stream and fails
 // unless exactly `want` records were delivered: a delivered drop record must
 // not count towards a select_one drain.
-func drainOnce(b testing.TB, inputYAML string, corpusSize int, want int) {
+func drainOnce(b testingT, inputYAML string, corpusSize int, want int) {
 	b.Helper()
 	terminalKey := benchTerminalKey(corpusSize)
 	var delivered atomic.Int64

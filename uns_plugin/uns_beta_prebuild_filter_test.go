@@ -19,50 +19,52 @@ package uns_plugin
 import (
 	"math"
 	"runtime"
-	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
-// TestUnsBetaSelectOneAllocBudget drains a select_one corpus (one matching
-// record at the end of 100000 non-matching ones) through uns_beta against a
-// redpanda container and checks the allocations per record. Connect's
-// key_pattern pre-filter drops the non-matching records before it builds a
-// message. If they are built again, the cost rises to about 32 allocations
-// per record.
+// This spec drains a select_one corpus (one matching record at the end of
+// 100000 non-matching ones) through uns_beta against a redpanda container and
+// checks the allocations per record. Connect's key_pattern pre-filter drops
+// the non-matching records before it builds a message. If they are built
+// again, the cost rises to about 32 allocations per record.
 //
 // Two warmup drains absorb the consumer-group rebalance and the first fetches
 // from a fresh container. The gate takes the minimum of measuredRuns drains:
 // a one-off GC spike raises only one drain, a regression raises all of them.
-func TestUnsBetaSelectOneAllocBudget(t *testing.T) {
-	const corpus = 100000
-	// The patched build measures about 2.1 allocations per record.
-	const budget = 3.0
-	const measuredRuns = 3
+var _ = Describe("uns_beta key_pattern pre-filter", Label("uns_beta"), func() {
+	It("keeps a select_one drain within its allocation budget", func() {
+		const corpus = 100000
+		// The patched build measures about 2.1 allocations per record.
+		const budget = 3.0
+		const measuredRuns = 3
 
-	// Skips when Docker is unavailable.
-	addr := startRedpandaBroker(t)
-	ensureTopic(t, addr)
-	benchProduce(t, addr, benchCorpus(corpus))
+		t := GinkgoT()
+		// Skips when Docker is unavailable.
+		addr := startRedpandaBroker(t)
+		ensureTopic(t, addr)
+		benchProduce(t, addr, benchCorpus(corpus))
 
-	drain := func() {
-		drainOnce(t, benchInputYAML(true, addr, nextBenchGroup("perf-unsbeta"), benchTopicsSelectOne), corpus, 1)
-	}
-	drain()
-	drain()
-
-	allocsPerRecord := math.Inf(1)
-	for i := 0; i < measuredRuns; i++ {
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
+		drain := func() {
+			drainOnce(t, benchInputYAML(true, addr, nextBenchGroup("perf-unsbeta"), benchTopicsSelectOne), corpus, 1)
+		}
 		drain()
-		runtime.ReadMemStats(&after)
-		allocsPerRecord = math.Min(allocsPerRecord, float64(after.Mallocs-before.Mallocs)/float64(corpus))
-	}
+		drain()
 
-	t.Logf("uns_beta select_one: %.4f allocs/record (min over %d drains of %d records, after 2 warmups)",
-		allocsPerRecord, measuredRuns, corpus)
-	if allocsPerRecord > budget {
-		t.Fatalf("alloc budget exceeded: %.4f allocs/record > %.1f; non-matching records are being built into messages again",
-			allocsPerRecord, budget)
-	}
-}
+		allocsPerRecord := math.Inf(1)
+		for i := 0; i < measuredRuns; i++ {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			drain()
+			runtime.ReadMemStats(&after)
+			allocsPerRecord = math.Min(allocsPerRecord, float64(after.Mallocs-before.Mallocs)/float64(corpus))
+		}
+
+		GinkgoWriter.Printf("uns_beta select_one: %.4f allocs/record (min over %d drains of %d records, after 2 warmups)\n",
+			allocsPerRecord, measuredRuns, corpus)
+		Expect(allocsPerRecord).To(BeNumerically("<=", budget),
+			"non-matching records are being built into messages again")
+	})
+})
