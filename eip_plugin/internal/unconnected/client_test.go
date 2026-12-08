@@ -27,9 +27,9 @@ import (
 )
 
 // These specs pin the client against faulteip, the fault-injecting target
-// that serves unconnected reads. The replies faulteip cannot
-// produce — a partial transfer, a routing error, a reply with the
-// wrong sender context — are scripted by the raw target in
+// that serves unconnected reads. The replies faulteip cannot produce — a
+// routing error, a reply with the wrong sender context — are scripted by
+// the raw target in
 // replyshape_test.go, for the reason faulteip's own refusal tests give:
 // the bytes cannot be produced by a client either, and a parser may only
 // be trusted against bytes built for it.
@@ -278,6 +278,8 @@ var _ = Describe("Client", func() {
 			_, err := client.GetAttrSingle(1, 1, 1)
 			Expect(err).To(MatchError(ContainSubstring("not connected")),
 				"GetAttrSingle without a session did not return the not-connected error")
+			Expect(IsStatusReply(err)).To(BeFalse(), "IsStatusReply took the client's own not-connected error for a controller reply")
+			Expect(IsStatusReply(nil)).To(BeFalse(), "IsStatusReply took a nil error for a controller reply")
 			Expect(srv.Conns()).To(BeEmpty(), "the read opened connections of its own, want none")
 		})
 	})

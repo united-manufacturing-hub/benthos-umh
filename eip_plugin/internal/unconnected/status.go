@@ -15,6 +15,7 @@
 package unconnected
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -38,6 +39,17 @@ type statusError struct {
 	// the router that detected the error (Table 3-5.24), instead of data.
 	routing       bool
 	remainingPath byte
+}
+
+// IsStatusReply reports whether err, through any number of %w wraps, is a
+// reply in which the controller answered a read with a CIP status: a refused
+// request, a routing error or a partial transfer. The session that carried
+// such a read is up. A nil error, or an error the client raised itself, such
+// as a lost socket, reports false.
+func IsStatusReply(err error) bool {
+	var status *statusError
+
+	return errors.As(err, &status)
 }
 
 func (e *statusError) Error() string {

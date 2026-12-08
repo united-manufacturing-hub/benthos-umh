@@ -353,6 +353,8 @@ var _ = Describe("Client reads against faulteip", func() {
 
 			status, ok := statusOf(err)
 			Expect(ok).To(BeTrue(), "statusOf found no status in %q", err)
+			Expect(IsStatusReply(err)).To(BeTrue(), "IsStatusReply did not see the controller's status in %q", err)
+			Expect(IsStatusReply(fmt.Errorf("polling: %w", err))).To(BeTrue(), "IsStatusReply lost the status behind a %%w wrap")
 			Expect(status.general).To(Equal(byte(0x01)))
 			Expect(status.additional).To(Equal([]uint16{0x0311, 0x0312}), "want 0311 0312 in wire order")
 			Expect(status.data).To(BeEmpty(), "a refused read attached data, want none")

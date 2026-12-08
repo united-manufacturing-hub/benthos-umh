@@ -399,6 +399,57 @@ func forwardOpen(service byte, to uint32, tr triad) []byte {
 	return rrCIP(forwardOpenCIP(service, to, tr))
 }
 
+// forwardOpenWithPath is the Forward Open request forwardOpen builds with
+// a connection path behind its fixed fields: a size in words, then the
+// path's bytes, the last field of the request. The fixed fields differ by
+// variant — the Large one's network connection parameters are four bytes
+// longer — so the variant decides where the size byte sits.
+func forwardOpenWithPath(service byte, to uint32, tr triad, path []byte) []byte {
+	const fixedStandard = 42
+	const fixedLarge = 46
+	fixed := fixedStandard
+	if service == serviceLargeFwdOpen {
+		fixed = fixedLarge
+	}
+
+	cip := make([]byte, fixed+len(path))
+	cip[0] = service
+	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
+	binary.LittleEndian.PutUint32(cip[12:], to)
+	binary.LittleEndian.PutUint16(cip[16:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[18:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[20:], tr.originator)
+	cip[fixed-1] = byte(len(path) / 2)
+	copy(cip[fixed:], path)
+
+	return cpf(0x0000, nil, 0x00B2, cip)
+}
+
+// forwardOpenWithRequestPath is forwardOpenWithPath with the given request
+// path, an even number of bytes, where that one hardcodes gologix's 2 words.
+// Every field after the request path moves with its length, the connection
+// path included.
+func forwardOpenWithRequestPath(service byte, to uint32, tr triad, reqPath []byte, connPath []byte) []byte {
+	fieldBytes := 36 // the bytes between the request path and the connection path
+	if service == serviceLargeFwdOpen {
+		fieldBytes = 40 // the Large variant's network connection parameters are 4 bytes longer
+	}
+	base := 2 + len(reqPath)
+	cip := make([]byte, base+fieldBytes+len(connPath))
+	cip[0] = service
+	cip[1] = byte(len(reqPath) / 2)
+	copy(cip[2:], reqPath)
+	// priority/time tick, time-out ticks, the O->T id, then these
+	binary.LittleEndian.PutUint32(cip[base+6:], to)
+	binary.LittleEndian.PutUint16(cip[base+10:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[base+12:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[base+14:], tr.originator)
+	cip[base+fieldBytes-1] = byte(len(connPath) / 2)
+	copy(cip[base+fieldBytes:], connPath)
+
+	return cpf(0x0000, nil, 0x00B2, cip)
+}
+
 // forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
 // to a CIP part of exactly size bytes starting at the service byte.
 func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {

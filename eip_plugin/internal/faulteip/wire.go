@@ -51,6 +51,7 @@ const (
 
 	statusNotSupported           byte = 0x08
 	statusPathDestinationUnknown byte = 0x05
+	statusPartialTransfer        byte = 0x06
 
 	encapStatusUnsupportedCommand  uint32 = 0x0001
 	encapStatusIncorrectData       uint32 = 0x0003
@@ -287,12 +288,36 @@ func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
 	case serviceReadTag, serviceGetAttrSingle:
 		c.unconnectedReads.Add(1)
 
+		if u.service == serviceGetAttrSingle {
+			if f := s.armed(slotGetAttribute, u.service); f != nil {
+				// counted before the client can see the fault, see Fault.Count
+				f.tookEffect()
+				return c.drop()
+			}
+		}
+
 		tag, f := s.tagRead(u.path, u.service)
 		if tag == nil {
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, statusPathDestinationUnknown, nil)))
 		}
 
 		if f != nil {
+			if f.kind == faultPartialTagRead {
+				if u.service == serviceReadTag {
+					// a partial transfer is a Read Tag's answer: the status and
+					// the bytes that fit, the type word included, as the honest
+					// reply frames its value. Counted before the client can
+					// see the fault, see Fault.Count.
+					f.tookEffect()
+					return c.reply(hdr, 0, rrReply(readTagReplyPartial(tag, f.keep)))
+				}
+				// the fault says the tag's value does not fit a Read Tag
+				// reply, not that the tag cannot be read: a Get Attribute
+				// Single of it is answered honestly, and the fault did not
+				// fire
+				return c.reply(hdr, 0, rrReply(getAttrSingleReply(tag)))
+			}
+			// counted before the client can see the fault, see Fault.Count
 			f.tookEffect()
 			return c.reply(hdr, 0, rrReply(routerReply(u.service, f.refusal.status, f.refusal.additional)))
 		}
@@ -426,6 +451,22 @@ func readTagReply(tag *Tag) []byte {
 	return out.Bytes()
 }
 
+// readTagReplyPartial is a partial-transfer Read Tag reply: the reply header
+// with general status 0x06 and no additional words, the type word, and the
+// first keep bytes of the value, the bytes that fit into a reply the whole
+// value would not have. A DINT 12345 with keep 2 is CC 00 06 00 C4 00 39 30;
+// [Server.PartialTagRead] cites the manual. The type word rides in front of
+// the partial data as in the honest reply, because the error says the read
+// failed, not that the reply lost its framing.
+func readTagReplyPartial(tag *Tag, keep int) []byte {
+	out := new(bytes.Buffer)
+	out.Write(routerReply(serviceReadTag, statusPartialTransfer, nil))
+	_ = binary.Write(out, binary.LittleEndian, tag.typeWord)
+	out.Write(tag.value[:keep])
+
+	return out.Bytes()
+}
+
 // getAttrSingleReply is a successful Get Attribute Single reply: the
 // attribute's value after the reply header, with no type word, because the
 // attribute's object defines its type.
@@ -451,6 +492,17 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 		return err
 	}
 	c.lastTriad.Store(&req.triad)
+
+	// the path is parsed before the fault is looked for, like the triad
+	// above it: a request that lies about its path size is reported through
+	// Err, not answered and read past its end
+	path, err := parseForwardOpenPath(service, cip)
+	// recorded before the error is returned, so an unreadable path clears
+	// the one an earlier request left
+	c.setForwardOpenPath(path)
+	if err != nil {
+		return err
+	}
 
 	f := s.armed(slotForwardOpen, service)
 	if f == nil {
@@ -638,6 +690,49 @@ func parseForwardOpen(cip []byte) (forwardOpenRequest, error) {
 			originator: binary.LittleEndian.Uint32(cip[base+originatorOffset:]),
 		},
 	}, nil
+}
+
+// The fields of a Forward Open request between its request path and its
+// connection path, in the CIP part starting at the service byte. The two
+// variants differ only in their Network Connection Parameters, a DWORD in the
+// Large one against a WORD in the standard one, twice, so the Large one's
+// fields are four bytes longer. The last of them is the connection path size
+// in words, and the path's bytes follow it to the request's end. The layout is
+// gologix's cipForwardOpen, because Volume 1 was not read.
+const (
+	forwardOpenFieldBytesStandard = 36
+	forwardOpenFieldBytesLarge    = 40
+)
+
+// parseForwardOpenPath reads the connection path out of a Forward Open
+// request, the CIP part starting at the service byte, where it is the last
+// field: a size in words, then the path's bytes, behind the fields that
+// follow the request path. cip[1] declares the request path's size in words,
+// and the connection path moves with it, as the fields parseForwardOpen reads
+// do. A request too short to carry the fields has no path and parses as none;
+// one whose declared path does not end with its bytes is an error, so a
+// parser reading the wrong offset cannot pass as one reading the right one.
+func parseForwardOpenPath(service byte, cip []byte) ([]byte, error) {
+	fieldBytes := forwardOpenFieldBytesStandard
+	if service == serviceLargeFwdOpen {
+		fieldBytes = forwardOpenFieldBytesLarge
+	}
+	if len(cip) < 2 {
+		return nil, nil
+	}
+	// the service, the request path size in words, the request path, then the
+	// fields whose last byte is the connection path size
+	fixed := 2 + 2*int(cip[1]) + fieldBytes
+	if len(cip) < fixed {
+		return nil, nil
+	}
+
+	words := int(cip[fixed-1])
+	if len(cip) != fixed+2*words {
+		return nil, fmt.Errorf("faulteip: Forward Open request of %d bytes declares a connection path of %d words it does not end with", len(cip), words)
+	}
+
+	return cip[fixed:], nil
 }
 
 // rejectForwardOpen is an unsuccessful Forward Open reply: the armed general
