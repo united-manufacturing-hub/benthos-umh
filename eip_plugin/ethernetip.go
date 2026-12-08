@@ -103,7 +103,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Description("This input plugin enables Benthos to read data directly from Ethernet/IP-Devices using the CIP protocol. " +
 		"Configure the plugin by specifying the PLC's IP address, path and pollRate, and the data blocks to read.").
 	Field(service.NewStringField("endpoint").Description("IP address of the Ethernet/IP-Device.")).
-	Field(service.NewStringField("path").Description("").Default("1,0")).
+	Field(service.NewStringField("path").Description("CIP route path from the device at endpoint to the controller: comma-separated numbers from 0 to 255, in pairs of port and link address. Each number is sent as one byte, and the input checks only the 0 to 255 range, not what the byte means: a port byte from 1 to 14 is that port, and a larger port needs CIP's extended port form, which this syntax does not build. "+
+		"Port 1 is the backplane, where the link address is the chassis slot. "+
+		"'1,0' is backplane slot 0; '1,3' is slot 3; '1,2,2,5,1,0' goes over the backplane to a bridge in slot 2, out its port 2 to node 5, then to backplane slot 0. "+
+		"Set it to '' for a device that needs no routing, such as a Micro820; a blank or null path is read as '' too, and leaving the field out is the default '1,0'. "+
+		"An Ethernet hop cannot be written as an IP address; enter it byte by byte. "+
+		"A path with an odd number of bytes, or an element that is not a number from 0 to 255, is refused by benthos lint and at startup; allowOddLengthPath passes only the odd count through.").
+		Default("1,0").
+		Examples("1,0", "1,3", "")).
+	Field(service.NewBoolField("allowOddLengthPath").
+		Description("Lets the input start with a path that has an odd number of bytes, which it otherwise refuses at startup. "+
+			"The input adds the controller's Message Router address right after the path, so with an odd path a controller that follows CIP misreads the route; set this only if such a path, e.g. '1,0,1', worked with your device before. "+
+			"While it is set and the path is odd, the input warns at startup; set it back to false to restore the check.").
+		Default(false).
+		Examples(true, false).
+		Advanced()).
 	Field(service.NewIntField("pollRate").Description("The rate in milliseconds on which we try to read data out of the plc.").Default(1000)).
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
@@ -117,7 +131,26 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
 		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
-		Description(""))
+		Description("")).
+	// The same refusals as startup, so that `benthos lint` refuses what the
+	// input refuses when it starts: an element that is not a number from 0 to
+	// 255, and then an odd count of numbers, where one number is one byte, so
+	// counting the numbers counts the bytes. The element message does not
+	// name allowOddLengthPath, because that escape hatch of the even-byte
+	// guard would not help there. Benthos applies the field's default before
+	// this rule runs, so the rule reads the same string the input receives:
+	// "1,0" for a path left out, "" for a null one.
+	LintRule(`
+let path = this.path.string()
+let elements = $path.split(",").map_each(e -> e.trim())
+let numbers = $elements.all(e -> e.re_match("^[0-9]+$") && e.number().catch(256) <= 255)
+let odd = $path != "" && $numbers && $elements.length() % 2 != 0
+root = if $path != "" && !$numbers {
+  "invalid CIP path %q: each element must be a number from 0 to 255".format($path)
+} else if this.allowOddLengthPath.or(false) != true && $odd {
+  "invalid CIP path %q: an odd count of numbers, but each number is one byte and a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway".format($path)
+}
+`)
 
 // NewEthernetIPInput is the constructor function for EthernetIPInput. It parses the plugin configuration,
 // establishes a connection with the Ethernet/IP device, and initializes the input plugin instance.
@@ -143,6 +176,11 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	}
 
 	useMultiRead, err := conf.FieldBool("useMultiRead")
+	if err != nil {
+		return nil, err
+	}
+
+	allowOddLengthPath, err := conf.FieldBool("allowOddLengthPath")
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +225,33 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 	controller, err := parseController(endpoint, path)
 	if err != nil {
 		return nil, err
+	}
+
+	// The even-byte guard of the route path, in one branch with its escape
+	// hatch. Connection_Path and Route_Path are Padded EPATHs (CIP Volume 1,
+	// Edition 3.3, Tables 3-5.16 and 3-5.22), whose sizes are counted in
+	// 16-bit words, and Appendix C-1.3 says "Each segment of a Padded Path
+	// shall be 16-bit word aligned". C-1.4.1 (Port Segment) pads a
+	// multi-byte link address "so that the length of the entire port
+	// segment is an even number of bytes". In this syntax one element is
+	// one byte, so a well-formed path never has an odd element count.
+	//
+	// gologix appends the Message Router path 20 02 24 01 after the route
+	// path and declares the size as bytes ÷ 2. For "1,0,1" the wire reads
+	// 01 00 | 01 20 | 02 24 | 01: a controller that follows CIP reads the
+	// trailing 1 as a new port segment and refuses or misroutes the route.
+	// Only a device that ignores the connection path ever accepted such a
+	// path; allowOddLengthPath keeps that config running, and the user is
+	// warned here, once, at startup.
+	if size := controller.Path.Len(); size%2 != 0 {
+		if !allowOddLengthPath {
+			sizeWord := "bytes"
+			if size == 1 {
+				sizeWord = "byte"
+			}
+			return nil, fmt.Errorf("invalid CIP path %q: %d %s, but a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway", path, size, sizeWord)
+		}
+		mgr.Logger().Warnf("allowOddLengthPath is set and path %q has an odd number of bytes: the input adds the Message Router address right after it, so a controller that follows CIP misreads the route. Set allowOddLengthPath back to false to restore the check.", path)
 	}
 
 	m := &EIPInput{
