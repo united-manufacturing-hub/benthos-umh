@@ -223,7 +223,6 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/distribution/reference v0.6.0 // indirect
-	github.com/dlclark/regexp2 v1.11.5 // indirect
 	github.com/dlclark/regexp2/v2 v2.5.2 // indirect
 	github.com/dnephin/pflag v1.0.7 // indirect
 	github.com/docker/go-connections v0.8.2 // indirect
@@ -537,3 +536,6 @@ require (
 
 // Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
+
+// Keep the upstream tokenizer module path for all callers while moving its regex engine to v2.
+replace github.com/pkoukk/tiktoken-go v0.1.8 => ./third_party/tiktoken-go

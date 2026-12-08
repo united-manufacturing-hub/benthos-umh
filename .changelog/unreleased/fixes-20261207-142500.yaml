@@ -1,0 +1,7 @@
+kind: fixes
+body: |-
+  Updated dependencies with known vulnerabilities:
+    - regexp2, now v2.5.2 for the Text chunker (`text_chunker`) tokenizer; the legacy engine no longer ships in the Benthos CLI (CVE-2026-77299).
+
+    Update to reduce your attack surface. (ENG-8636)
+time: 2026-12-07T14:25:00Z
