@@ -44,7 +44,7 @@ var _ = Describe("gologixClient", func() {
 		Expect(client.Connect()).To(Succeed())
 		Expect(client.Connect()).To(MatchError("already connected"))
 
-		c := srv.TCPConnections()[0]
+		c := srv.Conns()[0]
 		Consistently(c.ClosedByClient()).WithTimeout(300*time.Millisecond).ShouldNot(BeClosed(),
 			"a refused second Connect closed the working socket")
 		Expect(client.Connected()).To(BeTrue())

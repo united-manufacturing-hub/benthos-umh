@@ -60,11 +60,33 @@ const (
 	cmdSendRRData   = 0x6F
 	cmdSendUnitData = 0x70
 
-	serviceForwardOpen = 0x54
+	serviceForwardOpen  = 0x54
+	serviceLargeFwdOpen = 0x5B
 
 	// probeContext marks the probe request, so its reply cannot be taken for
 	// a reply to anything sent before it.
 	probeContext = 0x600D600D600D600D
+)
+
+// The statuses the tests refuse a Forward Open with: general statuses from
+// Vol. 1 Table B-1.1, extended statuses from Table 3-5.29.
+const (
+	statusConnectionFailure   byte = 0x01
+	statusServiceNotSupported byte = 0x08
+
+	extConnectionInUse       uint16 = 0x0100 // or duplicate Forward Open
+	extInvalidConnectionSize uint16 = 0x0109
+	extMiscellaneous         uint16 = 0x031C
+
+	// maxConnectionSize is the additional status word after
+	// extInvalidConnectionSize: the largest connection size, in bytes, the
+	// target supports. Table 3-5.29 requires it on a Large Forward Open.
+	maxConnectionSize uint16 = 0x01F8
+
+	// Remaining path sizes, in 16-bit words: none, and the 3 the customer's
+	// controller sends with extMiscellaneous.
+	noRemainingPath       byte = 0
+	customerRemainingPath byte = 3
 )
 
 func newClient(t *testing.T, srv *faulteip.Server) *gologix.Client {
@@ -83,10 +105,10 @@ func newClient(t *testing.T, srv *faulteip.Server) *gologix.Client {
 	return client
 }
 
-func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+func onlyConn(t *testing.T, srv *faulteip.Server) *faulteip.Conn {
 	t.Helper()
 
-	conns := srv.TCPConnections()
+	conns := srv.Conns()
 	if len(conns) != 1 {
 		t.Fatalf("could not set the test up: got %d connections, want 1", len(conns))
 	}
@@ -223,11 +245,11 @@ func readReply(conn net.Conn, d time.Duration) (replyHeader, []byte, bool) {
 	}, body, true
 }
 
-func waitForConn(t *testing.T, srv *faulteip.Server) *faulteip.TCPConnection {
+func waitForConn(t *testing.T, srv *faulteip.Server) *faulteip.Conn {
 	t.Helper()
 
 	deadline := time.Now().Add(within)
-	for len(srv.TCPConnections()) == 0 {
+	for len(srv.Conns()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("could not set the test up: the server never accepted the connection")
 		}
@@ -250,10 +272,37 @@ func (f *fakeTB) Cleanup(fn func())                 { f.cleanups = append(f.clea
 func (f *fakeTB) Errorf(format string, args ...any) { fmt.Fprintf(&f.errors, format, args...) }
 func (f *fakeTB) Fatalf(format string, args ...any) { fmt.Fprintf(&f.fatal, format, args...) }
 
+// runCleanups runs the registered cleanups, last first. A second call runs
+// none, so a test may run them early and also register runCleanups with
+// t.Cleanup.
 func (f *fakeTB) runCleanups() {
-	for _, fn := range slices.Backward(f.cleanups) {
+	cleanups := f.cleanups
+	f.cleanups = nil
+	for _, fn := range slices.Backward(cleanups) {
 		fn()
 	}
+}
+
+// newFakeTB returns a fakeTB whose cleanups run when t ends, after which t
+// fails if the server reported an error through Errorf. Arming failures go
+// to Fatalf, which the test checks itself.
+func newFakeTB(t *testing.T) *fakeTB {
+	tb := &fakeTB{}
+	t.Cleanup(func() {
+		tb.runCleanups()
+		if tb.errors.Len() > 0 {
+			t.Errorf("the server reported an error: %s", tb.errors.String())
+		}
+	})
+
+	return tb
+}
+
+// lastTriad is what [faulteip.Conn.LastForwardOpenTriad] reports.
+func lastTriad(c *faulteip.Conn) triad {
+	serial, vendor, originator := c.LastForwardOpenTriad()
+
+	return triad{serial: serial, vendor: vendor, originator: originator}
 }
 
 func dialRaw(srv *faulteip.Server) (net.Conn, error) {
@@ -278,16 +327,59 @@ func expectProbeIsNextReply(t *testing.T, conn net.Conn, handle uint32) {
 	}
 }
 
-// forwardOpen is a SendRRData body that carries a Forward Open (service 0x54)
-// or Large Forward Open (0x5B) with T->O network connection id to, in the
-// layout gologix sends.
-func forwardOpen(service byte, to uint32) []byte {
-	cip := make([]byte, 36)
-	cip[0] = service
-	copy(cip[1:], []byte{0x02, 0x20, 0x06, 0x24, 0x01}) // path to the Connection Manager
-	binary.LittleEndian.PutUint32(cip[12:], to)
+// triad is the connection triad a Forward Open request carries: its
+// connection serial number, vendor id and originator serial number. They
+// sit at the same offsets in both variants, relative to the service byte at
+// +16, +18 and +20, because the only wire difference between the variants,
+// the network connection parameters, sits after them.
+type triad struct {
+	serial     uint16
+	vendor     uint16
+	originator uint32
+}
 
-	return cpf(0x0000, nil, 0x00B2, cip)
+// connectionManagerPath is the 2-word request path to the Connection
+// Manager that gologix sends: class 0x06, instance 0x01.
+var connectionManagerPath = []byte{0x20, 0x06, 0x24, 0x01}
+
+// forwardOpenCIP is the CIP part of a Forward Open (service 0x54) or Large
+// Forward Open (0x5B) request with T->O network connection id to and
+// connection triad tr. It builds the Table 3-5.16 fields up to the T->O RPI,
+// all zero except the T->O id and the triad; the server reads nothing past
+// +18 after the path. The connection triad ends at +24, so a request cut
+// shorter leaves the request without one.
+func forwardOpenCIP(service byte, to uint32, tr triad) []byte {
+	return forwardOpenCIPWithPath(service, connectionManagerPath, to, tr)
+}
+
+// forwardOpenCIPWithPath is forwardOpenCIP with the given request path, an
+// even number of bytes. Every field after the path moves with its length.
+func forwardOpenCIPWithPath(service byte, path []byte, to uint32, tr triad) []byte {
+	base := 2 + len(path)
+	cip := make([]byte, base+30)
+	cip[0] = service
+	cip[1] = byte(len(path) / 2)
+	copy(cip[2:], path)
+	// priority/time tick, time-out ticks, the O->T id, then these
+	binary.LittleEndian.PutUint32(cip[base+6:], to)
+	binary.LittleEndian.PutUint16(cip[base+10:], tr.serial)
+	binary.LittleEndian.PutUint16(cip[base+12:], tr.vendor)
+	binary.LittleEndian.PutUint32(cip[base+14:], tr.originator)
+
+	return cip
+}
+
+// forwardOpen is a SendRRData body that carries a Forward Open (service 0x54)
+// or Large Forward Open (0x5B) with T->O network connection id to and
+// connection triad tr, as forwardOpenCIP builds it.
+func forwardOpen(service byte, to uint32, tr triad) []byte {
+	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr))
+}
+
+// forwardOpenOfLength is the Forward Open request forwardOpen builds, cut
+// to a CIP part of exactly size bytes starting at the service byte.
+func forwardOpenOfLength(service byte, to uint32, tr triad, size int) []byte {
+	return cpf(0x0000, nil, 0x00B2, forwardOpenCIP(service, to, tr)[:size])
 }
 
 // unitData is a SendUnitData body that sends service on the CIP connection
@@ -319,10 +411,10 @@ func cpf(addrType uint16, addr []byte, dataType uint16, data []byte) []byte {
 func openCIP(t *testing.T, conn net.Conn, handle uint32, service byte, to uint32) (uint32, uint32) {
 	t.Helper()
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to)})
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(service, to, triad{})})
 	reply, body, ok := readReply(conn, within)
 	// the CIP reply starts after the two item headers: service, reserved,
-	// general status, extended status size, then the O->T and T->O ids
+	// general status, size of additional status, then the O->T and T->O ids
 	const cip = 16
 	if !ok || reply.status != 0 || len(body) < cip+12 || body[cip] != service|0x80 || body[cip+2] != 0 {
 		t.Fatalf("could not set the test up: Forward Open 0x%02X: reply ok = %v, status 0x%04X, body % X; want an accepted Forward Open",

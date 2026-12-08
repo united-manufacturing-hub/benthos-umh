@@ -77,7 +77,7 @@ import (
 //   - EIP-SES-07, O, Table 2-4.7: "Requested protocol version shall be set to
 //     1. Session options shall be set to 0". Checked by the originator spec
 //     "sends Status 0, Options 0 and its session handle in every request",
-//     on [faulteip.TCPConnection.RegisterOptionFlags].
+//     on [faulteip.Conn.RegisterOptionFlags].
 //   - EIP-END-01, O, §2-5.3: "Sessions shall be terminated in either of two
 //     ways: The originator or target shall close the underlying TCP
 //     connection. [...]" NOTE: "The second method [UnRegisterSession] is
@@ -154,7 +154,9 @@ type refusal struct {
 
 var (
 	cipRefusal = refusal{
-		arm: (*faulteip.Server).RefuseForwardOpen,
+		// general status 0x01 "connection failure", extended status 0x0100
+		// "connection in use or duplicate Forward Open" (CIP Vol. 1 Table 3-5.29)
+		arm: func(s *faulteip.Server) *faulteip.Fault { return s.RefuseForwardOpen(0x01, 0, 0x0100) },
 		err: "bad status on response status: Connection failure",
 	}
 	encapsulationError = refusal{
@@ -237,10 +239,10 @@ func inputAt(srv *faulteip.Server) *EIPInput {
 
 // lastConn is the connection the latest connect opened, after checking that
 // every connect so far opened exactly one connection.
-func lastConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
+func lastConn(srv *faulteip.Server, connects int) *faulteip.Conn {
 	GinkgoHelper()
 
-	conns := srv.TCPConnections()
+	conns := srv.Conns()
 	Expect(conns).To(HaveLen(connects), "each connect should open exactly one TCP connection")
 
 	return conns[connects-1]
@@ -248,7 +250,7 @@ func lastConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
 
 // newestConn is lastConn, after also checking that the server registered a
 // session on it.
-func newestConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
+func newestConn(srv *faulteip.Server, connects int) *faulteip.Conn {
 	GinkgoHelper()
 
 	c := lastConn(srv, connects)
@@ -286,7 +288,7 @@ func sampleConns(srv *faulteip.Server, d time.Duration) []connTimes {
 	var seen []connTimes
 	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		now := time.Now()
-		for i, c := range srv.TCPConnections() {
+		for i, c := range srv.Conns() {
 			if i == len(seen) {
 				seen = append(seen, connTimes{opened: now})
 			}
@@ -415,7 +417,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// that waited for the next attempt would fail here.
 	It("leaves nothing open when the input is closed after a failed connect", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := cipRefusal.arm(srv)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
@@ -459,7 +461,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
 		Label("known-bug"), func() {
 			srv := faulteip.New(GinkgoT())
-			fault := srv.RefuseForwardOpen()
+			fault := cipRefusal.arm(srv)
 			client := gologix.NewClient(srv.Host())
 			client.Controller = *controllerAt(srv.Host(), srv.Port())
 			client.Logger = slog.New(slog.DiscardHandler)
@@ -570,7 +572,7 @@ var _ = Describe("ethernetip input's log when a connect fails", func() {
 				"the input's log was not captured, so this spec proved nothing")
 			Expect(input.Close(ctx)).To(Succeed())
 		},
-		Entry("PLC refuses the connection", (*faulteip.Server).RefuseForwardOpen, cipRefusal.err),
+		Entry("PLC refuses the connection", cipRefusal.arm, cipRefusal.err),
 		Entry("PLC drops the session while the input reads device properties",
 			(*faulteip.Server).DropOnGetAttribute, "lost connection while reading device properties"),
 	)
@@ -590,11 +592,11 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 		Expect(input.Connect(ctx)).To(Succeed())
 		// the state gologix leaves after a transport error
 		Expect(input.CIP.Disconnect()).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := cipRefusal.arm(srv)
 
 		_, _, err := input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(srv.TCPConnections()).To(HaveLen(1), "ReadBatch opened a connection of its own")
+		Expect(srv.Conns()).To(HaveLen(1), "ReadBatch opened a connection of its own")
 		Expect(refuse.Fired()).To(BeFalse(), "ReadBatch tried to connect")
 		expectReleased(srv, "ReadBatch left a socket open")
 	})
@@ -612,7 +614,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that refuse
 		DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
 
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := cipRefusal.arm(srv)
 
 		builder := service.NewStreamBuilder()
 		Expect(builder.SetLoggerYAML("level: none")).To(Succeed())
@@ -631,13 +633,13 @@ ethernetip:
 		stop := runStream(ctx, stream)
 
 		const retries = 4
-		Eventually(func() int { return len(srv.TCPConnections()) }).
+		Eventually(func() int { return len(srv.Conns()) }).
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
 		// the newest connection may still be mid-connect; every earlier one
 		// has finished its attempt
 		fired := 0
-		for i, c := range srv.TCPConnections()[:retries-1] {
+		for i, c := range srv.Conns()[:retries-1] {
 			large, standard := cipRefusal.forwardOpens(i + 1)
 			fired += large + standard
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered", i+1)
@@ -702,7 +704,7 @@ ethernetip:
 		seen := sampleConns(srv, window)
 		// at most one connection per poll interval, plus the first one and
 		// slack for a loaded runner
-		Expect(len(srv.TCPConnections())).To(BeNumerically("<=", int(window/pollRate)+2),
+		Expect(len(srv.Conns())).To(BeNumerically("<=", int(window/pollRate)+2),
 			"the input reconnected faster than its poll interval")
 		Expect(drop.Count()).To(BeNumerically(">=", 2), "the PLC dropped too few reads, so this spec proved nothing")
 
@@ -719,7 +721,7 @@ ethernetip:
 			gaps++
 		}
 		Expect(gaps).To(BeNumerically(">=", 1), "no reconnect after a dropped read was seen, so this spec proved nothing")
-		Expect(len(srv.OpenTCPConnections())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
+		Expect(len(srv.OpenConns())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
 
 		stop()
 		expectReleased(srv, "the stopped stream left a session open on the PLC")
@@ -828,13 +830,13 @@ var _ = Describe("ethernetip input against the originator clauses of Volume 2", 
 
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.Close(ctx)).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := cipRefusal.arm(srv)
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
 		refuse.Disarm()
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.Close(ctx)).To(Succeed())
 
-		conns := srv.TCPConnections()
+		conns := srv.Conns()
 		Expect(conns).To(HaveLen(3))
 		for i, c := range conns {
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered, so this spec proved nothing", i+1)
@@ -931,7 +933,8 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	// socket. The cleanup must not fire on the refused first try.
 	It("connects through the standard Forward Open when the PLC refuses only the Large one", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseLargeForwardOpen()
+		// cipRefusal's status, on the Large Forward Open only
+		fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0100)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(Succeed())
@@ -956,7 +959,7 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 		Expect(input.Close(ctx)).To(Succeed())
 		Expect(input.Connect(ctx)).To(Succeed())
 
-		first := srv.TCPConnections()[0]
+		first := srv.Conns()[0]
 		Eventually(first.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 		second := newestConn(srv, 2)
 		Consistently(second.ClosedByClient()).WithTimeout(stayOpenFor).ShouldNot(BeClosed())
