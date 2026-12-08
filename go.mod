@@ -537,5 +537,5 @@ require (
 // Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 
-// Keep the upstream tokenizer module path for all callers while moving its regex engine to v2.
-replace github.com/pkoukk/tiktoken-go v0.1.8 => ./third_party/tiktoken-go
+// Runs github.com/pkoukk/tiktoken-go on regexp2/v2 (CVE-2026-77299); see third_party/tiktoken-go.
+replace github.com/pkoukk/tiktoken-go => ./third_party/tiktoken-go
