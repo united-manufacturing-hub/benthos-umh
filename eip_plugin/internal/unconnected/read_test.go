@@ -129,6 +129,29 @@ var _ = Describe("Client reads against faulteip", func() {
 			Expect(s).To(Equal("Hello"))
 		})
 
+		// Pins that the bytes behind LEN are not the decoder's to judge: a
+		// program that shortens a string by writing .LEN leaves the old
+		// characters in DATA, and the pad bytes are the structure's, so a
+		// single STRING reads as LEN says whatever they hold, as an array
+		// element does.
+		It("reads a STRING whose structure holds old characters after LEN", func() {
+			srv := faulteip.New(GinkgoT())
+			stale := make([]byte, 82)
+			copy(stale, "Hello, world")
+			srv.PutTag(tagPathBytes("str"), 0x0FA0,
+				slices.Concat(
+					binary.LittleEndian.AppendUint16(nil, 0x0FCE),
+					binary.LittleEndian.AppendUint32(nil, 5),
+					stale,
+					[]byte{0xAB, 0xCD},
+				))
+			client := connectedClient(srv)
+
+			var s string
+			Expect(client.Read("str", &s)).To(Succeed(), "Read string")
+			Expect(s).To(Equal("Hello"))
+		})
+
 		// Pins the bit access: a tag name like "dint.5" sends only the
 		// tag's segment — CIP carries no bit on the wire — and the bit is
 		// taken from the value the reply carries, so the target's table

@@ -168,6 +168,7 @@ var _ = Describe("Client", func() {
 		// client must not use the handle such a reply carries, because it
 		// "shall be valid only if the Status field is zero (0)".
 		It("closes the socket when RegisterSession is refused", func() {
+			withoutGC()
 			srv := faulteip.New(GinkgoT())
 			refuse := srv.RefuseRegisterSession()
 			client := newTestClient(srv)
@@ -190,6 +191,7 @@ var _ = Describe("Client", func() {
 		// the client's own deadline ends the attempt, and the socket it
 		// opened still closes.
 		It("times out on an unanswered RegisterSession and closes the socket", func() {
+			withoutGC()
 			srv := faulteip.New(GinkgoT())
 			srv.NeverAnswerRegisterSession()
 			client := newTestClient(srv)
