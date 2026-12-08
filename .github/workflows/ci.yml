@@ -16,12 +16,25 @@
 name: CI
 
 on:
+  # No branches filter: a stacked pull request bases on the pull request below
+  # it, not on staging, so the filter would silence CI for every PR in a stack.
   pull_request:
-    # eng-* bases let a stacked pull request be gated. Without them a pull
-    # request onto anything but staging runs zero jobs and still reads as
-    # mergeable.
-    branches: [staging, 'eng-*']
   merge_group:
+  # A manual dispatch is a full verification of the dispatched branch: it runs
+  # every job, ignoring the path filter. Do not dispatch while the merge queue
+  # runs PLC tests: the PLC jobs share global concurrency groups that keep one
+  # pending job each, so the dispatch can cancel the queue's waiting PLC job
+  # and eject its pull request.
+  workflow_dispatch:
+
+# A new push to a pull request cancels its older run. Every other event gets a
+# group of its own: a cancelled merge_group run ejects its pull request from
+# the queue, and a dispatch is a verification someone asked for.
+# Re-running an older run of a pull request joins the same group and cancels
+# the newest one, so re-run the newest run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,8 +48,9 @@ jobs:
     outputs:
       test_plc: ${{ steps.plc-check.outputs.test_plc }}
       # The release PR's code is the commit the release ships, so it runs every
-      # plugin's tests, PLC tests included, ignoring the path filter.
-      all: ${{ github.head_ref == 'release/next' }}
+      # plugin's tests, PLC tests included, ignoring the path filter. A manual
+      # dispatch claims a full verification, so it runs everything too.
+      all: ${{ github.event_name == 'workflow_dispatch' || github.head_ref == 'release/next' }}
       opcua: ${{ steps.filter.outputs.opcua }}
       modbus: ${{ steps.filter.outputs.modbus }}
       s7: ${{ steps.filter.outputs.s7 }}
@@ -67,10 +81,16 @@ jobs:
       - name: Check if PLC tests should run
         id: plc-check
         env:
-          TEST_PLC: ${{ github.event_name == 'merge_group' || github.head_ref == 'release/next' }}
+          # head_ref is only set on pull_request, so merge_group and a manual
+          # dispatch are keyed on the event instead: both run the PLC tests,
+          # or a green run would not mean the PLC code was tested.
+          TEST_PLC: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.head_ref == 'release/next' }}
         run: echo "test_plc=$TEST_PLC" >> "$GITHUB_OUTPUT"
       - name: Detect changes
-        if: github.head_ref != 'release/next'
+        # Skipped when `all` is true: the release PR runs everything, and a
+        # dispatch would make paths-filter diff against the default branch,
+        # which says nothing about the dispatched branch.
+        if: ${{ github.event_name != 'workflow_dispatch' && github.head_ref != 'release/next' }}
         uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4
         id: filter
         with:

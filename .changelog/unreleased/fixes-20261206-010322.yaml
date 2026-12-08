@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Updated dependencies with known vulnerabilities: sha1cd, now v0.8.0 — reachable only through the Git input (`git`), which could miss some SHA-1 collisions in the Git objects it reads ([GHSA-6qfv-cf29-c7pg](https://github.com/pjbgf/sha1cd/security/advisories/GHSA-6qfv-cf29-c7pg)). Update to reduce your attack surface. (ENG-8646)'
+time: 2026-12-06T01:03:22.000000+01:00
