@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Snowflake output: updated a security dependency in the published macOS and Windows binaries. (ENG-8635)'
+time: 2026-12-08T14:56:52.557570231Z
