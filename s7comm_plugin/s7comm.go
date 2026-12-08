@@ -405,8 +405,9 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 		}
 
 		// A refused item keeps the bytes of its last good read, or zeros. Failing
-		// the read keeps that made-up value from the user. The connection is
-		// fine, so this is no ErrNotConnected.
+		// the read keeps that made-up value from the user. An input error has no
+		// per-message form, so the other addresses send nothing either. A refusal
+		// is not a lost connection, so this does not return ErrNotConnected.
 		for index, item := range batchToRead {
 			if item.Error != "" {
 				return nil, nil, fmt.Errorf("the PLC refused %s: %s", b[index].Address, item.Error)
