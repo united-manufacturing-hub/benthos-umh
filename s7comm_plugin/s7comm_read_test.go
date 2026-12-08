@@ -16,6 +16,7 @@ package s7comm_plugin_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 
@@ -139,6 +140,35 @@ var _ = Describe("S7Comm read", func() {
 		batch, _, err = input.ReadBatch(context.Background())
 
 		Expect(err).To(MatchError(ContainSubstring("the PLC refused DB6.W20")))
+		Expect(batch).To(BeEmpty())
+	})
+
+	It("stops at the request the PLC refused an address in, and names that address", func() {
+		addresses := make([]string, 0, 40)
+		for offset := 0; offset < 80; offset += 2 {
+			addresses = append(addresses, fmt.Sprintf("DB6.W%d", offset))
+		}
+		reader := &fakeReader{}
+		input := readingInput(reader, addresses...)
+		Expect(input.Batches).To(HaveLen(3), "the test needs three requests")
+
+		for index, request := range input.Batches {
+			replies := make([]plcReply, len(request))
+			for item := range replies {
+				replies[item] = plcReply{data: []byte{0x00, 0x2A}}
+			}
+			if index == 1 {
+				replies[0] = plcReply{refusal: "CPU : Item not available"}
+			}
+			reader.reads = append(reader.reads, replies)
+		}
+		refused := input.Batches[1][0].Address
+
+		batch, _, err := input.ReadBatch(context.Background())
+
+		Expect(err).To(MatchError(ContainSubstring("the PLC refused " + refused + ": CPU : Item not available")))
+		Expect(err).NotTo(MatchError(service.ErrNotConnected))
+		Expect(reader.reads).To(HaveLen(1), "the third request was sent")
 		Expect(batch).To(BeEmpty())
 	})
 })
