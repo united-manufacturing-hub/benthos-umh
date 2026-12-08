@@ -25,9 +25,10 @@ import (
 // Adaptation of CIP, Edition 1.4), Tables 2-3.2, 2-3.3 and 2-6.3. The CIP
 // layouts are from Volume 1 (Common Industrial Protocol, Edition 3.3): the
 // Message Router request and response, Tables 2-4.1 and 2-4.2 (p. 2-10); the
-// Connection Manager services, Table 3-5.7 (p. 3-56); and the Forward_Open
+// Connection Manager services, Table 3-5.7 (p. 3-56); the Forward_Open
 // request, successful response and unsuccessful response, Tables 3-5.16,
-// 3-5.17 and 3-5.18 (pp. 3-67 to 3-69).
+// 3-5.17 and 3-5.18 (pp. 3-67 to 3-69); and the Unconnected_Send request,
+// Table 3-5.22 (p. 3-71). The CIP general status codes are Table B-1.1.
 const (
 	cmdNOP               uint16 = 0x00
 	cmdRegisterSession   uint16 = 0x65
@@ -40,13 +41,16 @@ const (
 	itemConnectedData    uint16 = 0x00B1
 	itemUnconnectedData  uint16 = 0x00B2
 
-	serviceReplyBit      byte = 0x80
-	serviceGetAttrSingle byte = 0x0E
-	serviceForwardClose  byte = 0x4E
-	serviceForwardOpen   byte = 0x54
-	serviceLargeFwdOpen  byte = 0x5B
+	serviceReplyBit        byte = 0x80
+	serviceGetAttrSingle   byte = 0x0E
+	serviceReadTag         byte = 0x4C
+	serviceForwardClose    byte = 0x4E
+	serviceForwardOpen     byte = 0x54
+	serviceLargeFwdOpen    byte = 0x5B
+	serviceUnconnectedSend byte = 0x52
 
-	statusNotSupported byte = 0x08
+	statusNotSupported           byte = 0x08
+	statusPathDestinationUnknown byte = 0x05
 
 	encapStatusUnsupportedCommand  uint32 = 0x0001
 	encapStatusIncorrectData       uint32 = 0x0003
@@ -142,7 +146,6 @@ func (s *Server) answerRegisterSession(c *Conn, hdr header, body []byte) error {
 
 	f := s.armed(slotRegisterSession, 0)
 	if f != nil {
-		// counted before the client can see the fault, see Fault.Count
 		f.tookEffect()
 		switch f.kind {
 		case faultNeverAnswerRegisterSession:
@@ -194,27 +197,244 @@ func (c *Conn) inSession(hdr header) bool {
 }
 
 func (s *Server) answerUnconnected(c *Conn, hdr header, body []byte) error {
-	// interface handle, timeout, item count, a null address item, then the
-	// unconnected data item whose first byte is the service
-	const serviceOffset = 4 + 2 + 2 + 4 + 4
-	if len(body) <= serviceOffset {
-		return fmt.Errorf("faulteip: SendRRData request of %d bytes has no service", len(body))
+	cip, err := unconnectedMessage(body)
+	if err != nil {
+		return err
 	}
-	service := body[serviceOffset]
+	service := cip[0]
 
 	switch service {
 	case serviceForwardOpen, serviceLargeFwdOpen:
-		return s.answerForwardOpen(c, hdr, service, body[serviceOffset:])
+		return s.answerForwardOpen(c, hdr, service, cip)
 
 	case serviceForwardClose:
-		// counted before the reply, so a client that has its answer finds
-		// it counted
 		c.forwardCloses.Add(1)
 		return c.reply(hdr, 0, rrReply(acceptForwardClose()))
 
+	case serviceUnconnectedSend:
+		if toTag(cip) {
+			// Read Tag Fragmented shares Unconnected Send's service code 0x52,
+			// but addresses a tag, not the Connection Manager: where the send
+			// carries its tick fields, embedded size and embedded request
+			// (Table 3-5.22), the read carries an element count and a byte
+			// offset. A 0x52 to a tag is not a send this server unwraps, so
+			// it is answered as a service the server does not serve.
+			return c.reply(hdr, 0, rrReply(routerReply(service, statusNotSupported, nil)))
+		}
+		return s.answerUnconnectedSend(c, hdr, cip)
+
 	default:
-		return c.reply(hdr, 0, rrReply([]byte{service | serviceReplyBit, 0, statusNotSupported, 0}))
+		return c.reply(hdr, 0, rrReply(routerReply(service, statusNotSupported, nil)))
 	}
+}
+
+// unconnectedMessage returns the CIP message of a SendRRData request, framed
+// as Vol. 2 §2-6.1 and Table 2-6.1 frame the common packet format: at least
+// two items, the null address item (Table 2-6.4), then the unconnected data
+// item (Table 2-6.7), whose Length the message is cut to. Items after the
+// data item, such as the Sockaddr Info items §3-3.9.1 places there, are not
+// read.
+func unconnectedMessage(body []byte) ([]byte, error) {
+	// interface handle and timeout, then the item count
+	const countOffset = 4 + 2
+	if len(body) < countOffset+2 {
+		return nil, fmt.Errorf("faulteip: SendRRData request of %d bytes ends before its item count", len(body))
+	}
+	if n := binary.LittleEndian.Uint16(body[countOffset:]); n < 2 {
+		return nil, fmt.Errorf("faulteip: SendRRData request carries %d items, not an address item and a data item", n)
+	}
+	const addrOffset = countOffset + 2
+	if len(body) < addrOffset+4 {
+		return nil, fmt.Errorf("faulteip: SendRRData request of %d bytes ends before its address item", len(body))
+	}
+	addrType := binary.LittleEndian.Uint16(body[addrOffset:])
+	addrLen := binary.LittleEndian.Uint16(body[addrOffset+2:])
+	if addrType != itemNull || addrLen != 0 {
+		return nil, fmt.Errorf("faulteip: SendRRData request carries address item 0x%04X of %d bytes, not the null address item", addrType, addrLen)
+	}
+	const dataOffset = addrOffset + 4
+	if len(body) < dataOffset+4 {
+		return nil, fmt.Errorf("faulteip: SendRRData request of %d bytes ends before its data item's type and length", len(body))
+	}
+	if dataType := binary.LittleEndian.Uint16(body[dataOffset:]); dataType != itemUnconnectedData {
+		return nil, fmt.Errorf("faulteip: SendRRData request carries data item 0x%04X, not the unconnected data item", dataType)
+	}
+	n := int(binary.LittleEndian.Uint16(body[dataOffset+2:]))
+	data := body[dataOffset+4:]
+	if len(data) < n {
+		return nil, fmt.Errorf("faulteip: SendRRData request of %d bytes has no unconnected data item of %d bytes", len(body), n)
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("faulteip: SendRRData request of %d bytes has no service", len(body))
+	}
+
+	// a 3-index slice caps the message at the item's Length, so a read past
+	// it panics instead of reading the items that follow
+	return data[:n:n], nil
+}
+
+// answerUnconnectedSend unwraps an Unconnected Send and serves the read it
+// carries from the tag table. Only Read Tag and Get Attribute Single are
+// served. Every other embedded service, Read Tag Fragmented and Multiple
+// Service Packet included, is answered with "service not supported".
+func (s *Server) answerUnconnectedSend(c *Conn, hdr header, cip []byte) error {
+	u, err := parseUnconnectedSend(cip)
+	if err != nil {
+		return err
+	}
+
+	switch u.service {
+	case serviceReadTag, serviceGetAttrSingle:
+		c.unconnectedReads.Add(1)
+
+		tag, f := s.tagRead(u.path, u.service)
+		if tag == nil {
+			return c.reply(hdr, 0, rrReply(routerReply(u.service, statusPathDestinationUnknown, nil)))
+		}
+
+		if f != nil {
+			f.tookEffect()
+			return c.reply(hdr, 0, rrReply(routerReply(u.service, f.refusal.status, f.refusal.additional)))
+		}
+
+		if u.service == serviceReadTag {
+			return c.reply(hdr, 0, rrReply(readTagReply(tag)))
+		}
+		return c.reply(hdr, 0, rrReply(getAttrSingleReply(tag)))
+
+	default:
+		return c.reply(hdr, 0, rrReply(routerReply(u.service, statusNotSupported, nil)))
+	}
+}
+
+// ansiSymbolSegment is the first byte of an ANSI Extended Symbol segment,
+// the data segment that addresses a tag by name (Vol. 1 §C-1.4.5.2).
+const ansiSymbolSegment byte = 0x91
+
+// toTag reports whether the request path of cip, read the way Volume 1
+// Table 2-4.1 frames it, addresses a tag: its first segment is the ANSI
+// Extended Symbol one. Service 0x52 is both the Connection Manager's
+// Unconnected Send and a Read Tag Fragmented, and the destination tells
+// them apart. A request whose path is absent or stops short is the parse's
+// to report, so it returns false for those.
+func toTag(cip []byte) bool {
+	if len(cip) < 2 || cip[1] == 0 {
+		return false
+	}
+	size := int(cip[1])
+	if len(cip) < 2+2*size {
+		return false
+	}
+
+	return cip[2] == ansiSymbolSegment
+}
+
+// unconnectedSend is what the server reads out of an Unconnected Send: the
+// service and request path of the request it embeds, the path as EPATH bytes.
+type unconnectedSend struct {
+	service byte
+	path    []byte
+}
+
+// parseUnconnectedSend reads the request an Unconnected Send embeds, Table
+// 3-5.22's "Message Request", out of cip, the message from its service byte
+// on, as Vol. 1 Tables 2-4.1 and 3-5.22 frame it. A field that announces more
+// bytes than cip holds is an error, and so are bytes after the route path.
+func parseUnconnectedSend(cip []byte) (unconnectedSend, error) {
+	// Table 2-4.1: the service, the request path size in words, the request
+	// path, then the service data of Table 3-5.22. The request path
+	// addresses the Connection Manager; it is consumed, not checked.
+	if len(cip) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no request path size", len(cip))
+	}
+	reqPathSize := int(cip[1])
+	if len(cip) < 2+2*reqPathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no request path of %d words", len(cip), reqPathSize)
+	}
+	rest := cip[2+2*reqPathSize:]
+
+	const tickFields = 2 // Priority/Time_tick, Time-out_ticks, Table 3-5.22
+	if len(rest) < tickFields+2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no tick fields and embedded size", len(cip))
+	}
+	embeddedSize := int(binary.LittleEndian.Uint16(rest[tickFields:]))
+	rest = rest[tickFields+2:]
+	if len(rest) < embeddedSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no embedded request of %d bytes", len(cip), embeddedSize)
+	}
+	// the 3-index slice makes a read past the embedded request panic instead
+	// of reading the route path
+	embedded := rest[:embeddedSize:embeddedSize]
+	rest = rest[embeddedSize:]
+	if embeddedSize%2 == 1 {
+		// Table 3-5.22 pads an odd embedded request, so the route path size
+		// starts on a word
+		if len(rest) < 1 {
+			return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no pad after an embedded request of %d bytes", len(cip), embeddedSize)
+		}
+		rest = rest[1:]
+	}
+	if len(rest) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has no route path size and Reserved byte", len(cip))
+	}
+	routePathSize := int(rest[0])
+	// The Reserved byte sits between the route path size and the route path.
+	// Its value is not checked, so a send that carries a nonzero one is
+	// still answered.
+	rest = rest[2:]
+	if len(rest) != 2*routePathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes has %d route path bytes after a size of %d words", len(cip), len(rest), routePathSize)
+	}
+
+	// Table 2-4.1 frames the embedded request the same way: its service,
+	// its request path size in words, its request path, its service data
+	if len(embedded) < 2 {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes: the embedded request of %d bytes has no request path size", len(cip), len(embedded))
+	}
+	embeddedPathSize := int(embedded[1])
+	if len(embedded) < 2+2*embeddedPathSize {
+		return unconnectedSend{}, fmt.Errorf("faulteip: Unconnected Send request of %d bytes: the embedded request of %d bytes has no request path of %d words", len(cip), len(embedded), embeddedPathSize)
+	}
+
+	return unconnectedSend{
+		service: embedded[0],
+		path:    embedded[2 : 2+2*embeddedPathSize],
+	}, nil
+}
+
+// routerReply is the header of a Message Router response (Vol. 1 Table
+// 2-4.2): the request's service with the reply bit, reserved, the general
+// status, the size of the additional status words, and the words themselves
+// in wire order. The reply's data follows it.
+func routerReply(service byte, status byte, additional []uint16) []byte {
+	out := []byte{service | serviceReplyBit, 0, status, byte(len(additional))}
+	for _, w := range additional {
+		out = binary.LittleEndian.AppendUint16(out, w)
+	}
+
+	return out
+}
+
+// readTagReply is a successful Read Tag reply: the tag's type word and
+// its value after the reply header.
+func readTagReply(tag *Tag) []byte {
+	out := new(bytes.Buffer)
+	out.Write(routerReply(serviceReadTag, 0, nil))
+	_ = binary.Write(out, binary.LittleEndian, tag.typeWord)
+	out.Write(tag.value)
+
+	return out.Bytes()
+}
+
+// getAttrSingleReply is a successful Get Attribute Single reply: the
+// attribute's value after the reply header, with no type word, because the
+// attribute's object defines its type.
+func getAttrSingleReply(tag *Tag) []byte {
+	out := new(bytes.Buffer)
+	out.Write(routerReply(serviceGetAttrSingle, 0, nil))
+	out.Write(tag.value)
+
+	return out.Bytes()
 }
 
 func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte) error {
@@ -239,7 +459,6 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 		return c.reply(hdr, 0, rrReply(acceptForwardOpen(service, ot, req.to, req.triad)))
 	}
 
-	// counted before the client can see the fault, see Fault.Count
 	f.tookEffect()
 
 	switch f.kind {
@@ -248,7 +467,7 @@ func (s *Server) answerForwardOpen(c *Conn, hdr header, service byte, cip []byte
 	case faultFailForwardOpenEncapsulation:
 		return c.reply(hdr, encapStatusIncorrectData, nil)
 	case faultTruncateForwardOpenReply:
-		return c.reply(hdr, 0, rrReply([]byte{service | serviceReplyBit, 0, 0, 0}))
+		return c.reply(hdr, 0, rrReply(routerReply(service, 0, nil)))
 	case faultNeverAnswerForwardOpen:
 		return nil
 	case faultDropOnForwardOpen:
@@ -293,17 +512,25 @@ func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
 		idOffset   = 4 + 2 + 2 + 4
 		dataOffset = idOffset + 4 + 4
 	)
-	if len(body) < dataOffset+3 {
+	if len(body) < dataOffset {
+		return fmt.Errorf("faulteip: SendUnitData request of %d bytes ends before its connected data item", len(body))
+	}
+	n := int(binary.LittleEndian.Uint16(body[dataOffset-2:]))
+	if len(body)-dataOffset < n {
+		return fmt.Errorf("faulteip: SendUnitData request of %d bytes has no connected data item of %d bytes", len(body), n)
+	}
+	if n < 3 {
 		return fmt.Errorf("faulteip: SendUnitData request of %d bytes has no service", len(body))
 	}
 	ot := binary.LittleEndian.Uint32(body[idOffset:])
 	seq := binary.LittleEndian.Uint16(body[dataOffset:])
 	service := body[dataOffset+2]
 
+	c.connectedRequests.Add(1)
+
 	if service == serviceGetAttrSingle {
 		f := s.armed(slotGetAttribute, service)
 		if f != nil {
-			// counted before the client can see the fault, see Fault.Count
 			f.tookEffect()
 			return c.drop()
 		}
@@ -311,7 +538,7 @@ func (s *Server) answerConnected(c *Conn, hdr header, body []byte) error {
 
 	data := new(bytes.Buffer)
 	_ = binary.Write(data, binary.LittleEndian, seq)
-	data.Write([]byte{service | serviceReplyBit, 0, statusNotSupported, 0})
+	data.Write(routerReply(service, statusNotSupported, nil))
 
 	out := new(bytes.Buffer)
 	_ = binary.Write(out, binary.LittleEndian, uint32(0)) // interface handle
@@ -418,10 +645,7 @@ func parseForwardOpen(cip []byte) (forwardOpenRequest, error) {
 // and the remaining path size.
 func rejectForwardOpen(service byte, triad forwardOpenTriad, r refusal) []byte {
 	out := new(bytes.Buffer)
-	out.Write([]byte{service | serviceReplyBit, 0, r.status, byte(len(r.additional))})
-	for _, w := range r.additional {
-		_ = binary.Write(out, binary.LittleEndian, w)
-	}
+	out.Write(routerReply(service, r.status, r.additional))
 	_ = binary.Write(out, binary.LittleEndian, triad.serial)     // connection serial number
 	_ = binary.Write(out, binary.LittleEndian, triad.vendor)     // originator vendor id
 	_ = binary.Write(out, binary.LittleEndian, triad.originator) // originator serial number
@@ -435,7 +659,7 @@ func rejectForwardOpen(service byte, triad forwardOpenTriad, r refusal) []byte {
 // application reply.
 func acceptForwardOpen(service byte, ot uint32, to uint32, triad forwardOpenTriad) []byte {
 	out := new(bytes.Buffer)
-	out.Write([]byte{service | serviceReplyBit, 0, 0, 0})
+	out.Write(routerReply(service, 0, nil))
 	_ = binary.Write(out, binary.LittleEndian, ot)
 	_ = binary.Write(out, binary.LittleEndian, to)
 	_ = binary.Write(out, binary.LittleEndian, triad.serial)     // connection serial number
@@ -450,7 +674,7 @@ func acceptForwardOpen(service byte, ot uint32, to uint32, triad forwardOpenTria
 
 func acceptForwardClose() []byte {
 	out := new(bytes.Buffer)
-	out.Write([]byte{serviceForwardClose | serviceReplyBit, 0, 0, 0})
+	out.Write(routerReply(serviceForwardClose, 0, nil))
 	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // connection serial number
 	_ = binary.Write(out, binary.LittleEndian, uint16(0)) // originator vendor id
 	_ = binary.Write(out, binary.LittleEndian, uint32(0)) // originator serial number
