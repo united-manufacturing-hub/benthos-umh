@@ -335,26 +335,32 @@ func init() {
 }
 
 func (s *S7CommInput) Connect(_ context.Context) error {
-	s.Handler = gos7.NewTCPClientHandler(s.TcpDevice, s.Rack, s.Slot)
-	s.Handler.Timeout = s.Timeout
-	s.Handler.IdleTimeout = s.Timeout
+	// Benthos calls Connect again after a lost connection without calling
+	// Close, and a PLC may allow only one connection.
+	s.closeConnection()
 
-	err := s.Handler.Connect()
+	handler := gos7.NewTCPClientHandler(s.TcpDevice, s.Rack, s.Slot)
+	handler.Timeout = s.Timeout
+	handler.IdleTimeout = s.Timeout
+
+	err := handler.Connect()
 	if err != nil {
 		s.Log.Errorf("Failed to connect to S7 PLC at %s: %v", s.TcpDevice, err)
 		return err
 	}
 
-	s.Client = gos7.NewClient(s.Handler)
-	s.Log.Infof("Successfully connected to S7 PLC at %s", s.TcpDevice)
-
 	// Build batches using the PDU size negotiated with the PLC
-	batches, err := BuildBatches(s.ParsedAddresses, s.Handler.PDULength)
+	batches, err := BuildBatches(s.ParsedAddresses, handler.PDULength)
 	if err != nil {
+		_ = handler.Close()
 		return fmt.Errorf("failed to build batches: %w", err)
 	}
+
+	s.Handler = handler
+	s.Client = gos7.NewClient(handler)
+	s.Log.Infof("Successfully connected to S7 PLC at %s", s.TcpDevice)
 	s.Batches = batches
-	s.Log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.Batches), len(s.ParsedAddresses), s.Handler.PDULength)
+	s.Log.Infof("Created %d batches for %d addresses (PDU size: %d)", len(s.Batches), len(s.ParsedAddresses), handler.PDULength)
 
 	// Fetch and show CPU information, but only if the user has not disabled it
 	if !s.DisableCPUInfo {
@@ -398,6 +404,16 @@ func (s *S7CommInput) ReadBatch(ctx context.Context) (service.MessageBatch, serv
 			return nil, nil, service.ErrNotConnected
 		}
 
+		// A refused item keeps the bytes of its last good read, or zeros. Failing
+		// the read keeps that made-up value from the user. An input error has no
+		// per-message form, so the other addresses send nothing either. A refusal
+		// is not a lost connection, so this does not return ErrNotConnected.
+		for index, item := range batchToRead {
+			if item.Error != "" {
+				return nil, nil, fmt.Errorf("the PLC refused %s: %s", b[index].Address, item.Error)
+			}
+		}
+
 		// Read the data from the batch and convert it using the converter function
 		for _, item := range b {
 			// Execute the converter function to get the converted data
@@ -436,13 +452,17 @@ func (s *S7CommInput) pause(ctx context.Context) error {
 }
 
 func (s *S7CommInput) Close(_ context.Context) error {
+	s.closeConnection()
+
+	return nil
+}
+
+func (s *S7CommInput) closeConnection() {
 	if s.Handler != nil {
-		s.Handler.Close()
+		_ = s.Handler.Close()
 		s.Handler = nil
 		s.Client = nil
 	}
-
-	return nil
 }
 
 func handleFieldAddress(address string) (*gos7.S7DataItem, converterFunc, error) {
@@ -555,10 +575,10 @@ func handleFieldAddress(address string) (*gos7.S7DataItem, converterFunc, error)
 	case "DT": // 8-byte
 		buflen = 8
 	case "S":
-		amount = extra
-		// Extra bytes as the first byte is the max-length of the string and
-		// the second byte is the actual length of the string.
+		// The first byte of a string is its declared length and the second its
+		// actual length, so the request asks for two bytes more than the text.
 		buflen = extra + 2
+		amount = buflen
 	default:
 		return nil, nil, errors.New("invalid data type")
 	}
