@@ -35,10 +35,11 @@ type plcReply struct {
 	refusal string
 }
 
-// fakeReader stands in for the gos7 client. Each read takes the next entry of
-// reads, one reply per item, and fills in the items the way gos7 does: the
-// bytes of an accepted item, cut to what it asked for, or the refusal text.
-// A refused item keeps the bytes it had.
+// fakeReader stands in for the gos7 client and the PLC. Each read takes the
+// next entry of reads, one reply per item. For an accepted item the PLC sends
+// Amount elements of the item's word length, and gos7 copies them into Data,
+// cut to its length. A refused item gets the refusal text and keeps the bytes
+// it had.
 type fakeReader struct {
 	gos7.Client // the input calls only AGReadMulti here
 	reads       [][]plcReply
@@ -57,7 +58,7 @@ func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 			continue
 		}
 		data := replies[index].data
-		if item.WordLen == 0x03 { // characters: one byte each, as many as asked for
+		if item.WordLen == 0x03 { // the PLC sends Amount characters, one byte each
 			data = data[:min(len(data), item.Amount)]
 		}
 		copy(item.Data, data)
