@@ -80,7 +80,7 @@ input:
 | `consumer_group` | Consumer-group ID (offset tracking). Default `uns_plugin`. |
 | `topic` | **[DEPRECATED]** Use `umh_topic` instead. Still supported for backward compatibility. |
 | `metadata_format` | `string` (default) or `bytes` — whether a Kafka header reaches the pipeline as a string or as raw bytes. |
-| `compatibility` | Opt-in behavior changes. See [Reliable delivery](#reliable-delivery). |
+| `compatibility` | Opt-in behavior changes. See [Reliable delivery](#4-reliable-delivery). |
 
 ## 3 What the plugin does behind the scenes
 
@@ -98,16 +98,16 @@ input:
     - Every Kafka header becomes `meta(...)` for processors downstream
 
 4. **Acknowledgement — read this before you rely on it.** By default this input does **not**
-   redeliver a message your pipeline rejects. On a rejection it logs the error and stops
-   delivering; nothing is committed, so the readings are still in Kafka, but the flow does not
-   resume on its own and nothing tells you a restart is needed. Measured 2026-11-26: with one of
-   ten readings rejected, the remaining six never arrived and the flow stayed stopped until the
-   container was restarted, which then replayed everything.
-
-   A later successful acknowledgement can also commit past a rejected message, which loses it.
+   redeliver a message your pipeline rejects. A rejection commits nothing, but the next batch
+   your pipeline accepts commits every offset read so far, the rejected one included. From then
+   on the reading is lost, and a restart cannot bring it back: a restart recovers only readings
+   that are not committed yet. A rejection loses the whole batch, not only the reading that failed.
+   Measured 2026-12-01: the output rejected one of ten readings, the six readings in its batch
+   never arrived, and consumer lag read zero afterwards. An earlier run on 2026-11-26 saw the flow
+   stop after the rejection instead, until a restart replayed everything.
 
    **If you need a reading to survive a destination that rejects it**, set
-   `compatibility.reliable_delivery: true`. See [Reliable delivery](#reliable-delivery).
+   `compatibility.reliable_delivery: true`. See [Reliable delivery](#4-reliable-delivery).
 
 **Performance notes**
 - A very complex regular expression can cost CPU (back-tracking). Stick to anchored, specific patterns such as
@@ -129,18 +129,23 @@ input:
     consumer_group: "analytics_reader"
 ```
 
+The flag needs an official benthos-umh release, or a binary built with `make build`. Any other
+build refuses it at startup.
+
 The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and
 an explicit `false` all keep the previous behavior. Your existing fields, defaults, topic
 aliases and `metadata_format` work unchanged in both modes.
 
 **What changes when you enable it**
 
-- A rejected message is redelivered instead of stopping the flow, so a destination that is
-  temporarily down no longer needs an operator to restart the container.
+- A rejected message is redelivered until it is accepted instead of being lost, so a destination
+  that is temporarily down no longer costs you the readings sent while it was down.
 - A record with an empty or absent Kafka key is dropped rather than delivered. The default `.*`
   pattern used to pass such records through, and the `uns` output rejects them forever, so this
-  removes a way to stall your own flow.
-- **The input's metrics change names.** See [Metrics](#metrics) before you enable it on a flow
+  removes a way to stall your own flow. The exception is a keyless record with a Kafka header
+  named `kafka_key`: under a pattern that matches an empty key, such as `.*`, it is delivered
+  under the topic the header names if that topic matches your patterns (see Limits below).
+- **The input's metrics change names.** See [Metrics](#6-metrics) before you enable it on a flow
   that has alerts or dashboards.
 
 ## 5 Delivery guarantees
@@ -174,9 +179,10 @@ must tolerate:
 
 **Order.** Within one delivery pass, messages for a given topic arrive in the order they were
 written. A redelivery restarts at the beginning of its batch, so a consumer that tracks the
-stream sees it go backwards and repeat. The last delivery of each topic is in order, so the
-value that ends up in the UNS is the right one — but a processor that accumulates state, such as
-a counter or a projection, must tolerate the rewind as well as the duplicates.
+stream sees it go backwards and repeat. A redelivered batch can be written after a later batch
+for the same topic, so the last value written to your destination can be stale. A processor that
+accumulates state, such as a counter or a projection, must tolerate the rewind as well as the
+duplicates.
 
 **State.** The plugin keeps none. The read position lives in the Kafka consumer group and
 survives a restart. A new `consumer_group` always starts at the oldest available message, and
@@ -191,8 +197,9 @@ under `LogAppendTime` it is when the broker stored the record. Event time, if yo
 whatever your payload carries. The plugin does not read, set or reorder by event time.
 
 **Errors.** There is no retry limit and no dead-letter queue. A message your pipeline rejects
-every time is redelivered forever and holds up every later message on its partition. That
-includes a message whose Kafka key is not a valid UMH topic: this input accepts any key matching
+every time is redelivered forever, and the committed offset never moves past it. Later messages
+on its partition are still delivered for a while, but none of them is committed, and once the
+partition's buffer is full that partition stops. That includes a message whose Kafka key is not a valid UMH topic: this input accepts any key matching
 your `umh_topics` patterns, while the `uns` output accepts only the UMH topic alphabet
 (`a-z A-Z 0-9 . _ -`), so a key outside it from a third-party producer will stall the flow until
 someone intervenes. Watch consumer-group lag to detect this.
@@ -210,12 +217,14 @@ cannot process.
 This is what the input does by default, and what every flow that does not set the flag keeps
 doing.
 
-**Delivery and acknowledgement.** At-most-once. The input acknowledges a message to Kafka on its
-own schedule rather than when your pipeline finishes with it, so a reading your output refuses
-has already been committed and is never redelivered. That reading is lost.
+**Delivery and acknowledgement.** At-most-once. The input commits offsets itself when your
+pipeline acknowledges a batch. A rejected batch commits nothing, but the next batch your
+pipeline accepts commits every offset read so far, the rejected one included, so the rejected
+reading is never redelivered. That reading is lost (ENG-8191).
 
-**After a rejection.** The input stops delivering and does not resume (ENG-8191). Restart the
-flow to recover. This is not fixed on this path; `reliable_delivery: true` is the fix.
+**After a rejection.** A restart recovers only the readings that are not committed yet. Once a
+later batch has been accepted, a restart cannot bring the rejected reading back. This is not
+fixed on this path; `reliable_delivery: true` is the fix.
 
 **Duplicates.** None in normal operation, because nothing is redelivered.
 
@@ -245,7 +254,8 @@ absent counter means zero:
 - `dropped_keyless` — a record with an empty or absent Kafka key that your patterns would
   otherwise accept (for example under `.*`). Under narrower patterns, keyless records are counted
   in `redpanda_key_filtered_records_total` instead. A non-zero value means a producer is writing
-  keyless records to the topic.
+  keyless records to the topic. A keyless record whose `kafka_key` header matches your patterns
+  is delivered and is not counted here.
 - `filtered_records` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
   overrides the record key in the metadata. Remove that header from the producer.
