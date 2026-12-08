@@ -179,6 +179,7 @@ jobs:
           fi
 
       - name: Create Pull Request
+        id: create-pr
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
         with:
           path: ManagementConsole
@@ -206,3 +207,14 @@ jobs:
             schemas
             skip-changelog-guard
           draft: false
+
+      # Until this PR merges, the Management Console shows a schema version
+      # mismatch banner for instances on the new version. GitHub merges it once
+      # ManagementConsole's branch protection is satisfied; auto-merge skips no
+      # required check or review.
+      - name: Enable auto-merge
+        if: steps.create-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR_NUMBER" --repo united-manufacturing-hub/ManagementConsole --auto --squash
