@@ -137,7 +137,6 @@ env:
 	@echo "  TEST_KEPWARE_PASSWORD=mypassword"
 	@echo ""
 	@echo "S7 PLC Tests (make test-s7comm):"
-	@echo "  TEST_S7COMM_UNITTEST=true"
 	@echo "  TEST_S7_TCPDEVICE=<ip:port>"
 	@echo "  TEST_S7_RACK=<rack_number>"
 	@echo "  TEST_S7_SLOT=<slot_number>"

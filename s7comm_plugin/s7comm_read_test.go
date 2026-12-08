@@ -12,20 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/robinson/gos7"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 // plcReply is what the PLC sends for one item of a read: its bytes, or the
@@ -35,15 +31,16 @@ type plcReply struct {
 	refusal string
 }
 
-// fakeReader stands in for the gos7 client and the PLC. Each read takes the
-// next entry of reads, one reply per item. For an accepted item the PLC sends
-// Amount elements of the item's word length, and gos7 copies them into Data,
-// cut to its length. A refused item gets the refusal text and keeps the bytes
-// it had.
+// fakeReader stands in for the gos7 session behind the adapter, and for the
+// PLC. Each read takes the next entry of reads, one reply per item. For an
+// accepted item the PLC sends Amount elements of the item's word length, and
+// gos7 copies them into Data, cut to its length. A refused item gets the
+// refusal text and keeps the bytes it had.
 type fakeReader struct {
-	gos7.Client // the input calls only AGReadMulti here
-	reads       [][]plcReply
+	reads [][]plcReply
 }
+
+func (f *fakeReader) GetCPUInfo() (gos7.S7CpuInfo, error) { return gos7.S7CpuInfo{}, nil }
 
 func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	Expect(f.reads).NotTo(BeEmpty(), "more reads than the test expects")
@@ -67,18 +64,11 @@ func (f *fakeReader) AGReadMulti(items []gos7.S7DataItem, count int) error {
 	return nil
 }
 
-func readingInput(reader *fakeReader, addresses ...string) *s7comm_plugin.S7CommInput {
-	parsed, err := s7comm_plugin.ParseAddresses(addresses)
-	Expect(err).NotTo(HaveOccurred())
-	batches, err := s7comm_plugin.BuildBatches(parsed, 240)
-	Expect(err).NotTo(HaveOccurred())
+func readingInput(reader *fakeReader, addresses ...string) *input {
+	input := newTestInput(addresses, 240)
+	input.client = &gos7Client{session: reader, pduLength: 240, close: noClose}
 
-	return &s7comm_plugin.S7CommInput{
-		Client:          reader,
-		Log:             service.MockResources().Logger(),
-		ParsedAddresses: parsed,
-		Batches:         batches,
-	}
+	return input
 }
 
 func valuesOf(batch service.MessageBatch) map[string]string {
@@ -94,13 +84,6 @@ func valuesOf(batch service.MessageBatch) map[string]string {
 }
 
 var _ = Describe("S7Comm read", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-		}
-	})
-
 	It("reads a string that fills the length in its address", func() {
 		// An S7 string is its declared length, its actual length, then the text.
 		reader := &fakeReader{reads: [][]plcReply{
@@ -151,9 +134,9 @@ var _ = Describe("S7Comm read", func() {
 		}
 		reader := &fakeReader{}
 		input := readingInput(reader, addresses...)
-		Expect(input.Batches).To(HaveLen(3), "the test needs three requests")
+		Expect(input.batches).To(HaveLen(3), "the test needs three requests")
 
-		for index, request := range input.Batches {
+		for index, request := range input.batches {
 			replies := make([]plcReply, len(request))
 			for item := range replies {
 				replies[item] = plcReply{data: []byte{0x00, 0x2A}}
@@ -163,7 +146,7 @@ var _ = Describe("S7Comm read", func() {
 			}
 			reader.reads = append(reader.reads, replies)
 		}
-		refused := input.Batches[1][0].Address
+		refused := input.batches[1][0].address
 
 		batch, _, err := input.ReadBatch(context.Background())
 
