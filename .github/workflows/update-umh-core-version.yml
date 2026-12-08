@@ -208,13 +208,9 @@ jobs:
             skip-changelog-guard
           draft: false
 
-      # Until this PR merges, the Management Console shows a schema version
-      # mismatch banner for instances on the new version. GitHub merges it once
-      # ManagementConsole's branch protection is satisfied; auto-merge skips no
-      # required check or review.
       - name: Enable auto-merge
         if: steps.create-pr.outputs.pull-request-number != ''
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
           PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
-        run: gh pr merge "$PR_NUMBER" --repo united-manufacturing-hub/ManagementConsole --auto --squash
+        run: gh pr merge "$PR_NUMBER" --repo united-manufacturing-hub/ManagementConsole --auto --merge
