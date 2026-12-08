@@ -568,6 +568,11 @@ var _ = Describe("ethernetip input's log when a connect fails", func() {
 
 			fault.Disarm()
 			Expect(input.Connect(ctx)).To(Succeed())
+			// the line this row pins is the connected transport's, the mode this
+			// input runs (messagingMode unset): the unconnected transport logs
+			// "EIP unconnected session established" instead, pinned in
+			// messaging_mode_test.go, because it opens a session and never a CIP
+			// connection
 			Expect(logs.messages(slog.LevelInfo)).To(ContainElement(ContainSubstring("EIP connection established")),
 				"the input's log was not captured, so this spec proved nothing")
 			Expect(input.Close(ctx)).To(Succeed())
@@ -673,10 +678,13 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 	// asks to reconnect.
 	//
 	// DropOnGetAttribute drops every read, not only the device-property
-	// queries of the first Connect: gologix asks for the controller's
-	// firmware revision, a Get Attribute Single, before it reads a tag, and
-	// caches only an answer. So each session drops on its first read.
-	It("reconnects at most once per poll interval", func(ctx SpecContext) {
+	// queries of the first Connect. In connected mode gologix asks for the
+	// controller's firmware revision, a Get Attribute Single, before it
+	// reads a tag, and caches only an answer. In unconnected mode the item
+	// is an attribute, read with an unconnected Get Attribute Single: a tag
+	// the table does not hold would be answered with a status, which keeps
+	// the session. So each session drops on its first read.
+	DescribeTable("reconnects at most once per poll interval", func(ctx SpecContext, modeYAML string, itemsYAML string) {
 		srv := faulteip.New(GinkgoT())
 		drop := srv.DropOnGetAttribute()
 
@@ -689,10 +697,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 ethernetip:
   endpoint: "%s"
   pollRate: %d
-  tags:
-    - name: Counter
-      type: int32
-`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds()))).To(Succeed())
+%s%s`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds(), modeYAML, itemsYAML))).To(Succeed())
 		Expect(builder.AddOutputYAML("drop: {}")).To(Succeed())
 
 		stream, err := builder.Build()
@@ -725,7 +730,18 @@ ethernetip:
 
 		stop()
 		expectReleased(srv, "the stopped stream left a session open on the PLC")
-	})
+	},
+		Entry("connected", "", `
+  tags:
+    - name: Counter
+      type: int32
+`),
+		Entry("unconnected", "  messagingMode: unconnected\n", `
+  attributes:
+    - path: "1-1-1"
+      type: int16
+`),
+	)
 })
 
 var _ = Describe("ethernetip input whose session delivered a read and then dropped", func() {
@@ -771,6 +787,32 @@ var _ = Describe("ethernetip input whose session delivered a read and then dropp
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(time.Since(start)).To(BeNumerically(">=", shortPoll),
 			"the input reconnected without a pause after a session that never delivered")
+	})
+})
+
+var _ = Describe("ethernetip input whose every read fails with an error that is not a controller reply", func() {
+	// Only a CIP status the controller answered with keeps the session when
+	// no item could be read. A plain error, such as a reply that would not
+	// decode, says nothing about the session, so the input asks Benthos to
+	// reconnect and pauses a poll interval before it does.
+	It("asks to reconnect and pauses before the next Connect", func(ctx SpecContext) {
+		// the mock holds neither tag, so each Read fails with a plain error
+		// and leaves the client connected: not a transport error
+		mock := &MockCIPReader{Tags: map[string]any{}}
+		input := inputFor(controllerAt("127.0.0.1", 0))
+		input.PollRate = 0
+		input.Items = []*CIPReadItem{
+			{TagName: "first", CIPDatatype: gologix.CIPTypeDINT},
+			{TagName: "second", CIPDatatype: gologix.CIPTypeDINT},
+		}
+		input.CIP = mock
+
+		Expect(input.Connect(ctx)).To(Succeed())
+		_, _, err := input.ReadBatch(ctx)
+		Expect(err).To(MatchError(service.ErrNotConnected),
+			"a poll whose every read failed with an unclassified error kept the session")
+		Expect(mock.Connected()).To(BeFalse(), "the input asked to reconnect without dropping the session")
+		Expect(input.PauseBeforeConnect()).To(BeTrue(), "the reconnect would not wait a poll interval")
 	})
 })
 
@@ -974,14 +1016,44 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 // controlPort is the port gologix's server always listens on.
 const controlPort = 44818
 
+// controlReservation holds controlPort from the start of the suite until the
+// control binds it. The port lies in Linux's ephemeral range (32768-60999),
+// and the control is Serial, so it runs last: by then every faulteip
+// listener and client socket of the process has drawn a port from that
+// range, and one of them may hold 44818. The kernel hands out no ephemeral
+// port that a listener holds, so the reservation keeps it free.
+// controlReservationErr is why the reservation failed, for example a
+// simulator on the port; the control reports it instead of the suite.
+var (
+	controlReservation    net.Listener
+	controlReservationErr error
+)
+
+// Serial specs run on process 1 only, so only process 1 reserves the port.
+var _ = BeforeSuite(func() {
+	if GinkgoParallelProcess() != 1 {
+		return
+	}
+	controlReservation, controlReservationErr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
+	DeferCleanup(func() {
+		if controlReservation != nil {
+			_ = controlReservation.Close()
+		}
+	})
+})
+
 var startControl = sync.OnceValue(func() error {
 	// a simulator or a stale process on the port would answer in the
-	// control's place, so the port must be free before the server binds it
-	probe, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
-	if err != nil {
-		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, err)
+	// control's place, so the port must be free before the server binds it;
+	// the reservation proves it was, and is released for the server
+	if controlReservationErr != nil {
+		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, controlReservationErr)
 	}
-	err = probe.Close()
+	if controlReservation == nil {
+		return fmt.Errorf("could not set the test up: port %d was not reserved on parallel process %d", controlPort, GinkgoParallelProcess())
+	}
+	err := controlReservation.Close()
+	controlReservation = nil
 	if err != nil {
 		return fmt.Errorf("could not set the test up: %w", err)
 	}
