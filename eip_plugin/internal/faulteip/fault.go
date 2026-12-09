@@ -67,6 +67,7 @@ const (
 	faultDropOnGetAttribute
 	faultRefuseTagRead
 	faultPartialTagRead
+	faultRouteRefuseTagRead
 )
 
 // slot is the request a fault answers in place of the honest server. A slot
@@ -105,6 +106,7 @@ var kinds = map[faultKind]kindInfo{
 	faultDropOnGetAttribute:           {name: "DropOnGetAttribute", slot: slotGetAttribute},
 	faultRefuseTagRead:                {name: "RefuseTagRead", slot: slotTagRead},
 	faultPartialTagRead:               {name: "PartialTagRead", slot: slotTagRead},
+	faultRouteRefuseTagRead:           {name: "RouteRefuseTagRead", slot: slotTagRead},
 }
 
 func (k faultKind) info() kindInfo {
@@ -343,6 +345,24 @@ func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fau
 	}
 
 	return s.armRefusal(&Fault{kind: faultRefuseTagRead, tag: tag}, refusal{status: status, additional: additional})
+}
+
+// RouteRefuseTagRead answers every Unconnected Send that carries a read of
+// the tag with the Unconnected Send's own reply, service 0xD2: the given CIP
+// general status, its additional status words in wire order and the
+// remaining path size, as the Connection Manager answers a request it could
+// not route. Volume 1 Table 3-5.24 sends the remaining path size with routing
+// errors only, such as general status 0x01 with 0x0311, so arm it with one.
+// The tag is the handle [Server.PutTag] handed back, as for RefuseTagRead,
+// and the session stays registered and its socket open.
+func (s *Server) RouteRefuseTagRead(tag *Tag, status byte, remainingPathSize byte, additional ...uint16) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultRouteRefuseTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+
+	return s.armRefusal(&Fault{kind: faultRouteRefuseTagRead, tag: tag}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
 }
 
 // PartialTagRead answers the tag's Read Tag with general status 0x06 and the

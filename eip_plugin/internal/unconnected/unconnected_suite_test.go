@@ -25,3 +25,12 @@ func TestUnconnected(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Unconnected Suite")
 }
+
+// statusPresent reports whether err carries a CIP status, the question
+// StatusOf answers with its second return value. Specs that only ask the
+// question read better for it.
+func statusPresent(err error) bool {
+	_, ok := StatusOf(err)
+
+	return ok
+}

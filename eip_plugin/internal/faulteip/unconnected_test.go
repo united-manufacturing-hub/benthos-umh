@@ -638,6 +638,82 @@ func TestRefuseTagReadSendsTheStatusItWasArmedWith(t *testing.T) {
 	}
 }
 
+// TestRouteRefuseTagReadSendsTheUnconnectedSendReply pins the routing
+// refusal on the wire: the reply service is the Unconnected Send's own,
+// 0xD2, not the embedded read's, and the remaining path size follows the
+// status words. Another tag is still served from the table.
+func TestRouteRefuseTagReadSendsTheUnconnectedSendReply(t *testing.T) {
+	srv := faulteip.New(t)
+	dint := dintTag(srv, "dint")
+	dintTag(srv, "real")
+	refuse := srv.RouteRefuseTagRead(dint, 0x01, 3, 0x0311)
+	conn, handle := dialSession(t, srv)
+	c := waitForConn(t, srv)
+
+	routingReply := rrCIP([]byte{0xD2, 0x00, 0x01, 0x01, 0x11, 0x03, 0x03})
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(readTagRequest(tagPath("dint"), 1)), routingReply)
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(getAttrSingleRequest(tagPath("dint"))), routingReply)
+	expectUnconnectedReply(t, conn, handle,
+		unconnectedSendBody(readTagRequest(tagPath("real"), 1)), dint12345ReadReply())
+	if refuse.Count() != 2 {
+		t.Errorf("Count = %d, want 2: the refusal must answer both reads of its own tag and nothing else", refuse.Count())
+	}
+	if !c.Open() {
+		t.Error("the server closed the connection on a refused read")
+	}
+}
+
+// TestRouteRefuseTagReadGuards pins the arm-time guards RouteRefuseTagRead
+// shares with RefuseTagRead: a nil handle, a success status and more than
+// 255 additional words each fail the test and arm nothing.
+func TestRouteRefuseTagReadGuards(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		arm  func(srv *faulteip.Server, tag *faulteip.Tag)
+		want []string
+	}{
+		{
+			"a nil tag",
+			func(srv *faulteip.Server, _ *faulteip.Tag) { srv.RouteRefuseTagRead(nil, 0x01, 3, 0x0311) },
+			[]string{"nil"},
+		},
+		{
+			"a success status",
+			func(srv *faulteip.Server, tag *faulteip.Tag) { srv.RouteRefuseTagRead(tag, 0x00, 3) },
+			[]string{"0x00", "success"},
+		},
+		{
+			"256 additional words",
+			func(srv *faulteip.Server, tag *faulteip.Tag) {
+				srv.RouteRefuseTagRead(tag, 0x01, 3, make([]uint16, 256)...)
+			},
+			[]string{"256"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := newFakeTB(t)
+			srv := faulteip.New(tb)
+			tag := dintTag(srv, "dint")
+
+			tt.arm(srv, tag)
+			for _, want := range tt.want {
+				if !strings.Contains(tb.fatal.String(), want) {
+					t.Errorf("arming the refusal did not fail the test with %q; Fatalf got %q", want, tb.fatal.String())
+				}
+			}
+
+			// the arming that failed left no refusal: the tag reads from the
+			// table
+			conn, handle := dialSession(t, srv)
+			expectUnconnectedReply(t, conn, handle,
+				unconnectedSendBody(readTagRequest(tagPath("dint"), 1)),
+				dint12345ReadReply())
+		})
+	}
+}
+
 // TestTagRefusalGuards pins the arm-time guards of the tag read refusal. A
 // nil tag, a replaced tag and another server's tag can never fire. A success
 // status accepts the read it is armed to refuse. A partial-transfer status

@@ -278,8 +278,8 @@ var _ = Describe("Client", func() {
 			_, err := client.GetAttrSingle(1, 1, 1)
 			Expect(err).To(MatchError(ContainSubstring("not connected")),
 				"GetAttrSingle without a session did not return the not-connected error")
-			Expect(IsStatusReply(err)).To(BeFalse(), "IsStatusReply took the client's own not-connected error for a controller reply")
-			Expect(IsStatusReply(nil)).To(BeFalse(), "IsStatusReply took a nil error for a controller reply")
+			Expect(statusPresent(err)).To(BeFalse(), "StatusOf took the client's own not-connected error for a controller reply")
+			Expect(statusPresent(nil)).To(BeFalse(), "StatusOf took a nil error for a controller reply")
 			Expect(srv.Conns()).To(BeEmpty(), "the read opened connections of its own, want none")
 		})
 	})
