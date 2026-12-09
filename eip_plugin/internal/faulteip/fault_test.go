@@ -17,6 +17,7 @@ package faulteip_test
 import (
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,7 +72,9 @@ type forwardOpenFault struct {
 
 var forwardOpenFaults = []forwardOpenFault{
 	{
-		"RefuseForwardOpen", (*faulteip.Server).RefuseForwardOpen,
+		"RefuseForwardOpen", func(s *faulteip.Server) *faulteip.Fault {
+			return s.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
+		},
 		"bad status on response status: Connection failure", 1, false,
 	},
 	{
@@ -155,7 +158,7 @@ func TestForwardOpenFaultsReachGologix(t *testing.T) {
 func TestAnArmedFaultAnswersEveryConnection(t *testing.T) {
 	srv := faulteip.New(t)
 	oldConn, oldHandle := dialSession(t, srv)
-	fault := srv.RefuseForwardOpen()
+	fault := srv.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 	newConn, newHandle := dialSession(t, srv)
 
 	expectRefused(t, oldConn, oldHandle)
@@ -166,18 +169,18 @@ func TestAnArmedFaultAnswersEveryConnection(t *testing.T) {
 }
 
 // expectRefused sends a Forward Open and fails the test unless the reply
-// refuses it with CIP general status 0x01.
+// refuses it with statusConnectionFailure.
 func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 	t.Helper()
 
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1, triad{})})
 	reply, body, ok := readReply(conn, within)
 	// the CIP reply starts after the two item headers: service, reserved,
 	// then the general status
 	const cip = 16
-	if !ok || reply.status != 0 || len(body) < cip+3 || body[cip] != serviceForwardOpen|0x80 || body[cip+2] != 0x01 {
-		t.Fatalf("Forward Open reply ok = %v, status 0x%04X, body % X; want CIP general status 0x01",
-			ok, reply.status, body)
+	if !ok || reply.status != 0 || len(body) < cip+3 || body[cip] != serviceForwardOpen|0x80 || body[cip+2] != statusConnectionFailure {
+		t.Fatalf("Forward Open reply ok = %v, status 0x%04X, body % X; want CIP general status 0x%02X",
+			ok, reply.status, body, statusConnectionFailure)
 	}
 }
 
@@ -186,7 +189,7 @@ func expectRefused(t *testing.T, conn net.Conn, handle uint32) {
 // so that fault alone does not make a connect fail.
 func TestRefuseLargeForwardOpenOpensTheStandardOne(t *testing.T) {
 	srv := faulteip.New(t)
-	fault := srv.RefuseLargeForwardOpen()
+	fault := srv.RefuseLargeForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 	client := newClient(t, srv)
 
 	if err := client.Connect(); err != nil {
@@ -221,7 +224,7 @@ func TestFaultIsCountedBeforeTheClientSeesIt(t *testing.T) {
 	t.Run("refusal", func(t *testing.T) {
 		for i := range runs {
 			srv := faulteip.New(t)
-			refuse := srv.RefuseForwardOpen()
+			refuse := srv.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 			client := newClient(t, srv)
 			// standard Forward Open only, so the refusal is the last reply
 			client.ConnectionSize = 511
@@ -263,7 +266,7 @@ func TestFaultIsCountedBeforeTheClientSeesIt(t *testing.T) {
 // keeps the count, and frees the slot.
 func TestDisarmLeavesAnHonestServer(t *testing.T) {
 	srv := faulteip.New(t)
-	fault := srv.RefuseForwardOpen()
+	fault := srv.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 	fault.Disarm()
 
 	client := newClient(t, srv)
@@ -279,6 +282,93 @@ func TestDisarmLeavesAnHonestServer(t *testing.T) {
 	// the slot is free again
 	again := srv.FailForwardOpenEncapsulation()
 	again.Disarm()
+}
+
+// TestDisarmRemovesOnlyTheDisarmedFault pins Disarm's multi-fault path: a
+// slot can hold two faults that answer different variants, and Disarm
+// removes the fault it is called on, not whichever sits first in the slot.
+// Every other Disarm test disarms a slot's only fault, which cannot tell
+// the two apart.
+func TestDisarmRemovesOnlyTheDisarmedFault(t *testing.T) {
+	srv := faulteip.New(t)
+	// the remaining path sizes differ, so the reply shows which fault answered
+	const standardRemaining, largeRemaining byte = 1, 2
+	standard := srv.RefuseForwardOpen(statusConnectionFailure, standardRemaining, extMiscellaneous)
+	large := srv.RefuseLargeForwardOpen(statusConnectionFailure, largeRemaining, extInvalidConnectionSize, maxConnectionSize)
+
+	large.Disarm()
+
+	// the Large Forward Open falls through to the fault that answers every
+	// variant, and carries that fault's words, not the disarmed one's
+	conn, handle := dialSession(t, srv)
+	want := triad{serial: 0x5B5B, vendor: 0x1111, originator: 0x5B5B5B5B}
+	r := sendForwardOpen(t, conn, handle, serviceLargeFwdOpen, want)
+	if r.generalStatus != statusConnectionFailure || !slices.Equal(r.additional, []uint16{extMiscellaneous}) ||
+		r.remainingPath != standardRemaining || r.triad != want {
+		t.Fatalf("after Disarm the Large Forward Open was answered with %+v; want the standard fault's refusal", r)
+	}
+	if large.Count() != 0 {
+		t.Errorf("the disarmed fault answered: Count = %d, want 0", large.Count())
+	}
+	if standard.Count() != 1 {
+		t.Errorf("the surviving fault's Count = %d, want 1", standard.Count())
+	}
+
+	// the surviving fault is disarmed by its own call, and the slot is then
+	// free for an honest server
+	standard.Disarm()
+	client := newClient(t, srv)
+	if err := client.Connect(); err != nil {
+		t.Fatalf("Connect after both faults were disarmed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect() })
+}
+
+// TestFaultsInDifferentSlotsArmTogether pins that the arming conflict scan
+// looks only at the slot the fault answers: a RegisterSession fault and a
+// Forward Open one answer different requests, so both arm on one server and
+// each answers its own request. A scan that cannot tell the slots apart
+// refuses the second arm, because both kinds answer every request in their
+// slot, so the conflict rule calls them a clash.
+func TestFaultsInDifferentSlotsArmTogether(t *testing.T) {
+	tb := newFakeTB(t)
+	srv := faulteip.New(tb)
+
+	register := srv.RefuseRegisterSession()
+	forward := srv.RefuseForwardOpen(statusConnectionFailure, customerRemainingPath, extMiscellaneous)
+	if tb.fatal.Len() > 0 {
+		t.Fatalf("arming faults in different slots failed the test; Fatalf got %q", tb.fatal.String())
+	}
+
+	// the RegisterSession fault answers in its own slot
+	conn, err := dialRaw(srv)
+	if err != nil {
+		t.Fatalf("could not set the test up: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	send(t, conn, request{cmd: cmdRegister, body: []byte{1, 0, 0, 0}})
+	reply, _, ok := readReply(conn, within)
+	if !ok || reply.status != 0x69 {
+		t.Fatalf("RegisterSession: ok = %v, status 0x%02X, want the armed 0x69", ok, reply.status)
+	}
+	if register.Count() != 1 {
+		t.Errorf("the RegisterSession fault's Count = %d, want 1", register.Count())
+	}
+
+	// the Forward Open fault answers in its own slot. The RegisterSession
+	// fault must be disarmed first, or no session can be registered at all;
+	// disarming it must not touch the fault in the other slot.
+	register.Disarm()
+	foConn, handle := dialSession(t, srv)
+	want := testTriad(serviceForwardOpen)
+	r := sendForwardOpen(t, foConn, handle, serviceForwardOpen, want)
+	if r.generalStatus != statusConnectionFailure || !slices.Equal(r.additional, []uint16{extMiscellaneous}) ||
+		r.remainingPath != customerRemainingPath || r.triad != want {
+		t.Fatalf("the Forward Open was not refused by the fault armed beside the RegisterSession one; reply %+v", r)
+	}
+	if forward.Count() != 1 {
+		t.Errorf("the Forward Open fault's Count = %d, want 1", forward.Count())
+	}
 }
 
 // TestDropIsNotAClientClose pins that a socket a drop fault closed is reported
@@ -302,18 +392,18 @@ func TestDropIsNotAClientClose(t *testing.T) {
 	if closedWithin(c.ClosedByClient(), openFor) {
 		t.Fatal("the server's own drop was reported as a client close")
 	}
-	if len(srv.OpenTCPConnections()) != 0 {
-		t.Errorf("OpenTCPConnections lists %d connections after the drop, want 0", len(srv.OpenTCPConnections()))
+	if len(srv.OpenConns()) != 0 {
+		t.Errorf("OpenConns lists %d connections after the drop, want 0", len(srv.OpenConns()))
 	}
 }
 
-// TestArmingAnArmedRequestFails pins that two faults never share a request.
+// TestArmingAnArmedRequestFails pins that two faults with the same precedence
+// cannot share a request.
 func TestArmingAnArmedRequestFails(t *testing.T) {
-	tb := &fakeTB{}
+	tb := newFakeTB(t)
 	srv := faulteip.New(tb)
-	t.Cleanup(tb.runCleanups)
 
-	first := srv.RefuseForwardOpen()
+	first := srv.RefuseForwardOpen(statusConnectionFailure, noRemainingPath, extConnectionInUse)
 	_ = srv.FailForwardOpenEncapsulation()
 	if !strings.Contains(tb.fatal.String(), "already armed") {
 		t.Fatalf("arming a second Forward Open fault did not fail the test; Fatalf got %q", tb.fatal.String())
@@ -372,6 +462,9 @@ func TestEveryFaultHasARow(t *testing.T) {
 		"NeverAnswerRegisterSession": "TestNeverAnswerRegisterSessionTimesOutBeforeASession",
 		"RefuseRegisterSession":      "TestRefuseRegisterSessionLeavesNoSession",
 		"DropOnGetAttribute":         "TestDropIsNotAClientClose",
+		"RefuseTagRead":              "TestRefuseTagReadSendsTheStatusItWasArmedWith",
+		"PartialTagRead":             "TestPartialTagReadSendsTheStatusAndTheBytesThatFit",
+		"RouteRefuseTagRead":         "TestRouteRefuseTagReadSendsTheUnconnectedSendReply",
 	}
 	for _, f := range forwardOpenFaults {
 		covered[f.name] = "TestForwardOpenFaultsReachGologix/" + f.name

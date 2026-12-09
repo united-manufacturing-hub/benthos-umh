@@ -22,3 +22,21 @@ import "time"
 func (g *EIPInput) SetSocketTimeout(d time.Duration) {
 	g.socketTimeout = d
 }
+
+// PauseBeforeConnect reports whether the next Connect waits a poll interval
+// first, as ReadBatch arranges when it asks Benthos to reconnect.
+func (g *EIPInput) PauseBeforeConnect() bool {
+	return g.pauseBeforeConnect
+}
+
+// RefusalStatus exposes refusalStatus, the CIP status a transport's error
+// carries.
+type RefusalStatus = refusalStatus
+
+// RefusalStatusOf exposes refusalStatusOf, which reads a RefusalStatus out
+// of either transport's error.
+var RefusalStatusOf = refusalStatusOf
+
+// ForwardOpenRefused exposes forwardOpenRefused, which tells a refused
+// Forward Open from the connect path's other failures.
+var ForwardOpenRefused = forwardOpenRefused

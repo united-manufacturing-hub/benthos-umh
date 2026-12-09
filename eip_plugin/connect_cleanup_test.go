@@ -77,7 +77,7 @@ import (
 //   - EIP-SES-07, O, Table 2-4.7: "Requested protocol version shall be set to
 //     1. Session options shall be set to 0". Checked by the originator spec
 //     "sends Status 0, Options 0 and its session handle in every request",
-//     on [faulteip.TCPConnection.RegisterOptionFlags].
+//     on [faulteip.Conn.RegisterOptionFlags].
 //   - EIP-END-01, O, §2-5.3: "Sessions shall be terminated in either of two
 //     ways: The originator or target shall close the underlying TCP
 //     connection. [...]" NOTE: "The second method [UnRegisterSession] is
@@ -154,7 +154,9 @@ type refusal struct {
 
 var (
 	cipRefusal = refusal{
-		arm: (*faulteip.Server).RefuseForwardOpen,
+		// general status 0x01 "connection failure", extended status 0x0100
+		// "connection in use or duplicate Forward Open" (CIP Vol. 1 Table 3-5.29)
+		arm: func(s *faulteip.Server) *faulteip.Fault { return s.RefuseForwardOpen(0x01, 0, 0x0100) },
 		err: "bad status on response status: Connection failure",
 	}
 	encapsulationError = refusal{
@@ -237,10 +239,10 @@ func inputAt(srv *faulteip.Server) *EIPInput {
 
 // lastConn is the connection the latest connect opened, after checking that
 // every connect so far opened exactly one connection.
-func lastConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
+func lastConn(srv *faulteip.Server, connects int) *faulteip.Conn {
 	GinkgoHelper()
 
-	conns := srv.TCPConnections()
+	conns := srv.Conns()
 	Expect(conns).To(HaveLen(connects), "each connect should open exactly one TCP connection")
 
 	return conns[connects-1]
@@ -248,7 +250,7 @@ func lastConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
 
 // newestConn is lastConn, after also checking that the server registered a
 // session on it.
-func newestConn(srv *faulteip.Server, connects int) *faulteip.TCPConnection {
+func newestConn(srv *faulteip.Server, connects int) *faulteip.Conn {
 	GinkgoHelper()
 
 	c := lastConn(srv, connects)
@@ -286,7 +288,7 @@ func sampleConns(srv *faulteip.Server, d time.Duration) []connTimes {
 	var seen []connTimes
 	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		now := time.Now()
-		for i, c := range srv.TCPConnections() {
+		for i, c := range srv.Conns() {
 			if i == len(seen) {
 				seen = append(seen, connTimes{opened: now})
 			}
@@ -415,7 +417,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// that waited for the next attempt would fail here.
 	It("leaves nothing open when the input is closed after a failed connect", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := cipRefusal.arm(srv)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
@@ -459,7 +461,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
 		Label("known-bug"), func() {
 			srv := faulteip.New(GinkgoT())
-			fault := srv.RefuseForwardOpen()
+			fault := cipRefusal.arm(srv)
 			client := gologix.NewClient(srv.Host())
 			client.Controller = *controllerAt(srv.Host(), srv.Port())
 			client.Logger = slog.New(slog.DiscardHandler)
@@ -566,11 +568,16 @@ var _ = Describe("ethernetip input's log when a connect fails", func() {
 
 			fault.Disarm()
 			Expect(input.Connect(ctx)).To(Succeed())
+			// the line this row pins is the connected transport's, the mode this
+			// input runs (messagingMode unset): the unconnected transport logs
+			// "EIP unconnected session established" instead, pinned in
+			// messaging_mode_test.go, because it opens a session and never a CIP
+			// connection
 			Expect(logs.messages(slog.LevelInfo)).To(ContainElement(ContainSubstring("EIP connection established")),
 				"the input's log was not captured, so this spec proved nothing")
 			Expect(input.Close(ctx)).To(Succeed())
 		},
-		Entry("PLC refuses the connection", (*faulteip.Server).RefuseForwardOpen, cipRefusal.err),
+		Entry("PLC refuses the connection", cipRefusal.arm, cipRefusal.err),
 		Entry("PLC drops the session while the input reads device properties",
 			(*faulteip.Server).DropOnGetAttribute, "lost connection while reading device properties"),
 	)
@@ -590,11 +597,11 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 		Expect(input.Connect(ctx)).To(Succeed())
 		// the state gologix leaves after a transport error
 		Expect(input.CIP.Disconnect()).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := cipRefusal.arm(srv)
 
 		_, _, err := input.ReadBatch(ctx)
 		Expect(err).To(MatchError(service.ErrNotConnected))
-		Expect(srv.TCPConnections()).To(HaveLen(1), "ReadBatch opened a connection of its own")
+		Expect(srv.Conns()).To(HaveLen(1), "ReadBatch opened a connection of its own")
 		Expect(refuse.Fired()).To(BeFalse(), "ReadBatch tried to connect")
 		expectReleased(srv, "ReadBatch left a socket open")
 	})
@@ -612,7 +619,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that refuse
 		DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
 
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseForwardOpen()
+		fault := cipRefusal.arm(srv)
 
 		builder := service.NewStreamBuilder()
 		Expect(builder.SetLoggerYAML("level: none")).To(Succeed())
@@ -631,13 +638,13 @@ ethernetip:
 		stop := runStream(ctx, stream)
 
 		const retries = 4
-		Eventually(func() int { return len(srv.TCPConnections()) }).
+		Eventually(func() int { return len(srv.Conns()) }).
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
 		// the newest connection may still be mid-connect; every earlier one
 		// has finished its attempt
 		fired := 0
-		for i, c := range srv.TCPConnections()[:retries-1] {
+		for i, c := range srv.Conns()[:retries-1] {
 			large, standard := cipRefusal.forwardOpens(i + 1)
 			fired += large + standard
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered", i+1)
@@ -671,10 +678,13 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 	// asks to reconnect.
 	//
 	// DropOnGetAttribute drops every read, not only the device-property
-	// queries of the first Connect: gologix asks for the controller's
-	// firmware revision, a Get Attribute Single, before it reads a tag, and
-	// caches only an answer. So each session drops on its first read.
-	It("reconnects at most once per poll interval", func(ctx SpecContext) {
+	// queries of the first Connect. In connected mode gologix asks for the
+	// controller's firmware revision, a Get Attribute Single, before it
+	// reads a tag, and caches only an answer. In unconnected mode the item
+	// is an attribute, read with an unconnected Get Attribute Single: a tag
+	// the table does not hold would be answered with a status, which keeps
+	// the session. So each session drops on its first read.
+	DescribeTable("reconnects at most once per poll interval", func(ctx SpecContext, modeYAML string, itemsYAML string) {
 		srv := faulteip.New(GinkgoT())
 		drop := srv.DropOnGetAttribute()
 
@@ -687,10 +697,7 @@ var _ = Describe("ethernetip input in a running stream against a PLC that drops 
 ethernetip:
   endpoint: "%s"
   pollRate: %d
-  tags:
-    - name: Counter
-      type: int32
-`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds()))).To(Succeed())
+%s%s`, net.JoinHostPort(srv.Host(), strconv.Itoa(int(srv.Port()))), pollRate.Milliseconds(), modeYAML, itemsYAML))).To(Succeed())
 		Expect(builder.AddOutputYAML("drop: {}")).To(Succeed())
 
 		stream, err := builder.Build()
@@ -702,7 +709,7 @@ ethernetip:
 		seen := sampleConns(srv, window)
 		// at most one connection per poll interval, plus the first one and
 		// slack for a loaded runner
-		Expect(len(srv.TCPConnections())).To(BeNumerically("<=", int(window/pollRate)+2),
+		Expect(len(srv.Conns())).To(BeNumerically("<=", int(window/pollRate)+2),
 			"the input reconnected faster than its poll interval")
 		Expect(drop.Count()).To(BeNumerically(">=", 2), "the PLC dropped too few reads, so this spec proved nothing")
 
@@ -719,11 +726,22 @@ ethernetip:
 			gaps++
 		}
 		Expect(gaps).To(BeNumerically(">=", 1), "no reconnect after a dropped read was seen, so this spec proved nothing")
-		Expect(len(srv.OpenTCPConnections())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
+		Expect(len(srv.OpenConns())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
 
 		stop()
 		expectReleased(srv, "the stopped stream left a session open on the PLC")
-	})
+	},
+		Entry("connected", "", `
+  tags:
+    - name: Counter
+      type: int32
+`),
+		Entry("unconnected", "  messagingMode: unconnected\n", `
+  attributes:
+    - path: "1-1-1"
+      type: int16
+`),
+	)
 })
 
 var _ = Describe("ethernetip input whose session delivered a read and then dropped", func() {
@@ -769,6 +787,32 @@ var _ = Describe("ethernetip input whose session delivered a read and then dropp
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(time.Since(start)).To(BeNumerically(">=", shortPoll),
 			"the input reconnected without a pause after a session that never delivered")
+	})
+})
+
+var _ = Describe("ethernetip input whose every read fails with an error that is not a controller reply", func() {
+	// Only a CIP status the controller answered with keeps the session when
+	// no item could be read. A plain error, such as a reply that would not
+	// decode, says nothing about the session, so the input asks Benthos to
+	// reconnect and pauses a poll interval before it does.
+	It("asks to reconnect and pauses before the next Connect", func(ctx SpecContext) {
+		// the mock holds neither tag, so each Read fails with a plain error
+		// and leaves the client connected: not a transport error
+		mock := &MockCIPReader{Tags: map[string]any{}}
+		input := inputFor(controllerAt("127.0.0.1", 0))
+		input.PollRate = 0
+		input.Items = []*CIPReadItem{
+			{TagName: "first", CIPDatatype: gologix.CIPTypeDINT},
+			{TagName: "second", CIPDatatype: gologix.CIPTypeDINT},
+		}
+		input.CIP = mock
+
+		Expect(input.Connect(ctx)).To(Succeed())
+		_, _, err := input.ReadBatch(ctx)
+		Expect(err).To(MatchError(service.ErrNotConnected),
+			"a poll whose every read failed with an unclassified error kept the session")
+		Expect(mock.Connected()).To(BeFalse(), "the input asked to reconnect without dropping the session")
+		Expect(input.PauseBeforeConnect()).To(BeTrue(), "the reconnect would not wait a poll interval")
 	})
 })
 
@@ -828,13 +872,13 @@ var _ = Describe("ethernetip input against the originator clauses of Volume 2", 
 
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.Close(ctx)).To(Succeed())
-		refuse := srv.RefuseForwardOpen()
+		refuse := cipRefusal.arm(srv)
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
 		refuse.Disarm()
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.Close(ctx)).To(Succeed())
 
-		conns := srv.TCPConnections()
+		conns := srv.Conns()
 		Expect(conns).To(HaveLen(3))
 		for i, c := range conns {
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered, so this spec proved nothing", i+1)
@@ -931,7 +975,8 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	// socket. The cleanup must not fire on the refused first try.
 	It("connects through the standard Forward Open when the PLC refuses only the Large one", func(ctx SpecContext) {
 		srv := faulteip.New(GinkgoT())
-		fault := srv.RefuseLargeForwardOpen()
+		// cipRefusal's status, on the Large Forward Open only
+		fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0100)
 		input := inputAt(srv)
 
 		Expect(input.Connect(ctx)).To(Succeed())
@@ -956,7 +1001,7 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 		Expect(input.Close(ctx)).To(Succeed())
 		Expect(input.Connect(ctx)).To(Succeed())
 
-		first := srv.TCPConnections()[0]
+		first := srv.Conns()[0]
 		Eventually(first.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 		second := newestConn(srv, 2)
 		Consistently(second.ClosedByClient()).WithTimeout(stayOpenFor).ShouldNot(BeClosed())
@@ -968,17 +1013,48 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 	})
 })
 
-// controlPort is the port gologix's server always listens on.
+// controlPort is the TCP port gologix's ListenAndServe binds, the EtherNet/IP
+// default. It also binds UDP port 2222.
 const controlPort = 44818
+
+// controlReservation holds controlPort from the start of the suite until the
+// control binds it. The port lies in Linux's ephemeral range (32768-60999),
+// and the control is Serial, so it runs last: by then every faulteip
+// listener and client socket of the process has drawn a port from that
+// range, and one of them may hold 44818. The kernel hands out no ephemeral
+// port that a listener holds, so the reservation keeps it free.
+// controlReservationErr is why the reservation failed, for example a
+// simulator on the port; the control reports it instead of the suite.
+var (
+	controlReservation    net.Listener
+	controlReservationErr error
+)
+
+// Serial specs run on process 1 only, so only process 1 reserves the port.
+var _ = BeforeSuite(func() {
+	if GinkgoParallelProcess() != 1 {
+		return
+	}
+	controlReservation, controlReservationErr = net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
+	DeferCleanup(func() {
+		if controlReservation != nil {
+			_ = controlReservation.Close()
+		}
+	})
+})
 
 var startControl = sync.OnceValue(func() error {
 	// a simulator or a stale process on the port would answer in the
-	// control's place, so the port must be free before the server binds it
-	probe, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(controlPort)))
-	if err != nil {
-		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, err)
+	// control's place, so the port must be free before the server binds it;
+	// the reservation proves it was, and is released for the server
+	if controlReservationErr != nil {
+		return fmt.Errorf("could not set the test up: port %d is taken: %w", controlPort, controlReservationErr)
 	}
-	err = probe.Close()
+	if controlReservation == nil {
+		return fmt.Errorf("could not set the test up: port %d was not reserved on parallel process %d", controlPort, GinkgoParallelProcess())
+	}
+	err := controlReservation.Close()
+	controlReservation = nil
 	if err != nil {
 		return fmt.Errorf("could not set the test up: %w", err)
 	}
@@ -994,11 +1070,11 @@ var startControl = sync.OnceValue(func() error {
 
 	srv := gologix.NewServer(&r)
 	srv.Logger = slog.New(slog.DiscardHandler)
-	// gologix's server has no way to stop; it runs until the test process
-	// ends. Serve returns only when it could not start, for example when
-	// its UDP port 2222 is taken.
+	// The test never closes the server's listeners, so the server runs until
+	// the test process ends. ListenAndServe returns early only when it could
+	// not start, for example when its UDP port 2222 is taken.
 	served := make(chan error, 1)
-	go func() { served <- srv.Serve() }()
+	go func() { served <- srv.ListenAndServe() }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -1026,8 +1102,8 @@ var startControl = sync.OnceValue(func() error {
 // comes from the same project as the gologix client, so a protocol misreading
 // the two share passes both. ENG-8441 tracks a control built on another stack.
 //
-// It is Serial because the server binds the fixed EtherNet/IP port 44818, so
-// only one may run per machine.
+// It is Serial because the control is started with ListenAndServe, which binds
+// the fixed EtherNet/IP ports 44818 and 2222, so only one may run per machine.
 var _ = Describe("ethernetip input against gologix's server (control)", Serial, Label("control"), func() {
 	It("connects, reads a tag, and connects again after Close", func(ctx SpecContext) {
 		Expect(startControl()).To(Succeed())

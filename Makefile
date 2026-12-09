@@ -94,8 +94,9 @@ test: setup-test-deps
 test-schema-export: $(GOTESTSUM)
 	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
 
-# faulteip's tests use plain testing, which Ginkgo cannot report, so gotestsum
-# runs them and writes their JUnit report.
+# faulteip's tests use plain testing, which Ginkgo cannot report, so
+# gotestsum runs them and writes their JUnit report; every other eip package,
+# unconnected included, is a Ginkgo suite.
 .PHONY: test-eip
 test-eip: $(GOTESTSUM)
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip ./eip_plugin/...

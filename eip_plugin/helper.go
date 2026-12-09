@@ -31,6 +31,9 @@ import (
 // into a *gologix.Controller struct, which is needed for connection
 // - `endpoint` consists of the ip-address and if provided the port
 // otherwise it will just use the default-port 44818
+//
+// The even-byte guard of the path is not here: NewEthernetIPInput refuses
+// an odd path, or warns while allowOddLengthPath is set.
 func parseController(endpoint string, pathStr string) (*gologix.Controller, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -57,22 +60,29 @@ func parseController(endpoint string, pathStr string) (*gologix.Controller, erro
 }
 
 // buildCIPPath is used to parse the CIP Path, which consists of an addressing
-// like <rack,slot> and is set by default to `1,0`
+// like <port,slot> and is set by default to `1,0`. The empty path is a valid
+// zero-length route path for devices that need no routing, such as gologix's
+// own Micro820 example, so it returns an empty buffer instead of failing.
+// Only the exact empty string is that path: " " is an element "" and fails.
+//
+// It only parses: the even-byte guard, with its allowOddLengthPath escape
+// hatch, lives in NewEthernetIPInput, which refuses an odd path or warns
+// while the hatch is set.
 func buildCIPPath(pathStr string) (*bytes.Buffer, error) {
 	if pathStr == "" {
-		return nil, fmt.Errorf("path is empty")
-	}
-
-	parts := strings.Split(pathStr, ",")
-	if len(parts) == 0 {
-		return nil, fmt.Errorf("empty CIP Path from split strings")
+		// gologix substitutes a default backplane path when Path is nil, so a
+		// device that needs no route path must reach Controller.Path as a
+		// zero-length buffer, never as nil.
+		return new(bytes.Buffer), nil
 	}
 
 	path := new(bytes.Buffer)
-	for _, p := range parts {
-		val, err := strconv.ParseUint(p, 10, 8)
+	for _, p := range strings.Split(pathStr, ",") {
+		// gologix's own ParsePath strips spaces too, so "1, 0" is "1,0"
+		element := strings.TrimSpace(p)
+		val, err := strconv.ParseUint(element, 10, 8)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid CIP path %q: element %q is not a number from 0 to 255", pathStr, element)
 		}
 		path.WriteByte(byte(val))
 	}

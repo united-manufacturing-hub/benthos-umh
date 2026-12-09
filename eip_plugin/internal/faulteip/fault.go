@@ -27,8 +27,30 @@ type Fault struct {
 	kind faultKind
 	srv  *Server
 
+	// refusal is what a refuse kind answers with; nil for every other kind
+	refusal *refusal
+
+	// tag is the tag a tag read refusal answers the reads of, or nil.
+	tag *Tag
+
+	// keep is how many bytes of the tag's value a PartialTagRead answer
+	// carries: the part that fits into a reply the controller would not have
+	// had room for. Only faultPartialTagRead reads it.
+	keep int
+
 	mu   sync.Mutex
 	hits int
+}
+
+// refusal is the error a refuse kind answers with.
+type refusal struct {
+	status byte // CIP general status
+	// remainingPathSize is the Connection_Path size, in words, at the point
+	// a Forward Open failed, or 0 (Vol. 1 p. 3-68). A Forward Open refusal's
+	// reply always carries it, as that page's format "for all Forward_Open
+	// failures" does; a tag read refusal's reply does not.
+	remainingPathSize byte
+	additional        []uint16 // additional status words, in wire order
 }
 
 type faultKind int
@@ -43,16 +65,22 @@ const (
 	faultNeverAnswerRegisterSession
 	faultRefuseRegisterSession
 	faultDropOnGetAttribute
+	faultRefuseTagRead
+	faultPartialTagRead
+	faultRouteRefuseTagRead
 )
 
-// slot is the request a fault answers in place of the honest server. One slot
-// holds at most one fault.
+// slot is the request a fault answers in place of the honest server. A slot
+// can hold more than one fault as long as no two have the same precedence:
+// a fault that names its variants answers them before one that answers every
+// request in the slot. Faults on different tags never answer the same read.
 type slot int
 
 const (
 	slotRegisterSession slot = iota + 1
 	slotForwardOpen
 	slotGetAttribute
+	slotTagRead
 )
 
 // kindInfo is what the server needs to know about a fault kind: its name, the
@@ -76,6 +104,9 @@ var kinds = map[faultKind]kindInfo{
 	faultNeverAnswerRegisterSession:   {name: "NeverAnswerRegisterSession", slot: slotRegisterSession},
 	faultRefuseRegisterSession:        {name: "RefuseRegisterSession", slot: slotRegisterSession},
 	faultDropOnGetAttribute:           {name: "DropOnGetAttribute", slot: slotGetAttribute},
+	faultRefuseTagRead:                {name: "RefuseTagRead", slot: slotTagRead},
+	faultPartialTagRead:               {name: "PartialTagRead", slot: slotTagRead},
+	faultRouteRefuseTagRead:           {name: "RouteRefuseTagRead", slot: slotTagRead},
 }
 
 func (k faultKind) info() kindInfo {
@@ -97,6 +128,25 @@ func (k faultKind) answers(service byte) bool {
 	return services == nil || slices.Contains(services, service)
 }
 
+// conflictsWith reports whether a fault of this kind cannot be armed beside
+// one of the other kind: the two would answer the same request with the same
+// precedence.
+func (k faultKind) conflictsWith(other faultKind) bool {
+	a, b := k.info().services, other.info().services
+	if a == nil || b == nil {
+		// one of them answers every request in the slot; they conflict only
+		// when both do
+		return a == nil && b == nil
+	}
+	for _, s := range a {
+		if slices.Contains(b, s) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (k faultKind) String() string {
 	info, ok := kinds[k]
 	if !ok {
@@ -104,6 +154,12 @@ func (k faultKind) String() string {
 	}
 
 	return info.name
+}
+
+// conflictsWith reports whether this fault cannot be armed beside other:
+// both answer the same tag, or no tag, and their kinds conflict.
+func (f *Fault) conflictsWith(other *Fault) bool {
+	return f.tag == other.tag && f.kind.conflictsWith(other.kind)
 }
 
 // Fired reports whether the fault took effect at least once.
@@ -133,8 +189,14 @@ func (f *Fault) Disarm() {
 	defer f.srv.mu.Unlock()
 	// a fault armed in the slot after this one was disarmed is not ours to
 	// remove
-	if f.srv.faults[f.kind.slot()] == f {
-		delete(f.srv.faults, f.kind.slot())
+	sl := f.kind.slot()
+	if i := slices.Index(f.srv.faults[sl], f); i >= 0 {
+		faults := slices.Delete(f.srv.faults[sl], i, i+1)
+		if len(faults) == 0 {
+			delete(f.srv.faults, sl)
+		} else {
+			f.srv.faults[sl] = faults
+		}
 	}
 }
 
@@ -145,33 +207,53 @@ func (f *Fault) tookEffect() {
 	f.hits++
 }
 
-// The arm methods below each arm one fault. Arming a fault on a request that
-// already has one calls Fatalf on the test passed to New, so call them from
-// that test's goroutine.
+// The arm methods below each arm one fault. Arming a fault that would answer
+// a request one already armed answers calls Fatalf on the test passed to New,
+// so call them from that test's goroutine.
 //
 // Each Forward Open fault answers the Large Forward Open (service 0x5B) and the
 // standard one (0x54) alike, except RefuseLargeForwardOpen. gologix tries the
 // Large one first and falls back to the standard one on the same socket, so a
 // fault that answers both makes the whole connect fail.
 
-// RefuseForwardOpen answers every Forward Open with CIP general status 0x01
-// ("connection failure") and extended status 0x0100 ("connection in use or
-// duplicate Forward Open"), the status gologix logs as "Connection failure".
-// The session stays registered and its socket open.
-func (s *Server) RefuseForwardOpen() *Fault {
+// RefuseForwardOpen answers every Forward Open with the given CIP general
+// status, remaining path size (in 16-bit words of the Connection_Path, 0 if
+// none), and additional status words in wire order, echoing the request's
+// connection triad, as a controller does. gologix logs a 0x01 as "Connection
+// failure". The session stays registered and its socket open.
+func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.arm(faultRefuseForwardOpen)
+	return s.armRefusal(&Fault{kind: faultRefuseForwardOpen}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
 }
 
-// RefuseLargeForwardOpen refuses only the Large Forward Open, as
-// RefuseForwardOpen does, and opens a standard one honestly, as a PLC that
-// supports only standard connections would. A client that falls back gets
+// RefuseLargeForwardOpen refuses only the Large Forward Open (service 0x5B)
+// with the given status, as RefuseForwardOpen does, and opens a standard one
+// honestly, as a PLC that supports only standard connections would, unless
+// another armed Forward Open fault answers it. A client that falls back gets
 // connected.
-func (s *Server) RefuseLargeForwardOpen() *Fault {
+func (s *Server) RefuseLargeForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 
-	return s.arm(faultRefuseLargeForwardOpen)
+	return s.armRefusal(&Fault{kind: faultRefuseLargeForwardOpen}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
+}
+
+// armRefusal arms f to answer with r after the arm-time guards doc.go's
+// "Adding a fault" explains. It keeps its own copy of r's additional status
+// words.
+func (s *Server) armRefusal(f *Fault, r refusal) *Fault {
+	s.t.Helper()
+
+	if r.status == 0 {
+		return s.refuse(f.kind, "general status 0x00 is a success, so it cannot refuse a request")
+	}
+	if len(r.additional) > 255 {
+		return s.refuse(f.kind, "the reply announces the additional status words in a size byte, so %d of them overflow it", len(r.additional))
+	}
+	r.additional = slices.Clone(r.additional)
+	f.refusal = &r
+
+	return s.armFault(f)
 }
 
 // FailForwardOpenEncapsulation answers every Forward Open with encapsulation
@@ -205,8 +287,8 @@ func (s *Server) NeverAnswerForwardOpen() *Fault {
 
 // DropOnForwardOpen closes the socket instead of answering a Forward Open, as a
 // PLC that restarts mid-handshake would. A connection it closed reports
-// [TCPConnection.Dropped]. The server cannot see whether the client later
-// closes its own end; [Server.ClientSockets] can.
+// [Conn.Dropped]. The server cannot see whether the client later closes its
+// own end; [Server.ClientSockets] can.
 func (s *Server) DropOnForwardOpen() *Fault {
 	s.t.Helper()
 
@@ -235,30 +317,115 @@ func (s *Server) RefuseRegisterSession() *Fault {
 	return s.arm(faultRefuseRegisterSession)
 }
 
-// DropOnGetAttribute closes the socket instead of answering a connected Get
-// Attribute Single, as a PLC that restarts or resets its connections would.
-// Requests other than Get Attribute Single are answered honestly. A
-// connection it closed reports [TCPConnection.Dropped].
+// DropOnGetAttribute closes the socket instead of answering a Get Attribute
+// Single, connected or unconnected, as a PLC that restarts or resets its
+// connections would. Requests other than Get Attribute Single are answered
+// honestly. A connection it closed reports [Conn.Dropped].
 func (s *Server) DropOnGetAttribute() *Fault {
 	s.t.Helper()
 
 	return s.arm(faultDropOnGetAttribute)
 }
 
+// RefuseTagRead answers every unconnected Read Tag and Get Attribute Single
+// of tag with the given CIP general status, its additional status words in
+// wire order, and no data. General status 0x06 is refused: it is returned
+// along with the bytes of the value that fit the reply, which
+// [Server.PartialTagRead] sends, so a refusal carrying it and no data is one
+// no controller sends. Reads of other tags are served from the tag table,
+// and the session stays registered and its socket open.
+func (s *Server) RefuseTagRead(tag *Tag, status byte, additional ...uint16) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultRefuseTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+	if status == 0x06 {
+		return s.refuse(faultRefuseTagRead, "general status 0x06 is returned along with the bytes of the value that fit the reply, and a refusal sends none, so it is a reply no controller sends: arm PartialTagRead, which sends those bytes")
+	}
+
+	return s.armRefusal(&Fault{kind: faultRefuseTagRead, tag: tag}, refusal{status: status, additional: additional})
+}
+
+// RouteRefuseTagRead answers every Unconnected Send that carries a read of
+// the tag with the Unconnected Send's own reply, service 0xD2: the given CIP
+// general status, its additional status words in wire order and the
+// remaining path size, as the Connection Manager answers a request it could
+// not route. Volume 1 Table 3-5.24 sends the remaining path size with routing
+// errors only, such as general status 0x01 with 0x0311, so arm it with one.
+// The tag is the handle [Server.PutTag] handed back, as for RefuseTagRead,
+// and the session stays registered and its socket open.
+func (s *Server) RouteRefuseTagRead(tag *Tag, status byte, remainingPathSize byte, additional ...uint16) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultRouteRefuseTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+
+	return s.armRefusal(&Fault{kind: faultRouteRefuseTagRead, tag: tag}, refusal{status: status, remainingPathSize: remainingPathSize, additional: additional})
+}
+
+// PartialTagRead answers the tag's Read Tag with general status 0x06 and the
+// first keep bytes of its value, as a controller does when the value does not
+// fit into the reply: 1756-PM020I-EN-P p. 18: "Any data that fits into the
+// reply packet is returned, even if it does not all fit. If all the data does
+// not fit into the packet, the error 0x06 is returned along with the data."
+// The tag is the handle [Server.PutTag] handed back, as for RefuseTagRead. A
+// Get Attribute Single of the tag is still answered honestly and not counted
+// as a firing: the fault says the tag's value does not fit a Read Tag reply,
+// not that the tag cannot be read, and the input's device-properties queries
+// do not hit it. The session stays registered and its socket open.
+func (s *Server) PartialTagRead(tag *Tag, keep int) *Fault {
+	s.t.Helper()
+
+	if tag == nil {
+		return s.refuse(faultPartialTagRead, "the tag is nil: only PutTag hands one back, and a fault armed without one can never fire")
+	}
+	if keep < 0 {
+		return s.refuse(faultPartialTagRead, "keep %d is negative: a reply cannot carry %d of the tag's %d bytes", keep, keep, len(tag.value))
+	}
+	if keep >= len(tag.value) {
+		return s.refuse(faultPartialTagRead, "keep %d is the tag's whole value of %d bytes or more of it: data that all fits is returned with a success status, so no part of it is partial", keep, len(tag.value))
+	}
+
+	return s.armFault(&Fault{kind: faultPartialTagRead, tag: tag, keep: keep})
+}
+
 func (s *Server) arm(kind faultKind) *Fault {
 	s.t.Helper()
 
-	f := &Fault{kind: kind, srv: s}
+	return s.armFault(&Fault{kind: kind})
+}
+
+// armFault stores f in its slot and ties it to s. It fails the test instead
+// when f answers a tag the table does not hold, or when a fault is armed in
+// the slot that would answer the same request. Both are checked under the
+// lock that stores f, so a PutTag cannot replace f's tag in between.
+func (s *Server) armFault(f *Fault) *Fault {
+	s.t.Helper()
 
 	s.mu.Lock()
-	other := s.faults[kind.slot()]
-	if other == nil {
-		s.faults[kind.slot()] = f
+	held := f.tag == nil || s.tags[string(f.tag.path)] == f.tag
+	var other *Fault
+	if held {
+		for _, armed := range s.faults[f.kind.slot()] {
+			if f.conflictsWith(armed) {
+				other = armed
+				break
+			}
+		}
+		if other == nil {
+			f.srv = s
+			s.faults[f.kind.slot()] = append(s.faults[f.kind.slot()], f)
+		}
 	}
 	s.mu.Unlock()
 
+	if !held {
+		return s.refuse(f.kind, "the tag table does not hold this tag: a later PutTag replaced it, or another server's PutTag handed it back, so a fault armed on it can never fire")
+	}
 	if other != nil {
-		return s.refuse(kind, "%s is already armed on the same request; Disarm it first", other.kind)
+		return s.refuse(f.kind, "%s is already armed on the same request; Disarm it first", other.kind)
 	}
 
 	return f
@@ -275,10 +442,28 @@ func (s *Server) refuse(kind faultKind, format string, args ...any) *Fault {
 	return &Fault{kind: kind}
 }
 
-// armed returns the fault in slot, or nil when the server answers honestly.
-func (s *Server) armed(sl slot) *Fault {
+// armed returns the fault that answers a request with the given service in
+// slot, or nil when the server answers honestly.
+func (s *Server) armed(sl slot, service byte) *Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.faults[sl]
+	return s.armedLocked(sl, service, nil)
+}
+
+// armedLocked returns the fault armed on tag that answers a request with the
+// given service in slot, or nil. The caller holds s.mu.
+func (s *Server) armedLocked(sl slot, service byte, tag *Tag) *Fault {
+	var every *Fault
+	for _, f := range s.faults[sl] {
+		if f.tag != tag || !f.kind.answers(service) {
+			continue
+		}
+		if f.kind.info().services != nil {
+			return f
+		}
+		every = f
+	}
+
+	return every
 }
