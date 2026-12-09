@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
 )
 
 // Kind is one cause of a warning or error that a component logs. Its name,
@@ -27,15 +29,14 @@ import (
 // Kinds are the same.
 type Kind struct {
 	name  string
-	owner owner
+	owner errfield.Owner
 }
 
 // String returns the name of k, e.g. "ads::route_fault".
 func (k *Kind) String() string { return k.name }
 
-// Owner returns the owner of k, as logged in error_owner: "user", "umh" or
-// "unknown".
-func (k *Kind) Owner() string { return string(k.owner) }
+// Owner returns the owner of k, as logged in error_owner.
+func (k *Kind) Owner() errfield.Owner { return k.owner }
 
 // Errorf returns fmt.Errorf(format, args...), tagged with k. Use it for an
 // error the component creates itself. Classifier.Classify returns k for the
@@ -53,7 +54,7 @@ type kindError struct {
 func (e *kindError) Error() string { return e.err.Error() }
 func (e *kindError) Unwrap() error { return e.err }
 
-var namePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var namePattern = regexp.MustCompile(`^` + errfield.NamePattern + `$`)
 
 // componentNames holds the name of every Component created so far. Two
 // components with one name would log the same error_kind for different causes.
@@ -93,21 +94,24 @@ func NewComponent(name string) *Component {
 		panic(fmt.Sprintf("errclass: component name %q is declared twice", name))
 	}
 	componentNames.seen[name] = true
-	c := &Component{name: name, kinds: map[string]*Kind{}}
-	c.unclassified = c.declare("unclassified", ownerUnknown)
-	return c
+	unclassified := &Kind{name: errfield.Unclassified(name), owner: errfield.OwnerUnknown}
+	return &Component{
+		name:         name,
+		kinds:        map[string]*Kind{unclassified.name: unclassified},
+		unclassified: unclassified,
+	}
 }
 
 // UserKind declares the Kind "<component>::<name>" with the owner user, for a
 // cause outside UMH's code. The user can fix such a cause, or it recovers by
 // itself. UserKind panics if name is not lowercase snake_case or if c already
 // has a Kind with that name.
-func (c *Component) UserKind(name string) *Kind { return c.declare(name, ownerUser) }
+func (c *Component) UserKind(name string) *Kind { return c.declare(name, errfield.OwnerUser) }
 
 // UMHKind declares the Kind "<component>::<name>" with the owner umh, for a
 // cause only UMH can fix. UMHKind panics if name is not lowercase snake_case
 // or if c already has a Kind with that name.
-func (c *Component) UMHKind(name string) *Kind { return c.declare(name, ownerUMH) }
+func (c *Component) UMHKind(name string) *Kind { return c.declare(name, errfield.OwnerUMH) }
 
 // Unclassified returns the Kind "<component>::unclassified", with the owner
 // unknown. Classifier.Classify returns it for an error that no rule matches.
@@ -116,11 +120,11 @@ func (c *Component) Unclassified() *Kind { return c.unclassified }
 // owns reports whether k is one of c's Kinds.
 func (c *Component) owns(k *Kind) bool { return k != nil && c.kinds[k.name] == k }
 
-func (c *Component) declare(name string, o owner) *Kind {
+func (c *Component) declare(name string, o errfield.Owner) *Kind {
 	if !namePattern.MatchString(name) {
 		panic(fmt.Sprintf("errclass: kind name %q in component %q is not lowercase snake_case", name, c.name))
 	}
-	full := c.name + "::" + name
+	full := errfield.KindName(c.name, name)
 	if _, ok := c.kinds[full]; ok {
 		panic(fmt.Sprintf("errclass: %s is declared twice", full))
 	}
