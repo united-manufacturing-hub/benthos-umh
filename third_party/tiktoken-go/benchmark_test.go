@@ -2,42 +2,30 @@ package tiktoken
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 )
 
-const TEST_FILE = "test/test.txt"
-
-func ReadTestFile() ([]byte, error) {
-	// open and read TEST_FILE
-	return os.ReadFile(TEST_FILE)
-}
+// benchmarkCorpus replaces upstream's test/test.txt, which the Go module zip
+// does not ship. It mixes ASCII, CJK, punctuation, digits and whitespace so the
+// split regex exercises every alternative.
+const benchmarkCorpus = "The quick brown fox jumps over the lazy dog. It's 2026, isn't it?\n" +
+	"你好，世界！Grüße aus Köln — 12345 apples cost $6.78.\n" +
+	"\tfunc main() { fmt.Println(\"hello world!\") }   \n\n"
 
 func BenchmarkEncoding(b *testing.B) {
-	fileContent, err := ReadTestFile()
-	if err != nil {
-		panic(err)
-	}
-
 	tkm, err := EncodingForModel("gpt-4o")
 	if err != nil {
-		panic(err)
+		b.Fatal(err)
 	}
 
-	text := string(fileContent)
-
-	for ordersOfMagnitude := 0; ordersOfMagnitude < 4; ordersOfMagnitude++ {
-		// do actual encoding
-		fmt.Printf("Encoding %d bytes\n", len(text))
-		tkm.Encode(text, nil, nil)
-
-		stringBuilder := strings.Builder{}
-		for i := 0; i < 10; i++ {
-			stringBuilder.WriteString(text)
-		}
-
-		text = stringBuilder.String()
+	for _, repeat := range []int{1, 10, 100, 1000} {
+		text := strings.Repeat(benchmarkCorpus, repeat)
+		b.Run(fmt.Sprintf("%dB", len(text)), func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				tkm.Encode(text, nil, nil)
+			}
+		})
 	}
-
 }
