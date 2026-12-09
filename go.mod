@@ -545,10 +545,16 @@ replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
 // - v0.44.0-umh.1 is upstream v0.44.0-beta, unchanged.
 // - v0.44.0-umh.2 adds united-manufacturing-hub/gologix#4: the additional status words and the
 //   Remaining Path Size on CIPError and in the Forward Open refusal's error text.
+// - v0.44.0-umh.3 adds united-manufacturing-hub/gologix#8: the drop to the standard connection
+//   size only when the controller refuses the large one for its size, and the close of the
+//   socket a failed Connect leaves behind.
 //
 // The require line names the upstream release the fork tag is built on. The binary contains
 // the fork tag, so vulnerability triage reads the fork tag, not the require line.
 //
-// Drop this replace once upstream gologix carries the fork's changes in a release.
-// ENG-8722 tracks the upstream pull requests and the releases that would carry them.
-replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
+// Drop this replace once upstream gologix carries all three in a release: the additional
+// status words and the Remaining Path Size of a refused Forward Open, the drop to the
+// standard connection size only on a size refusal, and the close of the socket a failed
+// Connect leaves behind. ENG-8722 tracks the upstream pull requests and the releases that
+// would carry them.
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.3

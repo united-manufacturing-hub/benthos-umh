@@ -123,7 +123,7 @@ The values are case-insensitive. Anything else, including an empty string, is re
 
 **How much a tag can hold**
 
-In `connected` mode the input first asks for a Large Forward Open of 4000 bytes. If that attempt fails, it falls back to a standard Forward Open of 511 bytes.
+In `connected` mode, or with `messagingMode` unset, the input first asks for a Large Forward Open connection, 4000 bytes. It drops to the standard Forward Open, 511 bytes, only when the controller refuses the large one for its size: extended status `0x0109` (invalid connection size), or general status `0x08` (service not supported) from a controller without Large Forward Open. It then stays at 511 bytes until the bridge restarts: an input that has already dropped to 511 bytes asks for 511 bytes again after every later refusal and every reconnect, and no refusal returns it to 4000 bytes. Any other refusal of the 4000-byte request is reported with the controller's status, and the next attempt asks for the large size again, after the wait described under Connection handling (once a minute for a refused connection path). The input does not drop to the standard size for such a refusal; to read a controller that only accepts the standard Forward Open but refuses the large one with another code, set `messagingMode: unconnected`.
 
 In `unconnected` mode the input reads about 500 bytes of data per tag. This is a limit of how this input reads: it sends one Read Tag request per tag and does not split a tag over several requests. It is not a limit of the tag itself. Because of that:
 
@@ -218,7 +218,7 @@ The input polls the configured tags and attributes; a CIP read carries no acknow
 
 ### State
 
-The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
+The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, the connection size the input asks for, 4000 bytes until a size refusal demotes it to 511, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
 
 ### Time
 
@@ -235,4 +235,6 @@ The first three limits are described under "How much a tag can hold" in the Mess
 * In `unconnected` mode a tag gets about 500 bytes of data. The input does not switch to `unconnected` by itself when a controller refuses a Forward Open ([ENG-8531](https://linear.app/united-manufacturing-hub/issue/ENG-8531)).
 * In `unconnected` mode a user-defined type, an Add-On Instruction, a STRING or an attribute cannot be size-checked at startup. Such an item is read if it fits and is logged by name on every read that does not ([ENG-8622](https://linear.app/united-manufacturing-hub/issue/ENG-8622)).
 * In `connected` mode a user-defined type or an Add-On Instruction that does not fit the connection is published truncated ([ENG-8621](https://linear.app/united-manufacturing-hub/issue/ENG-8621)).
+* In `connected` mode the input ships no size check of the tags against the CIP connection: no tag is refused at startup for needing more bytes than the connection holds, so an input demoted to the standard 511 bytes starts with tags that do not fit it. Such a tag is then published truncated or fails with a decode error, as the "How much a tag can hold" section describes ([ENG-8753](https://linear.app/united-manufacturing-hub/issue/ENG-8753)).
+* A connection demoted to the standard size asks for 511 bytes whatever maximum the controller sent in the word after `0x0109`. The input does not read the size the controller offers, so a controller that supports more than 511 bytes is never asked for more ([ENG-8755](https://linear.app/united-manufacturing-hub/issue/ENG-8755)).
 * The values of a poll are held only in memory between the read and their delivery. A crash in that time loses them. The pipeline retries a failed batch only in memory too ([ENG-6683](https://linear.app/united-manufacturing-hub/issue/ENG-6683)).

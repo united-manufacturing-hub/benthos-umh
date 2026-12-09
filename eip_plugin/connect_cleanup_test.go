@@ -185,34 +185,22 @@ var (
 	}
 )
 
-// forwardOpens returns how many Large and standard Forward Opens a refused connect
-// sends. gologix tries a Large Forward Open first and falls back to a standard
-// one on the same socket, and the fallback lowers the client's connection
-// size for good, so later attempts on the same client send only the standard
-// one. A socket the PLC dropped carries no standard one after the Large one.
-func (r refusal) forwardOpens(attempt int) (int, int) {
+// forwardOpens returns how many Large and standard Forward Opens a refused
+// connect sends. Every row of the table above arms a refusal that is not
+// about the connection size, and only a size refusal — extended status
+// 0x0109, or general status 0x08 from a controller without the optional
+// Large Forward Open — makes the client fall to the standard size inside
+// the connect, demoted for good. On any other refusal the connect ends with
+// the Large Forward Open it sent, so every attempt, the first and every
+// reconnect, sends that one alone; the size-refusal rows live in
+// connect_size_test.go. A connect that failed on RegisterSession sends no
+// Forward Open at all.
+func (r refusal) forwardOpens() (int, int) {
 	if r.beforeSession {
 		return 0, 0
 	}
-	if attempt > 1 {
-		return 0, 1
-	}
-	if r.dropped {
-		return 1, 0
-	}
 
-	return 1, 1
-}
-
-// fires is how many times the refusal's fault fires in one attempt: once per
-// Forward Open, or once on RegisterSession.
-func (r refusal) fires(attempt int) int {
-	if r.beforeSession {
-		return 1
-	}
-	large, standard := r.forwardOpens(attempt)
-
-	return large + standard
+	return 1, 0
 }
 
 func controllerAt(host string, port uint) *gologix.Controller {
@@ -354,7 +342,6 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 			fault := r.arm(srv)
 			input := inputAt(srv)
 
-			fired := 0
 			for attempt := 1; attempt <= attempts; attempt++ {
 				Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(r.err)), "attempt %d", attempt)
 
@@ -365,12 +352,11 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 					Expect(c.Handle()).NotTo(BeZero(),
 						"attempt %d: the server never registered the session, so this spec proved nothing", attempt)
 				}
-				large, standard := r.forwardOpens(attempt)
+				large, standard := r.forwardOpens()
 				Expect(c.LargeForwardOpens()).To(Equal(large), "attempt %d: Large Forward Opens", attempt)
 				Expect(c.ForwardOpens()).To(Equal(standard), "attempt %d: standard Forward Opens", attempt)
-				fired += r.fires(attempt)
-				Expect(fault.Count()).To(Equal(fired),
-					"attempt %d: the fault did not answer every request it should, so this spec proved nothing", attempt)
+				Expect(fault.Count()).To(Equal(attempt),
+					"attempt %d: the fault did not answer the one request this attempt sent, so this spec proved nothing", attempt)
 				Expect(c.CIPConnections()).To(BeZero(), "attempt %d: a refused connect opened a CIP connection", attempt)
 
 				if r.dropped {
@@ -412,25 +398,6 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 		Entry("no answer to RegisterSession", noSession),
 	)
 
-	// Close after a failed connect must leave nothing behind either. This
-	// differs from the rows above in that no later Connect runs, so cleanup
-	// that waited for the next attempt would fail here.
-	It("leaves nothing open when the input is closed after a failed connect", func(ctx SpecContext) {
-		srv := faulteip.New(GinkgoT())
-		fault := cipRefusal.arm(srv)
-		input := inputAt(srv)
-
-		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring(cipRefusal.err)))
-		Expect(input.Close(ctx)).To(Succeed())
-
-		c := newestConn(srv, 1)
-		Expect(fault.Count()).To(Equal(2), "the fault did not answer both Forward Opens, so this spec proved nothing")
-		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
-			"Close after a failed connect left the session open on the PLC")
-		expectReleased(srv, "Close after a failed connect left a socket open")
-		runtime.KeepAlive(input)
-	})
-
 	// A failed dial leaves gologix without a socket, and the cleanup must not
 	// panic on it. Code without the cleanup passes this row trivially; it
 	// guards the cleanup, not the leak.
@@ -447,41 +414,12 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 		Expect(input.Close(ctx)).To(Succeed())
 	})
 
-	// Known upstream bug, ENG-8436: gologix v0.35.1-beta (go.mod) keeps the
-	// socket of a failed Connect, and its Disconnect refuses while not
-	// connected, so DebugCloseConn is the only public way to release it.
-	// gologixClient in cip_reader.go works around it.
-	//
-	// This row is a tripwire: it passes while the bug exists and fails once
-	// gologix fixes it. It is keyed on presences, the refused Disconnect and
-	// the socket the kernel still lists, not on an absence. When it fails
-	// after a gologix bump, delete the socket close in gologixClient.Connect
-	// and this row in the same commit. Keep the session handle reset until
-	// "registers every session with session handle 0" passes without it.
-	It("gologix keeps the socket of a refused connect and will not disconnect it (known upstream bug)",
-		Label("known-bug"), func() {
-			srv := faulteip.New(GinkgoT())
-			fault := cipRefusal.arm(srv)
-			client := gologix.NewClient(srv.Host())
-			client.Controller = *controllerAt(srv.Host(), srv.Port())
-			client.Logger = slog.New(slog.DiscardHandler)
-
-			Expect(client.Connect()).To(MatchError(ContainSubstring(cipRefusal.err)))
-			Expect(fault.Count()).To(Equal(2), "the fault did not answer both Forward Opens, so this spec proved nothing")
-			c := newestConn(srv, 1)
-
-			Expect(client.Disconnect()).To(MatchError("client is already disconnected"),
-				"gologix now disconnects after a refused connect: delete the socket close in gologixClient.Connect and this row")
-			Expect(c.Open()).To(BeTrue(),
-				"gologix now closes the socket of a refused connect: delete the socket close in gologixClient.Connect and this row")
-			expectClientSockets(srv, 1,
-				"gologix now closes the socket of a refused connect: delete the socket close in gologixClient.Connect and this row")
-
-			client.DebugCloseConn()
-			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
-				"DebugCloseConn did not close the socket, which the workaround relies on")
-			expectReleased(srv, "DebugCloseConn did not close the socket, which the workaround relies on")
-		})
+	// The fork's Connect closes the socket of a failed connect itself
+	// (v0.44.0-umh.3), and the input adds no close of its own, so the rows
+	// above witness a close the library makes. They go red if a gologix bump
+	// brings the leak back: on Linux every row does, through the kernel
+	// witness; elsewhere every row but "socket dropped on Forward Open" does,
+	// through the server's ClosedByClient.
 })
 
 var _ = Describe("ethernetip input whose PLC drops the session while it reads device properties", func() {
@@ -646,21 +584,17 @@ ethernetip:
 			WithTimeout(15 * time.Second).Should(BeNumerically(">=", retries))
 
 		// the newest connection may still be mid-connect; every earlier one
-		// has finished its attempt
-		fired := 0
+		// has finished its attempt. How many Forward Opens each attempt
+		// sends is the refused-connect table's to count.
 		for i, c := range srv.Conns()[:retries-1] {
-			large, standard := cipRefusal.forwardOpens(i + 1)
-			fired += large + standard
 			Expect(c.Handle()).NotTo(BeZero(), "connection %d was never registered", i+1)
-			Expect(c.LargeForwardOpens()).To(Equal(large), "connection %d: Large Forward Opens", i+1)
-			Expect(c.ForwardOpens()).To(Equal(standard), "connection %d: standard Forward Opens", i+1)
 			Expect(c.CIPConnections()).To(BeZero(), "connection %d", i+1)
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 				"connection %d is still open on the PLC while the input retries", i+1)
 		}
 		// the attempt in flight may have been answered too
-		Expect(fault.Count()).To(BeNumerically(">=", fired),
-			"the fault did not answer every Forward Open, so this spec proved nothing")
+		Expect(fault.Count()).To(BeNumerically(">=", retries-1),
+			"the fault did not answer every attempt, so this spec proved nothing")
 
 		// the kernel's view: at most the attempt in flight holds a socket
 		_, err = srv.ClientSockets()
@@ -972,29 +906,6 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 		Expect(c.CIPConnections()).To(BeZero())
 		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 		expectReleased(srv, "Close left a socket open")
-	})
-
-	// A PLC that refuses only the Large Forward Open is not refusing the
-	// connection, because gologix falls back to the standard one on the same
-	// socket. The cleanup must not fire on the refused first try.
-	It("connects through the standard Forward Open when the PLC refuses only the Large one", func(ctx SpecContext) {
-		srv := faulteip.New(GinkgoT())
-		// cipRefusal's status, on the Large Forward Open only
-		fault := srv.RefuseLargeForwardOpen(0x01, 0, 0x0100)
-		input := inputAt(srv)
-
-		Expect(input.Connect(ctx)).To(Succeed())
-		Expect(fault.Count()).To(Equal(1), "the Large Forward Open was not refused, so this spec proved nothing")
-
-		c := newestConn(srv, 1)
-		Expect(c.LargeForwardOpens()).To(Equal(1))
-		Expect(c.ForwardOpens()).To(Equal(1))
-		Expect(c.CIPConnections()).To(Equal(1))
-		Consistently(c.ClosedByClient()).WithTimeout(stayOpenFor).ShouldNot(BeClosed(),
-			"the cleanup closed a connection that worked")
-
-		Expect(input.Close(ctx)).To(Succeed())
-		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
 	})
 
 	It("opens a new session on a Connect after Close", func(ctx SpecContext) {
