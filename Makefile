@@ -81,8 +81,7 @@ setup-test-deps:
 
 .PHONY: update-benthos
 update-benthos:
-	@go get github.com/redpanda-data/connect/public/bundle/free/v4@latest && \
-  go get github.com/redpanda-data/connect/v4@latest && \
+	@go get github.com/redpanda-data/connect/v4@latest && \
   go get github.com/redpanda-data/benthos/v4@latest && \
   go mod tidy
 
