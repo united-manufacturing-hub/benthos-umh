@@ -417,7 +417,9 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// The fork's Connect closes the socket of a failed connect itself
 	// (v0.44.0-umh.3), and the input adds no close of its own, so the rows
 	// above witness a close the library makes. They go red if a gologix bump
-	// brings the leak back.
+	// brings the leak back: on Linux every row does, through the kernel
+	// witness; elsewhere every row but "socket dropped on Forward Open" does,
+	// through the server's ClosedByClient.
 })
 
 var _ = Describe("ethernetip input whose PLC drops the session while it reads device properties", func() {
