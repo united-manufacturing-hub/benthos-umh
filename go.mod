@@ -23,7 +23,7 @@ require (
 	github.com/apache/pulsar-client-go v0.21.0
 	github.com/bufbuild/protocompile v0.14.1
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/danomagnum/gologix v0.35.1-beta
+	github.com/danomagnum/gologix v0.44.0-beta
 	github.com/dop251/goja v0.0.0-20261122185237-35fdc4b88e39
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/goccy/go-json v0.12.0
@@ -537,3 +537,18 @@ require (
 
 // Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
+
+// Build gologix from the UMH fork, because upstream gologix drops the CIP additional status words
+// of a refused Forward Open, and the EtherNet/IP input needs them to say why a controller refused it.
+//
+// Fork tags:
+// - v0.44.0-umh.1 is upstream v0.44.0-beta, unchanged.
+// - v0.44.0-umh.2 adds united-manufacturing-hub/gologix#4: the additional status words and the
+//   Remaining Path Size on CIPError and in the Forward Open refusal's error text.
+//
+// The require line names the upstream release the fork tag is built on. The binary contains
+// the fork tag, so vulnerability triage reads the fork tag, not the require line.
+//
+// Drop this replace once upstream gologix carries the fork's changes in a release.
+// ENG-8722 tracks the upstream pull requests and the releases that would carry them.
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
