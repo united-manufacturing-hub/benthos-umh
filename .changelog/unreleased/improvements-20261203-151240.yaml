@@ -1,3 +1,0 @@
-kind: improvements
-body: 'EtherNet/IP input (ethernetip) can read tags without opening a CIP connection: set messagingMode: unconnected for controllers that refuse every Forward Open, and the error of a refused Forward Open names the setting and the status that refused it. An unconnected read returns at most 498 bytes of data per tag (504 bytes including its headers); a tag that needs more is refused at startup, and a tag that just overflows fails per read with the bytes that fit logged, never published as a value. (ENG-8530)'
-time: 2026-12-03T15:12:40.415564131Z

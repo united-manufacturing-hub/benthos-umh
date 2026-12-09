@@ -1,3 +1,0 @@
-kind: fixes
-body: 'Updated dependencies with known vulnerabilities: github.com/go-sql-driver/mysql, now v1.10.2 — reachable only through MySQL connections (`driver: mysql`) in the SQL inputs, outputs and processors (sql_select, sql_insert, sql_raw, and the deprecated sql), the SQL cache (sql), and the Apache Doris output (doris_stream_load) with `query_port` set ([GHSA-4v5x-9mc8-gr98](https://github.com/go-sql-driver/mysql/security/advisories/GHSA-4v5x-9mc8-gr98), [GHSA-9qjq-77h9-895w](https://github.com/go-sql-driver/mysql/security/advisories/GHSA-9qjq-77h9-895w)). Update to reduce your attack surface. (ENG-8647)'
-time: 2026-12-06T00:01:45.000000Z

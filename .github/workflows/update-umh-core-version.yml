@@ -56,7 +56,7 @@ jobs:
 
       # umh-core's require-changelog-entry check fails a PR without a fragment.
       # The kind keys match, so each fragment is copied as is, minus the trailing
-      # Linear id, which means nothing to umh-core readers.
+      # Linear ids, which mean nothing to umh-core readers.
       - name: Add umh-core changelog fragments
         run: |
           set -euo pipefail
@@ -67,7 +67,7 @@ jobs:
             exit 1
           fi
           for f in "${fragments[@]}"; do
-            sed -E "s/ \([A-Z]+-[0-9]+\)([\"']?)\$/\1/" "$f" \
+            sed -E "s/ \([A-Z]+-[0-9]+(, [A-Z]+-[0-9]+)*\)([\"']?)\$/\2/" "$f" \
               > "united-manufacturing-hub/umh-core/.changelog/unreleased/$(basename "$f")"
           done
 
@@ -179,6 +179,7 @@ jobs:
           fi
 
       - name: Create Pull Request
+        id: create-pr
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
         with:
           path: ManagementConsole
@@ -206,3 +207,10 @@ jobs:
             schemas
             skip-changelog-guard
           draft: false
+
+      - name: Enable auto-merge
+        if: steps.create-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR_NUMBER" --repo united-manufacturing-hub/ManagementConsole --auto --merge

@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -322,10 +323,21 @@ func answerAlways(cip []byte) func(rawHeader, []byte) fakeReply {
 // expectTargetClosedByClient waits until the scripted target sees the
 // client close its socket. A session the client dropped must close its
 // socket too, or the target holds a connection the client abandoned.
+// The spec must turn the GC off with withoutGC before the session drops.
 func expectTargetClosedByClient(target *fakeTarget, description string) {
 	GinkgoHelper()
 
 	Eventually(target.closedByClient()).WithTimeout(within).Should(BeClosed(), description)
+}
+
+// withoutGC turns the GC off for the rest of the spec. A socket a failed
+// Connect or a dropped session abandons without closing it is
+// unreachable, and the GC would close it through its finalizer while the
+// spec waits for the close, and pass a spec whose client never closed it. An explicit runtime.GC()
+// would still run; nothing on this path calls one.
+func withoutGC() {
+	DeferCleanup(debug.SetGCPercent, debug.SetGCPercent(-1))
+	DeferCleanup(debug.SetMemoryLimit, debug.SetMemoryLimit(math.MaxInt64))
 }
 
 var _ = Describe("Client against scripted replies", func() {
@@ -423,6 +435,7 @@ var _ = Describe("Client against scripted replies", func() {
 	// an error, not a success, and the session is dropped, because a reply
 	// that is not shaped like an answer leaves the stream untrustworthy.
 	It("rejects an illegal reply service and drops the session", func() {
+		withoutGC()
 		target := newFakeTarget()
 		target.setHandler(answerAlways([]byte{0x99, 0x00, 0x00, 0x00}))
 		client := fakeClient(target)
@@ -443,6 +456,7 @@ var _ = Describe("Client against scripted replies", func() {
 		// take this reply for its own and publish a value under the wrong
 		// tag.
 		It("does not take a reply with the wrong sender context for the answer", func() {
+			withoutGC()
 			target := newFakeTarget()
 			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
 				// a reply to something else: a success for a different
@@ -471,6 +485,7 @@ var _ = Describe("Client against scripted replies", func() {
 		// request's answer either, so the match cannot degrade to a compare
 		// of the low byte alone.
 		It("does not take a reply whose context differs only in a high byte for the answer", func() {
+			withoutGC()
 			target := newFakeTarget()
 			target.setHandler(func(hdr rawHeader, _ []byte) fakeReply {
 				// the request's own context with its highest byte flipped:
@@ -670,14 +685,25 @@ var _ = Describe("Client against scripted replies", func() {
 			),
 			"announces 83 bytes in an 82-byte element",
 			func(c *Client) error { return c.Read("strs", make([]string, 2)) }),
-		// a single string whose reply carries the structure's padding, and
-		// one padding byte is not the zero a controller sends
-		Entry("a string whose structure padding is not zero",
+		// a single string followed by its structure one byte short: the
+		// rest a reply may carry is the whole of the structure or none of
+		// it, so a size check relaxed by one byte takes a structure that is
+		// not a STRING for one
+		Entry("a string whose structure is one byte short",
 			slices.Concat(
 				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
-				binary.LittleEndian.AppendUint32(nil, 1), []byte("H"), make([]byte, 81), []byte{0, 1},
+				binary.LittleEndian.AppendUint32(nil, 1), []byte("H"), make([]byte, 82),
 			),
-			"sends that padding zero",
+			"the reply carries 82 bytes after its 1 strings",
+			func(c *Client) error { var s string; return c.Read("str", &s) }),
+		// and one byte past it, so a size check relaxed the other way takes
+		// a longer structure for a STRING
+		Entry("a string whose structure is one byte long",
+			slices.Concat(
+				[]byte{0xCC, 0x00, 0x00, 0x00, 0xA0, 0x02, 0xCE, 0x0F},
+				binary.LittleEndian.AppendUint32(nil, 1), []byte("H"), make([]byte, 84),
+			),
+			"the reply carries 84 bytes after its 1 strings",
 			func(c *Client) error { var s string; return c.Read("str", &s) }),
 		Entry("the value of a bit access cut short",
 			[]byte{0xCC, 0x00, 0x00, 0x00, 0xC4, 0x00, 0x20},
@@ -801,6 +827,7 @@ var _ = Describe("Client against scripted replies", func() {
 		// Every later request would fail the same way, so the session is
 		// dropped and the input's connect loop registers a new one.
 		It("drops the session on an invalid session handle", func() {
+			withoutGC()
 			target := newFakeTarget()
 			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
 				return fakeReply{encapStatus: 0x0064}
@@ -839,6 +866,7 @@ var _ = Describe("Client against scripted replies", func() {
 		// it, so the stale value is not consumed and the session is
 		// dropped.
 		It("drops the session on a reply with encapsulation options", func() {
+			withoutGC()
 			target := newFakeTarget()
 			target.setHandler(func(_ rawHeader, _ []byte) fakeReply {
 				return fakeReply{

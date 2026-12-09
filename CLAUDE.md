@@ -36,7 +36,7 @@ make changelog   # installs changie into .tools/ on first use, prompts for kind 
 ```
 
 - Kinds: `new`, `improvements`, `fixes`. They match umh-core's kinds, so the release workflow can copy the fragments into umh-core. File a breaking change under `improvements` and say in the entry what breaks.
-- End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. The release workflow removes it when it copies the entry into umh-core.
+- End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. An entry that combines several tickets lists them in one pair, e.g. `(ENG-1234, ENG-1235)`. The release workflow removes them when it copies the entry into umh-core.
 - Describe the user-visible change in product language. No "Added"/"Fixed" lead-ins.
 - At release time, the release PR runs `make release-changelog VERSION=vX.Y.Z`, which batches the fragments into `.changelog/<version>.md`, moves them to `.changelog/<version>/` and regenerates `CHANGELOG.md`.
 
