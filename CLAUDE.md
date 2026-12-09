@@ -42,12 +42,14 @@ make changelog   # installs changie into .tools/ on first use, prompts for kind 
 
 ### Redpanda Connect updates
 
-When a PR (usually Renovate's) moves `github.com/redpanda-data/connect/v4` to a new version, write the fragments from the upstream `CHANGELOG.md` of every version it skips:
+When a PR (usually Renovate's) moves `github.com/redpanda-data/connect/v4` to a new version and upstream adds or removes a component, the `cmd/benthos/bundle` tests fail until the imports in `package.go` match the community bundle again.
+
+Write the fragments from the upstream `CHANGELOG.md` of every version the PR skips:
 
 1. One `improvements` fragment that names the old and new version and links the upstream release notes, e.g. `Updated the bundled Redpanda Connect components from v4.117.0 to v4.118.0. … See the [Redpanda Connect v4.118.0 release notes](https://github.com/redpanda-data/connect/releases/tag/v4.118.0) for the full list`.
 2. One fragment for each upstream entry that a benthos-umh user can reach. Use the upstream kind: Added is `new`, Fixed is `fixes`, Changed is `improvements`.
 3. Skip the entries users cannot reach:
-   - Components that are not in our binary: `go list -deps ./cmd/benthos` does not list their `internal/impl/...` package. benthos-umh imports only `public/bundle/free/v4` (see `cmd/benthos/bundle/package.go`).
+   - Components that are not in our binary: `go list -deps ./cmd/benthos` does not list their `internal/impl/...` package. benthos-umh imports every component of Connect's community bundle except `components/text` (see `cmd/benthos/bundle/package.go`).
    - Components that call `license.CheckRunningEnterprise`, because they need a Redpanda license (e.g. `postgres_cdc`).
    - Changes to the Go API only, enterprise CLI features (e.g. the telemetry pipeline ID) and internal refactors.
 

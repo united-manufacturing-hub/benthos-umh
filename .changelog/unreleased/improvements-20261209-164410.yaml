@@ -1,0 +1,3 @@
+kind: improvements
+body: Text chunker (text_chunker) and string split (string_split) processors are no longer included, and a data flow that uses either of them now fails to start. They came with version 1 of the regexp2 library, which security scanners report for CVE-2026-77299 and which has no fixed release. Neither processor could trigger the flaw. (ENG-8636)
+time: 2026-12-09T16:44:10.488435+01:00
