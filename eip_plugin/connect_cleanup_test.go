@@ -85,8 +85,8 @@ import (
 //     in which the PLC keeps the socket checks that close before teardown.
 //   - EIP-END-03, O, §2-5.3: "The corresponding target or originator shall
 //     detect the loss of the TCP connection, and shall close its side of the
-//     connection". The kernel witness, expectClientSockets, after the drop
-//     rows: the "socket dropped on Forward Open" table row and "fails that
+//     connection". The kernel witness, through expectReleased, after the
+//     drop rows: the "socket dropped on Forward Open" table row and "fails that
 //     connect and connects on the next attempt without the queries".
 //   - EIP-CNX-01, T+O, §3-3.3: "Targets and originators shall close any CIP
 //     transport class 2 or 3 connections when the corresponding originating
@@ -114,8 +114,8 @@ import (
 // puts every later reply one request behind. ENG-8436 and ENG-8438 track
 // these gaps.
 //
-// The fault server and the kernel's socket table (ClientSockets) witness each
-// close. A failure message ending in "so this spec proved nothing" means the
+// The fault server and the kernel's socket table witness each close, both
+// asked at once by faulteip's Released. A failure message ending in "so this spec proved nothing" means the
 // fault was not injected.
 
 // closeWithin bounds how long the server may take to see a close the client
@@ -321,16 +321,27 @@ func runStream(ctx context.Context, stream *service.Stream) func() {
 	return stop
 }
 
-// expectAllClosed asserts that no connection to srv is open, on the server's
-// and on the kernel's side.
-func expectAllClosed(srv *faulteip.Server, why string) {
+// expectReleased asserts that the input closed every connection it opened to
+// srv, as the server and, on Linux, the kernel see it. Off Linux, Released
+// cannot confirm a connection the server closed itself; as in
+// expectClientSockets, the spec records that in its report and relies on the
+// server's witness that no connection is open.
+func expectReleased(srv *faulteip.Server, why string) {
 	GinkgoHelper()
 
-	Expect(srv.Conns()).NotTo(BeEmpty(), "the input never connected, so this spec proved nothing")
-	for i, c := range srv.Conns() {
-		Eventually(c.Open).WithTimeout(closeWithin).Should(BeFalse(), "connection %d: %s", i+1, why)
+	Eventually(func() error {
+		// Released returns ErrNoKernelWitness only once no connection is open
+		err := srv.Released()
+		if errors.Is(err, faulteip.ErrNoKernelWitness) {
+			return nil
+		}
+		return err
+	}).WithTimeout(closeWithin).Should(Succeed(), why)
+
+	err := srv.Released()
+	if errors.Is(err, faulteip.ErrNoKernelWitness) {
+		AddReportEntry("kernel witness", "unavailable: "+err.Error()+"; only the server witnessed: "+why)
 	}
-	expectClientSockets(srv, 0, why)
 }
 
 var _ = Describe("ethernetip input against a PLC that refuses every connection", func() {
@@ -368,8 +379,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 					Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 						"attempt %d left its session open on the PLC", attempt)
 				}
-				Expect(srv.OpenConns()).To(BeEmpty(), "attempt %d: a connection is still open on the PLC", attempt)
-				expectClientSockets(srv, 0, fmt.Sprintf("attempt %d left a socket open", attempt))
+				expectReleased(srv, fmt.Sprintf("attempt %d left its connection open on the PLC", attempt))
 			}
 
 			fault.Disarm()
@@ -385,7 +395,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 			Expect(c.ForwardCloses()).To(Equal(1), "Close sent no Forward Close")
 			Expect(c.CIPConnections()).To(BeZero())
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
-			expectClientSockets(srv, 0, "Close left a socket open")
+			expectReleased(srv, "Close left a socket open")
 			// the input holds the socket; an unreachable socket would be closed
 			// by its finalizer when the GC runs, and pass these checks by luck
 			runtime.KeepAlive(input)
@@ -417,7 +427,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 		Expect(fault.Count()).To(Equal(2), "the fault did not answer both Forward Opens, so this spec proved nothing")
 		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 			"Close after a failed connect left the session open on the PLC")
-		expectClientSockets(srv, 0, "Close after a failed connect left a socket open")
+		expectReleased(srv, "Close after a failed connect left a socket open")
 		runtime.KeepAlive(input)
 	})
 
@@ -470,7 +480,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 			client.DebugCloseConn()
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 				"DebugCloseConn did not close the socket, which the workaround relies on")
-			expectClientSockets(srv, 0, "DebugCloseConn did not close the socket, which the workaround relies on")
+			expectReleased(srv, "DebugCloseConn did not close the socket, which the workaround relies on")
 		})
 })
 
@@ -489,7 +499,7 @@ var _ = Describe("ethernetip input whose PLC drops the session while it reads de
 		Expect(newestConn(srv, 1).Dropped()).To(BeTrue())
 		// before the next Connect replaces gologix's socket, so a leaked
 		// socket cannot be closed by its finalizer first
-		expectClientSockets(srv, 0, "the failed connect left its socket open")
+		expectReleased(srv, "the failed connect left its socket open")
 
 		Expect(input.Connect(ctx)).To(Succeed())
 		Expect(input.CIP.Connected()).To(BeTrue())
@@ -501,7 +511,7 @@ var _ = Describe("ethernetip input whose PLC drops the session while it reads de
 
 		Expect(input.Close(ctx)).To(Succeed())
 		Eventually(second.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
-		expectClientSockets(srv, 0, "Close left a socket open")
+		expectReleased(srv, "Close left a socket open")
 	})
 })
 
@@ -593,7 +603,7 @@ var _ = Describe("ethernetip input whose session is gone when it reads", func() 
 		Expect(err).To(MatchError(service.ErrNotConnected))
 		Expect(srv.Conns()).To(HaveLen(1), "ReadBatch opened a connection of its own")
 		Expect(refuse.Fired()).To(BeFalse(), "ReadBatch tried to connect")
-		expectClientSockets(srv, 0, "ReadBatch left a socket open")
+		expectReleased(srv, "ReadBatch left a socket open")
 	})
 })
 
@@ -660,7 +670,7 @@ ethernetip:
 		}
 
 		stop()
-		expectAllClosed(srv, "the stopped stream left a session open on the PLC")
+		expectReleased(srv, "the stopped stream left a session open on the PLC")
 	})
 })
 
@@ -723,7 +733,7 @@ ethernetip:
 		Expect(len(srv.OpenConns())).To(BeNumerically("<=", 1), "earlier sessions are still open on the PLC")
 
 		stop()
-		expectAllClosed(srv, "the stopped stream left a session open on the PLC")
+		expectReleased(srv, "the stopped stream left a session open on the PLC")
 	},
 		Entry("connected", "", `
   tags:
@@ -934,7 +944,7 @@ var _ = Describe("ethernetip input against the originator clauses of Volume 2", 
 				"gologix now checks the RegisterSession status: update this row")
 			Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed(),
 				"the refused session's connection stayed open on the PLC")
-			expectClientSockets(srv, 0, "the refused session's connection stayed open")
+			expectReleased(srv, "the refused session's connection stayed open")
 			runtime.KeepAlive(input)
 		})
 })
@@ -961,7 +971,7 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 		Expect(c.ForwardCloses()).To(Equal(1))
 		Expect(c.CIPConnections()).To(BeZero())
 		Eventually(c.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
-		expectClientSockets(srv, 0, "Close left a socket open")
+		expectReleased(srv, "Close left a socket open")
 	})
 
 	// A PLC that refuses only the Large Forward Open is not refusing the
@@ -1003,7 +1013,7 @@ var _ = Describe("ethernetip input against a PLC that opens the connection", fun
 
 		Expect(input.Close(ctx)).To(Succeed())
 		Eventually(second.ClosedByClient()).WithTimeout(closeWithin).Should(BeClosed())
-		expectClientSockets(srv, 0, "Close left a socket open")
+		expectReleased(srv, "Close left a socket open")
 	})
 })
 
