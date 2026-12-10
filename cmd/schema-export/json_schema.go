@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 )
@@ -151,6 +152,12 @@ func benthosTypeToJSONSchemaType(benthosType string, kind string) map[string]int
 		return result
 	}
 
+	// A kind we do not know falls through to the element type below, losing
+	// the container — the workflow.order bug class — so say so.
+	if kind != "" && kind != "scalar" {
+		fmt.Fprintf(os.Stderr, "warning: unrecognized Benthos kind %q, producing the element type only\n", kind)
+	}
+
 	if !known {
 		return result
 	}
@@ -223,25 +230,7 @@ func convertFieldToJSONSchema(field FieldSpec) map[string]interface{} {
 
 	// Handle nested object fields (non-array, non-map objects with children)
 	if field.Type == "object" && field.Kind != "array" && field.Kind != "map" && len(field.Children) > 0 {
-		properties := newOrderedMap()
-		for _, child := range field.Children {
-			properties.set(child.Name, convertFieldToJSONSchema(child))
-		}
-		schema["properties"] = properties
-
-		// Build required array for nested object
-		required := make([]string, 0)
-		for _, child := range field.Children {
-			if child.Required {
-				required = append(required, child.Name)
-			}
-		}
-		sort.Strings(required)
-		if len(required) > 0 {
-			schema["required"] = required
-		}
-		// Prevent unknown properties in nested objects
-		schema["additionalProperties"] = false
+		maps.Copy(schema, objectChildrenSchema(field.Children))
 	}
 
 	// Handle array fields where type="array" (not kind="array")
@@ -331,15 +320,19 @@ func generateJSONSchema(plugins *SchemaOutput, version string) (map[string]inter
 
 // convertPluginToJSONSchema converts a PluginSpec to a JSON Schema definition
 func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
-	// Plugins only inline values (e.g. bloblang) are typed string instead of object.
+	// A plugin whose whole config is one inline value (e.g. bloblang) or one
+	// anonymous container is typed by its root, not by named fields.
+	hasRoot := plugin.RootType != ""
 	schema := map[string]any{"type": "object"}
-	if plugin.RootType != "" {
+	if hasRoot {
 		schema = benthosTypeToJSONSchemaType(plugin.RootType, plugin.RootKind)
 		// An anonymous container's children describe one item or one value
 		// (e.g. the fields of a switch case), not the plugin's own fields.
 		// A container root has no properties of its own, so the schema is
 		// done after the description and must not fall through to the object
 		// machinery below, which would overwrite the item or value schema.
+		// Both guards key on the same condition, so a root can never get its
+		// children attached but still fall through.
 		switch plugin.RootKind {
 		case "array":
 			if len(plugin.RootChildren) > 0 {
@@ -368,7 +361,7 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 		schema["description"] = plugin.Summary
 	}
 
-	if plugin.RootType != "" {
+	if hasRoot {
 		return schema
 	}
 

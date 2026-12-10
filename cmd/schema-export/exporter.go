@@ -114,7 +114,14 @@ func extractPluginSpec(name string, pluginType string, config *service.ConfigVie
 			spec.RootType = getString(configObj, "type")
 			spec.RootKind = kind
 			if children, ok := configObj["children"].([]interface{}); ok {
-				spec.RootChildren = extractFieldsArray(children)
+				spec.RootChildren = make([]FieldSpec, 0, len(children))
+				for _, field := range extractFieldsArray(children) {
+					// Nameless children have no property to live under; the
+					// top-level field extraction skips them too.
+					if field.Name != "" {
+						spec.RootChildren = append(spec.RootChildren, field)
+					}
+				}
 			}
 		} else {
 			spec.Config, spec.FieldOrder = extractFields(configObj)

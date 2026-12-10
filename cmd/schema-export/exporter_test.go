@@ -680,6 +680,59 @@ var _ = Describe("anonymous container configs (e.g. switch, group_by)", func() {
 		Expect(ok).To(BeTrue())
 		Expect(children).To(HaveLen(4))
 	})
+
+	It("should keep workflow's 2d-array order and its structured branches", func() {
+		// workflow's mistranslations live in fields, not in its root; pin
+		// them on the real plugin so a benthos upgrade that changes its spec
+		// turns this red.
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		wf, ok := result.Processors["workflow"]
+		Expect(ok).To(BeTrue(), "workflow processor must exist")
+		Expect(wf.Config).To(HaveKey("order"))
+		Expect(wf.Config["order"].Kind).To(Equal("2darray"),
+			"workflow.order is a list of tiers of branch names")
+		branches, ok := wf.Config["branches"]
+		Expect(ok).To(BeTrue())
+		found := false
+		for _, child := range branches.Children {
+			if child.Name == "processors" {
+				found = true
+				// benthos lint rejects a workflow branch without processors.
+				Expect(child.Required).To(BeTrue(), "a workflow branch must keep its required processors")
+			}
+		}
+		Expect(found).To(BeTrue(), "workflow branches must have a processors field")
+	})
+
+	It("should keep the chat processors' tool parameter structure", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		oc, ok := result.Processors["openai_chat_completion"]
+		Expect(ok).To(BeTrue(), "openai_chat_completion processor must exist")
+		tools, ok := oc.Config["tools"]
+		Expect(ok).To(BeTrue())
+		var parameters *FieldSpec
+		for i := range tools.Children {
+			if tools.Children[i].Name == "parameters" {
+				parameters = &tools.Children[i]
+			}
+		}
+		if Expect(parameters).NotTo(BeNil(), "tools must have a parameters field") {
+			var props *FieldSpec
+			for i := range parameters.Children {
+				if parameters.Children[i].Name == "properties" {
+					props = &parameters.Children[i]
+				}
+			}
+			if Expect(props).NotTo(BeNil(), "parameters must have a properties map") {
+				Expect(props.Kind).To(Equal("map"),
+					"a tool's parameter properties are a map of parameter-property objects")
+			}
+		}
+	})
 })
 
 var _ = Describe("getBenthosVersion", func() {
