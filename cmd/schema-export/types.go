@@ -46,9 +46,16 @@ type PluginSpec struct {
 	Description string               `json:"description,omitempty"`
 	Config      map[string]FieldSpec `json:"config"`
 	FieldOrder  []string             `json:"field_order"` // preserves Go struct declaration order
-	// Set when config is one inline value (e.g. bloblang string), not an object.
+	// Set when the config is one inline value or one anonymous container,
+	// not an object of named fields. RootType is the element type ("string"
+	// for a bloblang mapping, "object" for switch cases, "processor" for the
+	// catch processor list), RootKind its container kind ("scalar", "array").
 	RootType string `json:"-"`
 	RootKind string `json:"-"`
+	// RootChildren describes one list item or map value when the root is an
+	// anonymous container (e.g. the fields of one switch case). Empty when
+	// the root is an inline scalar or a container of plain components.
+	RootChildren []FieldSpec `json:"-"`
 }
 
 // MarshalJSON serializes PluginSpec with Config keys in FieldOrder order.
@@ -62,6 +69,11 @@ func (p PluginSpec) MarshalJSON() ([]byte, error) {
 		Description string      `json:"description,omitempty"`
 		Config      *orderedMap `json:"config"`
 		FieldOrder  []string    `json:"field_order"`
+		RootType    string      `json:"root_type,omitempty"`
+		RootKind    string      `json:"root_kind,omitempty"`
+		// RootChildren keeps the case fields of an anonymous object list
+		// (e.g. switch) available to the Management Console.
+		RootChildren []FieldSpec `json:"root_children,omitempty"`
 	}
 
 	// FieldOrder and Config are populated in lockstep by extractFields,
@@ -74,13 +86,16 @@ func (p PluginSpec) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(pluginSpecJSON{
-		Name:        p.Name,
-		Type:        p.Type,
-		Source:      p.Source,
-		Summary:     p.Summary,
-		Description: p.Description,
-		Config:      config,
-		FieldOrder:  p.FieldOrder,
+		Name:         p.Name,
+		Type:         p.Type,
+		Source:       p.Source,
+		Summary:      p.Summary,
+		Description:  p.Description,
+		Config:       config,
+		FieldOrder:   p.FieldOrder,
+		RootType:     p.RootType,
+		RootKind:     p.RootKind,
+		RootChildren: p.RootChildren,
 	})
 }
 

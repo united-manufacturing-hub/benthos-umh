@@ -547,4 +547,111 @@ var _ = Describe("JSON Schema Generator", func() {
 			Expect(items["type"]).To(Equal("object"))
 		})
 	})
+
+	Context("anonymous list plugins (e.g. switch, group_by)", func() {
+		// The switch processor's config is a list of case objects. Its schema
+		// must be an array of case objects; an object with the case fields
+		// made the editor flag every valid switch pipeline with "Expected
+		// object but received array". (ENG-8842)
+		It("should emit an array of case objects for a switch-like root", func() {
+			plugin := PluginSpec{
+				Name:     "switch",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "array",
+				RootChildren: []FieldSpec{
+					{Name: "check", Type: "string", Kind: "scalar", Default: ""},
+					{Name: "processors", Type: "processor", Kind: "array", Default: []any{}},
+					{Name: "fallthrough", Type: "bool", Kind: "scalar", Default: false, Advanced: true},
+					{Name: "continue", Type: "bool", Kind: "scalar", Default: false, Advanced: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue(), "items should be a map")
+			Expect(items["type"]).To(Equal("object"))
+			Expect(items["additionalProperties"]).To(BeFalse())
+			properties, ok := items["properties"].(*orderedMap)
+			Expect(ok).To(BeTrue(), "items properties should be an ordered map")
+			for _, name := range []string{"check", "processors", "fallthrough", "continue"} {
+				Expect(properties.asMap()).To(HaveKey(name))
+			}
+			// Every case field has a default, so none is required.
+			Expect(items).NotTo(HaveKey("required"))
+		})
+
+		It("should require the fields without a default in a case object", func() {
+			plugin := PluginSpec{
+				Name:     "group_by",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "array",
+				RootChildren: []FieldSpec{
+					{Name: "check", Type: "string", Kind: "scalar", Required: true},
+					{Name: "processors", Type: "processor", Kind: "array", Default: []any{}},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(items["required"]).To(Equal([]string{"check"}))
+		})
+	})
+
+	Context("nested container fields", func() {
+		// workflow's branch order is a list of tiers, each a list of branch
+		// names: order: [["foo", "bar"], ["baz"]].
+		It("should emit an array of arrays for a kind=2darray field (e.g. workflow order)", func() {
+			field := FieldSpec{
+				Name:    "order",
+				Type:    "string",
+				Kind:    "2darray",
+				Default: []any{},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			inner, ok := items["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(inner["type"]).To(Equal("string"))
+		})
+
+		// workflow's branches map each branch name to a branch object whose
+		// children describe the value's fields.
+		It("should describe one map value from the children of a structured map field (e.g. workflow branches)", func() {
+			field := FieldSpec{
+				Name: "branches",
+				Type: "object",
+				Kind: "map",
+				Children: []FieldSpec{
+					{Name: "request_map", Type: "string", Kind: "scalar", Default: ""},
+					{Name: "processors", Type: "processor", Kind: "array", Required: true},
+					{Name: "result_map", Type: "string", Kind: "scalar", Default: ""},
+				},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("object"))
+			value, ok := result["additionalProperties"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(value["type"]).To(Equal("object"))
+			properties, ok := value["properties"].(*orderedMap)
+			Expect(ok).To(BeTrue())
+			for _, name := range []string{"request_map", "processors", "result_map"} {
+				Expect(properties.asMap()).To(HaveKey(name))
+			}
+			Expect(value["required"]).To(Equal([]string{"processors"}))
+			Expect(value["additionalProperties"]).To(BeFalse())
+		})
+	})
 })
