@@ -29,6 +29,12 @@ func (g *EIPInput) PauseBeforeConnect() bool {
 	return g.pauseBeforeConnect
 }
 
+// RefusalPause reports the wait the last refused connect set, which the next
+// Connect sleeps before its own attempt. Zero when none is set.
+func (g *EIPInput) RefusalPause() time.Duration {
+	return g.refusalPause
+}
+
 // RefusalStatus exposes refusalStatus, the CIP status a transport's error
 // carries.
 type RefusalStatus = refusalStatus
@@ -40,3 +46,9 @@ var RefusalStatusOf = refusalStatusOf
 // ForwardOpenRefused exposes forwardOpenRefused, which tells a refused
 // Forward Open from the connect path's other failures.
 var ForwardOpenRefused = forwardOpenRefused
+
+// MessagingModeDescription is the messagingMode field's user-facing
+// description, handed to the docs spec: the description is the field's
+// documentation, and the spec pins that it names every kind of tag the size
+// check cannot size.
+var MessagingModeDescription = messagingModeDescription

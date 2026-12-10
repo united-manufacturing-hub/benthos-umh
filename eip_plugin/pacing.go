@@ -48,11 +48,36 @@ func refusalPause(pollRate time.Duration, refusals int) time.Duration {
 }
 
 // routePathRefusal reports whether err is a route-path refusal: general
-// status 0x01 (Connection failure) with the extended status 0x0311 (port not
-// available), 0x0312 (link address not valid) or 0x0315 (invalid segment in
-// connection path), ODVA CIP Vol 1, Table 3-5.29. The extended codes are
-// defined only under 0x01, and only the first additional word is the
-// extended status; the words after it are parameters.
+// status 0x01 (Connection failure) with one of the Connection Manager's
+// route-path reasons as its extended status, ODVA CIP Vol 1, Table 3-5.29:
+//
+//   - 0x0311, port not available: a port segment names a port the device
+//     does not have.
+//   - 0x0312, link address not valid: the link address in a port segment is
+//     not valid for that network type.
+//   - 0x0315, invalid segment in connection path: the device cannot decode
+//     the connection path.
+//   - 0x0318, link address to self invalid: a port segment's link address
+//     points back at the device that is reading it, which some devices do
+//     not accept. It is a port segment of the route like 0x0312's, so it
+//     is no more likely to clear on its own.
+//
+// An unconnected read is routed over the route path a Forward Open carries,
+// so switching to unconnected messaging cannot fix any of these, and the
+// walk an unset messagingMode takes never descends on one (walk.go).
+// 0x0315 is less exact: in a Forward Open it covers the whole connection
+// path, the route followed by the application path to the Message Router
+// (20 02 24 01). It is kept because every CIP device has a Message Router
+// at class 2, instance 1, so the segment the controller cannot take is in
+// all likelihood in the route, which both transports share. 0x0103 and
+// 0x0108 do not clear on their own either, but they refuse a parameter of
+// the Forward Open (a transport class and trigger, a connection type) that
+// an unconnected read never sends, so the walk descends on them.
+//
+// The extended codes are defined only under 0x01, and only the first
+// additional word is the extended status; the words after it are
+// parameters (0x0109's second word is the largest connection size the
+// device accepts, which can hold any value, 0x0312 among them).
 func routePathRefusal(err error) bool {
 	status, ok := refusalStatusOf(err)
 	if !ok || status.General != 0x01 || len(status.Additional) == 0 {
@@ -60,7 +85,7 @@ func routePathRefusal(err error) bool {
 	}
 
 	switch status.Additional[0] {
-	case 0x0311, 0x0312, 0x0315:
+	case 0x0311, 0x0312, 0x0315, 0x0318:
 		return true
 	}
 

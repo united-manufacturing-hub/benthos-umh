@@ -280,6 +280,51 @@ var _ = Describe("EthernetIP config parsing", func() {
 		}
 	})
 
+	// An array with a negative length reaches the first poll as a make of a
+	// negative slice, which panics the process (ENG-8817); the refusal
+	// belongs at startup, where the error can name the tag. A length of
+	// zero reads an empty array and stays allowed.
+	It("refuses a negative array length at startup, by name, and keeps a length of zero", func() {
+		_, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  - name: buf\n    type: arrayofint32\n    length: -5\n", nil)
+		Expect(err).To(MatchError(ContainSubstring(`"buf"`)),
+			"the refusal does not name the tag it refused")
+		Expect(err).To(MatchError(ContainSubstring("-5")),
+			"the refusal does not name the length it refused")
+		Expect(err).To(MatchError(ContainSubstring("negative")),
+			"the refusal does not say what is wrong with the length")
+
+		input, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  - name: buf\n    type: arrayofint32\n    length: 0\n", nil)
+		Expect(err).NotTo(HaveOccurred(),
+			"a length of zero reads an empty array, so refusing it is the guard overreaching")
+		Expect(input.Items).To(HaveLen(1))
+	})
+
+	// The startup refusal above, held at lint: a green lint followed by a
+	// refused start is the gap the path specs above close for the path.
+	DescribeTable("benthos lint refuses a negative array length exactly when startup does",
+		func(tagType string, length int, mustRefuse bool) {
+			tag := "- name: buf\n{indent}  type: " + tagType + "\n{indent}  length: " + strconv.Itoa(length) + "\n"
+			lintErr := service.NewStreamBuilder().AddInputYAML(
+				"ethernetip:\n  endpoint: 127.0.0.1\n  tags:\n    " + strings.ReplaceAll(tag, "{indent}", "    "))
+			_, startErr := parseEthernetIPConfig(
+				"endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  "+strings.ReplaceAll(tag, "{indent}", "  "), nil)
+			Expect(lintErr != nil).To(Equal(startErr != nil),
+				"lint and startup must agree on a %s tag of length %d", tagType, length)
+			if !mustRefuse {
+				Expect(lintErr).NotTo(HaveOccurred())
+				return
+			}
+			Expect(lintErr).To(MatchError(ContainSubstring(`"buf"`)),
+				"the lint error does not name the tag it refused")
+			Expect(lintErr).To(MatchError(ContainSubstring("negative")),
+				"the lint error does not say what is wrong with the length")
+		},
+		Entry("a negative array length is refused", "arrayofint32", -5, true),
+		Entry("the type is matched like startup matches it, whatever its case", "ArrayOfInt32", -1, true),
+		Entry("a length of zero passes", "arrayofint32", 0, false),
+		Entry("a length on a scalar is not read, so it passes", "int32", -5, false),
+	)
+
 	Describe("the allowOddLengthPath escape hatch", func() {
 		// capturedLogger returns a logger the spec can read, so it can see
 		// the startup warning the escape hatch owes the user.

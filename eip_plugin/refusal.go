@@ -75,3 +75,19 @@ func refusalStatusOf(err error) (refusalStatus, bool) {
 
 	return refusalStatus{}, false
 }
+
+// refusalReason words the controller's reason for a refusal: the CIP
+// status the refused error carried, in gologix's own rendering of one,
+// which says the fact once. Rendering the error itself with %v would say
+// it three times — gologix's wrap text, the CIP enum's long description
+// and the status's own rendering — with a stray period before a colon
+// along the way. The status is passed in rather than read off the error
+// again: the one path to here, the walk's switch, is reached only through
+// forwardOpenRefused, which has already read it.
+func refusalReason(status refusalStatus) string {
+	return (&gologix.CIPError{
+		Code:          status.General,
+		Extended:      status.Additional,
+		RemainingPath: status.RemainingPath,
+	}).Error()
+}

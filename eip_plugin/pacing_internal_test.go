@@ -16,8 +16,10 @@ package eip_plugin
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/danomagnum/gologix"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -98,4 +100,30 @@ var _ = Describe("routePathRefusalError", func() {
 		Expect(err).To(MatchError(ContainSubstring("the input's path is empty")))
 		Expect(err.Error()).NotTo(ContainSubstring(`""`))
 	})
+})
+
+// The route-path codes and the general status they need are pinned by the
+// end-to-end specs: connect_pacing_test.go walks a route-path refusal of
+// each code, its general-status table holds the rule that the extended
+// status is the first additional word under general status 0x01, and
+// walk_test.go proves the input descends on 0x0113 and 0x031C. The rows
+// here cover the codes no end-to-end spec exercises.
+var _ = Describe("routePathRefusal", func() {
+	refusal := func(general byte, words ...uint16) error {
+		return fmt.Errorf("the controller refused: %w",
+			&gologix.CIPError{Code: general, Extended: words})
+	}
+
+	DescribeTable("is not a route-path refusal for the codes no end-to-end spec exercises",
+		func(err error, want bool) {
+			Expect(routePathRefusal(err)).To(Equal(want))
+		},
+		// These refuse a Forward Open parameter an unconnected read never
+		// sends, so they must leave the switch to unconnected messaging open.
+		Entry("0x01 / 0x0103, transport class and trigger not supported", refusal(0x01, 0x0103), false),
+		Entry("0x01 / 0x0108, invalid connection type", refusal(0x01, 0x0108), false),
+
+		// no end-to-end spec refuses a Forward Open with 0x01 alone
+		Entry("0x01 with no extended status", refusal(0x01), false),
+	)
 })

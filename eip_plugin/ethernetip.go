@@ -35,20 +35,32 @@ const (
 	socketTimeoutDefault = time.Second * 10
 )
 
-// The values of messagingMode. The field is an enum, so a typo is rejected
-// at startup, and has no default, so an unset field stays distinguishable
-// from a pinned one: today an unset field opens a CIP connection, and
-// ENG-8531 gives it its own meaning without rewriting what a user wrote.
+// The values of messagingMode: lowercase, declared as an enum so a typo is
+// rejected at startup, and no default, so an unset field stays
+// distinguishable from a pinned transport. A set value pins a transport;
+// an unset field walks the two transports, connected then unconnected
+// (walk.go).
 const (
 	messagingModeConnected   = "connected"
 	messagingModeUnconnected = "unconnected"
 )
 
-// unconnectedHint follows the error of a refused Forward Open: it names the
-// field that reads the controller without a CIP connection, and what that
-// mode costs. A route-path refusal gets routePathHint instead, because the
-// unconnected transport sends the same route path.
-const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
+// messagingModeDescription is the field's description in the config
+// schema. It names every kind of tag the size check cannot size, because
+// the walk does not switch for any of them.
+var messagingModeDescription = fmt.Sprintf("How the input talks to the controller. 'connected' always opens a CIP connection with a Forward Open request. 'unconnected' reads every tag as its own Unconnected Send request without opening a CIP connection, for controllers that refuse every Forward Open; it returns at most %d bytes of data per tag (%d bytes including its headers). "+
+	"Unset, the input opens a CIP connection and switches to unconnected messaging, once, when the controller keeps refusing one, logs the switch, and keeps that transport until the bridge is restarted. "+
+	"It does not switch while a tag may need more than %d bytes, or while the size of a user-defined type, an Add-On Instruction, a string or an attribute cannot be checked.",
+	unconnectedDataBudget, unconnectedMessageLimit, unconnectedDataBudget)
+
+// unconnectedHint follows the error of a refused Forward Open, whose text
+// has already said the refusal, so the hint does not say it again: it names
+// the field that reads the controller without a CIP connection, and what
+// that mode costs. A route-path refusal gets routePathHint instead, because
+// the unconnected transport sends the same route path. Its two verbs take
+// the data ceiling and the reply ceiling of size.go, so the hint and
+// messagingModeDescription cannot drift apart.
+const unconnectedHint = "If it refuses every connection, it may still be readable without one: set messagingMode: unconnected, which returns at most %d bytes of data per tag (%d bytes including its headers)."
 
 // newOriginatorSerial returns the originator serial number a client presents
 // in every Forward Open, which with the vendor id and the connection serial
@@ -81,8 +93,9 @@ type EIPInput struct {
 	CIP CIPReader
 
 	// MessagingMode is messagingMode as configured: "connected",
-	// "unconnected", or "" when the field was left unset, which opens a CIP
-	// connection like "connected".
+	// "unconnected", or "" when the field was left unset, which walks the
+	// two transports. It is exported only because the struct's other
+	// configuration is.
 	MessagingMode string
 
 	// set once the device properties were queried, see Connect
@@ -96,14 +109,19 @@ type EIPInput struct {
 	pauseBeforeConnect bool
 
 	// refusals counts the connect attempts in a row that the controller
-	// refused with a CIP status; a granted connect resets it. A failure
+	// refused with a CIP status; a granted Forward Open resets it. A failure
 	// without a status (dial, RegisterSession, a dropped device-properties
-	// read) does not count, so a PLC still booting does not either.
+	// read) does not count, so a PLC still booting does not either. The walk
+	// descends on this count, and an unconnected session does not reset it.
 	refusals int
 
 	// refusalPause is the wait the last refusal set; the next Connect waits
 	// it first. Zero when none is set.
 	refusalPause time.Duration
+
+	// walk is the state of an unset messagingMode's transport (walk.go);
+	// unused while messagingMode is set.
+	walk walk
 
 	// zero means socketTimeoutDefault; only tests set it
 	socketTimeout time.Duration
@@ -186,8 +204,7 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewBoolField("listAllTags").Description("You can use this option to list all available Tags, but only specific controllers support this method.").Default(false)).
 	Field(service.NewBoolField("useMultiRead").Description("You can use this option to increase the reading time, but be aware that only specific controllers support this method.").Default(true)).
 	Field(service.NewStringEnumField("messagingMode", "connected", "unconnected").
-		Description("How the input talks to the controller. 'connected' opens a CIP connection with a Forward Open request; 'unconnected' reads every tag as its own Unconnected Send request, without opening a CIP connection, which works at controllers that refuse every Forward Open. "+
-			"Leave it unset to open a CIP connection. An unconnected reply carries about 500 bytes of data per tag, so a tag of a fixed-size type that needs more is refused at startup. The size of a user-defined type, an Add-On Instruction, a STRING or an attribute is not checked: if it does not fit, its read fails each poll and is logged by name, with the data that fit.").
+		Description(messagingModeDescription).
 		Examples("connected", "unconnected").
 		Optional()).
 	Field(service.NewObjectListField("attributes",
@@ -198,7 +215,7 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewObjectListField("tags",
 		service.NewStringField("name").Description("The tag name is usually provided by something like this: `Program:Gologix.MyTagSet.TestBool`"),
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
-		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'").Default(1),
+		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'. A negative length on an array is refused by benthos lint and at startup, with an error that names the tag.").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
 		Description("")).
 	// The same refusals as startup, so that `benthos lint` refuses what the
@@ -208,17 +225,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	// name allowOddLengthPath, because that escape hatch of the even-byte
 	// guard would not help there. Benthos applies the field's default before
 	// this rule runs, so the rule reads the same string the input receives:
-	// "1,0" for a path left out, "" for a null one.
+	// "1,0" for a path left out, "" for a null one. Last, a negative length
+	// on an arrayof* tag, which parseTags refuses by the tag's name; a
+	// length on any other type is not read, so neither refuses it there.
 	LintRule(`
 let path = this.path.string()
 let elements = $path.split(",").map_each(e -> e.trim())
 let numbers = $elements.all(e -> e.re_match("^[0-9]+$") && e.number().catch(256) <= 255)
 let odd = $path != "" && $numbers && $elements.length() % 2 != 0
-root = if $path != "" && !$numbers {
+let pathLint = if $path != "" && !$numbers {
   "invalid CIP path %q: each element must be a number from 0 to 255".format($path)
 } else if this.allowOddLengthPath.or(false) != true && $odd {
   "invalid CIP path %q: an odd count of numbers, but each number is one byte and a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway".format($path)
-}
+} else { "" }
+let lengthLints = this.tags.or([]).filter(t -> t.type.or("").string().lowercase().has_prefix("arrayof") && t.length.or(1).number().catch(1) < 0).map_each(t -> "invalid length %v for tag %q: an array length cannot be negative".format(t.length, t.name.or("").string()))
+root = [$pathLint].concat($lengthLints)
 `)
 
 // NewEthernetIPInput is the constructor function for EthernetIPInput. It parses the plugin configuration,
@@ -254,11 +275,13 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		return nil, err
 	}
 
-	// messagingMode has no Default: a default collapses an absent field and
-	// a pinned one into the same value, and ENG-8531 needs to tell them
-	// apart. Only an absent field is unset; an explicit empty string is an
-	// invalid value. The enum's linting is case-insensitive, so the value is
-	// lowercased to match what passes the lint.
+	// messagingMode is deliberately given no Default: the Benthos idiom
+	// NewStringEnumField(...).Default("connected").Optional() collapses an
+	// absent field and a pinned one into the same parsed value, and the walk
+	// needs the absence to stay expressible. An absent optional
+	// field is read as the empty string; the enum's linting is
+	// case-insensitive, so the value is lowercased to keep what passes the
+	// lint and what the code compares in step.
 	messagingMode := ""
 	if conf.Contains("messagingMode") {
 		messagingMode, err = conf.FieldString("messagingMode")
@@ -313,11 +336,14 @@ func NewEthernetIPInput(conf *service.ParsedConfig, mgr *service.Resources) (ser
 		}
 	}
 
-	// Only the unconnected transport's replies are bounded this tightly; a
-	// Large Forward Open carries up to 4000 bytes. The check is a function
-	// over the items so the fallback of ENG-8531 can run it per transport.
+	// The size check runs only on the unconnected transport, whose replies
+	// are bounded: a connected configuration keeps today's behavior
+	// unchanged, including items of more than 498 bytes of data that work
+	// over a Large Forward Open at gologix's default 4000-byte connection
+	// size. With messagingMode unset, the walk runs the same check before it
+	// switches (descentGateError).
 	if messagingMode == messagingModeUnconnected {
-		err = refuseTagsOverUnconnectedBudget(allItems, unconnectedDataBudget)
+		err = refuseTagsOverUnconnectedBudget(allItems)
 		if err != nil {
 			return nil, err
 		}
@@ -399,12 +425,18 @@ func (g *EIPInput) newCIPClient() CIPReader {
 		timeout = socketTimeoutDefault
 	}
 
-	// The client is built once and never replaced, so a reconnect goes
-	// through the same transport: an unconnected input never sends a Forward
-	// Open, not even on a reconnect.
-	if g.MessagingMode == messagingModeUnconnected {
-		// no RPI: it belongs to a CIP connection, which this transport never
-		// opens
+	// The transport is chosen here, where Connect builds the client. A
+	// pinned mode builds its client once and never replaces it: a
+	// reconnect goes through the same call on the same client, so an
+	// unconnected input stays unconnected across reconnects instead of
+	// sending a Forward Open on the first one, and a mode implemented as
+	// "pick the transport at construction" could not see a reconnect,
+	// because the constructor runs once per process. The walk replaces the
+	// client when it switches; the transport it is on lives on the input.
+	if g.unconnectedTransport() {
+		// no RPI is set: pollRate spaces reads through the RPI of a CIP
+		// connection, which this transport never opens, and the pause before
+		// a reconnect lives in ReadBatch, which is transport-agnostic.
 		return unconnected.NewClient(*g.Controller, timeout)
 	}
 
@@ -477,9 +509,10 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 		if forwardOpenRefused(err) {
 			g.refusals++
 
-			// a route-path refusal clears only once someone changes the path
-			// or the PLC's configuration, so it waits the cap at once, and
-			// unconnected messaging would send the same path
+			// a route-path refusal is a persistent transient error: it clears
+			// only once someone changes the path or the PLC's configuration,
+			// so it waits the cap at once, and unconnected messaging would
+			// send the same path, so the walk never descends on it.
 			if routePathRefusal(err) {
 				g.refusalPause = routePathPause(g.PollRate)
 
@@ -488,16 +521,27 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 
 			g.refusalPause = refusalPause(g.PollRate, g.refusals)
 
-			return fmt.Errorf("%w. %s", err, unconnectedHint)
+			if g.MessagingMode != "" {
+				// a pinned transport never walks
+				return refusedForwardOpenError(err)
+			}
+
+			return g.walkRefused(err)
 		}
 
 		return err
 	}
 
-	// the controller granted the connect, so the run of refusals ends, even
-	// if the device-properties read below drops the session
-	g.refusals = 0
+	// The transport granted the connect: any wait is spent. A granted
+	// Forward Open also ends the run of refusals, even if the
+	// device-properties read below drops the session, because the
+	// controller did not refuse. An unconnected session grants no Forward
+	// Open, so the run survives it: the switch onto that transport is for
+	// the life of the input.
 	g.refusalPause = 0
+	if !g.walk.onUnconnected {
+		g.refusals = 0
+	}
 
 	// query once per input: a device that drops the session on these
 	// queries would otherwise never get past Connect
@@ -517,14 +561,24 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 		}
 	}
 
-	if g.MessagingMode == messagingModeUnconnected {
-		// no CIP connection was opened, only a session
+	if g.unconnectedTransport() {
+		// no CIP connection was opened on this transport, so the connected
+		// line would say what did not happen: a session was registered, and
+		// the tags are read over Unconnected Send — whether the transport
+		// was pinned there or the walk landed on it
 		g.Log.Infof("EIP unconnected session established at %s", g.Controller.IpAddress)
 	} else {
 		g.Log.Infof("EIP connection established at %s", g.Controller.IpAddress)
 	}
 
 	return nil
+}
+
+// refusedForwardOpenError wraps a refused Forward Open, whose text carries
+// the controller's status, with unconnectedHint.
+func refusedForwardOpenError(err error) error {
+	return fmt.Errorf("the controller refused to open a CIP connection: %w. "+unconnectedHint,
+		err, unconnectedDataBudget, unconnectedMessageLimit)
 }
 
 // forwardOpenRefused reports whether err carries a CIP status, which on

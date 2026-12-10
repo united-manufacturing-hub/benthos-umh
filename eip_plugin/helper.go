@@ -178,6 +178,12 @@ func parseTags(tagsConf []*service.ParsedConfig) ([]*CIPReadItem, error) {
 			if err != nil {
 				return nil, err
 			}
+			// a negative length reaches the first poll as a make of a
+			// negative slice, which panics the process (read.go), so it is
+			// refused here, where the error can name the tag
+			if arrayLen < 0 {
+				return nil, fmt.Errorf("invalid length %d for tag %q: an array length cannot be negative", arrayLen, name)
+			}
 			datatypeLower = strings.TrimPrefix(datatypeLower, "arrayof")
 		}
 

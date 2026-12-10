@@ -40,17 +40,18 @@ const pacedPollRate = 200 * time.Millisecond
 // one cannot hide in the measurement slack.
 const slowPollRate = 5 * time.Second
 
-// The two refusal errors say the same thing in the two cases English and
-// Go put it in, so a spec that wants to catch a reworded message has to
-// name which one it expects. Matching both case-blind, as one constant
-// did, cannot: capitalising either opener left every spec green.
+// The route-path hint and the unconnected hint follow the refused
+// Forward Open's own sentence with different advice, so a spec that
+// wants to catch a reworded message has to name which advice it expects.
+// One constant, matching only the opener they share, cannot tell them
+// apart.
 const (
-	// refusedOpener opens a route-path refusal's error, so it is lowercase
-	// by Go's convention for an error string.
+	// refusedOpener opens both refusal errors, so it is lowercase by Go's
+	// convention for an error string.
 	refusedOpener = "the controller refused to open a CIP connection"
 	// refusedSentence is unconnectedHint's first sentence, appended after
-	// gologix's own text, so it is capitalised.
-	refusedSentence = "The controller refused to open a CIP connection"
+	// the refused Forward Open's own text, so it is capitalised.
+	refusedSentence = "If it refuses every connection, it may still be readable without one: set messagingMode: unconnected"
 )
 
 var _ = Describe("ethernetip input's retry loop against a controller that refuses", func() {
@@ -132,6 +133,7 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 		Entry("0x0311, port not available", uint16(0x0311)),
 		Entry("0x0312, link address not valid", uint16(0x0312)),
 		Entry("0x0315, invalid segment in connection path", uint16(0x0315)),
+		Entry("0x0318, link address to self invalid", uint16(0x0318)),
 	)
 
 	// The extended status is the first additional word, and only under
@@ -250,16 +252,21 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 	})
 })
 
-// closedController is a controller at a local port nothing listens on.
+// closedController is a controller whose every dial the kernel refuses. A
+// listener holds the port on 127.0.0.1 and the controller dials it at
+// 127.0.0.2, where nothing listens: the whole 127/8 is loopback, so the dial
+// is refused at once, by construction. The listener stays bound until the
+// spec ends — a closed one frees the port, and another listener in a
+// parallel suite can take it in the gap and answer the dial.
 func closedController() *gologix.Controller {
 	GinkgoHelper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
+	GinkgoT().Cleanup(func() { Expect(ln.Close()).To(Succeed()) })
 	addr := ln.Addr().(*net.TCPAddr)
-	Expect(ln.Close()).To(Succeed())
 
-	return controllerAt(addr.IP.String(), uint(addr.Port))
+	return controllerAt("127.0.0.2", uint(addr.Port))
 }
 
 var _ = Describe("ethernetip input's retry loop during a plant restart", func() {
