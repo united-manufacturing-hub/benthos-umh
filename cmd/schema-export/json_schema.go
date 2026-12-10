@@ -336,13 +336,10 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 	schema := map[string]any{"type": "object"}
 	if hasRoot {
 		schema = benthosTypeToJSONSchemaType(plugin.RootType, plugin.RootKind)
-		// An anonymous container's children describe one item or one value
-		// (e.g. the fields of a switch case), not the plugin's own fields.
-		// A container root has no properties of its own, so the schema is
-		// done after the description and must not fall through to the object
+		// A container root's children describe one item or one value (e.g.
+		// the fields of a switch case), never the plugin's own fields, so
+		// the schema is done here and must not fall through to the object
 		// machinery below, which would overwrite the item or value schema.
-		// Both guards key on the same condition, so a root can never get its
-		// children attached but still fall through.
 		switch plugin.RootKind {
 		case "array":
 			if len(plugin.RootChildren) > 0 {

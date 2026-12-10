@@ -1,3 +1,3 @@
 kind: fixes
-body: 'A switch or group_by pipeline no longer fails the config editor''s validation with "Expected object but received array": their schemas now describe the list of cases as root_children and as an array of case objects instead of flattening the cases into the plugin''s own fields. The JSON Schema also keeps workflow''s branch order as a list of tiers of branch names and the value shape of the structured maps in workflow''s branches and the chat processors'' tool parameters. (ENG-8842)'
+body: 'The Management Console no longer flags valid switch, group_by, workflow and reject_errored configurations as invalid: the schemas this release ships describe a list of cases as a list, a workflow''s ordered branch tiers as the list of lists they are, and a reject_errored output''s child output as an allowed configuration. (ENG-8842)'
 time: 2026-12-10T13:41:03.582397926Z
