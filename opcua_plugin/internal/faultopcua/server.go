@@ -71,6 +71,17 @@ type Server struct {
 
 	// closed is set by Close; a closed server does not start again.
 	closed bool
+
+	// publishAtOnce has servePublish answer every Publish request at once
+	// with a keep-alive, see publish.go. Off, the server parks each request
+	// until the subscription has something to send, the way an honest one
+	// does.
+	publishAtOnce atomic.Bool
+
+	// publishes counts the Publish requests the server has received,
+	// before servePublish decides how to answer them. It is what
+	// PublishRequests reports, and it counts on the honest server too.
+	publishes atomic.Int64
 }
 
 // New builds a server whose nodes all answer honestly, which is the control a
@@ -110,10 +121,13 @@ func New(t TB) *Server {
 
 	// Handlers registered before Start are kept: gopcua does not overwrite
 	// an existing one. Read and write carry the caller's connection to the
-	// namespace. Discovery names the proxy, so a client that follows it
-	// does not go around the proxy.
+	// namespace. Publish counts every request and answers through the arm
+	// in publish.go, parking them the way an honest server does until
+	// AnswerPublishesAtOnce is called. Discovery names the proxy, so a
+	// client that follows it does not go around the proxy.
 	s.srv.RegisterHandler(idReadRequest, s.serveRead)
 	s.srv.RegisterHandler(idWriteRequest, s.serveWrite)
+	s.srv.RegisterHandler(idPublishRequest, s.servePublish)
 	s.srv.RegisterHandler(idGetEndpointsRequest, s.getEndpoints)
 	s.srv.RegisterHandler(idFindServersRequest, s.findServers)
 

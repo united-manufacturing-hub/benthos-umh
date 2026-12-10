@@ -29,6 +29,7 @@ import (
 const (
 	idReadRequest         = id.ReadRequest_Encoding_DefaultBinary
 	idWriteRequest        = id.WriteRequest_Encoding_DefaultBinary
+	idPublishRequest      = id.PublishRequest_Encoding_DefaultBinary
 	idGetEndpointsRequest = id.GetEndpointsRequest_Encoding_DefaultBinary
 	idFindServersRequest  = id.FindServersRequest_Encoding_DefaultBinary
 )
