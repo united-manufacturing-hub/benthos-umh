@@ -187,6 +187,15 @@ func (g *OPCUAConnection) GetOPCUAClientOptions(
 	}
 	opts = append(opts, opcua.ApplicationName("benthos-umh-predefined"))
 
+	// Report gopcua's internal connection state changes. The client repairs
+	// lost channels and sessions by itself, so a server that makes it
+	// reconnect in a loop never reaches the plugin's own connection
+	// metrics; without this the only symptom is CPU (ENG-8812).
+	if g.Log != nil {
+		watcher := newClientStateWatcher(g.Log)
+		opts = append(opts, opcua.StateChangedFunc(watcher.transition))
+	}
+
 	// Auto reconnect?
 	if g.AutoReconnect {
 		opts = append(opts, opcua.AutoReconnect(true))

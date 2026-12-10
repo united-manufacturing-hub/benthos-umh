@@ -461,3 +461,15 @@ Counter tracking OPC UA subscription failures by reason and node ID.
 | `node_id_unknown` | NodeID doesn't exist | Verify NodeID configuration |
 | `node_id_invalid` | NodeID syntax error | Fix NodeID string format |
 | `other` | Other subscription errors | Check server logs |
+
+### opcua_client_state_changes_total
+
+Counter tracking every internal connection state change of the OPC UA library, by state (`Connected`, `Disconnected`, `Reconnecting`, ...).
+
+The OPC UA library repairs a lost secure channel or session by itself, without telling the plugin: a server that makes the library reconnect in a loop looks like one healthy connection in the bridge's own metrics, while it costs CPU and can drop values. A fast-growing value of this counter on a bridge whose connection metrics look healthy means the library is cycling its connection against that server. The bridge also reports the changes in its log, at a limited rate.
+
+If this counter grows quickly on one bridge:
+
+- A server that numbers the chunks of its messages against the OPC UA specification (reused or out-of-order sequence numbers) makes the library close and reopen the connection on every violation. There is no setting to turn the check off; please report the server and its firmware to us.
+- A server that refuses session setup, for example because too many sessions are already open, makes the library retry the connection. Check the server's session limit.
+- A bridge whose CPU is high but whose `opcua_client_state_changes_total` is *not* growing is spinning in the subscription's publish loop instead: a server that answers publish requests immediately, instead of holding them until data is ready, drives the library into a request/response loop without pause. Please report the server and its firmware to us as well.
