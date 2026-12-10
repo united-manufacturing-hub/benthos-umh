@@ -200,7 +200,7 @@ A `struct` tag arrives as the bytes of its data, in decimal and in brackets like
 
 ### Arrays
 
-An array tag, such as a `DINT[10]`, is read with `arrayof` in front of its element's value: `arrayofint32`. Every value in the table has an `arrayof...` form except `struct`. `arrayofstruct` passes `benthos lint` and startup, then fails on every read with `Failed to read array for not supported CIPType: 0xA0 - Struct`. `length` sets how many elements the input reads. Reading starts at element 0, or at the element the tag's name gives, as [Tag names](#tag-names) shows.
+An array tag, such as a `DINT[10]`, is read with `arrayof` in front of its element's value: `arrayofint32`. Every value in the table has an `arrayof...` form except `struct`. `arrayofstruct` passes `benthos lint` and startup, then fails on every read with `Failed to read array for not supported CIPType: 0xA0 - Struct`. An array of ULINT cannot be read either: every read fails, as for a ULINT tag. `length` sets how many elements the input reads. Reading starts at element 0, or at the element the tag's name gives, as [Tag names](#tag-names) shows.
 
 The values of `length` that work depend on how the input reads. The input reads over a CIP connection with `messagingMode: connected`. It does the same with `messagingMode` unset, until it switches to unconnected messaging, as [Messaging mode](#messaging-mode) describes.
 
@@ -208,9 +208,9 @@ The values of `length` that work depend on how the input reads. The input reads 
 A `length` of 0 crashes the whole Benthos process on the first poll over a CIP connection, and again after every restart. It does not mean the whole array: set `length` to the number of elements to read.
 {% endhint %}
 
-* A `length` of 2 or more works in every mode, up to the mode's size limit in [How much a tag can hold](#how-much-a-tag-can-hold). With unconnected messaging, an `arrayofint32` with a `length` of 125 needs 500 bytes, so the input refuses it at startup.
+* A `length` of 2 or more works in every mode, except for `arrayofstruct` and an array of ULINT. The mode's size limit in [How much a tag can hold](#how-much-a-tag-can-hold) still applies. With unconnected messaging, an `arrayofint32` with a `length` of 125 needs 500 bytes, so the input refuses it at startup.
 * A `length` of 1, the default, fails over a CIP connection. The input skips the tag on every read with `couldn't cast array. %!w(<nil>)`, as for a [wrong type](#wrong-types). Read the one element with the plain type, such as `int32`, instead. With unconnected messaging, the input publishes a one-element array, such as `[1]`.
-* A `length` of 0 passes `benthos lint` and startup. Over a CIP connection, the first poll then crashes the whole Benthos process with `panic: runtime error: index out of range [0] with length 0`. The values the poll already read are lost, and the process crashes again after every restart.
+* A `length` of 0 passes `benthos lint` and startup. Over a CIP connection, the first poll then crashes the whole Benthos process with `panic: runtime error: index out of range [0] with length 0`. The values the poll already read are lost, and the process crashes again after every restart. An `arrayofstruct` tag fails on every read instead, as at any other `length`.
 * A negative `length` is refused by `benthos lint` and at startup, with an error that names the tag.
 
 `arrayofbool` is the exception to these rules. The input reads a BOOL array in whole 32-bit words. Its `length` must be a positive multiple of 32, such as 32 or 64, in every mode. Any other positive `length` fails on every read. A `length` of 0 crashes the process over a CIP connection, as for any array.
@@ -310,7 +310,7 @@ An `alias` replaces the name in `eip_tag_name`, and so in the topic. With `alias
 The payload's `value` depends on the message body:
 
 * A number arrives as a JSON number, such as `42`. The `tag_processor` writes every number in the exponent form that [Message body](#message-body) describes for REAL and LREAL, whatever its data type. The UDINT body `1602715317` arrives as `1.602715317e+09`. A consumer that expects an integer may refuse this form. Go's `encoding/json`, for example, returns an error when it decodes the value into an `int64`.
-* A 64-bit integer above 9,007,199,254,740,992 (2^53), such as a LINT or an LWORD, loses its last digits. The `tag_processor` reads every number as a 64-bit floating-point number, so the LINT `9007199254740993` arrives as `9.007199254740992e+15`. An LWORD that holds bit flags loses its lowest bits this way.
+* A 64-bit integer above 9,007,199,254,740,992 (2^53) or below -9,007,199,254,740,992, such as a LINT or an LWORD, can lose its last digits. The `tag_processor` reads every number as a 64-bit floating-point number, which holds only some of these integers exactly. The LINT `9007199254740993` arrives as `9.007199254740992e+15`, and `-9007199254740993` as `-9.007199254740992e+15`. `9007199254740994` arrives exactly, as `9.007199254740994e+15`. An LWORD that holds bit flags can lose its lowest bits this way. With bits 63 and 0 set, it arrives as `9.223372036854776e+18`, the same as with bit 63 alone.
 * A REAL or LREAL that is not a number or is infinite arrives as a JSON string: `"NaN"`, `"+Inf"` or `"-Inf"`.
 * A `bool` arrives as `true` or `false`.
 * An array arrives as a JSON string of the body, such as `"[30 40 50]"`, not as a JSON array.
@@ -336,7 +336,7 @@ The values are case-insensitive. Anything else, including an empty string, is re
 
 ### How much a tag can hold
 
-In `connected` mode, or with `messagingMode` unset, the input first asks for a Large Forward Open connection, 4000 bytes. It drops to the standard Forward Open, 511 bytes, only when the controller refuses the large one for its size: extended status `0x0109` (invalid connection size), or general status `0x08` (service not supported) from a controller without Large Forward Open. It then stays at 511 bytes until the bridge restarts: an input that has already dropped to 511 bytes asks for 511 bytes again after every later refusal and every reconnect, and no refusal returns it to 4000 bytes. Any other refusal of the 4000-byte request is reported with the controller's status, and the next attempt asks for the large size again, after the wait described under [Connection handling](#connection-handling) (once a minute for a refused connection path) — unless `messagingMode` is unset and this is the refusal that switches the input to unconnected messaging, as [When messagingMode is unset](#when-messagingmode-is-unset) describes; the next attempt then sends no Forward Open. The input does not drop to the standard size for such a refusal; to read a controller that only accepts the standard Forward Open but refuses the large one with another code, set `messagingMode: unconnected`.
+In `connected` mode, or with `messagingMode` unset, the input first asks for a Large Forward Open connection, 4000 bytes. It drops to the standard Forward Open, 511 bytes, only when the controller refuses the large one for its size: extended status `0x0109` (invalid connection size), or general status `0x08` (service not supported) from a controller without Large Forward Open. It then stays at 511 bytes until the bridge restarts: an input that has already dropped to 511 bytes asks for 511 bytes again after every later refusal and every reconnect, and no refusal returns it to 4000 bytes. Any other refusal of the 4000-byte request is reported with the controller's status, and the next attempt asks for the large size again, after the wait described under [Connection handling](#connection-handling) (once a minute for a refused connection path, unless `pollRate` is 0) — unless `messagingMode` is unset and this is the refusal that switches the input to unconnected messaging, as [When messagingMode is unset](#when-messagingmode-is-unset) describes; the next attempt then sends no Forward Open. The input does not drop to the standard size for such a refusal; to read a controller that only accepts the standard Forward Open but refuses the large one with another code, set `messagingMode: unconnected`.
 
 In `unconnected` mode the input reads at most 498 bytes of data per tag, 504 bytes including the reply's headers. This is a limit of how this input reads: it sends one Read Tag request per tag and does not split a tag over several requests. It is not a limit of the tag itself. Because of that:
 
@@ -359,7 +359,7 @@ The first refused Forward Open changes nothing. When the controller refuses a se
 
 Two kinds of refusal never switch the input:
 
-* The controller says the route path is wrong (`0x0311`, `0x0312`, `0x0315` or `0x0318`). An unconnected read takes the same route, so switching would not help. The input retries the CIP connection once a minute, as [Connection handling](#connection-handling) describes.
+* The controller says the route path is wrong (`0x0311`, `0x0312`, `0x0315` or `0x0318`). An unconnected read takes the same route, so switching would not help. The input retries the CIP connection once a minute, or at Benthos's pace with a `pollRate` of 0, as [Connection handling](#connection-handling) describes.
 * The controller refuses the connection size (`0x0109`) of the standard Forward Open. Its 511 bytes are the smallest size the input asks for. The error names the controller's maximum size when the controller sends it. Unconnected messaging opens no connection, so `messagingMode: unconnected` can read such a controller. The input does not switch to it by itself.
 
 Before it switches, the input checks that every configured tag fits an unconnected reply:
@@ -398,7 +398,7 @@ The input polls the configured tags and attributes; a CIP read carries no acknow
 
 ### State
 
-The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many connect attempts in a row the controller has refused and the wait before the next one, the connection size the input asks for, 4000 bytes until a size refusal demotes it to 511, whether an unset `messagingMode` has switched to unconnected messaging, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
+The input keeps its state in memory only: whether it has queried the device information, whether the current session has delivered a poll, whether the next connect waits one `pollRate` first, how many Forward Opens the controller has refused since the last granted connection, the wait before the next attempt, the connection size the input asks for, 4000 bytes until a size refusal demotes it to 511, whether an unset `messagingMode` has switched to unconnected messaging, and the session handle itself. None of it survives a restart. Nothing depends on it that the input cannot rebuild: after a restart it connects again, reads the device information on its first successful connection and polls on. A value is never recovered from state, only read fresh from the controller.
 
 ### Time
 
