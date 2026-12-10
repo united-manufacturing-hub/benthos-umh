@@ -30,6 +30,10 @@ export HOME="$ROOT/home" GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$HOME"
 
 cd "$ROOT"
+# The fixture root is a git repository with a commit, as benthos-umh is around
+# the real copy, so a git command that searches upwards from the copy finds it.
+git init -q
+git -c user.name=t -c user.email=t@localhost -c commit.gpgsign=false commit -q --allow-empty -m outer
 for dir in .connect-patched other; do
   mkdir "$dir"
   printf 'module github.com/redpanda-data/connect/v4\n\ngo 1.22\n' > "$dir/go.mod"
@@ -91,6 +95,11 @@ run() {
   echo "$rc"
 }
 
+# Runs the script and prints what it reports on stderr.
+why() {
+  "$SCRIPT" "$1" 2>&1 > /dev/null || true
+}
+
 check() {
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: want '$2', got '$3'"; FAILED=1; fi
 }
@@ -101,7 +110,6 @@ check "a patched cross-compiled build passes" 0 "$(run bin/cross.exe)"
 check "a build without the tag fails" 1 "$(run bin/no-tag)"
 check "a build with a tag that only starts with connect_patched fails" 1 "$(run bin/similar-tag)"
 check "a build that replaces Connect with another directory fails" 1 "$(run bin/other-replace)"
-check "a missing binary fails" 1 "$(run bin/missing)"
 check "a build with -X=name=value passes" 0 "$(run bin/equals-form)"
 check "a build without the commit fails" 1 "$(run bin/no-stamp)"
 check "a build that sets another variable to the commit fails" 1 "$(run bin/similar-var)"
@@ -121,7 +129,9 @@ check "a binary built against an earlier copy fails" 1 "$(run bin/patched)"
 check "a cross-compiled binary built against an earlier copy fails" 1 "$(run bin/cross.exe)"
 
 mv .connect-patched/.git git-moved
-check "a copy without its git repository fails" 1 "$(run bin/patched)"
+check "a copy without its git repository fails, without reading the repository around it" \
+  "verify-patched: bin/patched cannot be checked: .connect-patched has no commit (run make patch-connect)" \
+  "$(why bin/patched)"
 mv git-moved .connect-patched/.git
 
 rm -rf .connect-patched

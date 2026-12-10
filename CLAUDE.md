@@ -63,9 +63,16 @@ Write each entry like any other one. Start with the component's public name and 
 1. `make patch-connect` stops at the first patch that does not apply. The patches before it are applied in `.connect-patched/`, a throwaway git repository.
 2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost -c commit.gpgsign=false commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
 3. Delete the `.rej` files, run `git add -A -f` and write the patch back with `git diff --cached > ../patches/<name>.patch`. Run `make patch-connect` again for the next patch.
-4. Run `make test-connect-patches` and `make build`. `make build` fails if the binary is not patched.
+4. Run `make test-connect-patches`, `make test-connect-upstream` and `make build`. `make build` fails if the binary is not patched. Also run `make test-uns-patched` (added by #395), which tests the `uns_beta` input against the patched copy.
 
-`go version -m` shows Connect as `=> ./.connect-patched (devel)`, so vulnerability scanners that read the binary or the image do not match it against Connect's advisories. Scanners that read `go.mod` still see the pinned Connect version and match it. Check the [Connect advisories](https://github.com/redpanda-data/connect/security/advisories) for the pinned version by hand.
+A patch that applies is not yet correct. On every bump, read upstream's diff of `internal/impl/kafka/franz_reader_ordered.go`, even when the patches apply cleanly, and keep these rules:
+
+- The offset of every record the key filter drops still reaches the checkpointer. When the last record of a fetch is dropped, a placeholder (`isPlaceholder()`, `m == nil`) keeps its offset and is never delivered. Upstream code that reads `messageWithRecord.m` must handle a placeholder.
+- `pop` acks a batch that holds only placeholders itself, `push` collapses consecutive placeholders into one, and the commit stays behind the revoked-partition check in `releaseLocked`.
+- `connect-redpanda-forward.patch` calls a function that `connect-key-filter.patch` adds, so it must sort after it.
+- Every upstream file a patch touches carries the "Modified by UMH Systems GmbH" notice (Apache-2.0 §4(b)).
+
+`go version -m` shows Connect as `=> ./.connect-patched (devel)`, so vulnerability scanners that read the binary or the image do not match it against Connect's advisories. Scanners that read `go.mod` still see the pinned Connect version and match it. Check the [Connect advisories](https://github.com/redpanda-data/connect/security/advisories) for the pinned version by hand; ENG-8895 owns that check while we carry the patches.
 
 ## Layout
 

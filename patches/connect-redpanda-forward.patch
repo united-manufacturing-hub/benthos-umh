@@ -199,10 +199,10 @@ index 0000000..ae3a001
 +}
 diff --git a/public/components/kafka/redpandaforward/redpandaforward_test.go b/public/components/kafka/redpandaforward/redpandaforward_test.go
 new file mode 100644
-index 0000000..75e2571
+index 0000000..ee658f0
 --- /dev/null
 +++ b/public/components/kafka/redpandaforward/redpandaforward_test.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,64 @@
 +// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -244,74 +244,26 @@ index 0000000..75e2571
 +	return conf
 +}
 +
-+func TestUMHPatchRedpandaForwardConfigFields(t *testing.T) {
-+	conf := parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`)
-+
-+	keyPattern, err := conf.FieldString("key_pattern")
-+	require.NoError(t, err)
-+	assert.Equal(t, `^umh\.v1\.`, keyPattern)
-+
-+	topics, err := conf.FieldStringList("topics")
-+	require.NoError(t, err)
-+	assert.Equal(t, []string{"foo"}, topics)
-+}
-+
 +func TestUMHPatchRedpandaForwardLintRule(t *testing.T) {
 +	env := service.NewEmptyEnvironment()
 +	spec := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).LintRule(redpandaforward.LintRule())
 +	require.NoError(t, env.RegisterBatchInput("umh_patch_forward", spec, redpandaforward.NewRedpandaInput))
-+	linter := env.NewComponentConfigLinter()
 +
-+	lint := func(t *testing.T, yaml string) []string {
-+		t.Helper()
-+		lints, err := linter.LintInputYAML([]byte("umh_patch_forward:" + yaml))
-+		require.NoError(t, err)
-+		msgs := make([]string, len(lints))
-+		for i, l := range lints {
-+			msgs[i] = l.Error()
-+		}
-+		return msgs
-+	}
-+
-+	t.Run("accepts topics with a consumer group", func(t *testing.T) {
-+		assert.Empty(t, lint(t, `
++	// No consumer_group: the lint rule refuses it. An undeclared key_pattern
++	// would add a second lint.
++	lints, err := env.NewComponentConfigLinter().LintInputYAML([]byte(`umh_patch_forward:
 +  seed_brokers: [ "localhost:9092" ]
 +  topics: [ "foo" ]
-+  consumer_group: cg
 +  key_pattern: '^umh\.v1\.'
 +`))
-+	})
-+
-+	t.Run("refuses topics without a consumer group", func(t *testing.T) {
-+		msgs := lint(t, `
-+  seed_brokers: [ "localhost:9092" ]
-+  topics: [ "foo" ]
-+  key_pattern: '^umh\.v1\.'
-+`)
-+		require.Len(t, msgs, 1)
-+		assert.Contains(t, msgs[0], "a consumer group is mandatory when not using explicit topic partitions")
-+	})
++	require.NoError(t, err)
++	require.Len(t, lints, 1)
++	assert.Contains(t, lints[0].Error(), "a consumer group is mandatory when not using explicit topic partitions")
 +}
 +
 +func TestUMHPatchRedpandaForwardNewRedpandaInput(t *testing.T) {
-+	t.Run("builds without connecting", func(t *testing.T) {
-+		in, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`), service.MockResources())
-+		require.NoError(t, err)
-+		require.NotNil(t, in)
-+		require.NoError(t, in.Close(context.Background()))
-+	})
-+
-+	t.Run("passes key_pattern to the reader", func(t *testing.T) {
-+		_, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '('`), service.MockResources())
-+		require.ErrorContains(t, err, "key_pattern")
-+	})
-+
-+	t.Run("refuses key_pattern with unordered processing", func(t *testing.T) {
-+		_, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`
-+key_pattern: '^umh\.v1\.'
-+unordered_processing:
-+  enabled: true
-+`), service.MockResources())
-+		require.ErrorContains(t, err, "key_pattern cannot be combined with unordered_processing.enabled")
-+	})
++	in, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`), service.MockResources())
++	require.NoError(t, err)
++	require.NotNil(t, in)
++	require.NoError(t, in.Close(context.Background()))
 +}

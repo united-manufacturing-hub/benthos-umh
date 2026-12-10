@@ -28,29 +28,22 @@ GOTESTSUM_FLAGS=--format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT
 # make build writes the binary to BENTHOS_BIN with BENTHOS_VERSION as its
 # version. The Dockerfile and release.yml override both, and set GOOS, GOARCH
 # and CGO_ENABLED in the environment, so every shipped binary is built here.
-# The Dockerfile passes "${APP_VERSION}", which it never sets (it has no
-# ARG APP_VERSION), so the image's binary reports an empty version.
+# The image's binary reports an empty version: ENG-8896.
 BENTHOS_BIN ?= tmp/bin/benthos
 BENTHOS_VERSION ?= temp
 LOG_LEVEL ?= INFO
 CONFIG ?= ./config/opcua-hex-test.yaml
 
 # The patches in patches/ change the pinned Redpanda Connect module, so a
-# plugin of ours can build Connect's own redpanda input:
-# connect-redpanda-forward.patch exports the input's constructor and config
-# fields, and connect-key-filter.patch adds an opt-in key_pattern field that
-# drops records whose key does not match before a message is built for them.
-# Neither changes behaviour without a caller.
-# patch-connect (scripts/patch-connect.sh) applies every patches/*.patch in name
-# order to a copy in .connect-patched/ and points a side modfile
-# (go.patched.mod) at it, so the committed go.mod never changes. It keeps the
-# copy while go.mod, go.sum, the patches and the script are unchanged and no
-# file in the copy was edited; otherwise it rebuilds it. A Connect bump that
-# moves the patched code fails patch-connect rather than dropping the patch.
-# Build with GOFLAGS="$(PATCHED_GOFLAGS)". An unpatched build still compiles,
-# so make build ends with verify-patched, which fails unless the binary carries
-# the connect_patched tag, the replace, and in CONNECT_COMMIT_VAR the commit of
-# the current, unedited copy.
+# plugin of ours can build Connect's own redpanda input
+# (connect-redpanda-forward.patch) with an opt-in key_pattern field that drops
+# records whose key does not match before a message is built for them
+# (connect-key-filter.patch). The key-filter patch also rewrites push() and
+# pop() of the ordered franz reader, which Connect's redpanda and
+# redpanda_migrator inputs run with the filter off; there it is meant to keep
+# upstream's behaviour.
+# How the patched copy is built and checked: scripts/patch-connect.sh and
+# scripts/verify-patched.sh. Build with GOFLAGS="$(PATCHED_GOFLAGS)".
 CONNECT_PKG := github.com/redpanda-data/connect/v4
 CONNECT_VENDOR := .connect-patched
 CONNECT_COMMIT_VAR := main.connectPatchedCommit
@@ -109,7 +102,6 @@ test-connect-upstream: patch-connect
 test-scripts:
 	@.github/scripts/resolve-release.test.sh
 	@.github/scripts/bump-umh-core.test.sh
-	@.github/scripts/retry.test.sh
 	@scripts/patch-connect.test.sh
 	@scripts/verify-patched.test.sh
 

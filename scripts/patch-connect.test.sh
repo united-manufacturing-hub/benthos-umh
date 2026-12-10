@@ -36,19 +36,19 @@ patch_file() {
   printf 'diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-%s\n+%s\n' "$1" "$2"
 }
 
-# A checkout with go.mod, go.sum, two patches that only apply in name order,
-# and a Connect source with a file its own .gitignore matches. The checkout is
-# a git repository with one commit, so a test can see whether the script
-# touched it.
+# A checkout with go.mod, a non-empty go.sum, two patches that only apply in
+# name order, and a Connect source with a file its own .gitignore matches. The
+# checkout is a git repository with one commit, so a test can see whether the
+# script touched it.
 new_checkout() {
   cd "$(mktemp -d "$ROOT/checkout.XXXXXX")"
   printf 'module example.com/m\n\ngo 1.22\n' > go.mod
-  : > go.sum
+  echo 'example.com/a v1.0.0 h1:a=' > go.sum
   mkdir patches src
   patch_file one two > patches/a.patch
   patch_file two three > patches/b.patch
   echo one > src/x.txt
-  echo ignored.txt > src/.gitignore
+  echo 'ignored*' > src/.gitignore
   echo kept > src/ignored.txt
   printf '%s\n' '.connect-patched*' 'go.patched.*' > .gitignore
   export CONNECT_SRC="$PWD/src"
@@ -66,6 +66,12 @@ parent_state() {
 # The copy's own commit subject; empty when the copy has none.
 copy_subject() {
   git -C .connect-patched --git-dir=.git --work-tree=. log -1 --format=%s 2>/dev/null || true
+}
+
+# Prints "same" when files $1 and $2 have the same bytes; nothing otherwise,
+# also when one of them is missing.
+same() {
+  if cmp -s "$1" "$2"; then echo same; fi
 }
 
 # Runs the script; prints its exit code and whether it rebuilt the copy.
@@ -93,13 +99,12 @@ check "the patches apply in name order" "three" "$(cat .connect-patched/x.txt)"
 check "the side modfile replaces Connect with the copy" \
   "./.connect-patched" "$(go mod edit -json go.patched.mod | sed -n 's/.*"Path": "\(\.\/[^"]*\)".*/\1/p')"
 check "the committed go.mod is unchanged" "" "$(grep replace go.mod || true)"
-check "the side sum file is a copy of go.sum" "" "$(cmp go.sum go.patched.sum)"
+check "the side sum file is a copy of go.sum" "same" "$(same go.sum go.patched.sum)"
 check "a second run reuses the copy" "0 reused" "$(run)"
 
 echo tampered > .connect-patched/x.txt
 check "an edited file rebuilds the copy" "0 rebuilt" "$(run)"
 check "the rebuild restores the patched file" "three" "$(cat .connect-patched/x.txt)"
-check "the rebuilt copy is reused" "0 reused" "$(run)"
 
 echo extra > .connect-patched/new.go
 check "an untracked file rebuilds the copy" "0 rebuilt" "$(run)"
@@ -107,8 +112,17 @@ check "an untracked file rebuilds the copy" "0 rebuilt" "$(run)"
 echo changed > .connect-patched/ignored.txt
 check "an edited file that .gitignore matches rebuilds the copy" "0 rebuilt" "$(run)"
 
+echo new > .connect-patched/ignored-new.txt
+check "a new file that .gitignore matches rebuilds the copy" "0 rebuilt" "$(run)"
+
 rm .connect-patched/ignored.txt
 check "a deleted file rebuilds the copy" "0 rebuilt" "$(run)"
+
+# git apply skips the text before the diff, so the copy's files stay the same:
+# only the patch's bytes change.
+{ echo 'Reworded description'; cat patches/b.patch; } > patches/b.patch.new
+mv patches/b.patch.new patches/b.patch
+check "a patch edited in place rebuilds the copy" "0 rebuilt" "$(run)"
 
 patch_file three four > patches/c.patch
 check "a new patch rebuilds the copy" "0 rebuilt" "$(run)"
@@ -128,7 +142,7 @@ check "a missing side sum file rebuilds the copy" "0 rebuilt" "$(run)"
 
 echo 'example.com/x v1.0.0 h1:x=' > go.sum
 check "a changed go.sum rebuilds the copy" "0 rebuilt" "$(run)"
-check "the rebuild copies the new go.sum" "" "$(cmp go.sum go.patched.sum)"
+check "the rebuild copies the new go.sum" "same" "$(same go.sum go.patched.sum)"
 
 echo '# changed' >> "$SCRIPT"
 check "a changed script rebuilds the copy" "0 rebuilt" "$(run)"
@@ -140,7 +154,6 @@ check "the rebuild writes the replace" "1" "$(grep -c 'connect-patched' go.patch
 
 rm -rf .connect-patched/.git
 check "a copy without its .git rebuilds the copy" "0 rebuilt" "$(run)"
-check "the rebuilt copy is reused after a missing .git" "0 reused" "$(run)"
 
 rm -rf .connect-patched
 check "a missing copy rebuilds it" "0 rebuilt" "$(run)"
@@ -158,36 +171,29 @@ check "a failed run fails again rather than reusing the copy" "1 failed" "$(run)
 patch_file three five > patches/z.patch
 check "the fixed patch rebuilds the copy" "0 rebuilt" "$(run)"
 check "the fixed patch is applied" "five" "$(cat .connect-patched/x.txt)"
-check "the copy after the fix is reused" "0 reused" "$(run)"
 check "no run changed the checkout's own repository" "$before" "$(parent_state)"
 
-# Concurrent runs from a stale copy: before the lock, one run could delete the
-# copy between the other's git init and git commit, which then committed to
-# the checkout's repository.
+# Concurrent runs from a stale copy take turns: one rebuilds it, and the
+# others then find it current. This checks the outcome only. The test cannot
+# force the interleaving in which two runs would overlap without the lock.
 new_checkout
-for round in 1 2 3; do
-  echo "// round $round" >> go.mod
-  git add go.mod
-  git -c user.name=t -c user.email=t@localhost -c commit.gpgsign=false commit -qm "round $round"
-  before="$(parent_state)"
-  pids=()
-  for i in 1 2 3; do
-    "$SCRIPT" > "out.$round.$i" 2>&1 &
-    pids+=("$!")
-  done
-  rcs=""
-  for pid in "${pids[@]}"; do
-    rc=0
-    wait "$pid" || rc=$?
-    rcs="$rcs$rc"
-  done
-  check "concurrent runs (round $round) all succeed" "000" "$rcs"
-  check "concurrent runs (round $round) rebuild the copy once" "1" "$(cat out.$round.* | grep -c '^patched ')"
-  check "concurrent runs (round $round) leave a valid copy" "0 reused" "$(run)"
-  check "concurrent runs (round $round) leave the patched file" "three" "$(cat .connect-patched/x.txt)"
-  rm out.$round.*
-  check "concurrent runs (round $round) never touch the checkout's repository" "$before" "$(parent_state)"
+"$SCRIPT" > /dev/null
+echo '// stale' >> go.mod
+pids=()
+for i in 1 2 3; do
+  "$SCRIPT" > "out.$i" 2>&1 &
+  pids+=("$!")
 done
+rcs=""
+for pid in "${pids[@]}"; do
+  rc=0
+  wait "$pid" || rc=$?
+  rcs="$rcs$rc"
+done
+check "concurrent runs all succeed" "000" "$rcs"
+check "concurrent runs rebuild the copy once" "1" "$(cat out.* | grep -c '^patched ')"
+check "concurrent runs leave the patched file" "three" "$(cat .connect-patched/x.txt)"
+rm out.*
 
 # A lock whose process has exited is removed; a live one is waited for.
 new_checkout

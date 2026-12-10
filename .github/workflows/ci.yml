@@ -230,11 +230,6 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
-      # Fetches every module, so make build below finds them in the cache.
-      # retry.sh marks each retry with a warning.
-      - name: Download modules
-        timeout-minutes: 10
-        run: .github/scripts/retry.sh go mod download
       # make build fails unless the binary is built against patched
       # Redpanda Connect (verify-patched).
       - name: Build
