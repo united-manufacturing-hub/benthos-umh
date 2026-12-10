@@ -407,12 +407,7 @@ var _ = Describe("ethernetip input against a PLC that refuses every connection",
 	// panic on it. Code without the cleanup passes this row trivially; it
 	// guards the cleanup, not the leak.
 	It("returns the dial error without panicking when nothing listens on the port", func(ctx SpecContext) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
-		addr := ln.Addr().(*net.TCPAddr)
-		Expect(ln.Close()).To(Succeed())
-
-		input := inputFor(controllerAt(addr.IP.String(), uint(addr.Port)))
+		input := inputFor(closedController())
 
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring("cannot connect to controller")))
 		Expect(input.Connect(ctx)).To(MatchError(ContainSubstring("cannot connect to controller")))
@@ -487,6 +482,24 @@ func (h *logRecords) messages(level slog.Level) []string {
 	var msgs []string
 	for _, r := range h.records {
 		if r.Level >= level && !strings.HasPrefix(r.Message, "gologix: ") {
+			msgs = append(msgs, r.Message)
+		}
+	}
+
+	return msgs
+}
+
+// messagesAt returns the messages logged at exactly level, without those
+// cipLogger forwards from gologix. messages keeps every record at level or
+// above, so it cannot tell a warning from the error above it; a spec that
+// pins a line's own level reads it through this one.
+func (h *logRecords) messagesAt(level slog.Level) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var msgs []string
+	for _, r := range h.records {
+		if r.Level == level && !strings.HasPrefix(r.Message, "gologix: ") {
 			msgs = append(msgs, r.Message)
 		}
 	}

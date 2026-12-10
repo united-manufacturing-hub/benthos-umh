@@ -29,6 +29,12 @@ func (g *EIPInput) PauseBeforeConnect() bool {
 	return g.pauseBeforeConnect
 }
 
+// RefusalPause reports the wait the last refused connect set, which the next
+// Connect sleeps before its own attempt. Zero when none is set.
+func (g *EIPInput) RefusalPause() time.Duration {
+	return g.refusalPause
+}
+
 // RefusalStatus exposes refusalStatus, the CIP status a transport's error
 // carries.
 type RefusalStatus = refusalStatus

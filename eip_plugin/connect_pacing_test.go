@@ -252,16 +252,21 @@ var _ = Describe("ethernetip input's retry loop against a controller that refuse
 	})
 })
 
-// closedController is a controller at a local port nothing listens on.
+// closedController is a controller whose every dial the kernel refuses. A
+// listener holds the port on 127.0.0.1 and the controller dials it at
+// 127.0.0.2, where nothing listens: the whole 127/8 is loopback, so the dial
+// is refused at once, by construction. The listener stays bound until the
+// spec ends — a closed one frees the port, and another listener in a
+// parallel suite can take it in the gap and answer the dial.
 func closedController() *gologix.Controller {
 	GinkgoHelper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	Expect(err).NotTo(HaveOccurred())
+	GinkgoT().Cleanup(func() { Expect(ln.Close()).To(Succeed()) })
 	addr := ln.Addr().(*net.TCPAddr)
-	Expect(ln.Close()).To(Succeed())
 
-	return controllerAt(addr.IP.String(), uint(addr.Port))
+	return controllerAt("127.0.0.2", uint(addr.Port))
 }
 
 var _ = Describe("ethernetip input's retry loop during a plant restart", func() {

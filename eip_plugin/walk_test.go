@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
-	"net"
 	"strings"
 	"time"
 
@@ -98,10 +97,12 @@ func unconnectedAttempts(conns []*faulteip.Conn) int {
 // fallbackWarnings returns the log lines the input wrote at warn level about
 // reading over unconnected messaging, which is the fallback warning
 // (fallbackWarning in walk.go): the one line the input owes when it falls
-// back, said at the switch itself.
+// back, said at the switch itself. The warn level is matched exactly: a line
+// said at error or info level is not the warning the input owes, however
+// messages(LevelWarn) counts it.
 func fallbackWarnings(logs *logRecords) []string {
 	var found []string
-	for _, msg := range logs.messages(slog.LevelWarn) {
+	for _, msg := range logs.messagesAt(slog.LevelWarn) {
 		if strings.Contains(msg, "unconnected messaging") {
 			found = append(found, msg)
 		}
@@ -204,6 +205,15 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 				"the fallback warning does not say that the input stays where it landed")
 			Expect(messages[0]).To(ContainSubstring("Whoever administers the controller"),
 				"the fallback warning does not say who has to act")
+
+			// the warning is said at warn level and at no other, so an
+			// operator's level filter neither loses the switch nor reads
+			// it as an error
+			for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelError} {
+				Expect(logs.messagesAt(level)).NotTo(ContainElement(
+					ContainSubstring("switched to unconnected messaging")),
+					"the fallback warning was said at %s as well as at warn", level)
+			}
 
 			// pass three: the unconnected transport is attempted. The
 			// session alone proves nothing — connecting unconnected is TCP
@@ -323,24 +333,35 @@ var _ = Describe("the walk of an unset messagingMode", func() {
 	)
 
 	// The wait a refused pass commits paces Forward Opens, and the pass
-	// after a descent sends none, so the descent does not make the input
-	// wait before it reads.
-	It("reads over the new transport without waiting the pause that paces Forward Opens",
+	// after a descent sends none, so the descent clears the wait: the next
+	// pass connects without sleeping it. The spec reads the wait off the
+	// input instead of timing the connect, which spends its budget on TCP
+	// setup, the session registration and the identity reads, and fails on
+	// a slow runner even when the descent cleared the wait.
+	It("clears the pause that paces Forward Opens when the descent switches the transport",
 		func(ctx SpecContext) {
 			srv := faulteip.New(GinkgoT())
 			serveDint(srv)
 			srv.RefuseForwardOpen(0x01, 0, 0x031C)
 			input := walkInputAt(srv, oneDintTagYAML, nil)
-			// the second pass commits a wait of four pollRates: 800 ms
 			input.PollRate = 200 * time.Millisecond
 
-			for range 2 {
-				Expect(input.Connect(ctx)).To(HaveOccurred())
-			}
-			start := time.Now()
-			Expect(input.Connect(ctx)).To(Succeed())
-			Expect(time.Since(start)).To(BeNumerically("<", input.PollRate),
-				"the descent waited the pause that paces Forward Opens before connecting without one")
+			// the first refusal schedules two pollRates, which the next
+			// connect sleeps before its own attempt
+			Expect(input.Connect(ctx)).To(HaveOccurred())
+			Expect(input.RefusalPause()).To(Equal(2*input.PollRate),
+				"the first refusal scheduled no pause, so the next connect's wait proves nothing")
+
+			// the switching refusal drops the wait: the next connect sends
+			// no Forward Open, so it has nothing to pace
+			Expect(input.Connect(ctx)).To(HaveOccurred())
+			Expect(input.RefusalPause()).To(BeZero(),
+				"the switch kept the pause that paces Forward Opens")
+
+			// and the pass after the switch lands on the unconnected
+			// transport, which the wait would have delayed
+			Expect(input.Connect(ctx)).To(Succeed(),
+				"the pass after the switch did not reach the unconnected transport")
 
 			Expect(input.Close(ctx)).To(Succeed())
 		})
@@ -752,17 +773,13 @@ tags:
 	)
 
 	// The plant cold start's own failure: the dial. There is no controller
-	// to refuse anything while the PLC is still booting.
+	// to refuse anything while the PLC is still booting. The dial failures
+	// come from closedController, whose refusals no freed port can turn
+	// into a connection.
 	It("does not count a failed dial", func(ctx SpecContext) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
-		addr := ln.Addr().(*net.TCPAddr)
-		Expect(ln.Close()).To(Succeed())
-
 		input, err := parseItemsWithMode("", oneDintTagYAML)
 		Expect(err).NotTo(HaveOccurred())
-		input.Controller.IpAddress = addr.IP.String()
-		input.Controller.Port = uint(addr.Port)
+		input.Controller = closedController()
 
 		for range 6 {
 			Expect(input.Connect(ctx)).To(MatchError(ContainSubstring("cannot connect to controller")))
