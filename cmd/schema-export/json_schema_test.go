@@ -601,6 +601,51 @@ var _ = Describe("JSON Schema Generator", func() {
 			Expect(ok).To(BeTrue())
 			Expect(items["required"]).To(Equal([]string{"check"}))
 		})
+
+		It("should keep the value structure of an anonymous map root", func() {
+			// No plugin has a map root today; the schema must still describe
+			// it, and the object machinery must not clobber the value schema
+			// with additionalProperties: false.
+			plugin := PluginSpec{
+				Name:     "named_things",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "map",
+				RootChildren: []FieldSpec{
+					{Name: "value", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("object"))
+			value, ok := result["additionalProperties"].(map[string]any)
+			Expect(ok).To(BeTrue(), "the map values keep their structure")
+			Expect(value["required"]).To(Equal([]string{"value"}))
+			Expect(result).NotTo(HaveKey("properties"), "a container root has no fields of its own")
+		})
+
+		It("should keep the element structure of an anonymous 2d-array root", func() {
+			plugin := PluginSpec{
+				Name:     "tiers",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "2darray",
+				RootChildren: []FieldSpec{
+					{Name: "name", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			inner, ok := items["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(inner["required"]).To(Equal([]string{"name"}))
+		})
 	})
 
 	Context("nested container fields", func() {

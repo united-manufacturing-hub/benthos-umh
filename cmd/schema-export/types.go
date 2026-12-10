@@ -49,7 +49,8 @@ type PluginSpec struct {
 	// Set when the config is one inline value or one anonymous container,
 	// not an object of named fields. RootType is the element type ("string"
 	// for a bloblang mapping, "object" for switch cases, "processor" for the
-	// catch processor list), RootKind its container kind ("scalar", "array").
+	// catch processor list), RootKind its container kind: one of Benthos'
+	// "scalar", "array", "2darray" or "map".
 	RootType string `json:"-"`
 	RootKind string `json:"-"`
 	// RootChildren describes one list item or map value when the root is an

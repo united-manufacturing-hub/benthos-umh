@@ -208,6 +208,19 @@ func convertFieldToJSONSchema(field FieldSpec) map[string]interface{} {
 		return schema
 	}
 
+	// Handle a 2d array of objects (e.g. a list of tiers of named objects).
+	// The children describe one inner element, so they become the schema of
+	// the inner items.
+	if field.Kind == "2darray" && len(field.Children) > 0 {
+		inner, _ := schema["items"].(map[string]interface{})
+		if inner == nil {
+			inner = map[string]any{}
+			schema["items"] = inner
+		}
+		inner["items"] = objectChildrenSchema(field.Children)
+		return schema
+	}
+
 	// Handle nested object fields (non-array, non-map objects with children)
 	if field.Type == "object" && field.Kind != "array" && field.Kind != "map" && len(field.Children) > 0 {
 		properties := newOrderedMap()
@@ -324,10 +337,22 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 		schema = benthosTypeToJSONSchemaType(plugin.RootType, plugin.RootKind)
 		// An anonymous container's children describe one item or one value
 		// (e.g. the fields of a switch case), not the plugin's own fields.
+		// A container root has no properties of its own, so the schema is
+		// done after the description and must not fall through to the object
+		// machinery below, which would overwrite the item or value schema.
 		switch plugin.RootKind {
 		case "array":
 			if len(plugin.RootChildren) > 0 {
 				schema["items"] = objectChildrenSchema(plugin.RootChildren)
+			}
+		case "2darray":
+			if len(plugin.RootChildren) > 0 {
+				inner, _ := schema["items"].(map[string]any)
+				if inner == nil {
+					inner = map[string]any{}
+					schema["items"] = inner
+				}
+				inner["items"] = objectChildrenSchema(plugin.RootChildren)
 			}
 		case "map":
 			if len(plugin.RootChildren) > 0 {
@@ -343,7 +368,7 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 		schema["description"] = plugin.Summary
 	}
 
-	if schema["type"] != "object" {
+	if plugin.RootType != "" {
 		return schema
 	}
 

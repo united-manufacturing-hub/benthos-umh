@@ -629,12 +629,15 @@ var _ = Describe("anonymous container configs (e.g. switch, group_by)", func() {
 		gb, ok := result.Processors["group_by"]
 		Expect(ok).To(BeTrue(), "group_by processor must exist")
 		Expect(gb.RootKind).To(Equal("array"))
+		found := false
 		for _, c := range gb.RootChildren {
 			if c.Name == "check" {
+				found = true
 				// benthos lint rejects a group_by case without check.
 				Expect(c.Required).To(BeTrue(), "group_by check must stay required")
 			}
 		}
+		Expect(found).To(BeTrue(), "group_by case must have a check field")
 	})
 
 	It("should keep container and inline roots apart from named fields", func() {
