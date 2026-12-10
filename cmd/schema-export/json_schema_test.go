@@ -670,6 +670,48 @@ var _ = Describe("JSON Schema Generator", func() {
 			Expect(inner["type"]).To(Equal("string"))
 		})
 
+		// A 2d array of objects has no real field today; when one appears, its
+		// children must reach the innermost items, not the outer array.
+		It("should carry the children of a 2d-array field of objects into its inner items", func() {
+			field := FieldSpec{
+				Name: "tiers",
+				Type: "object",
+				Kind: "2darray",
+				Children: []FieldSpec{
+					{Name: "name", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("array"))
+			Expect(result).NotTo(HaveKey("properties"), "the outer array has no properties of its own")
+			items, ok := result["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			item, ok := items["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(item["type"]).To(Equal("object"))
+			Expect(item["required"]).To(Equal([]string{"name"}))
+			Expect(item["additionalProperties"]).To(BeFalse())
+		})
+
+		It("should degrade an unrecognized kind to the element type, the workflow.order bug shape", func() {
+			// No field carries this kind today; when Benthos grows one, the
+			// export must lose the container — visibly, via the stderr warning
+			// — rather than invent a schema for a kind it does not know.
+			field := FieldSpec{
+				Name: "mystery",
+				Type: "string",
+				Kind: "3darray",
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("string"), "the element type is all that is known")
+			Expect(result).NotTo(HaveKey("items"))
+		})
+
 		// workflow's branches map each branch name to a branch object whose
 		// children describe the value's fields.
 		It("should describe one map value from the children of a structured map field (e.g. workflow branches)", func() {

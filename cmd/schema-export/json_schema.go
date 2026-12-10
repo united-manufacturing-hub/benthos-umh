@@ -219,12 +219,7 @@ func convertFieldToJSONSchema(field FieldSpec) map[string]interface{} {
 	// The children describe one inner element, so they become the schema of
 	// the inner items.
 	if field.Kind == "2darray" && len(field.Children) > 0 {
-		inner, _ := schema["items"].(map[string]interface{})
-		if inner == nil {
-			inner = map[string]any{}
-			schema["items"] = inner
-		}
-		inner["items"] = objectChildrenSchema(field.Children)
+		set2darrayItemSchema(schema, field.Children)
 		return schema
 	}
 
@@ -270,6 +265,21 @@ func objectChildrenSchema(children []FieldSpec) map[string]any {
 		schema["required"] = required
 	}
 	return schema
+}
+
+// set2darrayItemSchema describes one innermost item of a 2darray from the
+// given children: they land one level below the items of the list-of-lists
+// schema that benthosTypeToJSONSchemaType builds.
+func set2darrayItemSchema(schema map[string]any, children []FieldSpec) {
+	if len(children) == 0 {
+		return
+	}
+	inner, ok := schema["items"].(map[string]any)
+	if !ok {
+		inner = map[string]any{}
+		schema["items"] = inner
+	}
+	inner["items"] = objectChildrenSchema(children)
 }
 
 // buildRequiredArray extracts required field names from a field map
@@ -339,14 +349,7 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 				schema["items"] = objectChildrenSchema(plugin.RootChildren)
 			}
 		case "2darray":
-			if len(plugin.RootChildren) > 0 {
-				inner, _ := schema["items"].(map[string]any)
-				if inner == nil {
-					inner = map[string]any{}
-					schema["items"] = inner
-				}
-				inner["items"] = objectChildrenSchema(plugin.RootChildren)
-			}
+			set2darrayItemSchema(schema, plugin.RootChildren)
 		case "map":
 			if len(plugin.RootChildren) > 0 {
 				schema["additionalProperties"] = objectChildrenSchema(plugin.RootChildren)

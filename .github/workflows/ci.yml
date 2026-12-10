@@ -449,6 +449,18 @@ jobs:
     with:
       target: bundle
 
+  test-schema-export:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.cmd == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: schema-export
+
   # Posts the JUnit reports of all test jobs as one comment on the pull request.
   # Not part of the required checks: a failure to post must not block a merge.
   test-report:
@@ -472,6 +484,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # Using ubuntu-latest here on purpose, since it is faster for artifacts related interactions
     runs-on: ubuntu-latest
@@ -538,6 +551,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
     if: always()
     runs-on: ubuntu-latest
     steps:

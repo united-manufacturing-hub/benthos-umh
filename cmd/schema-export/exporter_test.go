@@ -640,6 +640,28 @@ var _ = Describe("anonymous container configs (e.g. switch, group_by)", func() {
 		Expect(found).To(BeTrue(), "group_by case must have a check field")
 	})
 
+	It("should export reject_errored as open for the child output, not as an object that rejects everything", func() {
+		// reject_errored's config is one anonymous single output component.
+		// The object machinery used to turn it into an object with
+		// additionalProperties: false and no properties, which rejects every
+		// valid child output configuration (ENG-8842).
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		re, ok := result.Outputs["reject_errored"]
+		Expect(ok).To(BeTrue(), "reject_errored output must exist")
+		Expect(re.Config).To(BeEmpty())
+		Expect(re.RootType).To(Equal("output"))
+		Expect(re.RootKind).To(Equal("scalar"))
+		Expect(re.RootChildren).To(BeEmpty())
+
+		schema := convertPluginToJSONSchema(re)
+		Expect(schema["type"]).To(Equal("object"))
+		Expect(schema).NotTo(HaveKey("additionalProperties"),
+			"a child output's configuration must not be rejected property by property")
+		Expect(schema).NotTo(HaveKey("properties"))
+	})
+
 	It("should keep container and inline roots apart from named fields", func() {
 		result, err := generateSchemas()
 		Expect(err).NotTo(HaveOccurred())
