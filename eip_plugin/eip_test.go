@@ -299,6 +299,32 @@ var _ = Describe("EthernetIP config parsing", func() {
 		Expect(input.Items).To(HaveLen(1))
 	})
 
+	// The startup refusal above, held at lint: a green lint followed by a
+	// refused start is the gap the path specs above close for the path.
+	DescribeTable("benthos lint refuses a negative array length exactly when startup does",
+		func(tagType string, length int, mustRefuse bool) {
+			tag := "- name: buf\n{indent}  type: " + tagType + "\n{indent}  length: " + strconv.Itoa(length) + "\n"
+			lintErr := service.NewStreamBuilder().AddInputYAML(
+				"ethernetip:\n  endpoint: 127.0.0.1\n  tags:\n    " + strings.ReplaceAll(tag, "{indent}", "    "))
+			_, startErr := parseEthernetIPConfig(
+				"endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  "+strings.ReplaceAll(tag, "{indent}", "  "), nil)
+			Expect(lintErr != nil).To(Equal(startErr != nil),
+				"lint and startup must agree on a %s tag of length %d", tagType, length)
+			if !mustRefuse {
+				Expect(lintErr).NotTo(HaveOccurred())
+				return
+			}
+			Expect(lintErr).To(MatchError(ContainSubstring(`"buf"`)),
+				"the lint error does not name the tag it refused")
+			Expect(lintErr).To(MatchError(ContainSubstring("negative")),
+				"the lint error does not say what is wrong with the length")
+		},
+		Entry("a negative array length is refused", "arrayofint32", -5, true),
+		Entry("the type is matched like startup matches it, whatever its case", "ArrayOfInt32", -1, true),
+		Entry("a length of zero passes", "arrayofint32", 0, false),
+		Entry("a length on a scalar is not read, so it passes", "int32", -5, false),
+	)
+
 	Describe("the allowOddLengthPath escape hatch", func() {
 		// capturedLogger returns a logger the spec can read, so it can see
 		// the startup warning the escape hatch owes the user.

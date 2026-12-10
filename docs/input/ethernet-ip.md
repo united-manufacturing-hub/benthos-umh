@@ -201,7 +201,7 @@ input:
 * **Description**: The `alias` is an option to store your data into a specific name, so you can later easilier access this tags data.
 * **Example**: `testAlias`
 * **Key**: `length` (only if you read from a `type` e.g. `arrayofint16`)
-* **Description**: The `length` is an option to set the length of the data you want to read. This is only needed when reading arrays. Otherwise you will receive an error here. A negative length is refused at startup, with an error that names the tag.
+* **Description**: The `length` is an option to set the length of the data you want to read. This is only needed when reading arrays. Otherwise you will receive an error here. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
 * **Example**: 3
 
 **Important:** The functionality of reading tag-sets in specific is not yet implemented and will need further investigation.

@@ -215,7 +215,7 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewObjectListField("tags",
 		service.NewStringField("name").Description("The tag name is usually provided by something like this: `Program:Gologix.MyTagSet.TestBool`"),
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
-		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'. A negative length is refused at startup with an error that names the tag.").Default(1),
+		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'. A negative length on an array is refused by benthos lint and at startup, with an error that names the tag.").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
 		Description("")).
 	// The same refusals as startup, so that `benthos lint` refuses what the
@@ -225,17 +225,21 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	// name allowOddLengthPath, because that escape hatch of the even-byte
 	// guard would not help there. Benthos applies the field's default before
 	// this rule runs, so the rule reads the same string the input receives:
-	// "1,0" for a path left out, "" for a null one.
+	// "1,0" for a path left out, "" for a null one. Last, a negative length
+	// on an arrayof* tag, which parseTags refuses by the tag's name; a
+	// length on any other type is not read, so neither refuses it there.
 	LintRule(`
 let path = this.path.string()
 let elements = $path.split(",").map_each(e -> e.trim())
 let numbers = $elements.all(e -> e.re_match("^[0-9]+$") && e.number().catch(256) <= 255)
 let odd = $path != "" && $numbers && $elements.length() % 2 != 0
-root = if $path != "" && !$numbers {
+let pathLint = if $path != "" && !$numbers {
   "invalid CIP path %q: each element must be a number from 0 to 255".format($path)
 } else if this.allowOddLengthPath.or(false) != true && $odd {
   "invalid CIP path %q: an odd count of numbers, but each number is one byte and a CIP path must be an even number of bytes (the ordinary case is a port followed by a slot, e.g. '1,0'); if this path worked before, set allowOddLengthPath: true to send it anyway".format($path)
-}
+} else { "" }
+let lengthLints = this.tags.or([]).filter(t -> t.type.or("").string().lowercase().has_prefix("arrayof") && t.length.or(1).number().catch(1) < 0).map_each(t -> "invalid length %v for tag %q: an array length cannot be negative".format(t.length, t.name.or("").string()))
+root = [$pathLint].concat($lengthLints)
 `)
 
 // NewEthernetIPInput is the constructor function for EthernetIPInput. It parses the plugin configuration,
