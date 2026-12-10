@@ -9,7 +9,7 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 
 ## Configuration options
 
-The following options can be specified in the `benthos.yaml` configuration file:
+The input takes the options below. The comment on each line gives the default and the other values. `messagingMode` is commented out because its default is to leave it unset.
 
 ```yaml
 input:
@@ -17,19 +17,19 @@ input:
     endpoint: '127.0.0.1:44818'
     path: '1,0' # optional (default: '1,0') route path to the controller: port, then slot; lint and startup refuse an odd number of bytes unless allowOddLengthPath is true
     allowOddLengthPath: false # optional (default: false) start even when the path has an odd number of bytes; warns at startup
-    pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
-    messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection and switches to unconnected messaging if the controller refuses one)
-    listAllTags: false | true # optional (default: false) currently the only effect: the input starts even with no tags or attributes configured
-    useMultiRead: false | true # optional (default: true) currently the only effect: with true, a tag whose type is word or dword fails at startup; the input reads every tag one at a time whatever this is set to
+    pollRate: 1000 # optional (default: 1000) pause in milliseconds between polls
+    # messagingMode: connected # optional (default: unset) connected or unconnected; unset opens a CIP connection and switches to unconnected messaging if the controller keeps refusing one
+    listAllTags: false # optional (default: false) true or false; currently the only effect: the input starts even with no tags or attributes configured
+    useMultiRead: true # optional (default: true) true or false; currently the only effect: with true, a tag whose type is word or dword fails at startup; the input reads every tag one at a time whatever this is set to
     attributes:
-      - path: "1-1-1" # specify the path like `Class-Instance-Attribute`
-        type: "int16"
+      - path: "1-1-1" # Class-Instance-Attribute; 1-1-1 is the vendor ID
+        type: "uint16"
         alias: "vendorID" # optional (default: unset)
     tags:
-      - name: "tagName"
-        type: "bool"
-        alias: "tagAlias" # optional (default: unset)
-        length: 1 # optional (default: 1) you only need to set this for arrays; while the input reads over a CIP connection, an array left at 1 is skipped on every read
+      - name: "Counter"
+        type: "int32"
+        alias: "counter" # optional (default: unset)
+        length: 1 # optional (default: 1) number of elements to read, for an arrayof... type only; see Arrays
 ```
 
 ## Endpoint
@@ -75,99 +75,190 @@ input:
 
 ## Tags
 
-You can specify the Tags in the configuration file:
+Each entry under `tags` reads one tag from the controller on every poll. The input publishes the tag's value as one message.
 
 ```yaml
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
     tags:
-      - name: "testInt16" # the name of the tag to read
-        type: "int16"
+      - name: "Counter" # the tag's name in the controller program
+        type: "int32" # Counter is a DINT, see Datatypes
         alias: "counter" # optional (default: unset)
 ```
 
-* **Key**: `name`
-* **Description**: The `name` is basically the name of the tag you want to read data from. This is specified in your device's software and you have to know the name of that.
-* **Example**: `testInt16`
-* **Key**: `type`
-* **Description**: The `type` specifies the tags type, which has to be set correctly otherwise you will receive an error. You can also get this from your device's software.
-* **Example**: `int16`
-* **Key**: `alias`
-* **Description**: The `alias` is an option to store your data under a specific name, so you can access this tag's data under that name later.
-* **Example**: `testAlias`
-* **Key**: `length` (only for an array `type`, e.g. `arrayofint16`)
-* **Description**: The `length` sets the number of elements read from an array type (`arrayof...`). It is ignored for every other type and defaults to 1. While the input reads over a CIP connection, an array left at 1 is skipped on every read, as [Datatypes](#datatypes) says. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
-* **Example**: 3
+Each entry takes these keys:
+
+* `name`: the tag's name, as the controller program defines it in Studio 5000 or Connected Components Workbench. [Tag names](#tag-names) shows how to write a program-scoped tag, a member of a structure, an array element and a bit.
+* `type`: the tag's data type. [Datatypes](#datatypes) gives the value for each data type the controller program shows, such as `int32` for a DINT.
+* `alias`: optional. A name that replaces the tag's name in the `eip_tag_name` metadata of its messages, as [Metadata outputs](#metadata-outputs) describes.
+* `length`: the number of elements to read, for an `arrayof...` type only. Other types ignore it. It defaults to 1. Over a CIP connection an array needs 2 or more, and a `length` of 0 crashes the Benthos process; [Arrays](#arrays) gives the details.
+
+### Tag names
+
+A controller-scoped tag is read by its name alone, such as `Counter`. Other tags are written as these examples show:
+
+```yaml
+input:
+  ethernetip:
+    endpoint: '127.0.0.1:44818'
+    tags:
+      - name: "Program:MainProgram.Counter" # program-scoped tag Counter of the program MainProgram
+        type: "int32"
+      - name: "Motor1.Speed" # member Speed of the structure tag Motor1
+        type: "float32"
+      - name: "Recipe[3]" # element 3 of the array tag Recipe
+        type: "int32"
+      - name: "Recipe[2]" # elements 2, 3 and 4 of Recipe
+        type: "arrayofint32"
+        length: 3
+      - name: "Counter.1" # bit 1 of the integer tag Counter
+        type: "bool"
+```
+
+An array element is read with the element's type, such as `int32` for an element of a `DINT[10]`. An `arrayof...` type reads `length` elements, starting at the element the name gives. A bit is read with `type: bool`.
+
+A topic in the Unified Namespace does not allow `:`, `[` or `]`. A `.` in a tag's name starts a new topic level. [Sending tags to the Unified Namespace](#sending-tags-to-the-unified-namespace) shows how an `alias` handles such names.
 
 ## Attributes
 
-You can specify the Attributes in the configuration file:
+An attribute is a value in one of the device's CIP objects, such as the vendor ID in the Identity object. Each entry under `attributes` reads one attribute on every poll. The input publishes its value as one message.
 
 ```yaml
 input:
   ethernetip:
     endpoint: '127.0.0.1:44818'
     attributes:
-      - path: "1-1-1" # specify the path like `Class-Instance-Attribute`
-        type: "int16"
+      - path: "1-1-1" # Identity object (class 1), instance 1, attribute 1: the vendor ID
+        type: "uint16"
         alias: "vendorID" # optional (default: unset)
 ```
 
-* **Key**: `path`
-* **Description**: The `path` always consists of this pattern: "Class-Instance-Attribute". Path to the specific attribute you want to read. Attributes are usually used for some device specific information, therefore you have to check your device's manual to check whether a specific attribute exists.
-* **Example**: `1-1-1`
-* **Key**: `type`
-* **Description**: The `type` specifies the attributes type, which has to be set correctly otherwise you will receive an error. You can also get this from your device's manual.
-* **Example**: `int16`
-* **Key**: `alias`
-* **Description**: The `alias` is an option to store your data under a specific name, so you can access this attribute under that name later.
-* **Example**: `testAlias`
+Each entry takes these keys:
+
+* `path`: the attribute's address as `Class-Instance-Attribute`. Each number is decimal, or hexadecimal with `0x` in front: `0x01-1-1` is the same attribute as `1-1-1`. Every EtherNet/IP device has the Identity object; its other objects and attributes are in the device's manual.
+* `type`: the attribute's data type, as the device's manual gives it. [Datatypes](#datatypes) gives the value for each data type; for an attribute, write it in lowercase.
+* `alias`: optional. A name that replaces the attribute's `path` in the `eip_tag_name` metadata of its messages.
 
 ## Datatypes
 
-`type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front; `length` says how many elements to read and defaults to 1.
+`type` names the data type of a tag or an attribute. Set it to the value in the row of that data type. Studio 5000 and Connected Components Workbench show the data type in the Data Type column of the tag list. A tag's `type` is not case-sensitive, so `REAL` works as well as `real`. An attribute's `type` must be lowercase: `UINT16` stops the input at startup with `unsupported CIP data type: UINT16` ([ENG-8661](https://linear.app/united-manufacturing-hub/issue/ENG-8661)).
 
-* `bool`
-* `byte`
-* `int8`
-* `int16`
-* `int32`
-* `int64`
-* `uint8`
-* `uint16`
-* `uint32`
-* `uint64`
-* `float32` (also accepted: `real`, `float`)
-* `float64`
-* `string`
-* `arrayofbool` (`length` must be set to a multiple of 32 — the default 1 fails on every read — because a BOOL array is read in whole 32-bit words)
-* `arrayofbyte`
-* `arrayofuint8`
-* `arrayofint8`
-* `arrayofint16`
-* `arrayofint32`
-* `arrayofint64`
-* `arrayofuint16`
-* `arrayofuint32`
-* `arrayofuint64`
-* `arrayoffloat32`
-* `arrayoffloat64`
-* `arrayofstring`
+| Data type | `type` |
+| --- | --- |
+| BOOL | `bool` |
+| SINT | `int8` |
+| INT | `int16` |
+| DINT | `int32` |
+| LINT | `int64` |
+| USINT | `uint8` or `byte` |
+| UINT | `uint16` |
+| UDINT | `uint32` |
+| REAL | `float32`, `real` or `float` |
+| LREAL | `float64` |
+| STRING, or SHORT_STRING for an attribute | `string` |
+| BYTE | `byte` or `uint8` |
+| WORD | `uint16` |
+| DWORD | `uint32` |
+| LWORD | `uint64` |
+| A structure: a user-defined type or an Add-On Instruction | `struct` |
+| ULINT | None. Every read of a ULINT fails, whatever the `type` ([ENG-8891](https://linear.app/united-manufacturing-hub/issue/ENG-8891)). |
 
-An `arrayof...` tag whose `length` is left at the default of 1 is skipped on every read while the input reads over a CIP connection: the single element comes back as a plain value, and the read fails with `couldn't cast array. %!w(<nil>)`. Set `length` to the array's number of elements — 2 or more — or read the one element with the plain type. `messagingMode: unconnected` reads a one-element array; an unset `messagingMode` never switches to it while a STRING tag is configured, as [When messagingMode is unset](#when-messagingmode-is-unset) describes. `arrayofbool` is the exception on every count: its `length` must be a multiple of 32, as its list entry says.
+Some values work only for tags or only for attributes ([ENG-8819](https://linear.app/united-manufacturing-hub/issue/ENG-8819)):
 
-The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags. A `struct` read removes the structure's header and publishes the payload's bytes in decimal, like an array's values: a payload of `2A 00` arrives as `[42 0]`, not as the raw bytes. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
+* `int8`, `struct` and the `arrayof...` types work only for tags. An attribute with one of them stops the input at startup.
+* An attribute also takes `word` for a WORD and `dword` for a DWORD, and reads them as `uint16` and `uint32` do. A tag with `word` or `dword` fails, as [useMultiRead](#usemultiread) describes.
+
+A `struct` tag arrives as the bytes of its data, in decimal and in brackets like an array: data of `2A 00` arrives as `[42 0]`. The input removes the structure's header.
+
+### Arrays
+
+An array tag, such as a `DINT[10]`, is read with `arrayof` in front of its element's value: `arrayofint32`. Every value in the table has an `arrayof...` form except `struct`. `length` sets how many elements the input reads. Reading starts at element 0, or at the element the tag's name gives, as [Tag names](#tag-names) shows.
+
+The values of `length` that work depend on how the input reads. The input reads over a CIP connection with `messagingMode: connected`. It does the same with `messagingMode` unset, until it switches to unconnected messaging, as [Messaging mode](#messaging-mode) describes.
+
+* A `length` of 2 or more works in every mode.
+* A `length` of 1, the default, fails over a CIP connection. The input skips the tag on every read with `couldn't cast array. %!w(<nil>)`. Read the one element with the plain type, such as `int32`, instead ([ENG-8857](https://linear.app/united-manufacturing-hub/issue/ENG-8857)). With unconnected messaging, the input publishes a one-element array, such as `[1]`.
+* A `length` of 0 passes `benthos lint` and startup. Over a CIP connection, the first poll then crashes the whole Benthos process with `panic: runtime error: index out of range [0] with length 0`. The values the poll already read are lost, and the process crashes again after every restart ([ENG-8890](https://linear.app/united-manufacturing-hub/issue/ENG-8890)). With unconnected messaging, the input publishes `[]`.
+* A negative `length` is refused by `benthos lint` and at startup, with an error that names the tag.
+
+`arrayofbool` is the exception to these rules. The input reads a BOOL array in whole 32-bit words. In every mode, its `length` must be a positive multiple of 32, such as 32 or 64. Any other positive `length` fails on every read ([ENG-8818](https://linear.app/united-manufacturing-hub/issue/ENG-8818)). A `length` of 0 crashes the process over a CIP connection, as for any array.
+
+### Wrong types
+
+A `type` that is none of the values above stops the input at startup. `type: DINT`, for example, passes `benthos lint` and then fails with `unsupported CIP data type: dint`, which does not list the valid values.
+
+A valid `type` that does not match the tag's data type does not stop the input. The input skips the tag on every poll, logs a warning and publishes the other tags. Over a CIP connection, the warning names neither type. For a DINT tag `Counter` read with `type: int16`, the warning is:
+
+```text
+Skipping Counter: couldn't convert to correct type
+```
+
+With unconnected messaging, the warning for the same tag names both types:
+
+```text
+Skipping Counter: reading tag "Counter": the tag holds a int32 value, not the configured int16; check the tag's type setting
+```
+
+An attribute's reply carries no data type, so the input cannot check `type` against it. The input decodes as many bytes as `type` needs:
+
+* A `type` larger than the attribute fails on every poll. The input skips the attribute and logs a warning that names it by its `path`: `Skipping 1-1-1: failed to convert CIPItem to corresponding data: item out of data`.
+* A `type` smaller than the attribute goes unnoticed. The input publishes the attribute's first bytes as a wrong number and logs nothing. The serial number `1602715317`, read with `type: int16`, arrives as `32437` ([ENG-8892](https://linear.app/united-manufacturing-hub/issue/ENG-8892)).
 
 ## Metadata outputs
 
-Each tag or attribute is published as its own message, and the message body is the value as text: `true`, `123`, `Hello World`. An array arrives as its values in brackets, separated by spaces — `[1 2 3]` — not as JSON. Each message also carries three metadata keys. Each key keeps the same value on every message of a tag: they identify the tag, not the message, so they cannot tell two messages of the same tag apart. They can be used to route the output by tag.
+Each tag or attribute is published as its own message, and the message body is the value as text: `true`, `123`, `21.5`, `Hello World`. A REAL or LREAL value of 1,000,000 or more arrives in exponent form, such as `2.5e+10`. So does a value between 0 and 0.0001, such as `9e-05`, and a negative value of either size. An array arrives as its values in brackets, separated by spaces, such as `[1 2 3]`; it is not JSON. Each message also carries three metadata keys. Each key keeps the same value on every message of a tag: they identify the tag, not the message, so they cannot tell two messages of the same tag apart. They can be used to route the output by tag.
 
 | Metadata       | Description                                                                                                                                        |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `eip_tag_name` | The Name of the Tag that sent the message. If an alias was specified it will replace the original naming of the tag; for an attribute, its `path` string, e.g. `1-1-1`.      |
 | `eip_tag_path` | The tag's name before the alias is applied; for an attribute, its `path` string, e.g. `1-1-1`.                                                     |
 | `eip_tag_type` | The kind of the tag's `type`: `bool` for `bool`, `number` for every numeric type, `string` for everything else. For an array it is the element's kind. |
+
+## Sending tags to the Unified Namespace
+
+The `uns` output writes the input's messages to the Unified Namespace. It needs a topic on each message, which a `tag_processor` builds from a location, a data contract and the tag's name in `eip_tag_name`:
+
+```yaml
+input:
+  ethernetip:
+    endpoint: '127.0.0.1:44818'
+    tags:
+      - name: "Counter"
+        type: "int32"
+pipeline:
+  processors:
+    - tag_processor:
+        defaults: |
+          msg.meta.location_path = "enterprise.site.area.line";
+          msg.meta.data_contract = "_historian";
+          msg.meta.tag_name = msg.meta.eip_tag_name;
+          return msg;
+output:
+  uns: {}
+```
+
+The DINT tag `Counter` then arrives on the topic `umh.v1.enterprise.site.area.line._historian.Counter`, with a payload such as `{"timestamp_ms":1796912245103,"value":42}`. The `uns` output needs the Redpanda that ships with UMH Core. The [tag_processor](../processing/tag-processor.md) and [UNS Output](../output/uns-output.md) pages describe both steps in full.
+
+The tag's name becomes the last part of the topic, so some names need an `alias`:
+
+* A name with `:`, `[` or `]`, such as `Program:MainProgram.Counter` or `Recipe[3]`, makes the topic invalid. The `tag_processor` drops the tag's message on every poll and logs a warning.
+* A `.` in a name starts a new topic level: `Motor1.Speed` arrives on `umh.v1.enterprise.site.area.line._historian.Motor1.Speed`.
+
+The warning names the topic the `tag_processor` rejected:
+
+```text
+tag_processor: dropped message (reason=topic_build_failed, umh_topic=<none>, stage=final) failed to construct UMH topic: failed to build UMH topic: topic contained invalid characters and was rejected: 'umh.v1.enterprise.site.area.line._historian.Recipe[3]' -> 'umh.v1.enterprise.site.area.line._historian.Recipe_3_'
+```
+
+An `alias` replaces the name in `eip_tag_name`, and so in the topic. With `alias: "recipe_3"`, the tag `Recipe[3]` arrives on `umh.v1.enterprise.site.area.line._historian.recipe_3`.
+
+The payload's `value` depends on the message body:
+
+* A number arrives as a JSON number, such as `42`. A number of 1,000,000 or more is in exponent form, whatever its data type. The UDINT `1602715317` arrives as `1.602715317e+09`, which a JSON parser reads as 1602715317.
+* A `bool` arrives as `true` or `false`.
+* An array arrives as a JSON string of the body, such as `"[30 40 50]"`, not as a JSON array ([ENG-5425](https://linear.app/united-manufacturing-hub/issue/ENG-5425)).
+* A STRING arrives as a JSON string, such as `"Hello World"`, unless its text is a number. A STRING that holds `2340925` arrives as the number `2.340925e+06` ([ENG-5425](https://linear.app/united-manufacturing-hub/issue/ENG-5425)).
 
 ## listAllTags
 
