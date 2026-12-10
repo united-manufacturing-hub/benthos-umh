@@ -8,6 +8,7 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 > ⚠️ Support is limited to modern controllers that use **CIP over Ethernet/IP**. Legacy PLCs such as **PLC-5**, **SLC-500**, or **MicroLogix** models using **PCCC** are *not supported*.
 
 In future versions, support for **browsing** and **listing available tags** directly from the controller may be added to improve usability and reduce manual configuration.
+
 **Datatypes**
 
 `type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front; `length` says how many elements to read and defaults to 1.
@@ -25,7 +26,7 @@ In future versions, support for **browsing** and **listing available tags** dire
 * `float32` (also accepted: `real`, `float`)
 * `float64`
 * `string`
-* `arrayofbool` (`length` must be a multiple of 32, because a BOOL array is read in whole 32-bit words)
+* `arrayofbool` (`length` must be set to a multiple of 32 — the default 1 fails on every read — because a BOOL array is read in whole 32-bit words)
 * `arrayofbyte`
 * `arrayofuint8`
 * `arrayofint8`
@@ -43,13 +44,13 @@ The input also accepts `word`, `dword` and `struct`: `word` and `dword` work onl
 
 **Metadata outputs**
 
-Each message carries three metadata keys. All three have the same value on every message of a tag: they identify the tag, not the message, so they cannot tell two messages of the same tag apart. They can be used to route the output by tag.
+Each tag or attribute is published as its own message, and the message body is the value as text: `true`, `123`, `Hello World`. An array arrives as its values in brackets, separated by spaces — `[1 2 3]` — not as JSON. Each message also carries three metadata keys. Each key keeps the same value on every message of a tag: they identify the tag, not the message, so they cannot tell two messages of the same tag apart. They can be used to route the output by tag.
 
-| Metadata       | Description                                                                                                          |
-| -------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `eip_tag_name` | The Name of the Tag that sent the message. If an alias was specified it will replace the original naming of the tag. |
-| `eip_tag_path` | The tag's name before the alias is applied; for an attribute, its `path` string, e.g. `1-1-1`.                      |
-| `eip_tag_type` | The data type of the node optimized for benthos, which can be either a number, string or bool.                       |
+| Metadata       | Description                                                                                                                                        |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `eip_tag_name` | The Name of the Tag that sent the message. If an alias was specified it will replace the original naming of the tag; for an attribute, its `path` string, e.g. `1-1-1`.      |
+| `eip_tag_path` | The tag's name before the alias is applied; for an attribute, its `path` string, e.g. `1-1-1`.                                                     |
+| `eip_tag_type` | The kind of the tag's `type`: `bool` for `bool`, `number` for every numeric type, `string` for everything else. For an array it is the element's kind. |
 
 **Configuration Options**
 
@@ -64,7 +65,7 @@ input:
     pollRate: 1000 # optional (default: 1000) The rate in milliseconds at which to poll the EthernetIP plc
     messagingMode: connected | unconnected # optional (default: unset, which opens a CIP connection and switches to unconnected messaging if the controller refuses one)
     listAllTags: false | true # optional (default: false) currently the only effect: the input starts even with no tags or attributes configured
-    useMultiRead: false | true # optional (default: true) currently the only effect: a tag whose type is word or dword fails at startup; the input reads every tag one at a time whatever this is set to
+    useMultiRead: false | true # optional (default: true) currently the only effect: with true, a tag whose type is word or dword fails at startup; the input reads every tag one at a time whatever this is set to
     attributes:
       - path: "1-1-1" # specify the path like `Class-Instance-Attribute`
         type: "int16"
@@ -179,7 +180,7 @@ input:
 * **Description**: The `type` specifies the attributes type, which has to be set correctly otherwise you will receive an error. You can also get this from your device's manual.
 * **Example**: `int16`
 * **Key**: `alias`
-* **Description**: The `alias` is an option to store your data into a specific name, so you can later easilier access this attribute.
+* **Description**: The `alias` is an option to store your data under a specific name, so you can access this attribute under that name later.
 * **Example**: `testAlias`
 
 **Tags**
@@ -203,13 +204,11 @@ input:
 * **Description**: The `type` specifies the tags type, which has to be set correctly otherwise you will receive an error. You can also get this from your device's software.
 * **Example**: `int16`
 * **Key**: `alias`
-* **Description**: The `alias` is an option to store your data into a specific name, so you can later easilier access this tags data.
+* **Description**: The `alias` is an option to store your data under a specific name, so you can access this tag's data under that name later.
 * **Example**: `testAlias`
-* **Key**: `length` (only if you read from a `type` e.g. `arrayofint16`)
+* **Key**: `length` (only for an array `type`, e.g. `arrayofint16`)
 * **Description**: The `length` sets the number of elements read from an array type (`arrayof...`). It is ignored for every other type and defaults to 1. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
 * **Example**: 3
-
-**Important:** The functionality of reading tag-sets in specific is not yet implemented and will need further investigation.
 
 **listAllTags**
 
@@ -217,7 +216,7 @@ The input does not list a controller's tags. Setting `listAllTags: true` has one
 
 **useMultiRead**
 
-The input reads every tag one at a time, whatever `useMultiRead` is set to. The setting's one effect is at startup: with `useMultiRead: true` (the default), a tag whose `type` is `word` or `dword` fails there with `Failed to resolve CIP-Itemtype for variable creation: 0xD2 - WORD` (a `dword` tag says `0xD3 - DWORD`). With `useMultiRead: false` the same configuration starts; the tag then fails on every read instead.
+The input reads every tag one at a time, whatever `useMultiRead` is set to. The setting's one effect is at startup: with `useMultiRead: true` (the default), a tag whose `type` is `word` or `dword` makes the input fail to start with `Failed to resolve CIP-Itemtype for variable creation: 0xD2 - WORD` (a `dword` tag says `0xD3 - DWORD`). With `useMultiRead: false` the same configuration starts; the tag then fails on every read instead.
 
 **Connection handling**
 
@@ -242,7 +241,7 @@ On unconnected messaging, whether set with `messagingMode: unconnected` or switc
 
 ### Delivery and acknowledgement
 
-The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. A poll that reaches its end publishes one message per tag that could be read and hands the batch to the pipeline, which delivers that batch at least once. A poll that is interrupted publishes nothing. A read can lose the transport, or the input can be shut down mid-poll or during the pause at the end of a poll. The values the poll already read are then discarded before the pipeline receives them, and the input counts each of them in its `messages_dropped` metric. The tags are read again on a later poll, so what is lost is that moment's sample, not the tag. A tag whose read fails without losing the transport is not published for that poll — an intentional drop the input counts in its `messages_dropped` metric — and a value that changes between polls is missed: polling samples, it does not subscribe.
+The input polls the configured tags and attributes; a CIP read carries no acknowledgement, so the input acknowledges nothing to the controller. A poll that reaches its end publishes one message per tag or attribute that could be read and hands the batch to the pipeline, which delivers that batch at least once. A poll that is interrupted publishes nothing. A read can lose the transport, or the input can be shut down mid-poll or during the pause at the end of a poll. The values the poll already read are then discarded before the pipeline receives them, and the input counts each of them in its `messages_dropped` metric. The tags are read again on a later poll, so what is lost is that moment's sample, not the tag. A tag whose read fails without losing the transport is not published for that poll — an intentional drop the input counts in its `messages_dropped` metric — and a value that changes between polls is missed: polling samples, it does not subscribe.
 
 ### State
 
