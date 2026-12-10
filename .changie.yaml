@@ -24,9 +24,17 @@ changeFormat: '- {{.Body}}'
 body:
   block: true
 # The kind keys match umh-core's, so the release workflow copies these fragments into umh-core unchanged.
+# The six sections of the engineering handbook, in the order it prints them.
+# Security updates and Early access open with a sentence the handbook mandates. It comes
+# from `format` here, so no author types it and a release cannot repeat it (ENG-8770).
+# `action` bumps the minor, not the major: benthos-umh is a 0.x, where `auto: major` would
+# release v1.0.0 off one breaking change.
 kinds:
+  - key: action
+    label: Action required
+    auto: minor
   - key: new
-    label: New
+    label: New Features
     auto: minor
   - key: improvements
     label: Improvements
@@ -34,6 +42,20 @@ kinds:
   - key: fixes
     label: Fixes
     auto: patch
+  - key: security
+    label: Security updates
+    auto: patch
+    format: |-
+      ### Security updates
+
+      Update to reduce your attack surface.
+  - key: earlyaccess
+    label: Early access
+    auto: minor
+    format: |-
+      ### Early access
+
+      Early access features are off by default, aren't available to everyone yet, and can still change or break.
 newlines:
   afterChangelogHeader: 0
   beforeChangelogVersion: 1
