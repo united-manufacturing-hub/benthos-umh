@@ -10,7 +10,7 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 In future versions, support for **browsing** and **listing available tags** directly from the controller may be added to improve usability and reduce manual configuration.
 **Datatypes**
 
-`type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front, and also need `length` set to the number of elements.
+`type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front; `length` says how many elements to read and defaults to 1.
 
 * `bool`
 * `byte`
@@ -39,7 +39,7 @@ In future versions, support for **browsing** and **listing available tags** dire
 * `arrayoffloat64`
 * `arrayofstring`
 
-The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where it reads the structure as the controller returns it. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
+The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where the read returns the structure's raw bytes. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
 
 **Metadata outputs**
 
@@ -217,7 +217,7 @@ The input does not list a controller's tags. Setting `listAllTags: true` has one
 
 **useMultiRead**
 
-The input reads every tag one at a time, whatever `useMultiRead` is set to. The setting's one effect is at startup: with `useMultiRead: true` (the default), a tag whose `type` is `word` or `dword` fails there with `Failed to resolve CIP-Itemtype for variable creation: 0xD2 - WORD`. With `useMultiRead: false` the same configuration starts; the tag then fails on every read instead.
+The input reads every tag one at a time, whatever `useMultiRead` is set to. The setting's one effect is at startup: with `useMultiRead: true` (the default), a tag whose `type` is `word` or `dword` fails there with `Failed to resolve CIP-Itemtype for variable creation: 0xD2 - WORD` (a `dword` tag says `0xD3 - DWORD`). With `useMultiRead: false` the same configuration starts; the tag then fails on every read instead.
 
 **Connection handling**
 
