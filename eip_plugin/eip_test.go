@@ -280,6 +280,25 @@ var _ = Describe("EthernetIP config parsing", func() {
 		}
 	})
 
+	// An array with a negative length reaches the first poll as a make of a
+	// negative slice, which panics the process (ENG-8817); the refusal
+	// belongs at startup, where the error can name the tag. A length of
+	// zero reads an empty array and stays allowed.
+	It("refuses a negative array length at startup, by name, and keeps a length of zero", func() {
+		_, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  - name: buf\n    type: arrayofint32\n    length: -5\n", nil)
+		Expect(err).To(MatchError(ContainSubstring(`"buf"`)),
+			"the refusal does not name the tag it refused")
+		Expect(err).To(MatchError(ContainSubstring("-5")),
+			"the refusal does not name the length it refused")
+		Expect(err).To(MatchError(ContainSubstring("negative")),
+			"the refusal does not say what is wrong with the length")
+
+		input, err := parseEthernetIPConfig("endpoint: 127.0.0.1\npollRate: 1000\ntags:\n  - name: buf\n    type: arrayofint32\n    length: 0\n", nil)
+		Expect(err).NotTo(HaveOccurred(),
+			"a length of zero reads an empty array, so refusing it is the guard overreaching")
+		Expect(input.Items).To(HaveLen(1))
+	})
+
 	Describe("the allowOddLengthPath escape hatch", func() {
 		// capturedLogger returns a logger the spec can read, so it can see
 		// the startup warning the escape hatch owes the user.

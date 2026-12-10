@@ -215,7 +215,7 @@ var EthernetIPConfigSpec = service.NewConfigSpec().
 	Field(service.NewObjectListField("tags",
 		service.NewStringField("name").Description("The tag name is usually provided by something like this: `Program:Gologix.MyTagSet.TestBool`"),
 		service.NewStringField("type").Description("The type of the tag you want to read: e.g. 'bool', 'int16', 'byte'."),
-		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'").Default(1),
+		service.NewIntField("length").Description("The Length of the array, when specified as 'arrayof...'. A negative length is refused at startup with an error that names the tag.").Default(1),
 		service.NewStringField("alias").Description("You can set an alias so the data will be stored with this alias set as name via metadata.").Optional()).
 		Description("")).
 	// The same refusals as startup, so that `benthos lint` refuses what the

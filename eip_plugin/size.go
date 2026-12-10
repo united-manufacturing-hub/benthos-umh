@@ -115,8 +115,9 @@ func unconnectedSize(item *CIPReadItem) (sizeVerdict, int) {
 	}
 
 	if item.ArrayLength <= 0 {
-		// nothing is read, so nothing needs to fit; a length the reads
-		// cannot use is not this check's to refuse
+		// nothing is read, so nothing needs to fit. A negative length is
+		// parseTags' to refuse, before the input is built; this check
+		// sizes reads, not configs, so it still treats one as fitting.
 		return sizeFits, 0
 	}
 

@@ -1,0 +1,3 @@
+kind: fixes
+body: 'EtherNet/IP input (ethernetip): an array tag configured with a negative length crashed the input on its first poll, and the restart crashed the same way. The input now refuses such a tag at startup, with an error that names it. (ENG-8817)'
+time: 2026-12-10T07:22:26.846477+01:00
