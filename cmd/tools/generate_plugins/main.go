@@ -162,7 +162,7 @@ func generateFile(plugins []string, outputPath string) error {
 		"Plugins":   plugins,
 	}
 
-	if err := tmpl.Execute(&buf, data); err != nil {
+	if err = tmpl.Execute(&buf, data); err != nil {
 		return fmt.Errorf("template execute failed: %w", err)
 	}
 
