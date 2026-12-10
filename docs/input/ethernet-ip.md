@@ -7,8 +7,6 @@ Currently, the plugin behaves similarly to the `s7comm` plugin: you must explici
 
 > ⚠️ Support is limited to modern controllers that use **CIP over Ethernet/IP**. Legacy PLCs such as **PLC-5**, **SLC-500**, or **MicroLogix** models using **PCCC** are *not supported*.
 
-In future versions, support for **browsing** and **listing available tags** directly from the controller may be added to improve usability and reduce manual configuration.
-
 **Datatypes**
 
 `type` takes one of the following values. A tag's `type` is lowercased before it is compared, so case does not matter for tags; an attribute's `type` is compared as written. Array types are the element type with `arrayof` in front; `length` says how many elements to read and defaults to 1.
@@ -40,7 +38,9 @@ In future versions, support for **browsing** and **listing available tags** dire
 * `arrayoffloat64`
 * `arrayofstring`
 
-The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags, where the read returns the structure's raw bytes. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
+An `arrayof...` tag whose `length` is left at the default of 1 is skipped on every read while the input reads over a CIP connection: the single element comes back as a plain value, and the read fails with `couldn't cast array`. Set `length` to the array's number of elements — 2 or more — or read the one element with the plain type. `messagingMode: unconnected` reads a one-element array; an unset `messagingMode` never switches to it while a STRING tag is configured, as "When messagingMode is unset" describes.
+
+The input also accepts `word`, `dword` and `struct`: `word` and `dword` work only for attributes, `struct` only for tags. A `struct` read removes the structure's header and publishes the payload's bytes in decimal, like an array's values: a payload of `2A 00` arrives as `[42 0]`, not as the raw bytes. `int8` and the `arrayof...` types work only for tags: an attribute configured with `int8` or an `arrayof...` type fails at startup.
 
 **Metadata outputs**
 
@@ -74,7 +74,7 @@ input:
       - name: "tagName"
         type: "bool"
         alias: "tagAlias" # optional (default: unset)
-        length: 1 # optional (default: 1) you only need to set this for arrays
+        length: 1 # optional (default: 1) you only need to set this for arrays; while the input reads over a CIP connection, an array left at 1 — the default — is skipped on every read
 ```
 
 **Endpoint**
@@ -207,7 +207,7 @@ input:
 * **Description**: The `alias` is an option to store your data under a specific name, so you can access this tag's data under that name later.
 * **Example**: `testAlias`
 * **Key**: `length` (only for an array `type`, e.g. `arrayofint16`)
-* **Description**: The `length` sets the number of elements read from an array type (`arrayof...`). It is ignored for every other type and defaults to 1. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
+* **Description**: The `length` sets the number of elements read from an array type (`arrayof...`). It is ignored for every other type and defaults to 1. While the input reads over a CIP connection, an array left at 1 — the default — is skipped on every read, as the Datatypes section says. A negative length on an array is refused by `benthos lint` and at startup, with an error that names the tag.
 * **Example**: 3
 
 **listAllTags**
