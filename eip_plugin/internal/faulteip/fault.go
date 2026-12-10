@@ -212,9 +212,13 @@ func (f *Fault) tookEffect() {
 // so call them from that test's goroutine.
 //
 // Each Forward Open fault answers the Large Forward Open (service 0x5B) and the
-// standard one (0x54) alike, except RefuseLargeForwardOpen. gologix tries the
-// Large one first and falls back to the standard one on the same socket, so a
-// fault that answers both makes the whole connect fail.
+// standard one (0x54) alike, except RefuseLargeForwardOpen. A client that
+// fails its Large Forward Open falls back to the standard one on the same
+// socket only when the refusal is about the size — extended status 0x0109, or
+// general status 0x08 from a controller without the optional service — so a
+// fault that answers both makes the whole connect fail whatever status it
+// refuses with, and a RefuseLargeForwardOpen fails the connect unless it is
+// armed with one of those two.
 
 // RefuseForwardOpen answers every Forward Open with the given CIP general
 // status, remaining path size (in 16-bit words of the Connection_Path, 0 if
@@ -230,8 +234,11 @@ func (s *Server) RefuseForwardOpen(status byte, remainingPathSize byte, addition
 // RefuseLargeForwardOpen refuses only the Large Forward Open (service 0x5B)
 // with the given status, as RefuseForwardOpen does, and opens a standard one
 // honestly, as a PLC that supports only standard connections would, unless
-// another armed Forward Open fault answers it. A client that falls back gets
-// connected.
+// another armed Forward Open fault answers it. A client demotes to the
+// standard size on this refusal only when the status is one of the two size
+// answers — extended status 0x0109, or general status 0x08 — and such a
+// client gets connected. On any other status the connect fails on the Large
+// Forward Open and no standard one is sent.
 func (s *Server) RefuseLargeForwardOpen(status byte, remainingPathSize byte, additional ...uint16) *Fault {
 	s.t.Helper()
 

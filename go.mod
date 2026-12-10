@@ -24,7 +24,7 @@ require (
 	github.com/bufbuild/protocompile v0.14.1
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/danomagnum/gologix v0.44.0-beta
-	github.com/dop251/goja v0.0.0-20260723142020-b4aef50fa347
+	github.com/dop251/goja v0.0.0-20261122185237-35fdc4b88e39
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/goccy/go-json v0.12.0
 	github.com/gofrs/uuid/v5 v5.5.1
@@ -42,6 +42,7 @@ require (
 	github.com/redpanda-data/benthos/v4 v4.85.0
 	github.com/redpanda-data/connect/public/bundle/free/v4 v4.120.0
 	github.com/robinson/gos7 v0.0.0-20261127075228-df9d9b03d23d
+	github.com/sirupsen/logrus v1.10.2
 	github.com/snowflakedb/gosnowflake/v2 v2.4.0
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
@@ -223,13 +224,13 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/distribution/reference v0.6.0 // indirect
-	github.com/dlclark/regexp2/v2 v2.5.2 // indirect
+	github.com/dlclark/regexp2/v2 v2.11.0 // indirect
 	github.com/dnephin/pflag v1.0.7 // indirect
 	github.com/docker/go-connections v0.8.2 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
 	github.com/dop251/goja_nodejs v0.0.0-20260212111938-1f56ff5bcf14 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/dvsekhvalnov/jose2go v1.8.0 // indirect
+	github.com/dvsekhvalnov/jose2go v1.13.0 // indirect
 	github.com/eapache/go-resiliency v1.7.0 // indirect
 	github.com/ebitengine/purego v0.11.2 // indirect
 	github.com/elastic/elastic-transport-go/v8 v8.9.0 // indirect
@@ -427,7 +428,6 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.6 // indirect
 	github.com/shopspring/decimal v1.5.0 // indirect
 	github.com/sijms/go-ora/v2 v2.9.0 // indirect
-	github.com/sirupsen/logrus v1.10.2 // indirect
 	github.com/skeema/knownhosts v1.3.2 // indirect
 	github.com/smira/go-statsd v1.3.4 // indirect
 	github.com/sourcegraph/conc v0.3.0 // indirect
@@ -547,10 +547,16 @@ replace github.com/pkoukk/tiktoken-go => ./third_party/tiktoken-go
 // - v0.44.0-umh.1 is upstream v0.44.0-beta, unchanged.
 // - v0.44.0-umh.2 adds united-manufacturing-hub/gologix#4: the additional status words and the
 //   Remaining Path Size on CIPError and in the Forward Open refusal's error text.
+// - v0.44.0-umh.3 adds united-manufacturing-hub/gologix#8: the drop to the standard connection
+//   size only when the controller refuses the large one for its size, and the close of the
+//   socket a failed Connect leaves behind.
 //
 // The require line names the upstream release the fork tag is built on. The binary contains
 // the fork tag, so vulnerability triage reads the fork tag, not the require line.
 //
-// Drop this replace once upstream gologix carries the fork's changes in a release.
-// ENG-8722 tracks the upstream pull requests and the releases that would carry them.
-replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.2
+// Drop this replace once upstream gologix carries all three in a release: the additional
+// status words and the Remaining Path Size of a refused Forward Open, the drop to the
+// standard connection size only on a size refusal, and the close of the socket a failed
+// Connect leaves behind. ENG-8722 tracks the upstream pull requests and the releases that
+// would carry them.
+replace github.com/danomagnum/gologix => github.com/united-manufacturing-hub/gologix v0.44.0-umh.3

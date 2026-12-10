@@ -3,7 +3,7 @@ module github.com/pkoukk/tiktoken-go
 go 1.27.4
 
 require (
-	github.com/dlclark/regexp2/v2 v2.5.2
+	github.com/dlclark/regexp2/v2 v2.11.0
 	github.com/google/uuid v1.3.0
 	github.com/stretchr/testify v1.8.2
 )

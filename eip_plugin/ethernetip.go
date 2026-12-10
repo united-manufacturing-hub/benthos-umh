@@ -44,9 +44,10 @@ const (
 	messagingModeUnconnected = "unconnected"
 )
 
-// unconnectedHint follows the error of a refused Forward Open. It says
-// "may" because some refusals, such as a bad route path, fail an
-// Unconnected Send the same way.
+// unconnectedHint follows the error of a refused Forward Open: it names the
+// field that reads the controller without a CIP connection, and what that
+// mode costs. A route-path refusal gets routePathHint instead, because the
+// unconnected transport sends the same route path.
 const unconnectedHint = "The controller refused to open a CIP connection. If it refuses every connection, it may still be readable without one: set messagingMode: unconnected (about 500 bytes of data per tag)."
 
 // newOriginatorSerial returns the originator serial number a client presents
@@ -93,6 +94,16 @@ type EIPInput struct {
 	// set by ReadBatch when it gives up a session; the next Connect waits a
 	// pollRate first, see ReadBatch
 	pauseBeforeConnect bool
+
+	// refusals counts the connect attempts in a row that the controller
+	// refused with a CIP status; a granted connect resets it. A failure
+	// without a status (dial, RegisterSession, a dropped device-properties
+	// read) does not count, so a PLC still booting does not either.
+	refusals int
+
+	// refusalPause is the wait the last refusal set; the next Connect waits
+	// it first. Zero when none is set.
+	refusalPause time.Duration
 
 	// zero means socketTimeoutDefault; only tests set it
 	socketTimeout time.Duration
@@ -379,9 +390,9 @@ func init() {
 
 // newCIPClient returns a client with keep-alive off, because the poll loop
 // already holds the session open, and with AutoConnect off, so that every
-// reconnect goes through Connect and gologixClient's cleanup. gologix's own
-// reconnect inside a read would skip that cleanup and leak the session of a
-// refused reconnect.
+// reconnect goes through Connect and its session-handle reset. gologix's own
+// reconnect inside a read would skip that reset and register the next session
+// with the previous one's handle.
 func (g *EIPInput) newCIPClient() CIPReader {
 	timeout := g.socketTimeout
 	if timeout == 0 {
@@ -432,6 +443,19 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 		}
 	}
 
+	// the wait the last refusal set. It is slept here, not returned as
+	// service.NewErrBackOff: ErrBackOff has no Unwrap, and the specs read the
+	// controller's status off Connect's error through refusalStatusOf.
+	if g.refusalPause > 0 {
+		pause := g.refusalPause
+		g.refusalPause = 0
+
+		err := g.pauseFor(ctx, pause)
+		if err != nil {
+			return err
+		}
+	}
+
 	// pause may pick its timer when the context ended at the same time, and
 	// gologix's Connect does not watch the context
 	err := ctx.Err()
@@ -445,16 +469,35 @@ func (g *EIPInput) Connect(ctx context.Context) error {
 	err = g.CIP.Connect()
 	if err != nil {
 		// Only a Forward Open the controller answered with a CIP status gets
-		// the hint. A dial, RegisterSession or timeout failure would fail an
-		// unconnected read too, and so would gologix's "forward open failed"
-		// encapsulation error, whose 0x0064 case is a refused RegisterSession
-		// (ENG-8436).
+		// the hint, and is paced. A dial, RegisterSession or timeout failure
+		// would fail an unconnected read too, and so would gologix's "forward
+		// open failed" encapsulation error, whose 0x0064 case is a refused
+		// RegisterSession (ENG-8436); none of them counts as a refusal, so a
+		// PLC still booting does not burn the input's patience.
 		if forwardOpenRefused(err) {
+			g.refusals++
+
+			// a route-path refusal clears only once someone changes the path
+			// or the PLC's configuration, so it waits the cap at once, and
+			// unconnected messaging would send the same path
+			if routePathRefusal(err) {
+				g.refusalPause = routePathPause(g.PollRate)
+
+				return routePathRefusalError(err, g.refusals, g.refusalPause, g.Path)
+			}
+
+			g.refusalPause = refusalPause(g.PollRate, g.refusals)
+
 			return fmt.Errorf("%w. %s", err, unconnectedHint)
 		}
 
 		return err
 	}
+
+	// the controller granted the connect, so the run of refusals ends, even
+	// if the device-properties read below drops the session
+	g.refusals = 0
+	g.refusalPause = 0
 
 	// query once per input: a device that drops the session on these
 	// queries would otherwise never get past Connect
@@ -645,12 +688,17 @@ func (g *EIPInput) countDiscarded(msgs service.MessageBatch) {
 	}
 }
 
-// pause spaces out polls without holding a shutdown for the whole interval
+// pause waits one poll interval; see pauseFor.
 func (g *EIPInput) pause(ctx context.Context) error {
+	return g.pauseFor(ctx, g.PollRate)
+}
+
+// pauseFor waits d without holding a shutdown for the whole interval.
+func (g *EIPInput) pauseFor(ctx context.Context, d time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(g.PollRate):
+	case <-time.After(d):
 	}
 
 	return nil
