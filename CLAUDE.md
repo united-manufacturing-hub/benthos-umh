@@ -10,7 +10,7 @@ benthos-umh extends Benthos (Redpanda Connect) with industrial protocol inputs, 
 
 ## Releases
 
-A bot ([`prepare-release.yml`](.github/workflows/prepare-release.yml)) keeps one release PR open against `staging`, titled "Release vX.Y.Z" (branch `release/next`). It runs `make release-changelog` on every push to `staging`. changie picks the version from the fragments' kinds (`auto` in `.changie.yaml`): `fixes` bumps the patch number, `new` and `improvements` the minor number. Without fragments there is no release PR. Never create a `vX.Y.Z` tag or release by hand.
+A bot ([`prepare-release.yml`](.github/workflows/prepare-release.yml)) keeps one release PR open against `staging`, titled "Release vX.Y.Z" (branch `release/next`). It runs `make release-changelog` on every push to `staging`. changie picks the version from the fragments' kinds (`auto` in `.changie.yaml`): `fixes` and `security` bump the patch number, `action`, `new`, `improvements` and `earlyaccess` the minor number. `action` is deliberately not `major`, because this is a 0.x and `major` would release v1.0.0. Without fragments there is no release PR. Never create a `vX.Y.Z` tag or release by hand.
 
 1. Review the changelog in the PR's diff; CI runs every test, PLC tests included. To fix an entry, fix its fragment on `staging`. To stop the release, request changes.
 2. Approve and merge it with a merge commit. [`release.yml`](.github/workflows/release.yml) ships the commit the PR was generated from: it builds the image and binaries, then tags it, publishes the GitHub Release, moves the image's `X.Y` and `latest` tags, and opens the umh-core version bump PR and the ManagementConsole schema PR.
@@ -35,7 +35,8 @@ make changelog   # installs changie into .tools/ on first use, prompts for kind 
 ./.tools/changie new --kind fixes --body "OPC UA browse no longer stalls on large address spaces (ENG-1234)"
 ```
 
-- Kinds: `new`, `improvements`, `fixes`. They match umh-core's kinds, so the release workflow can copy the fragments into umh-core. File a breaking change under `improvements` and say in the entry what breaks.
+- Kinds: `action`, `new`, `improvements`, `fixes`, `security`, `earlyaccess`. They match umh-core's keys, so the release workflow can copy the fragments into umh-core. Which section an entry belongs in and how it is worded are on [the handbook's changelog page](https://engineering.umh.app/engineering/development-process/how-to-ship/changelog.md).
+- Write the entry only. `.changie.yaml` supplies each section's heading and, for Security updates and Early access, its opening sentence.
 - End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. An entry that combines several tickets lists them in one pair, e.g. `(ENG-1234, ENG-1235)`. The release workflow removes them when it copies the entry into umh-core.
 - Describe the user-visible change in product language. No "Added"/"Fixed" lead-ins.
 - At release time, the release PR runs `make release-changelog VERSION=vX.Y.Z`, which batches the fragments into `.changelog/<version>.md`, moves them to `.changelog/<version>/` and regenerates `CHANGELOG.md`.
