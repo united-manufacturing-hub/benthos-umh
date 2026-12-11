@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.21.1]
+
+### Fixes
+
+- Updated dependencies with known vulnerabilities:
+  - The Go toolchain, now 1.27.5, fixes six security advisories in the standard library. Four sit in the hostname, header, multipart-body and proxy handling of the HTTP client (http_client) input and output, the HTTP (http) processor and the HTTP server (http_server) input and output — including the HTTPS proxy a flow can configure the client components to use (proxy_url) ([CVE-2026-97044](https://go.dev/issue/82374), [CVE-2026-97048](https://go.dev/issue/83243), [CVE-2026-97049](https://go.dev/issue/83244), [CVE-2026-97053](https://go.dev/issue/83349)). One sits in the JSON parsing a flow does, for example Bloblang's parse_json and the unarchive processor's JSON formats (json_documents, json_array, json_map) ([CVE-2026-97050](https://go.dev/issue/83251)). The last, [CVE-2026-97047](https://go.dev/issue/82948), is the trailer-deduplication flaw in ReverseProxy, which no component in this binary runs; the update fixes it with the toolchain anyway.
+  - golang.org/x/net, now v0.64.0, fixes the two of those advisories that also live in that module, in its hostname (idna) and HTTP/2 (http2) packages. That copy of the module reaches this binary through the clients the cloud and telemetry connectors use: the Snowflake output (snowflake_put) and Snowflake SQL connections, the GCP and Azure components, and OpenTelemetry's gRPC tracer ([CVE-2026-97044](https://go.dev/issue/82374), [CVE-2026-97047](https://go.dev/issue/82948))
+
+  Update to reduce your attack surface. (ENG-8815)
+
 ## [v0.21.0]
 
 ### Improvements
