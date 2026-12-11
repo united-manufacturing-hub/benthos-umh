@@ -1,0 +1,269 @@
+diff --git a/internal/impl/kafka/input_redpanda.go b/internal/impl/kafka/input_redpanda.go
+index 5ac6a4d..b65870a 100644
+--- a/internal/impl/kafka/input_redpanda.go
++++ b/internal/impl/kafka/input_redpanda.go
+@@ -11,6 +11,9 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// Modified by UMH Systems GmbH in 2026: exports the input's constructor and
++// config fields.
+ 
+ package kafka
+ 
+@@ -170,72 +173,80 @@ To change strategies on a running group, first roll out a list with the old stra
+ 	)
+ }
+ 
++// RedpandaInputConfigFields returns the redpanda input's config fields.
++func RedpandaInputConfigFields() []*service.ConfigField {
++	return redpandaInputConfigFields()
++}
++
+ func init() {
+-	service.MustRegisterBatchInput("redpanda", redpandaInputConfig(),
+-		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+-			connDetails, err := FranzConnectionDetailsFromConfig(conf, mgr.Logger())
+-			if err != nil {
+-				return nil, err
+-			}
++	service.MustRegisterBatchInput("redpanda", redpandaInputConfig(), NewRedpandaInputFromConfig)
++}
+ 
+-			consumerOpts, err := FranzConsumerOptsFromConfig(conf)
+-			if err != nil {
+-				return nil, err
+-			}
++// NewRedpandaInputFromConfig builds the redpanda input. init registers it
++// under the name redpanda.
++func NewRedpandaInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
++	connDetails, err := FranzConnectionDetailsFromConfig(conf, mgr.Logger())
++	if err != nil {
++		return nil, err
++	}
+ 
+-			balancers, err := redpandaPartitionAssignmentFromConfig(conf)
+-			if err != nil {
+-				return nil, err
+-			}
+-			consumerOpts = append(consumerOpts, kgo.Balancers(balancers...))
+-
+-			var rdr service.BatchInput
+-			if connDetails.IsConfigured() {
+-				// We're using a custom connection from config.
+-				clientOpts := append(connDetails.FranzOpts(), consumerOpts...)
+-				if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() ([]kgo.Opt, error) {
+-					return clientOpts, nil
+-				}); err != nil {
+-					return nil, err
+-				}
+-			} else {
+-				mgr.Logger().Info("Connection fields omitted, falling back to common redpanda config.")
+-
+-				// We're using a common redpanda block to determine the connection.
+-				if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() (clientOpts []kgo.Opt, err error) {
+-					// Make multiple attempts here just to allow the redpanda logger
+-					// to initialise in the background. Otherwise we get an annoying
+-					// log.
+-					for range 20 {
+-						if err = FranzSharedClientUse(SharedGlobalRedpandaClientKey, mgr, func(details *FranzSharedClientInfo) error {
+-							clientOpts = append(clientOpts, details.ConnDetails.FranzOpts()...)
+-							return nil
+-						}); err == nil {
+-							clientOpts = append(clientOpts, consumerOpts...)
+-							return
+-						}
+-						time.Sleep(time.Millisecond * 100)
+-					}
++	consumerOpts, err := FranzConsumerOptsFromConfig(conf)
++	if err != nil {
++		return nil, err
++	}
++
++	balancers, err := redpandaPartitionAssignmentFromConfig(conf)
++	if err != nil {
++		return nil, err
++	}
++	consumerOpts = append(consumerOpts, kgo.Balancers(balancers...))
++
++	var rdr service.BatchInput
++	if connDetails.IsConfigured() {
++		// We're using a custom connection from config.
++		clientOpts := append(connDetails.FranzOpts(), consumerOpts...)
++		if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() ([]kgo.Opt, error) {
++			return clientOpts, nil
++		}); err != nil {
++			return nil, err
++		}
++	} else {
++		mgr.Logger().Info("Connection fields omitted, falling back to common redpanda config.")
++
++		// We're using a common redpanda block to determine the connection.
++		if rdr, err = NewFranzReaderToggledFromConfig(conf, mgr, func() (clientOpts []kgo.Opt, err error) {
++			// Make multiple attempts here just to allow the redpanda logger
++			// to initialise in the background. Otherwise we get an annoying
++			// log.
++			for range 20 {
++				if err = FranzSharedClientUse(SharedGlobalRedpandaClientKey, mgr, func(details *FranzSharedClientInfo) error {
++					clientOpts = append(clientOpts, details.ConnDetails.FranzOpts()...)
++					return nil
++				}); err == nil {
++					clientOpts = append(clientOpts, consumerOpts...)
+ 					return
+-				}); err != nil {
+-					return nil, err
+ 				}
++				time.Sleep(time.Millisecond * 100)
+ 			}
++			return
++		}); err != nil {
++			return nil, err
++		}
++	}
+ 
+-			if rdr, err = WrapBatchInputNackWarnings(conf, mgr, NackMetricNameRedpanda, rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = WrapBatchInputNackWarnings(conf, mgr, NackMetricNameRedpanda, rdr); err != nil {
++		return nil, err
++	}
+ 
+-			if rdr, err = service.ForceTimelyNacksBatched(conf, rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = service.ForceTimelyNacksBatched(conf, rdr); err != nil {
++		return nil, err
++	}
+ 
+-			if rdr, err = conf.WrapBatchInputExtractTracingSpanMapping("redpanda", rdr); err != nil {
+-				return nil, err
+-			}
++	if rdr, err = conf.WrapBatchInputExtractTracingSpanMapping("redpanda", rdr); err != nil {
++		return nil, err
++	}
+ 
+-			return rdr, nil
+-		})
++	return rdr, nil
+ }
+ 
+ func redpandaPartitionAssignmentFromConfig(conf *service.ParsedConfig) ([]kgo.GroupBalancer, error) {
+diff --git a/public/components/kafka/redpandaforward/redpandaforward.go b/public/components/kafka/redpandaforward/redpandaforward.go
+new file mode 100644
+index 0000000..ae3a001
+--- /dev/null
++++ b/public/components/kafka/redpandaforward/redpandaforward.go
+@@ -0,0 +1,42 @@
++// Copyright 2026 UMH Systems GmbH
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Package redpandaforward lets packages outside connect build the redpanda
++// input. Only packages inside connect can import internal/impl/kafka.
++package redpandaforward
++
++import (
++	"github.com/redpanda-data/benthos/v4/public/service"
++
++	"github.com/redpanda-data/connect/v4/internal/impl/kafka"
++)
++
++// ConfigFields returns the redpanda input's config fields plus key_pattern.
++func ConfigFields() []*service.ConfigField {
++	return append(kafka.RedpandaInputConfigFields(), kafka.FranzReaderOrderedKeyPatternField())
++}
++
++// LintRule returns the redpanda input's lint rule. A spec built from
++// ConfigFields needs it too, via ConfigSpec.LintRule, or a config with topics
++// but no consumer_group passes lint and never commits an offset.
++func LintRule() string {
++	return kafka.FranzConsumerFieldLintRules
++}
++
++// NewRedpandaInput builds a redpanda input with connect's own constructor,
++// from a config parsed with a spec of ConfigFields. Records that key_pattern
++// drops are never delivered; their offsets are still committed.
++func NewRedpandaInput(conf *service.ParsedConfig, res *service.Resources) (service.BatchInput, error) {
++	return kafka.NewRedpandaInputFromConfig(conf, res)
++}
+diff --git a/public/components/kafka/redpandaforward/redpandaforward_test.go b/public/components/kafka/redpandaforward/redpandaforward_test.go
+new file mode 100644
+index 0000000..ee658f0
+--- /dev/null
++++ b/public/components/kafka/redpandaforward/redpandaforward_test.go
+@@ -0,0 +1,64 @@
++// Copyright 2026 UMH Systems GmbH
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package redpandaforward_test
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
++	"github.com/redpanda-data/benthos/v4/public/service"
++
++	"github.com/redpanda-data/connect/v4/public/components/kafka/redpandaforward"
++)
++
++const baseConfig = `
++seed_brokers: [ "localhost:9092" ]
++topics: [ "foo" ]
++consumer_group: cg
++`
++
++func parse(t *testing.T, yaml string) *service.ParsedConfig {
++	t.Helper()
++	conf, err := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).ParseYAML(yaml, nil)
++	require.NoError(t, err)
++	return conf
++}
++
++func TestUMHPatchRedpandaForwardLintRule(t *testing.T) {
++	env := service.NewEmptyEnvironment()
++	spec := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).LintRule(redpandaforward.LintRule())
++	require.NoError(t, env.RegisterBatchInput("umh_patch_forward", spec, redpandaforward.NewRedpandaInput))
++
++	// No consumer_group: the lint rule refuses it. An undeclared key_pattern
++	// would add a second lint.
++	lints, err := env.NewComponentConfigLinter().LintInputYAML([]byte(`umh_patch_forward:
++  seed_brokers: [ "localhost:9092" ]
++  topics: [ "foo" ]
++  key_pattern: '^umh\.v1\.'
++`))
++	require.NoError(t, err)
++	require.Len(t, lints, 1)
++	assert.Contains(t, lints[0].Error(), "a consumer group is mandatory when not using explicit topic partitions")
++}
++
++func TestUMHPatchRedpandaForwardNewRedpandaInput(t *testing.T) {
++	in, err := redpandaforward.NewRedpandaInput(parse(t, baseConfig+`key_pattern: '^umh\.v1\.'`), service.MockResources())
++	require.NoError(t, err)
++	require.NotNil(t, in)
++	require.NoError(t, in.Close(context.Background()))
++}

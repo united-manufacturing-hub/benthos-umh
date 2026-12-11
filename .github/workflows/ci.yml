@@ -60,6 +60,8 @@ jobs:
       tag_processor: ${{ steps.filter.outputs.tag_processor }}
       topic_browser: ${{ steps.filter.outputs.topic_browser }}
       uns: ${{ steps.filter.outputs.uns }}
+      connect_patches: ${{ steps.filter.outputs.connect_patches }}
+      makefile: ${{ steps.filter.outputs.makefile }}
       nodered_js: ${{ steps.filter.outputs.nodered_js }}
       stream_processor: ${{ steps.filter.outputs.stream_processor }}
       downsampler: ${{ steps.filter.outputs.downsampler }}
@@ -70,6 +72,7 @@ jobs:
       pkg: ${{ steps.filter.outputs.pkg }}
       cmd: ${{ steps.filter.outputs.cmd }}
       gomod: ${{ steps.filter.outputs.gomod }}
+      scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -121,6 +124,12 @@ jobs:
             uns:
               - 'uns_plugin/**'
               - '!uns_plugin/**/*.md'
+            # predicate-quantifier: every ANDs the patterns of a filter, so
+            # alternatives go in one brace pattern.
+            connect_patches:
+              - '{patches/**,scripts/patch-connect.sh}'
+            makefile:
+              - 'Makefile*'
             nodered_js:
               - 'nodered_js_plugin/**'
               - '!nodered_js_plugin/**/*.md'
@@ -148,6 +157,8 @@ jobs:
               - 'cmd/**'
             gomod:
               - '{go.{mod,sum},third_party/**}'
+            scripts:
+              - '{.github/scripts/**,.github/workflows/ci.yml,scripts/**}'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
@@ -210,7 +221,8 @@ jobs:
   smoke-test-binary:
     needs: detect-changes
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 15
+    # The build and the patched Connect packages' tests take minutes each.
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -218,10 +230,55 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      # make build fails unless the binary is built against patched
+      # Redpanda Connect (verify-patched).
       - name: Build
         run: make build
       - name: Start the binary
         run: tmp/bin/benthos --version
+      # Runs the tests the patches carry, against the copy make build has just
+      # patched (patch-connect reuses it).
+      - name: Test the connect patches
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        run: make test-connect-patches
+      # Upstream's unit tests of the patched packages. Its own step because the
+      # kafka package takes minutes.
+      - name: Test the patched Connect packages
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        timeout-minutes: 20
+        run: make test-connect-upstream
+
+  # The tests of the scripts the build and the release workflows run.
+  test-scripts:
+    needs: detect-changes
+    if: |
+      needs.detect-changes.outputs.all == 'true' ||
+      needs.detect-changes.outputs.scripts == 'true' ||
+      needs.detect-changes.outputs.makefile == 'true'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      # The build scripts call go. Plain setup-go: the shared action also
+      # installs GoReleaser, which these tests do not need.
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the scripts
+        run: make test-scripts
 
   test-opcua:
     needs: [detect-changes, lint]
@@ -520,6 +577,7 @@ jobs:
       - license-eye
       - lint
       - smoke-test-binary
+      - test-scripts
       - test-opcua
       - test-modbus
       - test-s7

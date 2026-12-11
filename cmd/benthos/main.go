@@ -22,6 +22,12 @@ import (
 	_ "github.com/united-manufacturing-hub/benthos-umh/cmd/benthos/bundle"
 )
 
+// connectPatchedCommit is the commit of the patched Redpanda Connect copy
+// (.connect-patched) this binary is built against. make build sets it with -X;
+// scripts/verify-patched.sh reads it back from the binary's build settings and
+// compares it with the copy. Nothing at runtime reads it.
+var connectPatchedCommit string //nolint:unused // set by make build with -X
+
 func main() {
 	service.RunCLI(context.Background())
 }
