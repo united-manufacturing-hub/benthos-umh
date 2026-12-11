@@ -174,7 +174,6 @@ func ParseFromBenthos(conf *service.ParsedConfig, logger *service.Logger) (UnsIn
 // RegisterConfigSpec registers the Benthos configuration specification for the UNS input plugin
 func RegisterConfigSpec() *service.ConfigSpec {
 	return service.NewConfigSpec().
-		Field(compatibility.Field()).
 		Summary("Consumes messsages from the UMH platform's Kafka messaging system").
 		Description(`
 	The uns_plugin input consumes messages from the United Manufacturing Hub's kafka messaging system.
@@ -243,5 +242,6 @@ In most UMH deployments, the default value is sufficient as Kafka runs on the sa
 
 Default: "string" for new configs.`).
 			Default("string").
-			LintRule(`root = if this == "string" || this == "bytes" { null } else { "must be 'string' or 'bytes'" }`))
+			LintRule(`root = if this == "string" || this == "bytes" { null } else { "must be 'string' or 'bytes'" }`)).
+		Field(compatibility.Field())
 }

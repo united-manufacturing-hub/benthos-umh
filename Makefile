@@ -121,7 +121,7 @@ unpatch-connect:
 # The reliable-delivery specs need the patched build.
 .PHONY: test-uns-patched
 test-uns-patched: patch-connect
-	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout=900s ./uns_plugin/... -args -ginkgo.label-filter='uns_beta'
+	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout=900s ./uns_plugin/... -args -ginkgo.label-filter='reliable_delivery'
 
 .PHONY: lint
 lint: $(LINT)
@@ -144,22 +144,23 @@ license-fix:
 license-check:
 	@$(LICENSE_EYE) header check
 
+# -e: uns_plugin imports the patched-only redpandaforward package under the connect_patched build tag, which tidy cannot resolve from the committed go.mod.
 .PHONY: setup-test-deps
 setup-test-deps:
 	@go get -t ./...
-	@go mod tidy
+	@go mod tidy -e
 
 .PHONY: update-benthos
 update-benthos:
 	@go get github.com/redpanda-data/connect/public/bundle/free/v4@latest && \
   go get github.com/redpanda-data/connect/v4@latest && \
   go get github.com/redpanda-data/benthos/v4@latest && \
-  go mod tidy
+  go mod tidy -e
 
 .PHONY: test
 test: setup-test-deps
-	@# uns_beta specs need the patched build; test-uns-patched runs them.
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!uns_beta' ./...
+	@# reliable-delivery specs need the patched build; test-uns-patched runs them.
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./...
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
@@ -199,14 +200,14 @@ test-faultopcua:
 test-integration-opc:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
 
-# uns_beta specs need the patched build; test-uns-patched runs them.
+# reliable-delivery specs need the patched build; test-uns-patched runs them.
 .PHONY: test-uns
 test-uns:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !uns_beta' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-uns-redpanda
 test-uns-redpanda:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!uns_beta' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-historian
 test-historian:

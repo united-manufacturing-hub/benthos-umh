@@ -21,10 +21,10 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-var _ = Describe("uns compatibility routing and config validation", Label("uns_beta"), func() {
+var _ = Describe("uns compatibility routing and config validation", Label("reliable_delivery"), func() {
 	// parseAndConstruct goes through the public uns config, which is the only
-	// way a user reaches either implementation now that uns_beta has no
-	// registration of its own.
+	// way a user reaches either implementation now that the reliable-delivery
+	// engine has no registration of its own.
 	parseAndConstruct := func(body string) (service.BatchInput, error) {
 		parsed, err := RegisterConfigSpec().ParseYAML(body, nil)
 		if err != nil {
@@ -62,6 +62,9 @@ var _ = Describe("uns compatibility routing and config validation", Label("uns_b
 		Entry("empty umh_topics element is rejected (an empty pattern wraps to (?:) matching every key)",
 			"consumer_group: \"g\"\numh_topics: [\".*\", \"\"]\n",
 			ContainSubstring("umh_topics pattern at index 1 must not be empty or whitespace-only")),
+		Entry("whitespace-only umh_topics element is rejected (it would compile and match no UNS topic)",
+			"consumer_group: \"g\"\numh_topics: [\" \"]\n",
+			Equal("umh_topics pattern at index 0 must not be empty or whitespace-only (an empty pattern matches every key)")),
 		Entry("invalid umh_topics regex is rejected",
 			"consumer_group: \"g\"\numh_topics: [\"[\"]\n",
 			ContainSubstring("invalid umh_topics pattern at index 0:")),
@@ -70,7 +73,7 @@ var _ = Describe("uns compatibility routing and config validation", Label("uns_b
 	It("builds the new engine when the flag is true", func() {
 		in, err := parseAndConstruct(reliable("consumer_group: \"g\"\numh_topics: [\".*\"]\n"))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(in).To(BeAssignableToTypeOf(&unsBetaInput{}))
+		Expect(in).To(BeAssignableToTypeOf(&reliableDeliveryInput{}))
 	})
 
 	DescribeTable("the legacy implementation is selected unless the flag is explicitly true",
@@ -98,7 +101,7 @@ var _ = Describe("uns compatibility routing and config validation", Label("uns_b
 		func(body string) {
 			in, err := parseAndConstruct(reliable(body))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(in).To(BeAssignableToTypeOf(&unsBetaInput{}))
+			Expect(in).To(BeAssignableToTypeOf(&reliableDeliveryInput{}))
 		},
 		Entry("no umh_topics falls back to the uns default of .*", "consumer_group: \"g\"\n"),
 		Entry("an empty umh_topics list falls back to the same default", "consumer_group: \"g\"\numh_topics: []\n"),

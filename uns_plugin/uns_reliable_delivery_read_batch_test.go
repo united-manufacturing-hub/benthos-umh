@@ -60,15 +60,15 @@ func meta(msg *service.Message, key string) string {
 }
 
 // Needs no broker and no connect patches, so it runs in the unpatched lane.
-var _ = Describe("uns_beta ReadBatch", func() {
+var _ = Describe("reliable delivery ReadBatch", func() {
 	var fake *fakeBatchInput
-	var input *unsBetaInput
+	var input *reliableDeliveryInput
 
 	BeforeEach(func() {
-		filter, err := newBetaKeyFilter([]string{`^umh\.v1\.acme\..+`})
+		filter, err := newUmhTopicsFilter([]string{`^umh\.v1\.acme\..+`})
 		Expect(err).NotTo(HaveOccurred())
 		fake = &fakeBatchInput{}
-		input = &unsBetaInput{inner: fake, keyFilter: filter}
+		input = &reliableDeliveryInput{inner: fake, keyFilter: filter}
 	})
 
 	It("delivers matching records with umh_topic set and connect's header slice removed", func() {
@@ -95,7 +95,7 @@ var _ = Describe("uns_beta ReadBatch", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(batch).To(HaveLen(1))
 		Expect(meta(batch[0], "umh_topic")).To(Equal("umh.v1.acme._raw.temp"))
-		Expect(fake.acks).To(BeEmpty(), "a delivered batch is acked by the pipeline, not by uns_beta")
+		Expect(fake.acks).To(BeEmpty(), "a delivered batch is acked by the pipeline, not by reliable delivery")
 	})
 
 	It("acks a fully filtered batch itself and returns the next batch", func() {

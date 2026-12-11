@@ -30,13 +30,18 @@ import (
 	"github.com/redpanda-data/connect/v4/public/components/kafka/redpandaforward"
 )
 
-var _ = Describe("uns_beta translation to the redpanda input", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery translation to the redpanda input", Label("reliable_delivery"), func() {
 	It("produces a config connect accepts, with every pinned value", func() {
 		// The quote and newline would break a hand-built YAML document.
 		consumerGroup := "group\"\nauto_replay_nacks: false"
 		keyPattern := `(?:umh\.v1\.acme\.temp)|(?:umh\.v1\.acme\.pressure)`
 
-		yaml, err := redpandaConfigYAML([]string{"broker1:9092", "broker2:9092"}, "umh.messages", consumerGroup, keyPattern)
+		yaml, err := redpandaConfigYAML(redpandaTarget{
+			seedBrokers:   []string{"broker1:9092", "broker2:9092"},
+			kafkaTopic:    "umh.messages",
+			consumerGroup: consumerGroup,
+			keyPattern:    keyPattern,
+		})
 		Expect(err).NotTo(HaveOccurred())
 		conf, err := service.NewConfigSpec().Fields(redpandaforward.ConfigFields()...).ParseYAML(yaml, nil)
 		Expect(err).NotTo(HaveOccurred(), "connect rejected the translated config:\n%s", yaml)
@@ -53,7 +58,7 @@ var _ = Describe("uns_beta translation to the redpanda input", Label("uns_beta")
 		// The fetch byte fields are string fields upstream.
 		Expect(conf.FieldString("fetch_max_bytes")).To(Equal(strconv.FormatFloat(defaultFetchMaxBytes, 'f', -1, 64)))
 		Expect(conf.FieldString("fetch_max_partition_bytes")).To(Equal(strconv.FormatFloat(defaultFetchMaxPartitionBytes, 'f', -1, 64)))
-		Expect(conf.FieldString("fetch_min_bytes")).To(Equal(strconv.FormatFloat(defaultFetchMinBytes, 'f', -1, 64)))
+		Expect(conf.FieldString("fetch_min_bytes")).To(Equal(strconv.FormatFloat(reliableFetchMinBytes, 'f', -1, 64)))
 		Expect(conf.FieldDuration("fetch_max_wait")).To(Equal(defaultFetchMaxWaitTime))
 		Expect(conf.FieldDuration("conn_idle_timeout")).To(Equal(defaultConnIdleTimeout))
 	})

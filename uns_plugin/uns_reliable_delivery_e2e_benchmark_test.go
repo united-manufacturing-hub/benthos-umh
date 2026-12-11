@@ -36,15 +36,15 @@ import (
 )
 
 // These benchmarks drain a corpus of records through a benthos stream (input
-// -> consumer func) with the uns input and with the uns_beta input, against a
+// -> consumer func) with the uns input and with the reliable delivery input, against a
 // real redpanda container. Two scenarios read the same corpus and differ only
 // in umh_topics:
 //
 //   - match_all ('.*'): nothing is dropped. This measures the cost of
-//     uns_beta's wrapper around connect's redpanda input against uns.
+//     reliable delivery's wrapper around connect's redpanda input against uns.
 //   - select_one: one record of the corpus matches. Both inputs drop the
 //     other records before building a message: uns filters the raw key, and
-//     uns_beta's records are dropped by connect's key_pattern pre-filter.
+//     reliable delivery's records are dropped by connect's key_pattern pre-filter.
 //
 // Throughput is records consumed per second; every scenario consumes the whole
 // corpus. The corpus must be large enough that draining outweighs the
@@ -147,7 +147,7 @@ func ensureTopic(b testingT, addr string) {
 
 // benchInputYAML builds a uns input config. reliable selects the new engine
 // through the compatibility flag; both implementations are reached through the
-// same plugin name now that uns_beta has no registration of its own.
+// same plugin name now that reliable delivery has no registration of its own.
 func benchInputYAML(reliable bool, addr string, group string, topics string) string {
 	compatibility := ""
 	if reliable {
@@ -162,7 +162,7 @@ uns:
 `, compatibility, addr, group, testTopic, topics)
 }
 
-// BenchmarkE2E_DrainRedpanda compares uns and uns_beta against a real redpanda
+// BenchmarkE2E_DrainRedpanda compares uns and reliable delivery against a real redpanda
 // broker. It needs Docker and skips without it.
 func BenchmarkE2E_DrainRedpanda(b *testing.B) {
 	addr := startRedpandaBroker(b)
@@ -170,7 +170,7 @@ func BenchmarkE2E_DrainRedpanda(b *testing.B) {
 	runDrainMatrix(b, addr)
 }
 
-// runDrainMatrix produces the corpus once, then benchmarks {uns, uns_beta}
+// runDrainMatrix produces the corpus once, then benchmarks {uns, reliable delivery}
 // x {match_all, select_one} draining it from addr.
 func runDrainMatrix(b *testing.B, addr string) {
 	benchProduce(b, addr, benchCorpus(benchCorpusSize))
@@ -188,7 +188,7 @@ func runDrainMatrix(b *testing.B, addr string) {
 		prefix string
 	}{
 		{"uns", "bench-uns"},
-		{"uns_beta", "bench-unsbeta"},
+		{"reliable_delivery", "bench-reliable-delivery"},
 	}
 
 	for _, sc := range scenarios {
@@ -198,7 +198,7 @@ func runDrainMatrix(b *testing.B, addr string) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					group := nextBenchGroup(pl.prefix)
-					drainOnce(b, benchInputYAML(pl.name == "uns_beta", addr, group, sc.topics), benchCorpusSize, sc.expectedDelivered)
+					drainOnce(b, benchInputYAML(pl.name == "reliable_delivery", addr, group, sc.topics), benchCorpusSize, sc.expectedDelivered)
 				}
 				b.StopTimer()
 				b.ReportMetric(float64(benchCorpusSize*b.N)/b.Elapsed().Seconds(), "consumed/s")
@@ -271,7 +271,7 @@ func drainOnce(b testingT, inputYAML string, corpusSize int, want int) {
 	var delivered atomic.Int64
 	done := make(chan struct{})
 	var once sync.Once
-	stop := runUnsBetaStream(b, inputYAML, func(_ context.Context, batch service.MessageBatch) error {
+	stop := runReliableDeliveryStream(b, inputYAML, func(_ context.Context, batch service.MessageBatch) error {
 		delivered.Add(int64(len(batch)))
 		for _, m := range batch {
 			if key, _ := m.MetaGet("umh_topic"); key == terminalKey {

@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,13 +62,14 @@ func (d *deliveryLog) distinct() int {
 	return len(d.n)
 }
 
-// runUnsBetaStream starts a StreamBuilder pipeline: uns_beta input -> consumerFn.
+// runReliableDeliveryStream starts a StreamBuilder pipeline from inputYAML
+// (either engine's config) and delivers each output batch to consumerFn.
 // consumerFn's returned error NACKs the batch. Returns a stop func (see
 // startStream).
-func runUnsBetaStream(t testingT, unsBetaYAML string, consumerFn func(context.Context, service.MessageBatch) error) func() {
+func runReliableDeliveryStream(t testingT, inputYAML string, consumerFn func(context.Context, service.MessageBatch) error) func() {
 	t.Helper()
 	sb := service.NewStreamBuilder()
-	if err := sb.AddInputYAML(unsBetaYAML); err != nil {
+	if err := sb.AddInputYAML(inputYAML); err != nil {
 		t.Fatalf("input yaml: %v", err)
 	}
 	if err := sb.AddBatchConsumerFunc(consumerFn); err != nil {
@@ -110,15 +110,15 @@ func startStream(t testingT, stream *service.Stream) func() {
 	}
 }
 
-var _ = Describe("uns_beta input delivery", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery delivers records", Label("reliable_delivery"), func() {
 	It("delivers a produced message and commits its offset on ack", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-delivery"
+		group := "reliable-delivery-basic"
 		produce(GinkgoT(), addr, rec("umh.v1.acme.berlin.temp", `{"v":1}`))
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -134,7 +134,7 @@ var _ = Describe("uns_beta input delivery", Label("uns_beta"), func() {
 			defer mu.Unlock()
 			return len(got)
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(BeNumerically(">=", 1), "message never arrived through uns_beta")
+			Should(BeNumerically(">=", 1), "message never arrived through reliable delivery")
 		mu.Lock()
 		first := got[0]
 		mu.Unlock()
@@ -157,10 +157,10 @@ var _ = Describe("uns_beta input delivery", Label("uns_beta"), func() {
 // metadata, next to the metadata the redpanda input sets (kafka_key,
 // kafka_topic, kafka_timestamp_ms, headers). The copies override a umh_topic
 // header sent by the producer.
-var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery metadata contract", Label("reliable_delivery"), func() {
 	It("aliases each message's own record key and passes the native redpanda metadata through", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-meta"
+		group := "reliable-delivery-meta"
 		const key1 = "umh.v1.acme.k1"
 		const key2 = "umh.v1.acme.k2"
 		// Two distinct keys: copying the first key onto the whole batch would
@@ -179,7 +179,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		seen := map[string]map[string]string{} // payload -> metadata snapshot
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, msg := range b {
@@ -203,7 +203,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 			defer mu.Unlock()
 			return len(seen)
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(Equal(2), "both messages must arrive through uns_beta")
+			Should(Equal(2), "both messages must arrive through reliable delivery")
 
 		mu.Lock()
 		m1, ok1 := seen[`{"v":1}`]
@@ -228,11 +228,11 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 
 	// The redpanda input stores each header value as a string, so a
 	// single-byte header reads back as "x", not as the decimal of its byte
-	// ("120"). uns_beta does not normalize headers itself, so this spec pins
+	// ("120"). reliable delivery does not normalize headers itself, so this spec pins
 	// connect's behaviour.
 	It("reads single-byte, empty, and multi-byte headers back as strings without corrupting native int fields", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-header-typing"
+		group := "reliable-delivery-header-typing"
 		const key = "umh.v1.acme.headertyping"
 		produce(GinkgoT(), addr,
 			&kgo.Record{
@@ -248,7 +248,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var snap map[string]string // metadata snapshot of the delivered message
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, msg := range b {
@@ -270,7 +270,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 			defer mu.Unlock()
 			return snap
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			ShouldNot(BeNil(), "the headered message never arrived through uns_beta")
+			ShouldNot(BeNil(), "the headered message never arrived through reliable delivery")
 
 		mu.Lock()
 		m := snap
@@ -296,7 +296,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 	// two specs pin the current behaviour; replace them when it is fixed.
 	It("stamps a spoofed kafka_key header over the real record key (documented gap)", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-spoof"
+		group := "reliable-delivery-spoof"
 		produce(GinkgoT(), addr, &kgo.Record{
 			Key:   []byte("umh.v1.acme.real"),
 			Value: []byte(`{"v":1}`),
@@ -307,7 +307,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var umhTopics []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, msg := range b {
@@ -323,7 +323,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 			defer mu.Unlock()
 			return len(umhTopics)
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(BeNumerically(">=", 1), "message never arrived through uns_beta")
+			Should(BeNumerically(">=", 1), "message never arrived through reliable delivery")
 
 		mu.Lock()
 		got := umhTopics[0]
@@ -337,7 +337,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 	// all-filtered.
 	It("drops and commits past a matching record whose spoofed kafka_key header fails the filter (documented gap)", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-spoof-dataloss"
+		group := "reliable-delivery-spoof-dataloss"
 		produce(GinkgoT(), addr,
 			&kgo.Record{
 				// offset 0: the real key matches, the spoofed header does not.
@@ -353,7 +353,7 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `umh\.v1\.acme\..+`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `umh\.v1\.acme\..+`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -381,15 +381,15 @@ var _ = Describe("uns_beta metadata contract", Label("uns_beta"), func() {
 })
 
 // Only records whose Kafka key matches a umh_topics pattern are delivered, and
-// a keyless record never matches (see betaKeyFilter.matches). The ack of the
+// a keyless record never matches (see umhTopicsFilter.matches). The ack of the
 // kept records also commits past the dropped ones.
 // A tombstone is a record with a key and no value. Kafka uses it to mark a key
-// deleted, and a compacted UNS topic carries them. uns_beta delivers it: the key
+// deleted, and a compacted UNS topic carries them. reliable delivery delivers it: the key
 // matches, so the message reaches the pipeline with an empty body.
-var _ = Describe("uns_beta tombstone", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery tombstone", Label("reliable_delivery"), func() {
 	It("delivers a tombstone as an empty message carrying its umh_topic", func() {
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-uat-tombstone"
+		const group = "reliable-delivery-uat-tombstone"
 		const key = "umh.v1.acme.berlin._historian.deleted"
 
 		produce(GinkgoT(), addr, &kgo.Record{Key: []byte(key), Value: nil})
@@ -401,7 +401,7 @@ var _ = Describe("uns_beta tombstone", Label("uns_beta"), func() {
 		}
 		got := make(chan seen, 4)
 
-		stop := runUnsBetaStream(GinkgoT(), `
+		stop := runReliableDeliveryStream(GinkgoT(), `
 uns:
   compatibility:
     reliable_delivery: true
@@ -435,10 +435,10 @@ uns:
 	})
 })
 
-var _ = Describe("uns_beta umh_topics key filter", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery umh_topics key filter", Label("reliable_delivery"), func() {
 	It("delivers only matching keys, drops keyless records, and commits past the dropped offsets", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-keyfilter"
+		group := "reliable-delivery-keyfilter"
 		// One produce call, so under kfake the records almost always share one
 		// batch. The matching record keeps it from being all-filtered.
 		produce(GinkgoT(), addr,
@@ -449,7 +449,7 @@ var _ = Describe("uns_beta umh_topics key filter", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `umh\.v1\.acme\.berlin\..+`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `umh\.v1\.acme\.berlin\..+`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -478,7 +478,7 @@ var _ = Describe("uns_beta umh_topics key filter", Label("uns_beta"), func() {
 	// `.*` matches the empty string, yet a keyless record is still dropped.
 	It("drops a keyless record under an explicit match-everything filter and still commits past it", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-keyless"
+		group := "reliable-delivery-keyless"
 		// The keyed record keeps the batch from being all-filtered.
 		produce(GinkgoT(), addr,
 			rec("umh.v1.acme.keyed", `{"v":1}`),   // offset 0: keyed, delivered
@@ -487,7 +487,7 @@ var _ = Describe("uns_beta umh_topics key filter", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -526,13 +526,13 @@ var _ = Describe("uns_beta umh_topics key filter", Label("uns_beta"), func() {
 // without a header ("drops a keyless record under an explicit match-everything
 // filter"). The gap is a keyless record that carries the header, which is the
 // shape the pull request describes.
-var _ = Describe("uns_beta keyless record carrying a kafka_key header", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery keyless record carrying a kafka_key header", Label("reliable_delivery"), func() {
 	It("drops it under a narrow pattern, because the pre-filter reads the raw key and never sees the header", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-uat-keyless-header-narrow"
+		const group = "reliable-delivery-uat-keyless-header-narrow"
 
 		produce(GinkgoT(), addr, &kgo.Record{
 			Key:     nil,
@@ -578,7 +578,7 @@ uns:
 
 	It("delivers it under \".*\", under the topic the header claims, which is the ENG-5125 exposure", func() {
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-uat-keyless-header-wildcard"
+		const group = "reliable-delivery-uat-keyless-header-wildcard"
 		const spoofed = "umh.v1.acme.berlin._historian.spoofed"
 
 		produce(GinkgoT(), addr, &kgo.Record{
@@ -588,7 +588,7 @@ uns:
 		})
 
 		delivered := make(chan string, 4)
-		stop := runUnsBetaStream(GinkgoT(), `
+		stop := runReliableDeliveryStream(GinkgoT(), `
 uns:
   compatibility:
     reliable_delivery: true
@@ -615,7 +615,7 @@ uns:
 	})
 })
 
-// A key carrying a byte outside the UMH topic alphabet passes both of uns_beta's
+// A key carrying a byte outside the UMH topic alphabet passes both of reliable delivery's
 // filters — the user's umh_topics regex is the only key validation it does — and
 // is then refused by the uns output, which validates against the UMH topic
 // grammar. Measured in a real UMH Core on 2026-11-26: the output rejected such a
@@ -623,13 +623,13 @@ uns:
 // was delivered.
 //
 // This spec pins the current behaviour so the gap is visible. Replace it when
-// ENG-5125's parse-gate lands: at that point uns_beta should drop the record and
+// ENG-5125's parse-gate lands: at that point reliable delivery should drop the record and
 // count it, exactly as it already does for an empty key, and this spec should
 // assert the drop instead of the delivery.
-var _ = Describe("uns_beta key validation", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery key validation", Label("reliable_delivery"), func() {
 	It("delivers a key the uns output cannot accept, which is what makes it a poison message (documented gap, ENG-5125)", func() {
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-uat-invalid-topic-key"
+		const group = "reliable-delivery-uat-invalid-topic-key"
 
 		// 0xff is not valid UTF-8 and is outside the UMH topic alphabet
 		// [a-zA-Z0-9._-], which the uns output enforces.
@@ -637,7 +637,7 @@ var _ = Describe("uns_beta key validation", Label("uns_beta"), func() {
 		produce(GinkgoT(), addr, &kgo.Record{Key: []byte(badKey), Value: []byte(`{"v":1}`)})
 
 		delivered := make(chan string, 4)
-		stop := runUnsBetaStream(GinkgoT(), `
+		stop := runReliableDeliveryStream(GinkgoT(), `
 uns:
   compatibility:
     reliable_delivery: true
@@ -660,16 +660,25 @@ uns:
 		var topic string
 		Eventually(delivered).WithTimeout(20 * time.Second).Should(Receive(&topic))
 		Expect(topic).To(Equal(badKey),
-			"uns_beta validates the key only against umh_topics, so a key the uns output will always reject is delivered and stamped as umh_topic; this is what turns one malformed record from a third-party producer into a permanent stall of the partition")
+			"reliable delivery validates the key only against umh_topics, so a key the uns output will always reject is delivered and stamped as umh_topic; this is what turns one malformed record from a third-party producer into a permanent stall of the partition")
 		Expect(topic).To(ContainSubstring("\xff"),
 			"the byte that the uns output refuses must still be present in the delivered topic — if it were sanitised here there would be no gap")
 	})
 })
 
-var _ = Describe("uns_beta all-filtered poll commit", Label("uns_beta"), func() {
-	It("self-acks an all-filtered poll so the committed offset advances while the consumer receives nothing", func() {
+// An all-filtered poll never reaches ReadBatch: connect's key_pattern
+// pre-filter drops every record of the fetch and keeps a placeholder for the
+// last one, and the placeholder carries the commit (see
+// patches/connect-key-filter.patch). This spec pins that placeholder commit.
+// The adapter's own fallback - ReadBatch acking a batch that reached it and
+// was emptied by its own filter (a keyless record under a match-empty
+// pattern, a spoofed kafka_key header) - is pinned by the reliable delivery
+// ReadBatch unit specs in uns_reliable_delivery_read_batch_test.go, which
+// run in the unpatched lane.
+var _ = Describe("reliable delivery all-filtered poll commit", Label("reliable_delivery"), func() {
+	It("is carried by the key_pattern pre-filter's placeholder while the consumer receives nothing", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-all-filtered"
+		group := "reliable-delivery-all-filtered"
 		// No key matches the filter below.
 		produce(GinkgoT(), addr,
 			rec("umh.v1.acme.berlin.temp", `{"v":0}`),
@@ -678,7 +687,7 @@ var _ = Describe("uns_beta all-filtered poll commit", Label("uns_beta"), func() 
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `^only-this$`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `^only-this$`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -705,7 +714,7 @@ var _ = Describe("uns_beta all-filtered poll commit", Label("uns_beta"), func() 
 	// all-filtered. The stream drains to the high-water mark.
 	It("drains a high-cardinality selective stream to completion, delivering only the matching record", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-selective-drain"
+		group := "reliable-delivery-selective-drain"
 		const total = 2000
 		const matchAt = 1234 // the single matching record's offset
 
@@ -721,7 +730,7 @@ var _ = Describe("uns_beta all-filtered poll commit", Label("uns_beta"), func() 
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `^umh\.v1\.match\..+$`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `^umh\.v1\.match\..+$`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -748,12 +757,12 @@ var _ = Describe("uns_beta all-filtered poll commit", Label("uns_beta"), func() 
 })
 
 // A fresh consumer group starts at the earliest offset, so records produced
-// before it started are delivered. uns_beta_translation_parity_test.go checks
+// before it started are delivered. uns_reliable_delivery_translation_parity_test.go checks
 // the start_offset value; this spec checks the behaviour.
-var _ = Describe("uns_beta start-from-earliest", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery start-from-earliest", Label("reliable_delivery"), func() {
 	It("delivers records produced before a fresh consumer group started", func() {
 		addr := startBroker(GinkgoT())
-		group := fmt.Sprintf("uns-beta-earliest-%d", time.Now().UnixNano())
+		group := fmt.Sprintf("reliable-delivery-earliest-%d", time.Now().UnixNano())
 
 		// Produce before any consumer exists.
 		produce(GinkgoT(), addr,
@@ -762,7 +771,7 @@ var _ = Describe("uns_beta start-from-earliest", Label("uns_beta"), func() {
 
 		var mu sync.Mutex
 		var got []string
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `^umh\.v1\.`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `^umh\.v1\.`), func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -787,10 +796,13 @@ var _ = Describe("uns_beta start-from-earliest", Label("uns_beta"), func() {
 // commit_period: auto_replay_nacks replays the whole poll, ReadBatch drops the
 // filtered record again, and no commit tick moves the offset past the NACKed
 // record. Once the record is acked the offset commits past both.
-var _ = Describe("uns_beta mixed-batch NACK redelivery", Label("uns_beta"), func() {
+// It is also the reliable-delivery counterpart of the legacy
+// TestUNSInput_DoesNotCommitPastNACK (moved to ENG-5094): the offset commits
+// only after success.
+var _ = Describe("reliable delivery mixed-batch NACK redelivery", Label("reliable_delivery"), func() {
 	It("does not commit past a NACKed kept record across commit ticks and re-drops the filtered one", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-mixed-nack"
+		group := "reliable-delivery-mixed-nack"
 		const nackedOffset = 0
 		produce(GinkgoT(), addr,
 			rec("umh.v1.acme.keep", `{"v":"keep"}`), // offset 0: kept, NACKed
@@ -804,7 +816,7 @@ var _ = Describe("uns_beta mixed-batch NACK redelivery", Label("uns_beta"), func
 		var firstNack time.Time
 		acked := false
 
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `^umh\.v1\.acme\..+$`), func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `^umh\.v1\.acme\..+$`), func(_ context.Context, b service.MessageBatch) error {
 			defer GinkgoRecover()
 			mu.Lock()
 			defer mu.Unlock()
@@ -870,13 +882,13 @@ var _ = Describe("uns_beta mixed-batch NACK redelivery", Label("uns_beta"), func
 // A rejected message replays its whole batch, so a message the pipeline already
 // accepted is delivered again on every replay. The UAT measured 67 repeat
 // deliveries of each accepted sibling during a 67-second downstream outage. A
-// consumer of uns_beta must therefore be idempotent, and this spec fails if the
+// consumer of reliable delivery must therefore be idempotent, and this spec fails if the
 // input ever stops replaying the accepted siblings — which is what a move to
 // per-message acks would do, and is why it is pinned here.
-var _ = Describe("uns_beta batch replay", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery batch replay", Label("reliable_delivery"), func() {
 	It("redelivers the messages a batch-mate's rejection replays, and loses none once the rejection stops", func() {
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-uat-partial-batch"
+		const group = "reliable-delivery-uat-partial-batch"
 
 		// Five records in one fetch. The pipeline rejects the third.
 		produce(GinkgoT(), addr,
@@ -891,7 +903,7 @@ var _ = Describe("uns_beta batch replay", Label("uns_beta"), func() {
 		var rejecting = true
 		var mu sync.Mutex
 
-		stop := runUnsBetaStream(GinkgoT(), `
+		stop := runReliableDeliveryStream(GinkgoT(), `
 uns:
   compatibility:
     reliable_delivery: true
@@ -948,10 +960,10 @@ uns:
 	})
 })
 
-var _ = Describe("uns_beta gapless restart", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery gapless restart", Label("reliable_delivery"), func() {
 	It("resumes a restarted consumer group from the committed offset with no loss and no replay across a long omitted run", func() {
 		addr := startBroker(GinkgoT())
-		group := "uns-beta-gapless-restart"
+		group := "reliable-delivery-gapless-restart"
 		const nonMatching = 1500 // a long omitted run, spanning many fetches
 		const total = 1 + nonMatching
 
@@ -962,13 +974,13 @@ var _ = Describe("uns_beta gapless restart", Label("uns_beta"), func() {
 		}
 		produce(GinkgoT(), addr, records...)
 
-		streamYAML := unsBetaInputYAML(addr, group, `^umh\.v1\.match\..+$`)
+		streamYAML := reliableDeliveryInputYAML(addr, group, `^umh\.v1\.match\..+$`)
 
 		// Run 1 drains the whole log.
 		var mu sync.Mutex
 		var got []string
 		noPlaceholder := true // set false if any message arrives without a kafka_key
-		stop := runUnsBetaStream(GinkgoT(), streamYAML, func(_ context.Context, b service.MessageBatch) error {
+		stop := runReliableDeliveryStream(GinkgoT(), streamYAML, func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, m := range b {
@@ -1004,7 +1016,7 @@ var _ = Describe("uns_beta gapless restart", Label("uns_beta"), func() {
 		// Run 2 is a new stream on the same group.
 		var mu2 sync.Mutex
 		var got2 []string
-		stop2 := runUnsBetaStream(GinkgoT(), streamYAML, func(_ context.Context, b service.MessageBatch) error {
+		stop2 := runReliableDeliveryStream(GinkgoT(), streamYAML, func(_ context.Context, b service.MessageBatch) error {
 			mu2.Lock()
 			defer mu2.Unlock()
 			for _, m := range b {
@@ -1055,7 +1067,7 @@ const connectProbeTimeout = 10 * time.Second
 
 // Connect against an unreachable broker returns an error instead of starting a
 // stream that delivers nothing.
-var _ = Describe("uns_beta Connect against an unreachable broker", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery Connect against an unreachable broker", Label("reliable_delivery"), func() {
 	It("returns a Connect error within the connect-probe bound", func() {
 		addr := closedLocalPort(GinkgoT())
 
@@ -1065,7 +1077,7 @@ var _ = Describe("uns_beta Connect against an unreachable broker", Label("uns_be
 compatibility:
   reliable_delivery: true
 broker_address: %q
-consumer_group: "uns-beta-unreachable"
+consumer_group: "reliable-delivery-unreachable"
 umh_topics: [".*"]
 `, addr)
 		pConf, err := RegisterConfigSpec().ParseYAML(inputYAML, service.GlobalEnvironment())
@@ -1181,7 +1193,7 @@ func (noopMetric) Set(int64)    {}
 // same name is registered twice, so registration is guarded by a sync.Once and
 // the ctor always hands back the same package-level capturer instance — robust
 // to Ginkgo's randomized/parallel spec ordering.
-const captureExporterName = "uns_beta_test_capture"
+const captureExporterName = "reliable_delivery_test_capture"
 
 var (
 	captureExporter     = &capturingMetricsExporter{names: map[string]bool{}, counts: map[string]int64{}}
@@ -1205,15 +1217,15 @@ func registerCaptureExporter() {
 
 // Connect's key_pattern pre-filter omits a record whose key fails the pattern
 // before it reaches ReadBatch, and counts it in
-// redpanda_key_filtered_records_total. uns_beta's filtered_records counts only
+// redpanda_key_filtered_records_total. reliable delivery's dropped_unmatched_key counts only
 // records that reach ReadBatch and fail its own filter, so it stays 0 here.
-var _ = Describe("uns_beta filtered_records counter", Label("uns_beta"), func() {
-	It("counts records omitted by the connect pre-filter under redpanda_key_filtered_records_total, leaving uns_beta's filtered_records at 0", func() {
+var _ = Describe("reliable delivery dropped_unmatched_key counter", Label("reliable_delivery"), func() {
+	It("counts records omitted by the connect pre-filter under redpanda_key_filtered_records_total, leaving reliable delivery's dropped_unmatched_key at 0", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-filtered-counter"
+		const group = "reliable-delivery-filtered-counter"
 		// No key matches the filter below.
 		produce(GinkgoT(), addr,
 			rec("umh.v1.acme.berlin.temp", `{"v":0}`),
@@ -1247,8 +1259,8 @@ uns:
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
 			Should(Equal(int64(wantOmitted)), "the connect pre-filter's redpanda_key_filtered_records_total counter did not reach the omitted-record count on the outer stream's metrics registry — pre-filtered records are unobservable")
 
-		Expect(captureExporter.counterValue("filtered_records")).To(Equal(int64(0)),
-			"records omitted by the connect pre-filter must not reach uns_beta's filtered_records counter")
+		Expect(captureExporter.counterValue("dropped_unmatched_key")).To(Equal(int64(0)),
+			"records omitted by the connect pre-filter must not reach reliable delivery's dropped_unmatched_key counter")
 		// Connect keeps the placeholder for the poll's last omitted record
 		// inside the reader, so it never reaches ReadBatch to be counted.
 		Expect(captureExporter.counterValue("dropped_keyless")).To(Equal(int64(0)),
@@ -1257,12 +1269,12 @@ uns:
 
 	// redpanda_key_filtered_records_total counts each omitted record, not each
 	// batch or poll.
-	It("counts only the omitted records (M) under redpanda_key_filtered_records_total, delivers the N matching records, and leaves uns_beta's per-reason counters at 0", func() {
+	It("counts only the omitted records (M) under redpanda_key_filtered_records_total, delivers the N matching records, and leaves reliable delivery's per-reason counters at 0", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		const group = "uns-beta-mixed-counter"
+		const group = "reliable-delivery-mixed-counter"
 		// The last record matches, so connect keeps no placeholder for this poll.
 		produce(GinkgoT(), addr,
 			rec("umh.v1.keep.alpha", `{"v":0}`),   // delivered (matches pattern)
@@ -1310,77 +1322,28 @@ uns:
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
 			Should(Equal(int64(wantOmitted)), "redpanda_key_filtered_records_total must count only the M omitted records, not the whole batch")
 
-		Expect(captureExporter.counterValue("filtered_records")).To(Equal(int64(0)),
-			"records omitted by the connect pre-filter must not reach uns_beta's filtered_records counter")
+		Expect(captureExporter.counterValue("dropped_unmatched_key")).To(Equal(int64(0)),
+			"records omitted by the connect pre-filter must not reach reliable delivery's dropped_unmatched_key counter")
 		Expect(captureExporter.counterValue("dropped_keyless")).To(Equal(int64(0)),
-			"no record reaching uns_beta was keyless")
+			"no record reaching reliable delivery was keyless")
 	})
 })
 
 // TODO(ENG-5125): add a dropped_spoofed_key increment spec once spoof
 // detection lands; the counter is not registered yet.
 
-// The uns_beta counterpart of TestUNSInput_DoesNotCommitPastNACK: a NACKed
-// message is redelivered until it succeeds, and the offset commits after.
-var _ = Describe("uns_beta NACK redelivery capstone", Label("uns_beta"), func() {
-	It("redelivers a NACKed message until success and commits the offset only after", func() {
-		addr := startBroker(GinkgoT())
-		group := "uns-beta-capstone"
-		// A occupies offset 0, B offset 1 (produce is synchronous, in call order).
-		produce(GinkgoT(), addr,
-			rec("umh.v1.acme.poison", `{"v":"A"}`),
-			rec("umh.v1.acme.ok", `{"v":"B"}`))
-
-		const payloadA = `{"v":"A"}`
-		const failuresWanted = 3
-		var mu sync.Mutex
-		deliveries := map[string]int{} // payload -> delivery count
-		stop := runUnsBetaStream(GinkgoT(), unsBetaInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
-			mu.Lock()
-			defer mu.Unlock()
-			reject := false
-			for _, m := range b {
-				bs, _ := m.AsBytes()
-				deliveries[string(bs)]++
-				if strings.Contains(string(bs), "A") && deliveries[string(bs)] <= failuresWanted {
-					reject = true // NACK the batch containing A, first 3 times
-				}
-			}
-			if reject {
-				return errors.New("simulated output failure")
-			}
-			return nil
-		})
-		defer stop()
-
-		Eventually(func() int {
-			mu.Lock()
-			defer mu.Unlock()
-			return deliveries[payloadA]
-		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(BeNumerically(">=", failuresWanted+1), "A was never redelivered to success")
-
-		Eventually(func(g Gomega) {
-			off, ok, err := committedOffsetE(addr, group)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(ok).To(BeTrue(), "no offset committed yet")
-			g.Expect(off).To(Equal(int64(2)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
-	})
-})
-
 // ENG-8183 requires the public uns configuration to keep working when it is
 // routed to the new engine: the same defaults, the same topic aliases, and the
 // same metadata types. These specs pin the parts a user can observe from a
 // pipeline.
-var _ = Describe("uns metadata parity across compatibility routing", Label("uns_beta"), func() {
+var _ = Describe("uns metadata parity across compatibility routing", Label("reliable_delivery"), func() {
 	// metaOf runs one record through the new engine and returns its metadata.
 	metaOf := func(group string, extraYAML string, record *kgo.Record) map[string]any {
 		addr := startBroker(GinkgoT())
 		produce(GinkgoT(), addr, record)
 
 		got := make(chan map[string]any, 4)
-		stop := runUnsBetaStream(GinkgoT(), `
+		stop := runReliableDeliveryStream(GinkgoT(), `
 uns:
   compatibility:
     reliable_delivery: true
@@ -1439,7 +1402,7 @@ uns:
 				Headers: []kgo.RecordHeader{{Key: "trace_id", Value: []byte("abc")}},
 			})
 		Expect(m["trace_id"]).To(BeAssignableToTypeOf([]byte(nil)),
-			"metadata_format: bytes must keep working after routing; connect hands headers over as strings, so the engine restamps them from the raw header list")
+			"metadata_format: bytes must keep working after routing; connect hands headers over as strings, so the engine sets them again as []byte from the raw header list")
 		Expect(m["trace_id"]).To(Equal([]byte("abc")))
 	})
 
@@ -1458,7 +1421,7 @@ uns:
 	// would be written under a topic the filter never matched. The legacy
 	// processor sets the reserved keys after the headers for this reason, and
 	// the engine must do the same under metadata_format: bytes, where it
-	// restamps headers of its own.
+	// sets the headers again itself.
 	It("does not let a producer header overwrite umh_topic or kafka_msg_key", func() {
 		m := metaOf("uns-parity-reserved-keys", "  metadata_format: bytes\n  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
 			&kgo.Record{
@@ -1474,15 +1437,79 @@ uns:
 		Expect(m["kafka_msg_key"]).To(Equal([]byte("umh.v1.acme.berlin._historian.real")))
 	})
 
-	It("honours the singular umh_topic alias after routing", func() {
-		m := metaOf("uns-parity-alias-singular", "  umh_topic: \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
-			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
-		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"))
+	// The aliases must feed the key filter: if an alias were ignored,
+	// ParseFromBenthos falls back to the default ".*" which matches every
+	// key, so a record outside the pattern is the only thing that can tell
+	// an honoured alias from an ignored one.
+	It("honours the singular umh_topic alias after routing, delivering no record outside it", func() {
+		addr := startBroker(GinkgoT())
+		const group = "uns-parity-alias-singular"
+
+		// One produce call, so both records share a batch.
+		produce(GinkgoT(), addr,
+			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`), // offset 0: inside the pattern
+			rec("umh.v1.othercorp.temperature", `{"v":"o"}`))  // offset 1: outside, never delivered
+
+		delivered := make(chan string, 4)
+		stop := runReliableDeliveryStream(GinkgoT(), `
+uns:
+  compatibility:
+    reliable_delivery: true
+  broker_address: "`+addr+`"
+  consumer_group: "`+group+`"
+  umh_topic: "umh\\.v1\\.acme\\..+"
+`, func(_ context.Context, batch service.MessageBatch) error {
+			for _, msg := range batch {
+				t, _ := msg.MetaGet("umh_topic")
+				select {
+				case delivered <- t:
+				default:
+				}
+			}
+			return nil
+		})
+		defer stop()
+
+		var topic string
+		Eventually(delivered).WithTimeout(20 * time.Second).Should(Receive(&topic))
+		Expect(topic).To(Equal("umh.v1.acme.berlin._historian.a"))
+		Consistently(delivered).WithTimeout(2*time.Second).ShouldNot(Receive(),
+			"the umh_topic alias must feed the key filter: a record outside its pattern may not be delivered")
 	})
 
-	It("honours the deprecated topic alias after routing", func() {
-		m := metaOf("uns-parity-alias-topic", "  topic: \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
-			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
-		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"))
+	It("honours the deprecated topic alias after routing, delivering no record outside it", func() {
+		addr := startBroker(GinkgoT())
+		const group = "uns-parity-alias-topic"
+
+		// One produce call, so both records share a batch.
+		produce(GinkgoT(), addr,
+			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`), // offset 0: inside the pattern
+			rec("umh.v1.othercorp.temperature", `{"v":"o"}`))  // offset 1: outside, never delivered
+
+		delivered := make(chan string, 4)
+		stop := runReliableDeliveryStream(GinkgoT(), `
+uns:
+  compatibility:
+    reliable_delivery: true
+  broker_address: "`+addr+`"
+  consumer_group: "`+group+`"
+  topic: "umh\\.v1\\.acme\\..+"
+`, func(_ context.Context, batch service.MessageBatch) error {
+			for _, msg := range batch {
+				t, _ := msg.MetaGet("umh_topic")
+				select {
+				case delivered <- t:
+				default:
+				}
+			}
+			return nil
+		})
+		defer stop()
+
+		var topic string
+		Eventually(delivered).WithTimeout(20 * time.Second).Should(Receive(&topic))
+		Expect(topic).To(Equal("umh.v1.acme.berlin._historian.a"))
+		Consistently(delivered).WithTimeout(2*time.Second).ShouldNot(Receive(),
+			"the topic alias must feed the key filter: a record outside its pattern may not be delivered")
 	})
 })

@@ -17,15 +17,19 @@
 package uns_plugin
 
 import (
-	"errors"
-
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
-// errUnsBetaUnavailable is returned in a binary built without the connect
-// patches, which lack the redpanda constructor the reliable-delivery engine needs.
-var errUnsBetaUnavailable = errors.New("uns: compatibility.reliable_delivery is not available in this benthos-umh build: use an official benthos-umh release, or build with `make build`")
+// Runs in the unpatched lane (make test-uns), unlike the specs labeled reliable_delivery.
+var _ = Describe("uns reliable_delivery in an unpatched build", func() {
+	It("fails at construction with a message the user can act on", func() {
+		parsed, err := RegisterConfigSpec().ParseYAML("compatibility:\n  reliable_delivery: true\nconsumer_group: \"g\"\numh_topics: [\".*\"]\n", nil)
+		Expect(err).NotTo(HaveOccurred())
 
-func buildUnsBetaInner(_ *service.Resources, _ []string, _ string, _ string, _ string) (service.BatchInput, error) {
-	return nil, errUnsBetaUnavailable
-}
+		in, err := newUnsInput(parsed, service.MockResources())
+		Expect(err).To(MatchError(errReliableDeliveryUnavailable))
+		Expect(in).To(BeNil())
+	})
+})

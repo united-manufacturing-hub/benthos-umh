@@ -29,15 +29,15 @@ import (
 )
 
 // The redpanda reader creates redpanda_lag on the resources it is built with.
-// buildUnsBetaInner passes uns_beta's own resources, so the gauge reaches the
-// stream's metrics exporter.
-var _ = Describe("uns_beta metrics routing", Label("uns_beta"), func() {
+// buildReliableDeliveryInner passes the reliable-delivery engine's own
+// resources, so the gauge reaches the stream's metrics exporter.
+var _ = Describe("reliable delivery metrics routing", Label("reliable_delivery"), func() {
 	It("routes the redpanda reader's redpanda_lag gauge through the stream's metrics registry", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		group := fmt.Sprintf("uns-beta-metrics-routing-%d", time.Now().UnixNano())
+		group := fmt.Sprintf("reliable-delivery-metrics-routing-%d", time.Now().UnixNano())
 		produce(GinkgoT(), addr, rec("umh.v1.acme.berlin.temp", `{"v":1}`))
 
 		sb := service.NewStreamBuilder()
@@ -72,7 +72,7 @@ uns:
 			defer mu.Unlock()
 			return got
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(BeNumerically(">=", 1), "message never arrived through uns_beta")
+			Should(BeNumerically(">=", 1), "message never arrived through reliable delivery")
 
 		Eventually(func() bool {
 			return captureExporter.registered("redpanda_lag")

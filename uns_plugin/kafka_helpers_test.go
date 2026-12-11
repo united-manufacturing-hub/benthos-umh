@@ -1,3 +1,5 @@
+//go:build connect_patched
+
 // Copyright 2025 UMH Systems GmbH
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Kafka helpers shared by the uns and uns_beta tests. They run the real
+// Kafka helpers shared by the uns and reliable-delivery tests. They run the real
 // franz-go client against an in-memory franz-go broker (kfake), so tests can
 // read back the offsets the broker stored.
 
@@ -114,26 +116,4 @@ func committedOffsetE(addr string, group string) (int64, bool, error) {
 	return o.At, true, nil
 }
 
-// drainGroup resumes group at its committed offset, or at the start if it
-// has none, and returns how many records it reads, stopping at want.
-func drainGroup(t testingT, addr string, group string, want int) int {
-	t.Helper()
-	cl, err := kgo.NewClient(
-		kgo.SeedBrokers(addr),
-		kgo.ConsumerGroup(group),
-		kgo.ConsumeTopics(testTopic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-	)
-	if err != nil {
-		t.Fatalf("resume client: %v", err)
-	}
-	defer cl.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	count := 0
-	for count < want && ctx.Err() == nil {
-		fs := cl.PollFetches(ctx)
-		fs.EachRecord(func(*kgo.Record) { count++ })
-	}
-	return count
-}
+

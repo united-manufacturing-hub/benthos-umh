@@ -14,8 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Specs for uns_beta's dropped_keyless and filtered_records counters, and the
-// unsBetaInputYAML config helper.
+// Specs for reliable delivery's dropped_keyless and dropped_unmatched_key
+// counters, and the reliableDeliveryInputYAML config helper.
 
 package uns_plugin
 
@@ -33,8 +33,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// unsBetaInputYAML builds a uns_beta input config with one umh_topics pattern.
-func unsBetaInputYAML(broker, group, umhTopic string) string {
+// reliableDeliveryInputYAML builds a reliable delivery input config with one umh_topics pattern.
+func reliableDeliveryInputYAML(broker, group, umhTopic string) string {
 	return fmt.Sprintf(`
 uns:
   compatibility:
@@ -46,7 +46,7 @@ uns:
 `, broker, group, umhTopic)
 }
 
-var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery counters", Label("reliable_delivery"), func() {
 	// Under `.*` connect passes a keyless record to ReadBatch, which drops it
 	// and counts it once in dropped_keyless.
 	It("counts a keyless record once in dropped_keyless", func() {
@@ -54,7 +54,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		group := fmt.Sprintf("uns-beta-param-keyless-%d", time.Now().UnixNano())
+		group := fmt.Sprintf("reliable-delivery-param-keyless-%d", time.Now().UnixNano())
 		produce(GinkgoT(), addr,
 			&kgo.Record{Key: nil, Value: []byte(`{"v":0}`)},
 			rec("umh.v1.keep.live", `{"v":1}`))
@@ -62,7 +62,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		var mu sync.Mutex
 		var delivered int
 		sb := service.NewStreamBuilder()
-		Expect(sb.AddInputYAML(unsBetaInputYAML(addr, group, `.*`))).To(Succeed())
+		Expect(sb.AddInputYAML(reliableDeliveryInputYAML(addr, group, `.*`))).To(Succeed())
 		Expect(sb.SetMetricsYAML(captureExporterName + ": {}")).To(Succeed())
 		Expect(sb.AddBatchConsumerFunc(func(_ context.Context, b service.MessageBatch) error {
 			mu.Lock()
@@ -79,7 +79,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		Eventually(func() int64 {
 			return captureExporter.counterValue("dropped_keyless")
 		}).WithTimeout(15*time.Second).WithPolling(100*time.Millisecond).
-			Should(Equal(int64(1)), "uns_beta must increment dropped_keyless for a keyless record that reaches it under a match-everything pattern")
+			Should(Equal(int64(1)), "reliable delivery must increment dropped_keyless for a keyless record that reaches it under a match-everything pattern")
 
 		// A redelivered and re-dropped keyless record would push the count
 		// past 1.
@@ -88,7 +88,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		}).WithTimeout(2*time.Second).WithPolling(200*time.Millisecond).
 			Should(Equal(int64(1)), "dropped_keyless climbed past 1, so the keyless record was redelivered")
 
-		Expect(captureExporter.counterValue("filtered_records")).To(Equal(int64(0)),
+		Expect(captureExporter.counterValue("dropped_unmatched_key")).To(Equal(int64(0)),
 			"a keyless record must not count as a filtered (real-keyed) drop")
 		// The keyed record can arrive in a later poll than the keyless one.
 		Eventually(func() int {
@@ -100,14 +100,14 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 	})
 
 	// Connect's key_pattern pre-filter matches the real record key, but
-	// uns_beta matches the kafka_key metadata. A kafka_key header overrides
-	// that metadata (ENG-5125), so only such a record reaches filteredCounter.
-	It("counts a record whose kafka_key header fails the filter in filtered_records", func() {
+	// reliable delivery matches the kafka_key metadata. A kafka_key header overrides
+	// that metadata (ENG-5125), so only such a record reaches unmatchedCounter.
+	It("counts a record whose kafka_key header fails the filter in dropped_unmatched_key", func() {
 		registerCaptureExporter()
 		captureExporter.reset()
 
 		addr := startBroker(GinkgoT())
-		group := fmt.Sprintf("uns-beta-param-filtered-%d", time.Now().UnixNano())
+		group := fmt.Sprintf("reliable-delivery-param-filtered-%d", time.Now().UnixNano())
 		produce(GinkgoT(), addr, &kgo.Record{
 			Key:     []byte("umh.v1.acme.real"),
 			Value:   []byte(`{"v":1}`),
@@ -115,7 +115,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		})
 
 		sb := service.NewStreamBuilder()
-		Expect(sb.AddInputYAML(unsBetaInputYAML(addr, group, `^umh\.v1\.acme\..+`))).To(Succeed())
+		Expect(sb.AddInputYAML(reliableDeliveryInputYAML(addr, group, `^umh\.v1\.acme\..+`))).To(Succeed())
 		Expect(sb.SetMetricsYAML(captureExporterName + ": {}")).To(Succeed())
 		Expect(sb.AddBatchConsumerFunc(func(_ context.Context, _ service.MessageBatch) error {
 			return nil
@@ -127,7 +127,7 @@ var _ = Describe("uns_beta counters", Label("uns_beta"), func() {
 		defer startStream(GinkgoT(), stream)()
 
 		Eventually(func() int64 {
-			return captureExporter.counterValue("filtered_records")
+			return captureExporter.counterValue("dropped_unmatched_key")
 		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).
 			Should(Equal(int64(1)))
 	})

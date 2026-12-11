@@ -25,7 +25,7 @@ import (
 )
 
 // This spec drains a select_one corpus (one matching record at the end of
-// 100000 non-matching ones) through uns_beta against a redpanda container and
+// 100000 non-matching ones) through reliable delivery against a redpanda container and
 // checks the allocations per record. Connect's key_pattern pre-filter drops
 // the non-matching records before it builds a message. If they are built
 // again, the cost rises to about 32 allocations per record.
@@ -33,7 +33,7 @@ import (
 // Two warmup drains absorb the consumer-group rebalance and the first fetches
 // from a fresh container. The gate takes the minimum of measuredRuns drains:
 // a one-off GC spike raises only one drain, a regression raises all of them.
-var _ = Describe("uns_beta key_pattern pre-filter", Label("uns_beta"), func() {
+var _ = Describe("reliable delivery key_pattern pre-filter", Label("reliable_delivery"), func() {
 	It("keeps a select_one drain within its allocation budget", func() {
 		const corpus = 100000
 		// The patched build measures about 2.1 allocations per record.
@@ -47,7 +47,7 @@ var _ = Describe("uns_beta key_pattern pre-filter", Label("uns_beta"), func() {
 		benchProduce(t, addr, benchCorpus(corpus))
 
 		drain := func() {
-			drainOnce(t, benchInputYAML(true, addr, nextBenchGroup("perf-unsbeta"), benchTopicsSelectOne), corpus, 1)
+			drainOnce(t, benchInputYAML(true, addr, nextBenchGroup("perf-reliable-delivery"), benchTopicsSelectOne), corpus, 1)
 		}
 		drain()
 		drain()
@@ -62,7 +62,7 @@ var _ = Describe("uns_beta key_pattern pre-filter", Label("uns_beta"), func() {
 			allocsPerRecord = math.Min(allocsPerRecord, float64(after.Mallocs-before.Mallocs)/float64(corpus))
 		}
 
-		GinkgoWriter.Printf("uns_beta select_one: %.4f allocs/record (min over %d drains of %d records, after 2 warmups)\n",
+		GinkgoWriter.Printf("reliable delivery select_one: %.4f allocs/record (min over %d drains of %d records, after 2 warmups)\n",
 			allocsPerRecord, measuredRuns, corpus)
 		Expect(allocsPerRecord).To(BeNumerically("<=", budget),
 			"non-matching records are being built into messages again")
