@@ -1,0 +1,3 @@
+kind: fixes
+body: 'UNS input documentation: the new Delivery guarantees section and the corrected acknowledgement item state what the input really does - a reading the pipeline rejects is not redelivered, and the next accepted batch commits its offset. The old text claimed a batch-safe ACK (ENG-6703, ENG-8191)'
+time: 2026-12-11T09:49:29Z
