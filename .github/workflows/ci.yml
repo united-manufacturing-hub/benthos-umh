@@ -401,7 +401,9 @@ jobs:
        needs.detect-changes.outputs.uns == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
-       needs.detect-changes.outputs.pkg == 'true')
+       needs.detect-changes.outputs.pkg == 'true' ||
+       needs.detect-changes.outputs.connect_patches == 'true' ||
+       needs.detect-changes.outputs.makefile == 'true')
     uses: ./.github/workflows/test-uns.yml
     secrets: inherit
 
