@@ -141,15 +141,74 @@ var _ = Describe("reliable delivery delivers records", Label("reliable_delivery"
 		Expect(first).To(Equal(`{"v":1}`))
 
 		// A broken ack path still delivers, but replays the whole topic on
-		// restart. The 15s timeout covers the 5s commit_period in
-		// redpandaConfigYAML.
-		stop()
+		// restart, so the offset must commit while the stream runs: Connect
+		// also flushes marked offsets on shutdown, so a check made after
+		// stop() would pass even if the periodic commits were broken. The
+		// 100ms commit_period in redpandaConfigYAML lands the commit
+		// quickly; the 15s timeout is CI margin.
 		Eventually(func(g Gomega) {
 			off, ok, err := committedOffsetE(addr, group)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(ok).To(BeTrue(), "no offset committed yet")
 			g.Expect(off).To(Equal(int64(1)))
 		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+		stop()
+	})
+})
+
+// The commit period is 100ms (redpandaConfigYAML), so the offset of an acked
+// batch must be committed quickly, while the stream keeps running: no
+// restart and no shutdown flush, the periodic commit path alone must carry
+// it. The spec measures from the consumer accepting the batch (returning
+// nil, which acks it) until the committed offset is visible in the group.
+var _ = Describe("reliable delivery commit latency", Label("reliable_delivery"), func() {
+	It("commits an acked batch within a second", func() {
+		addr := startBroker(GinkgoT())
+		group := "reliable-delivery-commit-latency"
+		produce(GinkgoT(), addr, rec("umh.v1.acme.latency", `{"v":1}`))
+
+		var mu sync.Mutex
+		var ackedAt time.Time // when the consumer accepted the batch
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, _ service.MessageBatch) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if ackedAt.IsZero() {
+				ackedAt = time.Now()
+			}
+			return nil
+		})
+		defer stop()
+
+		Eventually(func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return !ackedAt.IsZero()
+		}).WithTimeout(20*time.Second).WithPolling(100*time.Millisecond).
+			Should(BeTrue(), "the record never reached the consumer")
+
+		mu.Lock()
+		acked := ackedAt
+		mu.Unlock()
+
+		// The 100ms commit_period must land the commit well inside a second
+		// of the ack; a failure reports the measured latency.
+		var committedAt time.Time
+		Eventually(func() bool {
+			off, ok, err := committedOffsetE(addr, group)
+			if err != nil || !ok || off < int64(1) {
+				return false
+			}
+			committedAt = time.Now()
+			return true
+		}).WithTimeout(1*time.Second).WithPolling(50*time.Millisecond).
+			Should(BeTrue(), func() string {
+				return fmt.Sprintf("the acked batch's offset was not committed within a second of the ack (the commit period is 100ms); %v elapsed since the ack", time.Since(acked))
+			})
+		latency := committedAt.Sub(acked)
+		Expect(latency).To(BeNumerically("<", time.Second),
+			func() string {
+				return fmt.Sprintf("commit latency was %v, want < 1s (the commit period is 100ms)", latency)
+			})
 	})
 })
 
@@ -741,8 +800,8 @@ var _ = Describe("reliable delivery all-filtered poll commit", Label("reliable_d
 		})
 		defer stop()
 
-		// Draining 2000 records plus the 5s commit_period can take most of 15s
-		// on a slow kfake start, hence 30s.
+		// Draining 2000 records plus the 100ms commit_period can take most
+		// of 15s on a slow kfake start, hence 30s.
 		Eventually(func(g Gomega) {
 			off, ok, err := committedOffsetE(addr, group)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -792,7 +851,7 @@ var _ = Describe("reliable delivery start-from-earliest", Label("reliable_delive
 	})
 })
 
-// A mixed poll whose kept record is NACKed for longer than the 5s
+// A mixed poll whose kept record is NACKed for longer than the 100ms
 // commit_period: auto_replay_nacks replays the whole poll, ReadBatch drops the
 // filtered record again, and no commit tick moves the offset past the NACKed
 // record. Once the record is acked the offset commits past both.
@@ -809,8 +868,8 @@ var _ = Describe("reliable delivery mixed-batch NACK redelivery", Label("reliabl
 			rec("umh.v1.evil.drop", `{"v":"drop"}`), // offset 1: dropped by the filter
 		)
 
-		// nackFor must exceed the 5s commit_period, so at least one commit
-		// tick fires while the record is NACKed.
+		// nackFor must exceed the 100ms commit_period, so at least one
+		// commit tick fires while the record is NACKed.
 		const nackFor = 8 * time.Second
 		var mu sync.Mutex
 		var firstNack time.Time
@@ -850,7 +909,18 @@ var _ = Describe("reliable delivery mixed-batch NACK redelivery", Label("reliabl
 			}
 			return off
 		}
-		Consistently(committed).WithTimeout(7*time.Second).WithPolling(250*time.Millisecond).
+		// Bound the probe by the time left in the NACK window, so a slow
+		// runner cannot make it overrun nackFor and fail the
+		// windowInsideNacks check below: the 500ms margin covers the
+		// observation delay and the probe overrun, and 1s is the floor so
+		// the probe still proves something when little time remains.
+		mu.Lock()
+		probeFor := nackFor - time.Since(firstNack) - 500*time.Millisecond
+		mu.Unlock()
+		if probeFor < time.Second {
+			probeFor = time.Second
+		}
+		Consistently(committed).WithTimeout(probeFor).WithPolling(250*time.Millisecond).
 			Should(BeNumerically("<=", nackedOffset), "the offset was committed past the record while it was still being NACKed")
 
 		mu.Lock()
@@ -995,8 +1065,8 @@ var _ = Describe("reliable delivery gapless restart", Label("reliable_delivery")
 		})
 		defer stop()
 
-		// 30s: draining 1500 records plus the 5s commit_period can take most of
-		// 15s on a slow kfake start.
+		// 30s: draining 1500 records plus the 100ms commit_period can take
+		// most of 15s on a slow kfake start.
 		Eventually(func(g Gomega) {
 			off, ok, err := committedOffsetE(addr, group)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -1004,10 +1074,16 @@ var _ = Describe("reliable delivery gapless restart", Label("reliable_delivery")
 			g.Expect(off).To(Equal(int64(total)), "committed offset must reach the high-water mark, proving the placeholder advanced the commit over the omitted run")
 		}).WithTimeout(30 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
 
+		// Copy under the mutex, then assert outside it: a failed assertion
+		// while holding mu would exit the spec with the mutex locked, and
+		// the deferred stop would deadlock waiting for the consumer
+		// callback.
 		mu.Lock()
-		Expect(got).To(ConsistOf(`{"v":"first"}`), "only the single matching record may reach the consumer in run 1")
-		Expect(noPlaceholder).To(BeTrue(), "no high-water placeholder / keyless / no-kafka_key record may ever reach the consumer")
+		got1 := append([]string(nil), got...)
+		noPlaceholder1 := noPlaceholder
 		mu.Unlock()
+		Expect(got1).To(ConsistOf(`{"v":"first"}`), "only the single matching record may reach the consumer in run 1")
+		Expect(noPlaceholder1).To(BeTrue(), "no high-water placeholder / keyless / no-kafka_key record may ever reach the consumer")
 
 		// Restart: stop run 1, then produce a second match.
 		stop()
@@ -1043,6 +1119,76 @@ var _ = Describe("reliable delivery gapless restart", Label("reliable_delivery")
 			g.Expect(ok).To(BeTrue())
 			g.Expect(off).To(Equal(int64(total+1)), "committed offset must advance past the post-restart record")
 		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+	})
+})
+
+// A batch that is still in rejection when the stream stops - the stop lands
+// mid-replay, before the batch was ever acked - must come back whole on
+// restart: no offset committed past it, so a second stream on the same
+// consumer group resumes at the batch's first record and receives all of its
+// records as one batch.
+// The rejecting callback rejects every redelivery, not only the first
+// delivery: auto_replay_nacks hands a rejected batch straight back (its first
+// retries carry no backoff), so a redelivery can beat stop()'s soft-stop to
+// the callback. An acking redelivery would commit the batch and the restart
+// would see nothing; rejecting it keeps the batch un-acked whenever the stop
+// lands.
+var _ = Describe("reliable delivery restart with a batch in rejection", Label("reliable_delivery"), func() {
+	It("redelivers the whole batch a stop interrupted, as one batch", func() {
+		addr := startBroker(GinkgoT())
+		group := "reliable-delivery-restart-nack"
+		// One produce call, so the records share one fetch and one batch.
+		produce(GinkgoT(), addr,
+			rec("umh.v1.acme.a0", `{"v":"a0"}`),
+			rec("umh.v1.acme.a1", `{"v":"a1"}`),
+			rec("umh.v1.acme.a2", `{"v":"a2"}`))
+
+		// Run 1 rejects the batch; the stop interrupts mid-replay.
+		var mu sync.Mutex
+		var got1 []string // what run 1's consumer saw, rejected every time
+		firstDelivered := make(chan struct{})
+		var signalOnce sync.Once
+		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+			mu.Lock()
+			for _, m := range b {
+				bs, _ := m.AsBytes()
+				got1 = append(got1, string(bs))
+			}
+			mu.Unlock()
+			signalOnce.Do(func() { close(firstDelivered) })
+			return errPoison
+		})
+		defer stop()
+
+		Eventually(firstDelivered).WithTimeout(20*time.Second).
+			Should(BeClosed(), "the batch never reached run 1's consumer")
+		// Stop mid-replay: the batch sits in the replay list, un-acked.
+		stop()
+
+		// Run 2 is a new stream on the same group, whose consumer acks.
+		var mu2 sync.Mutex
+		var got2 []string
+		stop2 := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, b service.MessageBatch) error {
+			defer GinkgoRecover()
+			Expect(b).To(HaveLen(3), "the whole rejected batch must come back as one batch of three")
+			mu2.Lock()
+			defer mu2.Unlock()
+			for _, m := range b {
+				bs, _ := m.AsBytes()
+				got2 = append(got2, string(bs))
+			}
+			return nil
+		})
+		defer stop2()
+
+		// The restarted stream must receive the same three records, whole.
+		Eventually(func() []string {
+			mu2.Lock()
+			defer mu2.Unlock()
+			return append([]string(nil), got2...)
+		}).WithTimeout(20*time.Second).WithPolling(100*time.Millisecond).
+			Should(ConsistOf(`{"v":"a0"}`, `{"v":"a1"}`, `{"v":"a2"}`),
+				"the restarted consumer group must deliver the whole batch the stop interrupted")
 	})
 })
 

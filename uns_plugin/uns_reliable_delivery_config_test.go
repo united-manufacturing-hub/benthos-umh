@@ -94,17 +94,31 @@ var _ = Describe("uns compatibility routing and config validation", Label("relia
 		Expect(err).To(MatchError(ContainSubstring("reliable_delivery")))
 	})
 
-	// The uns schema defaults umh_topics to ".*" and consumer_group to
-	// uns_plugin, so configs the preview plugin rejected are now accepted with
-	// those defaults. Preserving the uns defaults is what ENG-8183 requires.
+	// The uns defaults - consumer_group: uns_plugin from the schema, the
+	// umh_topics: ".*" fallback from ParseFromBenthos - mean configs the
+	// preview plugin rejected are now accepted. Preserving them is what
+	// ENG-8183 requires, so each entry also asserts the effective values
+	// the engine is built from, not just the engine type.
 	DescribeTable("uns defaults survive routing to the new engine",
-		func(body string) {
+		func(body string, wantConsumerGroup string, wantUmhTopics []string) {
 			in, err := parseAndConstruct(reliable(body))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(in).To(BeAssignableToTypeOf(&reliableDeliveryInput{}))
+
+			// Parse the config the way newUnsInput does and check the
+			// defaults the engine is built from.
+			parsed, err := RegisterConfigSpec().ParseYAML(reliable(body), nil)
+			Expect(err).NotTo(HaveOccurred())
+			cfg, err := ParseFromBenthos(parsed, service.MockResources().Logger())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfg.consumerGroup).To(Equal(wantConsumerGroup))
+			Expect(cfg.umhTopics).To(Equal(wantUmhTopics))
 		},
-		Entry("no umh_topics falls back to the uns default of .*", "consumer_group: \"g\"\n"),
-		Entry("an empty umh_topics list falls back to the same default", "consumer_group: \"g\"\numh_topics: []\n"),
-		Entry("no consumer_group falls back to the uns default", "umh_topics: [\".*\"]\n"),
+		Entry("no umh_topics falls back to the uns default of .*",
+			"consumer_group: \"g\"\n", "g", []string{".*"}),
+		Entry("an empty umh_topics list falls back to the same default",
+			"consumer_group: \"g\"\numh_topics: []\n", "g", []string{".*"}),
+		Entry("no consumer_group falls back to the uns default",
+			"umh_topics: [\".*\"]\n", "uns_plugin", []string{".*"}),
 	)
 })

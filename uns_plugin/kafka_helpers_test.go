@@ -115,5 +115,3 @@ func committedOffsetE(addr string, group string) (int64, bool, error) {
 	}
 	return o.At, true, nil
 }
-
-
