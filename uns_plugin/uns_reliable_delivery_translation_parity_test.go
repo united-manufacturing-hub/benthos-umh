@@ -52,7 +52,8 @@ var _ = Describe("reliable delivery translation to the redpanda input", Label("r
 		Expect(conf.FieldString("key_pattern")).To(Equal(keyPattern))
 
 		Expect(conf.FieldString("start_offset")).To(Equal("earliest"))
-		Expect(conf.FieldDuration("commit_period")).To(Equal(5 * time.Second))
+		Expect(conf.FieldString("client_id")).To(Equal(defaultClientID))
+		Expect(conf.FieldDuration("commit_period")).To(Equal(100 * time.Millisecond))
 		Expect(conf.FieldBool("auto_replay_nacks")).To(BeTrue())
 
 		// The fetch byte fields are string fields upstream.

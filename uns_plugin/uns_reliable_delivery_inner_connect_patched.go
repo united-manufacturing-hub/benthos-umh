@@ -38,17 +38,21 @@ const reliableFetchMinBytes = 1
 
 // redpandaConfigYAML translates a redpandaTarget into a redpanda input
 // config. auto_replay_nacks is pinned true for at-least-once delivery, and
-// commit_period and the fetch settings are pinned so a connect default change
-// cannot alter them. The fetch minimum is 1 byte - connect's own default -
-// so a sparse stream is not delayed by the legacy engine's 1 MB minimum
-// (ENG-5105).
+// client_id, commit_period and the fetch settings are pinned so a connect
+// default change cannot alter them. The commit period is kgo's 100 ms
+// floor, the smallest value connect accepts, so a crash or kill replays at
+// most 100 ms of acked readings instead of connect's 5 s default - write
+// flows then rarely write to a PLC twice (ENG-5105 review). The fetch minimum
+// is 1 byte - connect's own default - so a sparse stream is not delayed by
+// the legacy engine's 1 MB minimum.
 func redpandaConfigYAML(target redpandaTarget) (string, error) {
 	redpandaConfigText, err := yaml.Marshal(map[string]any{
 		"seed_brokers":      target.seedBrokers,
 		"topics":            []string{target.kafkaTopic},
 		"consumer_group":    target.consumerGroup,
+		"client_id":         defaultClientID,
 		"start_offset":      "earliest",
-		"commit_period":     "5s",
+		"commit_period":     "100ms",
 		"auto_replay_nacks": true,
 		"key_pattern":       target.keyPattern,
 		// The fetch byte fields are string fields upstream.
