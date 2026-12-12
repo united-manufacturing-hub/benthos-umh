@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 )
@@ -108,6 +109,8 @@ func mapBenthosBaseType(t string) (string, bool) {
 // It handles the distinction between "type" (element type) and "kind" (container type).
 // For arrays, Benthos reports kind="array" with type being the element type (e.g., "int", "string", "object").
 // For maps, Benthos reports kind="map" with type being the value type (e.g., "string" for headers).
+// For nested lists (kind="2darray"), type is the element type of the inner list
+// (e.g. workflow's branch-order tiers, a list of lists of branch names).
 // For unrecognized types, returns an empty schema (unconstrained — any JSON value is valid).
 func benthosTypeToJSONSchemaType(benthosType string, kind string) map[string]interface{} {
 	result := make(map[string]interface{})
@@ -135,6 +138,24 @@ func benthosTypeToJSONSchemaType(benthosType string, kind string) map[string]int
 			}
 		}
 		return result
+	}
+
+	if kind == "2darray" {
+		result["type"] = "array"
+		inner := map[string]any{"type": "array"}
+		if known {
+			inner["items"] = map[string]any{
+				"type": baseType,
+			}
+		}
+		result["items"] = inner
+		return result
+	}
+
+	// A kind we do not know falls through to the element type below, losing
+	// the container — the workflow.order bug class — so say so.
+	if kind != "" && kind != "scalar" {
+		fmt.Fprintf(os.Stderr, "warning: unrecognized Benthos kind %q, producing the element type only\n", kind)
 	}
 
 	if !known {
@@ -182,56 +203,29 @@ func convertFieldToJSONSchema(field FieldSpec) map[string]interface{} {
 	// Handle object arrays with children (e.g., modbus addresses: type="object", kind="array")
 	// Properties go INSIDE items, not at top level
 	if field.Kind == "array" && field.Type == "object" && len(field.Children) > 0 {
-		properties := newOrderedMap()
-		for _, child := range field.Children {
-			properties.set(child.Name, convertFieldToJSONSchema(child))
-		}
+		schema["items"] = objectChildrenSchema(field.Children)
+		return schema
+	}
 
-		// Get the items map and add properties to it
-		items, ok := schema["items"].(map[string]interface{})
-		if !ok {
-			items = map[string]any{}
-			schema["items"] = items
-		}
-		items["properties"] = properties
+	// Handle structured maps (e.g., workflow branches: type="object", kind="map").
+	// The children describe one map value, so they become the schema of
+	// additionalProperties.
+	if field.Kind == "map" && len(field.Children) > 0 {
+		schema["additionalProperties"] = objectChildrenSchema(field.Children)
+		return schema
+	}
 
-		// Build required array for the items object
-		required := make([]string, 0)
-		for _, child := range field.Children {
-			if child.Required {
-				required = append(required, child.Name)
-			}
-		}
-		sort.Strings(required)
-		if len(required) > 0 {
-			items["required"] = required
-		}
-		// Prevent unknown properties in array item objects
-		items["additionalProperties"] = false
+	// Handle a 2d array of objects (e.g. a list of tiers of named objects).
+	// The children describe one inner element, so they become the schema of
+	// the inner items.
+	if field.Kind == "2darray" && len(field.Children) > 0 {
+		set2darrayItemSchema(schema, field.Children)
 		return schema
 	}
 
 	// Handle nested object fields (non-array, non-map objects with children)
 	if field.Type == "object" && field.Kind != "array" && field.Kind != "map" && len(field.Children) > 0 {
-		properties := newOrderedMap()
-		for _, child := range field.Children {
-			properties.set(child.Name, convertFieldToJSONSchema(child))
-		}
-		schema["properties"] = properties
-
-		// Build required array for nested object
-		required := make([]string, 0)
-		for _, child := range field.Children {
-			if child.Required {
-				required = append(required, child.Name)
-			}
-		}
-		sort.Strings(required)
-		if len(required) > 0 {
-			schema["required"] = required
-		}
-		// Prevent unknown properties in nested objects
-		schema["additionalProperties"] = false
+		maps.Copy(schema, objectChildrenSchema(field.Children))
 	}
 
 	// Handle array fields where type="array" (not kind="array")
@@ -241,6 +235,51 @@ func convertFieldToJSONSchema(field FieldSpec) map[string]interface{} {
 	}
 
 	return schema
+}
+
+// objectChildrenSchema returns the JSON Schema for one object described by
+// the given child fields: an object with those fields as properties, the
+// required ones listed, and no other properties allowed. It is the shape of
+// one item in an anonymous object list (a switch case, a modbus address) and
+// of one value in a structured map (a workflow branch).
+func objectChildrenSchema(children []FieldSpec) map[string]any {
+	properties := newOrderedMap()
+	for _, child := range children {
+		properties.set(child.Name, convertFieldToJSONSchema(child))
+	}
+
+	required := make([]string, 0)
+	for _, child := range children {
+		if child.Required {
+			required = append(required, child.Name)
+		}
+	}
+	sort.Strings(required)
+
+	schema := map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"additionalProperties": false,
+	}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
+}
+
+// set2darrayItemSchema describes one innermost item of a 2darray from the
+// given children: they land one level below the items of the list-of-lists
+// schema that benthosTypeToJSONSchemaType builds.
+func set2darrayItemSchema(schema map[string]any, children []FieldSpec) {
+	if len(children) == 0 {
+		return
+	}
+	inner, ok := schema["items"].(map[string]any)
+	if !ok {
+		inner = map[string]any{}
+		schema["items"] = inner
+	}
+	inner["items"] = objectChildrenSchema(children)
 }
 
 // buildRequiredArray extracts required field names from a field map
@@ -291,10 +330,28 @@ func generateJSONSchema(plugins *SchemaOutput, version string) (map[string]inter
 
 // convertPluginToJSONSchema converts a PluginSpec to a JSON Schema definition
 func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
-	// Plugins only inline values (e.g. bloblang) are typed string instead of object.
+	// A plugin whose whole config is one inline value (e.g. bloblang) or one
+	// anonymous container is typed by its root, not by named fields.
+	hasRoot := plugin.RootType != ""
 	schema := map[string]any{"type": "object"}
-	if plugin.RootType != "" {
+	if hasRoot {
 		schema = benthosTypeToJSONSchemaType(plugin.RootType, plugin.RootKind)
+		// A container root's children describe one item or one value (e.g.
+		// the fields of a switch case), never the plugin's own fields, so
+		// the schema is done here and must not fall through to the object
+		// machinery below, which would overwrite the item or value schema.
+		switch plugin.RootKind {
+		case "array":
+			if len(plugin.RootChildren) > 0 {
+				schema["items"] = objectChildrenSchema(plugin.RootChildren)
+			}
+		case "2darray":
+			set2darrayItemSchema(schema, plugin.RootChildren)
+		case "map":
+			if len(plugin.RootChildren) > 0 {
+				schema["additionalProperties"] = objectChildrenSchema(plugin.RootChildren)
+			}
+		}
 	}
 
 	// Add description
@@ -304,7 +361,7 @@ func convertPluginToJSONSchema(plugin PluginSpec) map[string]any {
 		schema["description"] = plugin.Summary
 	}
 
-	if schema["type"] != "object" {
+	if hasRoot {
 		return schema
 	}
 

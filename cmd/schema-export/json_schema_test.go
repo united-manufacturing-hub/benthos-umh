@@ -547,4 +547,198 @@ var _ = Describe("JSON Schema Generator", func() {
 			Expect(items["type"]).To(Equal("object"))
 		})
 	})
+
+	Context("anonymous list plugins (e.g. switch, group_by)", func() {
+		// The switch processor's config is a list of case objects. Its schema
+		// must be an array of case objects; an object with the case fields
+		// made the editor flag every valid switch pipeline with "Expected
+		// object but received array". (ENG-8842)
+		It("should emit an array of case objects for a switch-like root", func() {
+			plugin := PluginSpec{
+				Name:     "switch",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "array",
+				RootChildren: []FieldSpec{
+					{Name: "check", Type: "string", Kind: "scalar", Default: ""},
+					{Name: "processors", Type: "processor", Kind: "array", Default: []any{}},
+					{Name: "fallthrough", Type: "bool", Kind: "scalar", Default: false, Advanced: true},
+					{Name: "continue", Type: "bool", Kind: "scalar", Default: false, Advanced: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue(), "items should be a map")
+			Expect(items["type"]).To(Equal("object"))
+			Expect(items["additionalProperties"]).To(BeFalse())
+			properties, ok := items["properties"].(*orderedMap)
+			Expect(ok).To(BeTrue(), "items properties should be an ordered map")
+			for _, name := range []string{"check", "processors", "fallthrough", "continue"} {
+				Expect(properties.asMap()).To(HaveKey(name))
+			}
+			// Every case field has a default, so none is required.
+			Expect(items).NotTo(HaveKey("required"))
+		})
+
+		It("should require the fields without a default in a case object", func() {
+			plugin := PluginSpec{
+				Name:     "group_by",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "array",
+				RootChildren: []FieldSpec{
+					{Name: "check", Type: "string", Kind: "scalar", Required: true},
+					{Name: "processors", Type: "processor", Kind: "array", Default: []any{}},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(items["required"]).To(Equal([]string{"check"}))
+		})
+
+		It("should keep the value structure of an anonymous map root", func() {
+			// No plugin has a map root today; the schema must still describe
+			// it, and the object machinery must not clobber the value schema
+			// with additionalProperties: false.
+			plugin := PluginSpec{
+				Name:     "named_things",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "map",
+				RootChildren: []FieldSpec{
+					{Name: "value", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("object"))
+			value, ok := result["additionalProperties"].(map[string]any)
+			Expect(ok).To(BeTrue(), "the map values keep their structure")
+			Expect(value["required"]).To(Equal([]string{"value"}))
+			Expect(result).NotTo(HaveKey("properties"), "a container root has no fields of its own")
+		})
+
+		It("should keep the element structure of an anonymous 2d-array root", func() {
+			plugin := PluginSpec{
+				Name:     "tiers",
+				Type:     "processor",
+				RootType: "object",
+				RootKind: "2darray",
+				RootChildren: []FieldSpec{
+					{Name: "name", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertPluginToJSONSchema(plugin)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			inner, ok := items["items"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(inner["required"]).To(Equal([]string{"name"}))
+		})
+	})
+
+	Context("nested container fields", func() {
+		// workflow's branch order is a list of tiers, each a list of branch
+		// names: order: [["foo", "bar"], ["baz"]].
+		It("should emit an array of arrays for a kind=2darray field (e.g. workflow order)", func() {
+			field := FieldSpec{
+				Name:    "order",
+				Type:    "string",
+				Kind:    "2darray",
+				Default: []any{},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("array"))
+			items, ok := result["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			inner, ok := items["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(inner["type"]).To(Equal("string"))
+		})
+
+		// A 2d array of objects has no real field today; when one appears, its
+		// children must reach the innermost items, not the outer array.
+		It("should carry the children of a 2d-array field of objects into its inner items", func() {
+			field := FieldSpec{
+				Name: "tiers",
+				Type: "object",
+				Kind: "2darray",
+				Children: []FieldSpec{
+					{Name: "name", Type: "string", Kind: "scalar", Required: true},
+				},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("array"))
+			Expect(result).NotTo(HaveKey("properties"), "the outer array has no properties of its own")
+			items, ok := result["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(items["type"]).To(Equal("array"))
+			item, ok := items["items"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(item["type"]).To(Equal("object"))
+			Expect(item["required"]).To(Equal([]string{"name"}))
+			Expect(item["additionalProperties"]).To(BeFalse())
+		})
+
+		It("should degrade an unrecognized kind to the element type, the workflow.order bug shape", func() {
+			// No field carries this kind today; when Benthos grows one, the
+			// export must lose the container — visibly, via the stderr warning
+			// — rather than invent a schema for a kind it does not know.
+			field := FieldSpec{
+				Name: "mystery",
+				Type: "string",
+				Kind: "3darray",
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("string"), "the element type is all that is known")
+			Expect(result).NotTo(HaveKey("items"))
+		})
+
+		// workflow's branches map each branch name to a branch object whose
+		// children describe the value's fields.
+		It("should describe one map value from the children of a structured map field (e.g. workflow branches)", func() {
+			field := FieldSpec{
+				Name: "branches",
+				Type: "object",
+				Kind: "map",
+				Children: []FieldSpec{
+					{Name: "request_map", Type: "string", Kind: "scalar", Default: ""},
+					{Name: "processors", Type: "processor", Kind: "array", Required: true},
+					{Name: "result_map", Type: "string", Kind: "scalar", Default: ""},
+				},
+			}
+
+			result := convertFieldToJSONSchema(field)
+
+			Expect(result["type"]).To(Equal("object"))
+			value, ok := result["additionalProperties"].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			Expect(value["type"]).To(Equal("object"))
+			properties, ok := value["properties"].(*orderedMap)
+			Expect(ok).To(BeTrue())
+			for _, name := range []string{"request_map", "processors", "result_map"} {
+				Expect(properties.asMap()).To(HaveKey(name))
+			}
+			Expect(value["required"]).To(Equal([]string{"processors"}))
+			Expect(value["additionalProperties"]).To(BeFalse())
+		})
+	})
 })

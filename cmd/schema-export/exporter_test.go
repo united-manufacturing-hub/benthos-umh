@@ -597,6 +597,166 @@ var _ = Describe("generateSchemas", func() {
 	})
 })
 
+var _ = Describe("anonymous container configs (e.g. switch, group_by)", func() {
+	// The switch processor's entire config is a list of case objects, e.g.
+	//   - switch:
+	//       - check: this.type == "foo"
+	//         processors: [...]
+	// so the case fields belong to one list item, not to the plugin. Hoisting
+	// them to the plugin root made the editor flag every valid switch with
+	// "Expected object but received array". (ENG-8842)
+	It("should export switch as a list of cases, not a case-shaped object", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		sw, ok := result.Processors["switch"]
+		Expect(ok).To(BeTrue(), "switch processor must exist")
+		Expect(sw.Config).To(BeEmpty(), "the case fields are not the plugin's fields")
+		Expect(sw.RootType).To(Equal("object"))
+		Expect(sw.RootKind).To(Equal("array"))
+		Expect(sw.RootChildren).To(HaveLen(4))
+		names := []string{}
+		for _, c := range sw.RootChildren {
+			names = append(names, c.Name)
+		}
+		Expect(names).To(Equal([]string{"check", "processors", "fallthrough", "continue"}))
+	})
+
+	It("should export group_by cases with the required check field", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		gb, ok := result.Processors["group_by"]
+		Expect(ok).To(BeTrue(), "group_by processor must exist")
+		Expect(gb.RootKind).To(Equal("array"))
+		found := false
+		for _, c := range gb.RootChildren {
+			if c.Name == "check" {
+				found = true
+				// benthos lint rejects a group_by case without check.
+				Expect(c.Required).To(BeTrue(), "group_by check must stay required")
+			}
+		}
+		Expect(found).To(BeTrue(), "group_by case must have a check field")
+	})
+
+	It("should export reject_errored as open for the child output, not as an object that rejects everything", func() {
+		// reject_errored's config is one anonymous single output component.
+		// The object machinery used to turn it into an object with
+		// additionalProperties: false and no properties, which rejects every
+		// valid child output configuration (ENG-8842).
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		re, ok := result.Outputs["reject_errored"]
+		Expect(ok).To(BeTrue(), "reject_errored output must exist")
+		Expect(re.Config).To(BeEmpty())
+		Expect(re.RootType).To(Equal("output"))
+		Expect(re.RootKind).To(Equal("scalar"))
+		Expect(re.RootChildren).To(BeEmpty())
+
+		schema := convertPluginToJSONSchema(re)
+		Expect(schema["type"]).To(Equal("object"))
+		Expect(schema).NotTo(HaveKey("additionalProperties"),
+			"a child output's configuration must not be rejected property by property")
+		Expect(schema).NotTo(HaveKey("properties"))
+	})
+
+	It("should keep container and inline roots apart from named fields", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		// A processor-list root (catch) keeps its empty config and root type.
+		catch, ok := result.Processors["catch"]
+		Expect(ok).To(BeTrue(), "catch processor must exist")
+		Expect(catch.Config).To(BeEmpty())
+		Expect(catch.RootType).To(Equal("processor"))
+		Expect(catch.RootKind).To(Equal("array"))
+		Expect(catch.RootChildren).To(BeEmpty())
+
+		// An inline scalar root (bloblang) is unchanged.
+		bloblang, ok := result.Processors["bloblang"]
+		Expect(ok).To(BeTrue(), "bloblang processor must exist")
+		Expect(bloblang.RootType).To(Equal("string"))
+		Expect(bloblang.RootKind).To(Equal("scalar"))
+		Expect(bloblang.Config).To(BeEmpty())
+
+		// A usual object root keeps its named fields.
+		xml, ok := result.Processors["xml"]
+		Expect(ok).To(BeTrue(), "xml processor must exist")
+		Expect(xml.RootType).To(BeEmpty())
+		Expect(xml.Config).To(HaveKey("operator"))
+	})
+
+	It("should serialize the case fields of an anonymous list in the benthos format", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		data, err := json.Marshal(result.Processors["switch"])
+		Expect(err).NotTo(HaveOccurred())
+		var raw map[string]any
+		Expect(json.Unmarshal(data, &raw)).To(Succeed())
+		Expect(raw).To(HaveKey("root_type"))
+		Expect(raw).To(HaveKey("root_kind"))
+		children, ok := raw["root_children"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(children).To(HaveLen(4))
+	})
+
+	It("should keep workflow's 2d-array order and its structured branches", func() {
+		// workflow's mistranslations live in fields, not in its root; pin
+		// them on the real plugin so a benthos upgrade that changes its spec
+		// turns this red.
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		wf, ok := result.Processors["workflow"]
+		Expect(ok).To(BeTrue(), "workflow processor must exist")
+		Expect(wf.Config).To(HaveKey("order"))
+		Expect(wf.Config["order"].Kind).To(Equal("2darray"),
+			"workflow.order is a list of tiers of branch names")
+		branches, ok := wf.Config["branches"]
+		Expect(ok).To(BeTrue())
+		found := false
+		for _, child := range branches.Children {
+			if child.Name == "processors" {
+				found = true
+				// benthos lint rejects a workflow branch without processors.
+				Expect(child.Required).To(BeTrue(), "a workflow branch must keep its required processors")
+			}
+		}
+		Expect(found).To(BeTrue(), "workflow branches must have a processors field")
+	})
+
+	It("should keep the chat processors' tool parameter structure", func() {
+		result, err := generateSchemas()
+		Expect(err).NotTo(HaveOccurred())
+
+		oc, ok := result.Processors["openai_chat_completion"]
+		Expect(ok).To(BeTrue(), "openai_chat_completion processor must exist")
+		tools, ok := oc.Config["tools"]
+		Expect(ok).To(BeTrue())
+		var parameters *FieldSpec
+		for i := range tools.Children {
+			if tools.Children[i].Name == "parameters" {
+				parameters = &tools.Children[i]
+			}
+		}
+		if Expect(parameters).NotTo(BeNil(), "tools must have a parameters field") {
+			var props *FieldSpec
+			for i := range parameters.Children {
+				if parameters.Children[i].Name == "properties" {
+					props = &parameters.Children[i]
+				}
+			}
+			if Expect(props).NotTo(BeNil(), "parameters must have a properties map") {
+				Expect(props.Kind).To(Equal("map"),
+					"a tool's parameter properties are a map of parameter-property objects")
+			}
+		}
+	})
+})
+
 var _ = Describe("getBenthosVersion", func() {
 	Context("when retrieving Benthos version", func() {
 		It("should return a non-empty version string", func() {
