@@ -56,7 +56,10 @@ CONNECT_VENDOR := .connect-patched
 CONNECT_COMMIT_VAR := main.connectPatchedCommit
 CONNECT_PATCHED_PKGS := $(CONNECT_PKG)/internal/impl/kafka/... \
 	$(CONNECT_PKG)/public/components/kafka/redpandaforward
-PATCHED_GOFLAGS := -modfile=go.patched.mod -tags=connect_patched
+# The modfile path must be absolute: the ginkgo CLI compiles each suite in a
+# child process whose working directory is the package, where a relative
+# -modfile would not resolve.
+PATCHED_GOFLAGS := -modfile=$(CURDIR)/go.patched.mod -tags=connect_patched
 
 .PHONY: all
 all: clean build
@@ -118,10 +121,15 @@ unpatch-connect:
 	@rm -rf go.patched.mod go.patched.sum .connect-patched .connect-patched.tmp.* && \
 	echo "removed go.patched.mod, go.patched.sum and .connect-patched; the committed go.mod was never touched"
 
-# The reliable-delivery specs need the patched build.
+# The reliable-delivery specs need the patched build. They run under -race
+# like the other Ginkgo targets: they are the most concurrent specs in the
+# package (ack callbacks, commit ticks, rebalance). Like test-faultopcua they
+# run in one process: each spec binds its own broker ports, and concurrent
+# processes can be handed the same one. GINKGO_SERIAL_FLAGS also writes
+# their JUnit report for the PR test reporter.
 .PHONY: test-uns-patched
 test-uns-patched: patch-connect
-	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout=900s ./uns_plugin/... -args -ginkgo.label-filter='reliable_delivery'
+	@GOFLAGS="$(PATCHED_GOFLAGS)" $(GINKGO_CMD) $(GINKGO_SERIAL_FLAGS) --race --label-filter='reliable_delivery' ./uns_plugin/...
 
 .PHONY: lint
 lint: $(LINT)
