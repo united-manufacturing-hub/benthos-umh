@@ -36,16 +36,14 @@ func NewMessageProcessor(topicPatterns []string, metrics *UnsInputMetrics, metad
 		return nil, fmt.Errorf("at least one topic pattern must be provided")
 	}
 
-	// Combine all patterns into one: (?:pattern1)|(?:pattern2)|(?:pattern3)
-	wrappedPatterns := make([]string, len(topicPatterns))
+	// Validate individual pattern first
 	for i, pattern := range topicPatterns {
-		// Validate individual pattern first
 		if _, err := regexp.Compile(pattern); err != nil {
 			return nil, fmt.Errorf("invalid regex pattern at index %d: %s - %w", i, pattern, err)
 		}
-		wrappedPatterns[i] = fmt.Sprintf("(?:%s)", pattern)
 	}
-	combinedPattern := strings.Join(wrappedPatterns, "|")
+	// Combine all patterns into one: (?:pattern1)|(?:pattern2)|(?:pattern3)
+	combinedPattern := joinTopicPatterns(topicPatterns)
 
 	topicRegex, err := regexp.Compile(combinedPattern)
 	if err != nil {
@@ -57,6 +55,19 @@ func NewMessageProcessor(topicPatterns []string, metrics *UnsInputMetrics, metad
 		metrics:        metrics,
 		metadataFormat: metadataFormat,
 	}, nil
+}
+
+// joinTopicPatterns wraps each pattern in its own non-capturing group and
+// joins them with | into one alternation, (?:p1)|(?:p2)|... . Both engines
+// (NewMessageProcessor and newUmhTopicsFilter) build their combined umh_topics
+// pattern through this helper, so the same configuration matches the same keys
+// in either engine. The caller validates each pattern first.
+func joinTopicPatterns(patterns []string) string {
+	wrapped := make([]string, len(patterns))
+	for i, pattern := range patterns {
+		wrapped[i] = fmt.Sprintf("(?:%s)", pattern)
+	}
+	return strings.Join(wrapped, "|")
 }
 
 // ProcessRecord processes a single Kafka record and returns a Benthos message if it matches any of the topic regexes

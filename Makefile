@@ -49,7 +49,10 @@ CONNECT_VENDOR := .connect-patched
 CONNECT_COMMIT_VAR := main.connectPatchedCommit
 CONNECT_PATCHED_PKGS := $(CONNECT_PKG)/internal/impl/kafka/... \
 	$(CONNECT_PKG)/public/components/kafka/redpandaforward
-PATCHED_GOFLAGS := -modfile=go.patched.mod -tags=connect_patched
+# The modfile path must be absolute: the ginkgo CLI compiles each suite in a
+# child process whose working directory is the package, where a relative
+# -modfile would not resolve.
+PATCHED_GOFLAGS := -modfile=$(CURDIR)/go.patched.mod -tags=connect_patched
 
 .PHONY: all
 all: clean build
@@ -110,6 +113,16 @@ unpatch-connect:
 	@rm -rf go.patched.mod go.patched.sum .connect-patched .connect-patched.tmp.* && \
 	echo "removed go.patched.mod, go.patched.sum and .connect-patched; the committed go.mod was never touched"
 
+# The reliable-delivery specs need the patched build. They run under -race
+# like the other Ginkgo targets: they are the most concurrent specs in the
+# package (ack callbacks, commit ticks, rebalance). Like test-faultopcua they
+# run in one process: each spec binds its own broker ports, and concurrent
+# processes can be handed the same one. GINKGO_SERIAL_FLAGS also writes
+# their JUnit report for the PR test reporter.
+.PHONY: test-uns-patched
+test-uns-patched: patch-connect
+	@GOFLAGS="$(PATCHED_GOFLAGS)" $(GINKGO_CMD) $(GINKGO_SERIAL_FLAGS) --race --label-filter='reliable_delivery' ./uns_plugin/...
+
 .PHONY: lint
 lint: $(LINT)
 	$(LINT) run
@@ -131,21 +144,23 @@ license-fix:
 license-check:
 	@$(LICENSE_EYE) header check
 
+# -e: uns_plugin imports the patched-only redpandaforward package under the connect_patched build tag, which tidy cannot resolve from the committed go.mod.
 .PHONY: setup-test-deps
 setup-test-deps:
 	@go get -t ./...
-	@go mod tidy
+	@go mod tidy -e
 
 .PHONY: update-benthos
 update-benthos:
 	@go get github.com/redpanda-data/connect/public/bundle/free/v4@latest && \
   go get github.com/redpanda-data/connect/v4@latest && \
   go get github.com/redpanda-data/benthos/v4@latest && \
-  go mod tidy
+  go mod tidy -e
 
 .PHONY: test
 test: setup-test-deps
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./...
+	@# reliable-delivery specs need the patched build; test-uns-patched runs them.
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./...
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
@@ -185,13 +200,14 @@ test-faultopcua:
 test-integration-opc:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
 
+# reliable-delivery specs need the patched build; test-uns-patched runs them.
 .PHONY: test-uns
 test-uns:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-uns-redpanda
 test-uns-redpanda:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-historian
 test-historian:

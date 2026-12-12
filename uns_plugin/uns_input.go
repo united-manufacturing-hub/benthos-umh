@@ -21,6 +21,17 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compat"
+)
+
+// compatibility declares the uns input's compatibility flags. reliable_delivery
+// routes the input to the engine that keeps a message in flight until the
+// pipeline acknowledges it; without it the input keeps its previous behavior.
+var (
+	compatibility    = compat.New()
+	reliableDelivery = compatibility.Declare("reliable_delivery",
+		"Keep every message in flight until the pipeline acknowledges it, redelivering a rejected message until it is accepted, instead of advancing past it. Changes which metrics the input emits; see the UNS input documentation before enabling it.")
 )
 
 // init registers the "uns" batch input plugin with Benthos using its configuration and constructor.
@@ -48,6 +59,17 @@ func newUnsInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Ba
 	config, err := ParseFromBenthos(conf, mgr.Logger())
 	if err != nil {
 		return nil, err
+	}
+
+	flags, err := compatibility.Parse(conf, mgr.Logger())
+	if err != nil {
+		return nil, err
+	}
+	if flags.Enabled(reliableDelivery) {
+		// newReliableDeliveryInput validates more strictly than the legacy
+		// engine, and its checks only run when reliable_delivery is on, so
+		// they never reject a legacy config.
+		return newReliableDeliveryInput(config, mgr)
 	}
 
 	// Create consumer client
