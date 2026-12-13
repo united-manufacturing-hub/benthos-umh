@@ -16,7 +16,7 @@
 changesDir: .changelog
 unreleasedDir: unreleased
 # Sub-second precision. Without it a fragment name carries only whole seconds, so
-# two `changie new` calls in the same second write the same file and the first
+# two `changie new` calls for the same kind in the same second write the same file and the first
 # entry is lost with both calls exiting 0. Dependency updates are filed one
 # fragment per dependency, often in a loop, which hits that window every time.
 fragmentFileFormat: '{{.Kind}}-{{.Time.Format "20060102-150405.000000"}}'
