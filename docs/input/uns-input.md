@@ -98,13 +98,16 @@ input:
     - Every Kafka header becomes `meta(...)` for processors downstream
 
 4. **Acknowledgement — read this before you rely on it.** By default this input does **not**
-   redeliver a message your pipeline rejects. A rejection commits nothing, but the next batch
-   your pipeline accepts commits every offset read so far, the rejected one included. From then
-   on the reading is lost, and a restart cannot bring it back: a restart recovers only readings
-   that are not committed yet. A rejection loses the whole batch, not only the reading that failed.
+   redeliver a message your pipeline rejects while it keeps running. A rejection commits nothing,
+   but the next batch your pipeline accepts commits every offset read so far, the rejected one
+   included. From then on the reading is lost, and a restart cannot bring it back: a restart
+   recovers only readings that are not committed yet. When the next accepted batch commits, the
+   whole rejected batch is lost — not only the reading that failed.
    Measured 2026-12-01: the output rejected one of ten readings, the six readings in its batch
-   never arrived, and consumer lag read zero afterwards. An earlier run on 2026-11-26 saw the flow
-   stop after the rejection instead, until a restart replayed everything.
+   never arrived, and consumer lag was zero afterwards. An earlier run on 2026-11-26 saw nothing
+   further arrive after the rejection, because nothing further was produced during that run:
+   with no later batch to accept, nothing commits, and a restart then replayed everything, the
+   rejected batch included.
 
    **If you need a reading to survive a destination that rejects it**, set
    `compatibility.reliable_delivery: true`. See [Reliable delivery](#4-reliable-delivery).
@@ -160,19 +163,20 @@ The input has two engines and their guarantees differ. This section describes bo
 
 **Delivery and acknowledgement.** At-least-once. A message stays in flight until your pipeline
 acknowledges it; a rejected message is redelivered until it is accepted, and the committed
-offset never moves past it. Offsets are committed every 5 seconds, and only after the whole
-batch has been acknowledged.
+offset never moves past it. Offsets are committed at least every 100 milliseconds, and only
+after the whole batch has been acknowledged.
 
 Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
 must tolerate:
 
-- **A restart redelivers everything since the last commit.** Offsets are committed every 5
-  seconds, and only after a whole batch has been acknowledged, so at any moment the messages
-  your output has already accepted but which are not yet committed will all be delivered again
-  if UMH Core stops. That is not one fetch. In testing, 600 messages had been accepted
+- **A restart redelivers everything since the last commit.** Offsets are committed at least
+  every 100 milliseconds, and only after a whole batch has been acknowledged, so at any moment
+  the messages your output has already accepted but which are not yet committed will all be
+  delivered again if UMH Core stops. That is not one fetch. In testing, when the commit period
+  was still 5 seconds, 600 messages had been accepted
   downstream with nothing committed, and a restart at that point redelivered all 600; two
-  restarts close together delivered some messages three times. Reason about five seconds of your
-  throughput, not about a batch size. Your output must be idempotent on the *n*th arrival, not
+  restarts close together delivered some messages three times. Reason about one commit period
+  of your throughput, not about a batch size. Your output must be idempotent on the *n*th arrival, not
   just the second: for time-series data the topic and the timestamp are the key, so rewriting
   the same value is harmless, but anything that counts or appends is not safe.
 - **One rejected message replays its batch.** Messages the output already accepted are sent
@@ -191,9 +195,10 @@ duplicates.
 **State.** The plugin keeps none. The read position lives in the Kafka consumer group and
 survives a restart. A new `consumer_group` always starts at the oldest available message, and
 there is no way to start from "now": a new flow on a busy topic reads the whole history first.
-On a compacted topic, compaction removes older values in the background, so the history holds
-the latest value per topic and possibly some older ones. Do not treat it as a snapshot of the
-current state.
+Whether `umh.messages` is compacted depends on the UMH Core instance's
+`defaultTopicCleanupPolicy` setting. On a compacted topic, compaction removes older values
+in the background, so the history holds the latest value per topic and possibly some older
+ones. Do not treat it as a snapshot of the current state.
 
 **Time.** `kafka_timestamp_ms` is the Kafka record timestamp, not when the measurement was
 taken. Under the topic's default `CreateTime` the producer sets it when it sends the record;
@@ -223,7 +228,9 @@ counts in the engine's `redpanda_nacks` counter, with `topic` and `partition` la
 (ENG-8936).
 A producer that sets a Kafka header literally named `kafka_key` overrides the record key, so a
 message can be delivered, and written back, under a different topic; keep `umh_topics` as narrow
-as you can, since a spoofed topic still has to match your patterns. Suited to forwarding UNS data
+as you can, since a spoofed topic still has to match your patterns. If the flow is down longer
+than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
+yet, and no metric counts their loss. Suited to forwarding UNS data
 to systems that tolerate duplicates. Not suited, yet, to a flow that must give up on a message it
 cannot process.
 
@@ -248,19 +255,24 @@ doing.
 lose readings and repeat them. The input commits offsets itself when your pipeline
 acknowledges a batch. A rejected batch commits nothing, but the next batch your
 pipeline accepts commits every offset read so far, the rejected one included, so the rejected
-reading is never redelivered after that. That reading is lost (ENG-8191).
+batch's readings are never redelivered after that. They are lost (ENG-8191).
 
 **After a rejection.** A restart recovers only the readings that are not committed yet. Once a
-later batch has been accepted, a restart cannot bring the rejected reading back. This is not
-fixed on this path; `reliable_delivery: true` is the fix.
+later batch has been accepted, a restart cannot bring the rejected batch's readings back. This
+is not fixed on this path; `reliable_delivery: true` is the fix.
 
 **Duplicates.** None while the input keeps running, because it never redelivers. A restart
 before the next accepted batch is the exception: everything fetched since the last commit —
 a rejected batch, and any batch read but not yet acknowledged — is delivered again, as
-section 3 describes. For time-series data the topic and the timestamp make the repeat
-harmless, but anything that counts or appends is not safe unless it deduplicates.
+section 3, item 4 describes. For time-series data the topic and the timestamp make the repeat
+harmless, but anything that counts or appends is not safe unless it deduplicates. The input
+exposes no `kafka_offset`, so a deduplicator cannot recognise a repeat by its Kafka offset;
+it has to use what the message itself carries — for time-series data, the topic and the
+timestamp.
 
-**Order.** Messages for a given topic arrive in the order they were written.
+**Order.** Messages for a given UMH topic (the Kafka key) arrive in the order they were
+written; inside UMH Core the UNS topic has a single partition, so the order holds for all
+messages.
 
 **State.** The answer is the same as with the flag: the plugin keeps no state of its own,
 the read position lives in the Kafka consumer group and survives a restart, and a new
@@ -271,20 +283,24 @@ above for what a compacted topic does to that history.
 when the measurement was taken, and the plugin does not read, set or reorder by event time.
 See the **Time** paragraph above for the `CreateTime` / `LogAppendTime` distinction.
 
-**Errors.** A batch your pipeline rejects is not retried, and there is no dead-letter queue
-on this path either — but the failure is silent instead of loud: once a later batch commits
-past it, its readings are gone and no metric counts the loss. The only trace is an error line
-in the log (ENG-8191).
+**Errors.** A batch your pipeline rejects is not retried while the input keeps running, and
+there is no dead-letter queue on this path either — but the failure is silent instead of loud:
+once a later batch commits past it, its readings are gone and no metric counts the loss. The
+only trace is an error line in the log (ENG-8191).
 
-**Limits.** One-partition work sharing is the same as with the flag: two flows sharing a
-`consumer_group` on the one-partition UNS topic do not share the work. The `kafka_key`
+**Limits.** Inside UMH Core the UNS topic has exactly one partition, so two flows sharing a
+`consumer_group` do not share the work — one receives everything and the other receives
+nothing (ENG-8936). The `kafka_key`
 header spoof above does not exist here: the record key decides the filter and the `umh_topic`
 your pipeline sees, and a producer header named `kafka_key` rides along as ordinary metadata
 that changes nothing. A keyless record, which a `.*` pattern accepts, is delivered with an
 empty `umh_topic` and rejected by the `uns` output, so each one costs its whole batch; with
-the flag, such records are dropped before your pipeline instead. Suited to a flow that must
+the flag, such records are dropped before your pipeline instead. If the flow is down longer
+than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
+yet, and no metric counts their loss. Suited to a flow that must
 keep moving when a message cannot be processed; not suited to a flow that must not lose
-readings, and restarts still need an output that tolerates duplicates.
+readings. Either way, a restart replays uncommitted readings, so the output must tolerate
+duplicates.
 
 The counters in section 6 that describe redelivery do not move on this path.
 
@@ -305,8 +321,11 @@ metrics, including `redpanda_lag`, plus three counters of its own. Each counts r
 `dropped_keyless` and `dropped_unmatched_key` count per drop, not per distinct record: a batch
 the output keeps rejecting outright is replayed in full (see [One rejected message replays its
 batch](#5-delivery-guarantees)), so a record the filter already dropped is dropped and counted
-again on every replay — a climbing count with a flat `redpanda_nacks` means new records; with a
-climbing `redpanda_nacks` it means retries of the same ones. `redpanda_key_filtered_records_total`
+again on every replay. A climbing count is a hint, not a diagnosis: with a flat `redpanda_nacks`
+it usually means new records, and with a climbing `redpanda_nacks` it usually means retries of
+the same ones — but the drop counters count every filtering pass while `redpanda_nacks` counts
+only rejections, so the retry of a rejection that began before you started watching can also
+move a drop counter on its own. `redpanda_key_filtered_records_total`
 counts each record once, as it is fetched: a batch that retries is replayed from the engine's
 cache without refetching, so this counter stays flat during retries.
 
@@ -338,7 +357,7 @@ What each old metric maps to:
 | Without the flag | With the flag |
 | --- | --- |
 | `input_uns_connected` (gauge, 1 while connected) | No gauge. The counters `input_connection_up`, `input_connection_failed` and `input_connection_lost` count connection events; alert on an increase of `input_connection_lost`, or on `input_received` going quiet. |
-| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivered records; add the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) to count everything consumed. `redpanda_lag` and `input_pending` show the backlog not yet consumed. |
+| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivered records; the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) count the rest — but the drop counters count every filtering pass, so during retries their sum with `input_received` can exceed the records actually consumed (see the note above). Treat the sum as an upper bound, not a record count. `redpanda_lag` and `input_pending` show the backlog not yet consumed. |
 | `input_uns_records_filtered` (records that passed your `umh_topics` patterns) | `input_received` — the same number: the messages this input delivers. |
 | `input_uns_connection_errors` | `input_connection_failed`. The old counter was never incremented, so it never moved either. |
 | `input_uns_poll_errors` | No equivalent. The engine logs poll errors and reconnects; a broker that keeps failing shows up as `input_connection_lost` followed by `input_connection_up`. |
@@ -364,7 +383,10 @@ Use this pattern when you need to tap into the Unified Namespace, enrich / trans
 
 ## 8 FAQs / Troubleshooting
 
-- **"No messages appear"** – your regex under `umh_topic:` or `umh_topics:` filtered everything out.
+- **"No messages appear"** – your regex under `umh_topic:` or `umh_topics:` filtered everything
+  out, or another flow shares your `consumer_group`: inside UMH Core the UNS topic has one
+  partition, so only one flow in a group receives anything — give each flow its own group
+  (see [Delivery guarantees](#5-delivery-guarantees), Limits).
   Start with `.*` (or `[".*"]` for umh_topics), verify flow, then tighten the pattern.
 
 - **"consumer group lag grows forever"** – your pipeline never ACKs.
