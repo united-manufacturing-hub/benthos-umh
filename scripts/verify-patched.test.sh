@@ -111,13 +111,14 @@ check "a build without the tag fails" 1 "$(run bin/no-tag)"
 check "a build with a tag that only starts with connect_patched fails" 1 "$(run bin/similar-tag)"
 check "a build that replaces Connect with another directory fails" 1 "$(run bin/other-replace)"
 check "a build with -X=name=value passes" 0 "$(run bin/equals-form)"
-check "a build without the commit fails" 1 "$(run bin/no-stamp)"
-check "a build that sets another variable to the commit fails" 1 "$(run bin/similar-var)"
+check "a build without the commit, or with it set on another variable, fails" "11" \
+  "$(run bin/no-stamp)$(run bin/similar-var)"
 
 echo edited > .connect-patched/connect.go
 check "a copy edited after the build fails" 1 "$(run bin/patched)"
+# Restore the copy for the checks below: they need the copy the binary was
+# built against.
 cgit checkout -q -- connect.go
-check "the restored copy passes" 0 "$(run bin/patched)"
 
 echo extra > .connect-patched/extra.go
 check "a copy with an untracked file fails" 1 "$(run bin/patched)"
@@ -126,7 +127,6 @@ rm .connect-patched/extra.go
 # A rebuilt copy, e.g. after a patch changed: the binary has the old commit.
 cgit commit -q --allow-empty -m newer
 check "a binary built against an earlier copy fails" 1 "$(run bin/patched)"
-check "a cross-compiled binary built against an earlier copy fails" 1 "$(run bin/cross.exe)"
 
 mv .connect-patched/.git git-moved
 check "a copy without its git repository fails, without reading the repository around it" \

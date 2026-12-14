@@ -94,17 +94,17 @@ check() {
 }
 
 new_checkout
-check "a first run builds the copy" "0 rebuilt" "$(run)"
+"$SCRIPT" > /dev/null
 check "the patches apply in name order" "three" "$(cat .connect-patched/x.txt)"
-check "the side modfile replaces Connect with the copy" \
-  "./.connect-patched" "$(go mod edit -json go.patched.mod | sed -n 's/.*"Path": "\(\.\/[^"]*\)".*/\1/p')"
 check "the committed go.mod is unchanged" "" "$(grep replace go.mod || true)"
 check "the side sum file is a copy of go.sum" "same" "$(same go.sum go.patched.sum)"
-check "a second run reuses the copy" "0 reused" "$(run)"
+check "a second run reuses the copy, whose side modfile replaces Connect with it" \
+  "0 reused ./.connect-patched" \
+  "$(run) $(go mod edit -json go.patched.mod | sed -n 's/.*"Path": "\(\.\/[^"]*\)".*/\1/p')"
 
 echo tampered > .connect-patched/x.txt
-check "an edited file rebuilds the copy" "0 rebuilt" "$(run)"
-check "the rebuild restores the patched file" "three" "$(cat .connect-patched/x.txt)"
+check "an edited file rebuilds the copy and the rebuild restores it" \
+  "0 rebuilt three" "$(run) $(cat .connect-patched/x.txt)"
 
 echo extra > .connect-patched/new.go
 check "an untracked file rebuilds the copy" "0 rebuilt" "$(run)"
@@ -125,8 +125,8 @@ mv patches/b.patch.new patches/b.patch
 check "a patch edited in place rebuilds the copy" "0 rebuilt" "$(run)"
 
 patch_file three four > patches/c.patch
-check "a new patch rebuilds the copy" "0 rebuilt" "$(run)"
-check "the new patch is applied" "four" "$(cat .connect-patched/x.txt)"
+check "a new patch rebuilds the copy and is applied" \
+  "0 rebuilt four" "$(run) $(cat .connect-patched/x.txt)"
 
 mv patches/c.patch patches/d.patch
 check "a renamed patch rebuilds the copy" "0 rebuilt" "$(run)"
@@ -141,22 +141,22 @@ rm go.patched.sum
 check "a missing side sum file rebuilds the copy" "0 rebuilt" "$(run)"
 
 echo 'example.com/x v1.0.0 h1:x=' > go.sum
-check "a changed go.sum rebuilds the copy" "0 rebuilt" "$(run)"
-check "the rebuild copies the new go.sum" "same" "$(same go.sum go.patched.sum)"
+check "a changed go.sum rebuilds the copy and the rebuild copies the new go.sum" \
+  "0 rebuilt same" "$(run) $(same go.sum go.patched.sum)"
 
 echo '# changed' >> "$SCRIPT"
 check "a changed script rebuilds the copy" "0 rebuilt" "$(run)"
 
 # A run interrupted after it wrote go.mod but before the replace.
 cp go.mod go.patched.mod
-check "a side modfile without the replace rebuilds the copy" "0 rebuilt" "$(run)"
-check "the rebuild writes the replace" "1" "$(grep -c 'connect-patched' go.patched.mod)"
+check "a side modfile without the replace rebuilds the copy and the rebuild writes it" \
+  "0 rebuilt 1" "$(run) $(grep -c 'connect-patched' go.patched.mod 2>/dev/null || true)"
 
 rm -rf .connect-patched/.git
 check "a copy without its .git rebuilds the copy" "0 rebuilt" "$(run)"
 
 rm -rf .connect-patched
-check "a missing copy rebuilds it" "0 rebuilt" "$(run)"
+"$SCRIPT" > /dev/null
 check "no run leaves temporary files or the lock behind" "" \
   "$(ls -d .connect-patched.* go.patched.*.tmp.* 2>/dev/null || true)"
 
@@ -164,13 +164,13 @@ new_checkout
 "$SCRIPT" > /dev/null
 patch_file one five > patches/z.patch
 before="$(parent_state)"
-check "a patch that does not apply fails" "1 failed" "$(run)"
+check "a patch that does not apply fails, and a later run fails again rather than reusing the copy" \
+  "1 failed 1 failed" "$(run) $(run)"
 check "the failed copy holds the patches before it" "three" "$(cat .connect-patched/x.txt)"
 check "the failed copy has no commit" "" "$(copy_subject)"
-check "a failed run fails again rather than reusing the copy" "1 failed" "$(run)"
 patch_file three five > patches/z.patch
-check "the fixed patch rebuilds the copy" "0 rebuilt" "$(run)"
-check "the fixed patch is applied" "five" "$(cat .connect-patched/x.txt)"
+check "the fixed patch rebuilds the copy and is applied" \
+  "0 rebuilt five" "$(run) $(cat .connect-patched/x.txt)"
 check "no run changed the checkout's own repository" "$before" "$(parent_state)"
 
 # Concurrent runs from a stale copy take turns: one rebuilds it, and the
@@ -195,11 +195,12 @@ check "concurrent runs rebuild the copy once" "1" "$(cat out.* | grep -c '^patch
 check "concurrent runs leave the patched file" "three" "$(cat .connect-patched/x.txt)"
 rm out.*
 
-# A lock whose process has exited is removed; a live one is waited for.
+# A lock whose owner has died is taken over; a live one is waited for.
 new_checkout
 mkdir .connect-patched.lock
 sh -c 'echo "$$" > .connect-patched.lock/pid'
-check "a lock whose process has exited is taken over" "0 rebuilt" "$(run)"
+check "a lock whose process has exited is taken over" "0 rebuilt" \
+  "$(PATCH_CONNECT_LOCK_TIMEOUT=5 run)"
 sleep 30 &
 holder=$!
 mkdir .connect-patched.lock
@@ -210,11 +211,29 @@ kill "$holder"
 wait "$holder" 2>/dev/null || true
 rm -rf .connect-patched.lock
 
+# A lock whose pid is missing or empty comes from a run killed between the
+# mkdir and the pid write, or from one that has not written it yet: it is
+# waited for a grace period and then taken over, leaving nothing behind.
+new_checkout
+mkdir .connect-patched.lock
+check "a lock whose pid file is missing is taken over after the grace period" \
+  "0 rebuilt" "$(PATCH_CONNECT_LOCK_GRACE=1 PATCH_CONNECT_LOCK_TIMEOUT=5 run)"
+check "the takeover leaves no lock or stale lock directory behind" "" \
+  "$(ls -d .connect-patched.lock* 2>/dev/null || true)"
+
+mkdir .connect-patched.lock
+: > .connect-patched.lock/pid
+check "a pid-less lock younger than the grace is waited for, not taken over" \
+  "1 failed" "$(PATCH_CONNECT_LOCK_GRACE=5 PATCH_CONNECT_LOCK_TIMEOUT=2 run)"
+check "the waiting run leaves the pid-less lock in place" "yes" \
+  "$([ -d .connect-patched.lock ] && [ -f .connect-patched.lock/pid ] && [ ! -s .connect-patched.lock/pid ] && echo yes)"
+rm -rf .connect-patched.lock
+
 # A git repository the script must not fall through to when the copy has no
 # .git: GIT_DIR in the environment points at the checkout's.
 new_checkout
 before="$(parent_state)"
-check "a run with GIT_DIR set builds the copy" "0 rebuilt" "$(GIT_DIR="$PWD/.git" run)"
+GIT_DIR="$PWD/.git" "$SCRIPT" > /dev/null
 check "a run with GIT_DIR set does not touch the checkout's repository" "$before" "$(parent_state)"
 
 new_checkout

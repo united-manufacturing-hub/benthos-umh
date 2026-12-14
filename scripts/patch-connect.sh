@@ -27,15 +27,28 @@
 # commit's hash in the binary, and verify-patched.sh compares the two.
 #
 # A run holds the lock directory $CONNECT_VENDOR.lock, so concurrent runs take
-# turns. It builds the new copy in a temporary sibling directory, writes the
-# side modfile and sum file, commits the copy and only then moves it into
-# place, so an interrupted run never leaves a copy that a later run reuses. If
-# a patch does not apply, the partly patched copy is moved into place without
-# a commit, for fixing the patch (see CLAUDE.md), and the next run rebuilds it.
+# turns: the run that creates the lock also writes its pid file in one O_EXCL
+# open, which the kernel grants to exactly one run even where a non-GNU mkdir
+# wrongly reports success for a directory another run just created. A lock
+# whose owner has died is taken over, and so is a lock whose pid was never
+# written (a run killed between the mkdir and the pid write, or one that has
+# not written it yet): after PATCH_CONNECT_LOCK_GRACE seconds without a pid,
+# so a live run, which writes its pid far within that, is not raced.
+# The taker renames the lock away before removing it; mv is atomic, so of the
+# waiters that saw the same dead owner only one wins, and no waiter can remove
+# the fresh lock of another. A live lock is waited for until
+# PATCH_CONNECT_LOCK_TIMEOUT. The run builds the new copy in a temporary
+# sibling directory, writes the side modfile and sum file, commits the copy and
+# only then moves it into place, so an interrupted run never leaves a copy that
+# a later run reuses. If a patch does not apply, the partly patched copy is
+# moved into place without a commit, for fixing the patch (see CLAUDE.md), and
+# the next run rebuilds it.
 #
 # CONNECT_SRC skips the module download and copies that directory instead (for
 # the tests). PATCH_CONNECT_LOCK_TIMEOUT is how many seconds a run waits for
-# the lock (default 600).
+# the lock (default 600). PATCH_CONNECT_LOCK_GRACE is how many seconds a run
+# waits for the pid of a lock that has none before taking it over (default
+# 10).
 
 set -euo pipefail
 export LC_ALL=C
@@ -49,6 +62,7 @@ PATCHED_MODFILE="${PATCHED_MODFILE:-go.patched.mod}"
 PATCHED_SUMFILE="${PATCHED_SUMFILE:-go.patched.sum}"
 PATCH_DIR="$(cd "${PATCH_DIR:-patches}" && pwd)"
 LOCK_TIMEOUT="${PATCH_CONNECT_LOCK_TIMEOUT:-600}"
+LOCK_GRACE="${PATCH_CONNECT_LOCK_GRACE:-10}"
 LOCK="$CONNECT_VENDOR.lock"
 
 shopt -s nullglob
@@ -74,24 +88,54 @@ work=""
 cleanup() {
   if [ -n "$work" ]; then rm -rf "$work"; fi
   rm -f "$PATCHED_MODFILE.tmp.$$" "$PATCHED_SUMFILE.tmp.$$"
+  rm -rf "$LOCK.stale.$$"
   if [ -n "$locked" ]; then rm -rf "$LOCK"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# mkdir is atomic on every filesystem, macOS included. A lock whose owner has
-# died is removed; a live one is waited for until LOCK_TIMEOUT.
+# Takes the lock over: renames it, then removes the renamed directory. mv is
+# atomic, so of the waiters that all saw the same dead or pid-less owner only
+# one wins the rename; the losers' mv fails (another waiter has taken the lock
+# over and will write its own pid into a fresh one) and they just try again,
+# never removing a lock another run holds. A run killed between the mv and the
+# rm leaves $LOCK.stale.$$; the EXIT trap removes it.
+takeover() {
+  if mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then
+    echo "patch-connect: taking over the lock of $1" >&2
+    rm -rf "$LOCK.stale.$$"
+  fi
+}
+
+# The gate is the mkdir: a single atomic operation on every filesystem,
+# macOS included. Some non-GNU mkdir builds (uutils coreutils 0.10 at least)
+# still return 0 for a directory another run created a moment ago, which
+# would let two runs in. The pid file decides: bash creates it with one
+# O_EXCL open, which the kernel grants to exactly one run, so a run that
+# loses that race waits like any other. A lock whose owner has died is taken
+# over at once. A lock whose pid never arrived (a run killed between the
+# mkdir and the pid write, or one that has not written it yet) is taken over
+# after LOCK_GRACE seconds: the seen.$$ marker inside the lock holds when
+# this run first saw it, so the grace restarts when another waiter takes the
+# lock over and recreates it. A live lock is waited for until LOCK_TIMEOUT.
 deadline=$(($(date +%s) + LOCK_TIMEOUT))
-until mkdir "$LOCK" 2>/dev/null; do
+until mkdir "$LOCK" 2>/dev/null && (set -o noclobber; echo "$$" > "$LOCK/pid"); do
   owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
   if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && ! ps -p "$owner" > /dev/null 2>&1; then
-    # Read again: another waiter may have taken the lock over meanwhile.
-    if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$owner" ]; then
-      echo "patch-connect: removing the lock of process $owner, which has exited" >&2
-      rm -rf "$LOCK"
-    fi
+    takeover "process $owner, which has exited"
     continue
+  fi
+  if [ -z "$owner" ]; then
+    seen="$LOCK/seen.$$"
+    first="$(cat "$seen" 2>/dev/null || true)"
+    if [ -z "$first" ]; then
+      date +%s > "$seen" 2>/dev/null || true
+    fi
+    if [ -n "$first" ] && [ "$(($(date +%s) - first))" -ge "$LOCK_GRACE" ]; then
+      takeover "a run that wrote no pid"
+      continue
+    fi
   fi
   if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "patch-connect: $LOCK is still held by process ${owner:-unknown} after ${LOCK_TIMEOUT}s." >&2
@@ -101,7 +145,6 @@ until mkdir "$LOCK" 2>/dev/null; do
   sleep 1
 done
 locked=1
-echo "$$" > "$LOCK/pid"
 
 # The patch names are part of the hash, so a renamed patch counts too.
 stamp="$(

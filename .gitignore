@@ -242,6 +242,5 @@ cmd/schema-export/schema-export
 # Transient patched copy of redpanda/connect, its lock and temporary
 # directories, and its side modfile (see Makefile patch-connect)
 .connect-patched*
-go.patched.mod
-go.patched.sum
+go.patched.*
 vsdd/

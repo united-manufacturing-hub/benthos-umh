@@ -107,8 +107,8 @@ test-scripts:
 
 .PHONY: unpatch-connect
 unpatch-connect:
-	@rm -rf go.patched.mod go.patched.sum .connect-patched .connect-patched.tmp.* && \
-	echo "removed go.patched.mod, go.patched.sum and .connect-patched; the committed go.mod was never touched"
+	@rm -rf go.patched.* .connect-patched .connect-patched.tmp.* .connect-patched.lock .connect-patched.lock.stale.* && \
+	echo "removed go.patched.*, .connect-patched, its lock and temporary directories; the committed go.mod was never touched"
 
 .PHONY: lint
 lint: $(LINT)
