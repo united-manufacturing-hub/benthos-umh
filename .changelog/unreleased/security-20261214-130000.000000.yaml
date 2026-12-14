@@ -1,0 +1,4 @@
+kind: security
+body: |-
+  k8s.io/client-go, now v0.37.4 ([CVE-2026-126533](https://www.cve.org/CVERecord?id=CVE-2026-126533), [CVE-2026-124275](https://www.cve.org/CVERecord?id=CVE-2026-124275)). The binary carries only client-go's client-authentication types, which the Pulsar input and output (pulsar) use for AthenZ authentication; the metadata client and JSONPath evaluator the advisories name are not part of it. (ENG-8811)
+time: 2026-12-14T13:00:00Z
