@@ -1,4 +1,0 @@
-kind: security
-body: |-
-  github.com/gopcua/opcua, now v0.9.5 — reachable through the OPC UA input (opcua) and OPC UA output (opcua). A malicious OPC UA server, or anyone who can answer in its place, could strip the signature and encryption from a bridge's SignAndEncrypt connection without the bridge noticing ([GHSA-4p79-qhmm-w2hf](https://github.com/gopcua/opcua/security/advisories/GHSA-4p79-qhmm-w2hf)), or crash the bridge when it stops or starts a subscription ([GHSA-j7fm-9qq8-2q35](https://github.com/gopcua/opcua/security/advisories/GHSA-j7fm-9qq8-2q35)). (ENG-8404)
-time: 2026-12-14T14:30:00Z
