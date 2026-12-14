@@ -1083,8 +1083,8 @@ github.com/jzelinskie/stringz v0.0.3 h1:0GhG3lVMYrYtIvRbxvQI6zqRTT1P1xyQlpa0FhfU
 github.com/jzelinskie/stringz v0.0.3/go.mod h1:hHYbgxJuNLRw91CmpuFsYEOyQqpDVFg8pvEh23vy4P0=
 github.com/kaptinlin/jsonpointer v0.4.28 h1:PyxOfdml9PGpxQz+JnNLGsyzQ+Rnm+OVNTGcgbVLqgg=
 github.com/kaptinlin/jsonpointer v0.4.28/go.mod h1:JzeIDw1+60bryzOFea9P3zjKg8pfJHd+UIA/zfZ70x8=
-github.com/kaptinlin/jsonschema v0.9.11 h1:0VL1YAFDBSK/aPaZWdfSV6EoX9NfW7plcOrhET154OE=
-github.com/kaptinlin/jsonschema v0.9.11/go.mod h1:zXDDKaaTgT9tcVP6hGUGfgEC4JAnMSAwc4JlMod+1sQ=
+github.com/kaptinlin/jsonschema v0.9.12 h1:3SD84l5bOKT7NoFmgwL1UUFoPOQa+SWFFgxgP4qbjSA=
+github.com/kaptinlin/jsonschema v0.9.12/go.mod h1:BEqT4qBVDkOxywa+azGH5W15130PtRKAVpyGoNoPx3s=
 github.com/kevinburke/ssh_config v1.6.0 h1:J1FBfmuVosPHf5GRdltRLhPJtJpTlMdKTBjRgTaQBFY=
 github.com/kevinburke/ssh_config v1.6.0/go.mod h1:q2RIzfka+BXARoNexmF9gkxEX7DmvbW9P4hIVx2Kg4M=
 github.com/keybase/go-keychain v0.0.1 h1:way+bWYa6lDppZoZcgMbYsvC7GxljxrskdNInRtuthU=
