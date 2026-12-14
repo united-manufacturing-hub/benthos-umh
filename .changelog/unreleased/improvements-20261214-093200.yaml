@@ -1,3 +1,3 @@
 kind: improvements
-body: "The benthos-umh image is built against a patched local copy of Redpanda Connect, so its binary reports the bundled Connect version to `go version -m` and to image scanners as `./.connect-patched (devel)` instead of the version number. Vulnerability scanners that read the binary or the image no longer match it against Redpanda Connect advisories; scanners that read the image's go.mod still see the pinned Connect version (ENG-5105)"
+body: "The benthos-umh image is built against a patched local copy of Redpanda Connect, so its binary reports the bundled Connect version to `go version -m` and to image scanners as `./.connect-patched (devel)` instead of the version number. Vulnerability scanners that read the binary no longer match it against Redpanda Connect advisories; scanners that read the repository's go.mod still see the pinned Connect version (ENG-5105)"
 time: 2026-12-14T09:32:00.503329775Z

@@ -63,7 +63,7 @@ Write each entry like any other one. Start with the component's public name and 
 1. `make patch-connect` stops at the first patch that does not apply. The patches before it are applied in `.connect-patched/`, a throwaway git repository.
 2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost -c commit.gpgsign=false commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
 3. Delete the `.rej` files, run `git add -A -f` and write the patch back with `git diff --cached > ../patches/<name>.patch`. Run `make patch-connect` again for the next patch.
-4. Run `make test-connect-patches`, `make test-connect-upstream` and `make build`. `make build` fails if the binary is not patched. Also run `make test-uns-patched` (added by #395), which tests the `uns_beta` input against the patched copy.
+4. Run `make test-connect-patches`, `make test-connect-upstream` and `make build`. `make build` fails if the binary is not patched. Also run `make test-uns-patched`, which tests the `uns_beta` input against the patched copy; that target is added by #395, on top of these patches, so it exists only once that PR merges.
 
 A patch that applies is not yet correct. On every bump, read upstream's diff of `internal/impl/kafka/franz_reader_ordered.go`, even when the patches apply cleanly, and keep these rules:
 
