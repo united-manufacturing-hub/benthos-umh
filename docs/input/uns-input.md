@@ -97,17 +97,11 @@ input:
     - `umh_topic` - **UMH topic structure** from Kafka message key (e.g., "umh.v1.enterprise.plant1._historian.temperature")
     - Every Kafka header becomes `meta(...)` for processors downstream
 
-4. **Acknowledgement — read this before you rely on it.** By default this input does **not**
-   redeliver a message your pipeline rejects while it keeps running. A rejection commits nothing,
-   but the next batch your pipeline accepts commits every offset read so far, the rejected one
-   included. From then on the reading is lost, and a restart cannot bring it back: a restart
-   recovers only readings that are not committed yet. When the next accepted batch commits, the
-   whole rejected batch is lost — not only the reading that failed.
-   Measured 2026-12-01: the output rejected one of ten readings, the six readings in its batch
-   never arrived, and consumer lag was zero afterwards. An earlier run on 2026-11-26 saw nothing
-   further arrive after the rejection, because nothing further was produced during that run:
-   with no later batch to accept, nothing commits, and a restart then replayed everything, the
-   rejected batch included.
+4. **Acknowledgement.** By default this input does not redeliver a message your pipeline
+   rejects while it keeps running. A rejection commits nothing, but the next batch your
+   pipeline accepts commits every offset read so far, the rejected one included. From then
+   on the whole rejected batch is lost, not only the rejected reading. A restart recovers
+   only readings that are not committed yet.
 
    **If you need a reading to survive a destination that rejects it**, set
    `compatibility.reliable_delivery: true`. See [Reliable delivery](#4-reliable-delivery).
@@ -178,7 +172,10 @@ must tolerate:
   restarts close together delivered some messages three times. Reason about one commit period
   of your throughput, not about a batch size. Your output must be idempotent on the *n*th arrival, not
   just the second: for time-series data the topic and the timestamp are the key, so rewriting
-  the same value is harmless, but anything that counts or appends is not safe.
+  the same value is harmless, but anything that counts or appends is not safe. Each message
+  carries `kafka_offset` and `kafka_partition` under the flag, so a deduplicator can
+  recognise a repeat by its Kafka offset, which the default engine does not expose
+  (ENG-6692).
 - **One rejected message replays its batch.** Messages the output already accepted are sent
   again on every retry, about once a second, for as long as the failure lasts. One rejected
   message among 500 produced roughly 36 delivery attempts per message over an 80-second outage.
@@ -230,9 +227,9 @@ A producer that sets a Kafka header literally named `kafka_key` overrides the re
 message can be delivered, and written back, under a different topic; keep `umh_topics` as narrow
 as you can, since a spoofed topic still has to match your patterns. If the flow is down longer
 than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
-yet, and no metric counts their loss. Suited to forwarding UNS data
-to systems that tolerate duplicates. Not suited, yet, to a flow that must give up on a message it
-cannot process.
+yet, and no metric counts their loss. The engine suits forwarding UNS data
+to systems that tolerate duplicates; it does not suit, yet, a flow that must give up on a
+message it cannot process.
 
 **A processor that merges the batch loses readings in front of an output that rejects per
 message.** If a processor collapses the batch into one message — `archive` does — and the
@@ -257,18 +254,19 @@ acknowledges a batch. A rejected batch commits nothing, but the next batch your
 pipeline accepts commits every offset read so far, the rejected one included, so the rejected
 batch's readings are never redelivered after that. They are lost (ENG-8191).
 
-**After a rejection.** A restart recovers only the readings that are not committed yet. Once a
-later batch has been accepted, a restart cannot bring the rejected batch's readings back. This
-is not fixed on this path; `reliable_delivery: true` is the fix.
+**After a rejection.** A restart recovers only the readings that are not committed yet. Until
+a later batch is accepted, nothing commits, and a restart replays everything fetched since the
+last commit, the rejected batch included. Once a later batch has been accepted, a restart
+cannot bring the rejected batch's readings back. This is not fixed on this path;
+`reliable_delivery: true` is the fix.
 
 **Duplicates.** None while the input keeps running, because it never redelivers. A restart
-before the next accepted batch is the exception: everything fetched since the last commit —
-a rejected batch, and any batch read but not yet acknowledged — is delivered again, as
+before the next accepted batch is the exception: everything fetched since the last commit
+(a rejected batch, and any batch read but not yet acknowledged) is delivered again, as
 section 3, item 4 describes. For time-series data the topic and the timestamp make the repeat
 harmless, but anything that counts or appends is not safe unless it deduplicates. The input
 exposes no `kafka_offset`, so a deduplicator cannot recognise a repeat by its Kafka offset;
-it has to use what the message itself carries — for time-series data, the topic and the
-timestamp.
+it has to use what the message itself carries.
 
 **Order.** Messages for a given UMH topic (the Kafka key) arrive in the order they were
 written; inside UMH Core the UNS topic has a single partition, so the order holds for all
@@ -284,23 +282,24 @@ when the measurement was taken, and the plugin does not read, set or reorder by 
 See the **Time** paragraph above for the `CreateTime` / `LogAppendTime` distinction.
 
 **Errors.** A batch your pipeline rejects is not retried while the input keeps running, and
-there is no dead-letter queue on this path either — but the failure is silent instead of loud:
-once a later batch commits past it, its readings are gone and no metric counts the loss. The
-only trace is an error line in the log (ENG-8191).
+there is no dead-letter queue on this path either. The failure is silent: once a later batch
+commits past it, its readings are gone and no metric counts the loss. The only trace is an
+error line in the log (ENG-8191).
 
 **Limits.** Inside UMH Core the UNS topic has exactly one partition, so two flows sharing a
-`consumer_group` do not share the work — one receives everything and the other receives
+`consumer_group` do not share the work: one receives everything and the other receives
 nothing (ENG-8936). The `kafka_key`
 header spoof above does not exist here: the record key decides the filter and the `umh_topic`
-your pipeline sees, and a producer header named `kafka_key` rides along as ordinary metadata
-that changes nothing. A keyless record, which a `.*` pattern accepts, is delivered with an
-empty `umh_topic` and rejected by the `uns` output, so each one costs its whole batch; with
+your pipeline sees, and a Kafka header named `kafka_key` (some producers set one) is forwarded
+as ordinary metadata and changes nothing. A keyless record, which a `.*` pattern accepts, is
+delivered with an empty `umh_topic` and rejected by the [`uns` output](../output/uns-output.md):
+one such record loses the whole batch it arrived in; with
 the flag, such records are dropped before your pipeline instead. If the flow is down longer
 than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
-yet, and no metric counts their loss. Suited to a flow that must
-keep moving when a message cannot be processed; not suited to a flow that must not lose
-readings. Either way, a restart replays uncommitted readings, so the output must tolerate
-duplicates.
+yet, and no metric counts their loss. The input
+suits a flow that must keep moving when a message cannot be processed; it does not suit a
+flow that must not lose readings. A restart replays uncommitted readings, so the output must
+tolerate duplicates.
 
 The counters in section 6 that describe redelivery do not move on this path.
 
