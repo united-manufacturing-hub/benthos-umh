@@ -197,6 +197,21 @@ test-ads:
 test-bundle:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./cmd/benthos/bundle/...
 
+# third_party/tiktoken-go is its own module, so ./... from the root skips its
+# tests. The check after them fails if github.com/dlclark/regexp2 v1
+# (CVE-2026-77299) is linked into the binary again, for example because the
+# replace in go.mod stopped applying. The tests download the vocabulary files
+# from OpenAI into TIKTOKEN_CACHE_DIR, which CI caches between runs.
+.PHONY: test-tiktoken
+test-tiktoken: export TIKTOKEN_CACHE_DIR ?= $(HOME)/.cache/tiktoken
+test-tiktoken: $(GOTESTSUM)
+	@cd third_party/tiktoken-go && $(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(CURDIR)/$(JUNIT_REPORT)) -- -race ./...
+	@deps=$$(go list -deps ./cmd/benthos) || exit 1; \
+	if printf '%s\n' "$$deps" | grep -qx 'github.com/dlclark/regexp2'; then \
+		echo 'github.com/dlclark/regexp2 v1 is linked into cmd/benthos again (CVE-2026-77299); see third_party/tiktoken-go/README.md'; \
+		exit 1; \
+	fi
+
 .PHONY: test-pkg
 test-pkg:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/...

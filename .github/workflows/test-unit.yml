@@ -36,6 +36,15 @@ jobs:
           persist-credentials: false
       - name: Setup Test Environment
         uses: ./.github/actions/setup-test
+      # make test-tiktoken downloads the tokenizer's vocabulary files from
+      # OpenAI. The URLs are in encoding.go, so the cache key changes with them.
+      # With the cache, an outage at OpenAI does not fail the job.
+      - name: Cache tokenizer vocabulary
+        if: ${{ inputs.target == 'tiktoken' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/tiktoken
+          key: tiktoken-vocabulary-${{ hashFiles('third_party/tiktoken-go/encoding.go') }}
       - name: Test
         run: make "test-${TARGET}"
         env:

@@ -224,7 +224,6 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/distribution/reference v0.6.0 // indirect
-	github.com/dlclark/regexp2 v1.11.5 // indirect
 	github.com/dlclark/regexp2/v2 v2.11.0 // indirect
 	github.com/dnephin/pflag v1.0.7 // indirect
 	github.com/docker/go-connections v0.8.2 // indirect
@@ -537,6 +536,9 @@ require (
 
 // Runs github.com/hamba/avro/v2 on its maintained fork; see third_party/hamba-avro.
 replace github.com/hamba/avro/v2 => ./third_party/hamba-avro
+
+// Runs github.com/pkoukk/tiktoken-go on regexp2/v2 (CVE-2026-77299); see third_party/tiktoken-go.
+replace github.com/pkoukk/tiktoken-go => ./third_party/tiktoken-go
 
 // Build gologix from the UMH fork, because upstream gologix drops the CIP additional status words
 // of a refused Forward Open, and the EtherNet/IP input needs them to say why a controller refused it.
