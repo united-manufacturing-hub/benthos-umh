@@ -24,6 +24,13 @@ COPY go.mod go.sum ./
 COPY ./third_party ./third_party
 RUN go mod download
 
+# Build against patched Redpanda Connect (see Makefile patch-connect). The
+# go mod download above has fetched the module, so this step is offline.
+COPY Makefile Makefile.Common ./
+COPY ./scripts ./scripts
+COPY ./patches ./patches
+RUN make patch-connect
+
 COPY ./pkg ./pkg
 COPY ./cmd ./cmd
 COPY ./beckhoff_ads_plugin ./beckhoff_ads_plugin
@@ -43,13 +50,9 @@ COPY ./stream_processor_plugin ./stream_processor_plugin
 COPY ./snowflake_put_plugin ./snowflake_put_plugin
 COPY ./historian_plugin ./historian_plugin
 
+# make build also fails unless the binary is patched (verify-patched).
 ENV CGO_ENABLED=0
-RUN go build \
-    -ldflags "-s -w \
-    -X github.com/redpanda-data/benthos/v4/internal/cli.Version=${APP_VERSION} \
-    -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -o benthos \
-    cmd/benthos/main.go
+RUN make build BENTHOS_BIN=benthos BENTHOS_VERSION="${APP_VERSION}"
 
 FROM scratch AS app
 
