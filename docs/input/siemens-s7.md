@@ -1,177 +1,219 @@
 # Siemens S7
 
-This input is tailored for the S7 communication protocol, facilitating a direct connection with S7-300, S7-400, S7-1200, and S7-1500 series PLCs.
+The Siemens S7 input reads values from S7-300, S7-400, S7-1200 and S7-1500 PLCs over the S7 communication protocol. It sends one message per configured address on every read. The input only reads: it never writes to the PLC.
 
-For more modern PLCs like the S7-1200 and S7-1500 the following two changes need to be done to use them:
+This page describes the configuration, the address format and what each message carries. To process the data, go to [Data types](#data-types), [Dates and times](#dates-and-times) and [Output](#output). To connect a PLC, start at [Configuration](#configuration).
 
-1. "Optimized block access" must be disabled for the DBs we want to access
-2. In the "Protection" section of the CPU Properties, enable the "Permit access with PUT/GET" checkbox
+An S7-1200 or S7-1500 gives out data only after two changes in TIA Portal:
 
-**Configuration**
+1. Turn off "Optimized block access" for each data block you read. The input reads by absolute address, and an optimized block has none.
+2. In the "Protection" section of the CPU properties, select "Permit access with PUT/GET".
+
+## Configuration
+
+The input needs the PLC's network address, the rack and slot of its CPU, and the list of addresses to read.
 
 ```yaml
 input:
   s7comm:
-    tcpDevice: '192.168.0.1' # IP address of the S7 PLC (optionally with port, e.g., '192.168.0.1:102')
-    rack: 0                  # Rack number of the PLC. Defaults to 0
-    slot: 1                  # Slot number of the PLC. Defaults to 1
-    timeBetweenReads: 1s     # Time waited between two attempts to read data from the device. Defaults to 1s
-    batchMaxSize: 480        # DEPRECATED: This field never worked correctly because batches were calculated before connecting to the PLC, so the actual negotiated PDU size was unknown. PDU size is now automatically negotiated during connection.
-    timeout: 10              # Timeout in seconds for connections and requests. Default to 10
-    disableCPUInfo: false    # Set this to true to not fetch CPU information from the PLC
-    addresses:               # List of addresses to read from
-      - "DB1.DW20"     # Accesses a double word at location 20 in data block 1
-      - "DB1.S30.10"   # Accesses a 10-byte string at location 30 in data block 1
+    tcpDevice: '192.168.0.1'
+    rack: 0
+    slot: 1
+    timeBetweenReads: 1s
+    timeout: 10
+    disableCPUInfo: false
+    addresses:
+      - "DB1.DBD20"                  # double word at byte 20 of data block 1
+      - "DB1.DBD24:type=Real"        # Real at byte 24
+      - "DB1.DBB30:type=String[10]"  # String of up to 10 characters at byte 30
 ```
 
-**Configuration Parameters**
+### Configuration parameters
 
-* **tcpDevice**: IP address or hostname of the Siemens S7 PLC, optionally with port (e.g., `192.168.0.1:102`). If no port is specified, the default S7 port 102 is used.
-* **rack**: Identifies the physical location of the CPU within the PLC rack.
-* **slot**: Identifies the specific CPU slot within the rack.
-* **timeBetweenReads**: Time the input waits between two attempts to read data from the device. Takes a duration string with a unit, such as `500ms`, `1s` or `2m`. The units are `ns`, `us`, `ms`, `s`, `m` and `h`. A bare number such as `1000` is rejected at startup. Defaults to `1s`. No upper limit is enforced. A negative value or zero is not a usable interval: the input logs a warning and falls back to `1s`. Low values can overload the PLC.
-* **timeout**: Timeout duration in seconds for connection attempts and read requests.
-* **disableCPUInfo**: Set this to true to not fetch CPU information from the PLC. Should be used when you get the error 'Failed to get CPU information'
-* **addresses**: List of PLC memory addresses to read. See [Address Format](#address-format) below.
+The input takes the following fields. Only `tcpDevice` and `addresses` are required.
 
-## Address Format
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `tcpDevice` | string | required | IP address or hostname of the PLC, optionally with a port, for example `192.168.0.1:102`. Without a port, the input connects to port 102. |
+| `rack` | integer | `0` | Rack of the CPU. |
+| `slot` | integer | `1` | Slot of the CPU in the rack. |
+| `timeBetweenReads` | duration | `1s` | Time between two reads, with a unit: `500ms`, `1s` or `2m`. The input refuses to start on a bare number such as `1000`. Zero or a negative value logs a warning, and the input uses `1s`. Low values can overload the PLC. |
+| `timeout` | integer, seconds | `10` | Timeout for connecting and for each read request. Keep it longer than `timeBetweenReads`: the connection closes after `timeout` seconds without a request, and the input then delivers no data (ENG-9007). |
+| `disableCPUInfo` | boolean | `false` | Set to `true` to skip reading the CPU information. Use it when the log shows `Failed to get CPU information`. |
+| `batchMaxSize` | integer | none | Deprecated and ignored. The input logs a warning when it is not `0`. The input negotiates the PDU size with the PLC when it connects. |
+| `addresses` | list of strings | required | The addresses to read. See [Address format](#address-format). |
 
-Each address tells benthos-umh **where** to read in the PLC memory and **what data type** to expect.
+## Address format
 
-**For Data Blocks** (block number required):
+Each entry in `addresses` is a unified address: a Siemens address, then options as `key=value` pairs after a colon. The Siemens address says where in the PLC memory to read. Write it as TIA Portal shows it, without the leading `%`. The only option, `type`, says which data type the bytes hold.
+
 ```text
-DB<number>.<type><offset>[.<extra>]
+<Siemens address>[:type=<Type>]
+<Siemens address> = <area><size><offset>[.<bit>]
 ```
-Example: `DB1.DW20` — double word at offset 20 in data block 1.
 
-**For all other areas** (no block number):
-```text
-<area>.<type><offset>[.<extra>]
-```
-Example: `PE.W0` — input word at offset 0.
-
-Breaking this down:
+Examples: `DB5.DBD4:type=Real`, `DB5.DBX0.1`, `MW12:type=Int`, `I0.1`.
 
 | Part | What it means | Example |
 |------|---------------|---------|
-| `area` | Memory area in the PLC | `DB`, `MK`, `PE`, `PA`, `C`, `T` |
-| `number` | Which data block (DB only) | `1` in `DB1` (Data Block 1) |
-| `type` | Data type to read | `DW`, `X`, `S`, `R`, etc. |
-| `offset` | Byte position within the area | `20` in `DB1.DW20` (starts at byte 20) |
-| `extra` | Required for some types only | Bit number for `X`, string length for `S` |
+| `area` | Memory area in the PLC | `DB5.DB`, `M`, `I`, `Q` |
+| `size` | Size letter: `X` bit, `B` byte, `W` word, `D` double word | `D` in `DB5.DBD4` |
+| `offset` | Byte position within the area | `4` in `DB5.DBD4` |
+| `bit` | Bit number 0–7, for a bit address only | `1` in `DB5.DBX0.1` |
+| `type` | Data type, optional | `Real` in `DB5.DBD4:type=Real` |
 
-Only **DB** (Data Blocks) uses a block number.
+Without `type=`, the size letter gives the type: `X` is Bool, `B` is Byte, `W` is Word and `D` is DWord.
 
-### Memory Areas
+The input refuses to start if an address contains `%`.
+
+### Memory areas
+
+The area names the part of the PLC memory that an address reads.
 
 | Area | Name | Description | Example |
 |------|------|-------------|---------|
-| `DB` | Data Block | Main data storage — most commonly used | `DB1.DW20` |
-| `PE` | Process Input | Physical inputs (sensors, switches) | `PE.B0` |
-| `PA` | Process Output | Physical outputs (actuators, relays) | `PA.W0` |
-| `MK` | Merker (Flags) | Internal boolean/word flags | `MK.W0` |
-| `C` | Counter | Hardware counters | `C.W0` |
-| `T` | Timer | Hardware timers | `T.W0` |
+| `DB<n>.DB` | Data block | Main data storage, most commonly used | `DB1.DBD20` |
+| `I` | Input | Process image of the inputs (sensors, switches) | `IW0`, `I0.1` |
+| `Q` | Output | Process image of the outputs (actuators, relays) | `QW0`, `Q0.1` |
+| `M` | Bit memory (Merker) | Internal flags and words | `MW10`, `M0.0` |
+| `C<n>` | Counter | Counter `n`, read as a Word | `C5` |
+| `T<n>` | Timer | Timer `n`, read as a Word | `T3` |
 
-### Data Types
+A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
-| Type | Name | Size | Output Type | Extra Required? | Example Address |
-|------|------|------|-------------|-----------------|-----------------|
-| `X` | Bit | 1 bit | `bool` | Yes — bit number (0–7) | `DB1.X5.2` |
-| `B` | Byte | 1 byte | `uint8` | No | `DB1.B10` |
-| `C` | Char | 1 byte | `string` (single character) | No | `DB1.C10` |
-| `W` | Word | 2 bytes | `uint16` | No | `DB1.W20` |
-| `I` | Integer | 2 bytes | `int16` (signed) | No | `DB1.I20` |
-| `DW` | Double Word | 4 bytes | `uint32` | No | `DB1.DW100` |
-| `DI` | Double Integer | 4 bytes | `int32` (signed) | No | `DB1.DI100` |
-| `R` | Real | 4 bytes | `float32` | No | `DB1.R200` |
-| `DT` | Date/Time | 8 bytes | `int64` (Unix nanoseconds) | No | `DB1.DT0` |
-| `S` | String | variable | `string` | Yes — max length (≥ 1) | `DB1.S30.10` |
+### Data types
 
-### The Extra Parameter
+Name a type with `type=`. It must fit the size letter. A type longer than 4 bytes uses `B` and its start byte: `DB5.DBB12:type=LReal` reads 8 bytes from byte 12. This use of `B` is an extension of the Siemens syntax.
 
-Two data types require the extra parameter (the part after the second `.`):
+| Type | Size | Size letter | Value in the message | Example address |
+|------|------|-------------|----------------------|-----------------|
+| `Bool` | 1 bit | `X` | `true` or `false` | `DB1.DBX5.2` |
+| `Byte` | 1 byte | `B` | number 0 to 255 | `DB1.DBB10` |
+| `Char` | 1 byte | `B` | one character | `DB1.DBB10:type=Char` |
+| `Word` | 2 bytes | `W` | number 0 to 65535 | `DB1.DBW20` |
+| `Int` | 2 bytes | `W` | number -32768 to 32767 | `DB1.DBW20:type=Int` |
+| `S5Time` | 2 bytes | `W` | duration in milliseconds, such as `1200` | `DB1.DBW30:type=S5Time` |
+| `Date` | 2 bytes | `W` | text, such as `2026-12-11` | `DB1.DBW36:type=Date` |
+| `DWord` | 4 bytes | `D` | number 0 to 4294967295 | `DB1.DBD100` |
+| `DInt` | 4 bytes | `D` | signed 32-bit number | `DB1.DBD100:type=DInt` |
+| `Real` | 4 bytes | `D` | 32-bit floating-point number; `NaN` and infinity as text | `DB1.DBD200:type=Real` |
+| `TOD` | 4 bytes | `D` | text, such as `12:34:56.789` | `DB1.DBD66:type=TOD` |
+| `LReal` | 8 bytes | `B` | 64-bit floating-point number; `NaN` and infinity as text | `DB1.DBB74:type=LReal` |
+| `LTOD` | 8 bytes | `B` | text, such as `12:34:56.789000000` | `DB1.DBB0:type=LTOD` |
+| `DT` | 8 bytes | `B` | text, such as `2026-12-11T12:34:56.789` | `DB1.DBB24:type=DT` |
+| `LDT` | 8 bytes | `B` | text, such as `2026-12-11T12:34:56.789000000` | `DB1.DBB12:type=LDT` |
+| `DTL` | 12 bytes | `B` | text, such as `2026-12-11T12:34:56.789000000` | `DB1.DBB160:type=DTL` |
+| `String[n]` | n + 2 bytes | `B` | text of up to n characters, n is 1 to 254 | `DB1.DBB86:type=String[20]` |
+| `WString[n]` | 2n + 4 bytes | `B` | text of up to n characters, n is 1 to 16382 | `DB1.DBB112:type=WString[20]` |
 
-**Bit (`X`) — specify which bit (0–7) within the byte:**
-```text
-DB1.X5.2
-       │ └─ bit 2 (third bit, counting from 0)
-       └─── byte offset 5
+Type names are not case-sensitive. Areas and size letters are: write them in capitals, as in `DB1.DBW0`. The input also accepts `Time_Of_Day`, `LTime_Of_Day` and `Date_And_Time` for `TOD`, `LTOD` and `DT`.
+
+An address must fit into one reply from the PLC. The PLC sets the reply size, the PDU size, when the input connects; the input asks for 480 bytes. A reply holds 25 bytes besides the data, so at a PDU size of 240 a `String` holds up to 212 characters and a `WString` up to 105. An address that does not fit stops the input at startup with `exceeds PDU size`.
+
+The same address with the same type may appear only once. Reading the same bytes as two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, is allowed.
+
+The input does not decode SInt, USInt, UInt, UDInt, LInt, ULInt, LWord, Time, LTime and WChar. Read them as the type of the same size, for example `DInt` for `Time` (milliseconds), `Word` for `UInt` or two `DWord` addresses for `LInt`. The error message names the type to use.
+
+### Dates and times
+
+The input sends a date, a time of day or a date and time as ISO 8601 text, as the PLC holds it. The text has no time zone, because the PLC clock has none. It sends a duration (`S5Time`) as a number of milliseconds.
+
+The value does not set the message timestamp. The input sets no timestamp; the [tag processor](../processing/tag-processor.md) stamps each message with the time it processes it.
+
+The input does not check the bytes. Bytes that hold no valid date, such as all zeros, still give a date.
+
+To turn a date and time into Unix milliseconds in a `nodered_js` processor, add the time zone of the PLC clock yourself:
+
+```javascript
+// PLC clock in UTC
+msg.payload = new Date(msg.payload + "Z").getTime();
+// PLC clock at a fixed offset; daylight saving time is not applied
+msg.payload = new Date(msg.payload + "+01:00").getTime();
+return msg;
 ```
-Bit numbering: `0` is the least significant bit, `7` is the most significant.
 
-**String (`S`) — specify the maximum string length:**
-```text
-DB1.S30.10
-        │  └─ max 10 characters
-        └──── byte offset 30
-```
-The PLC stores strings with a 2-byte header (max length + actual length), so `DB1.S30.10` reads 12 bytes starting at offset 30.
-
-All other types must **not** have an extra parameter.
+Do not call `new Date(msg.payload)` without `Z` or an offset. JavaScript then reads the text in the time zone of the benthos-umh process, which differs between hosts. A `Date` such as `2026-12-11` is read as midnight UTC.
 
 ### Examples
 
+These addresses show each memory area and some of the types.
+
 ```yaml
 addresses:
-  # Data Block reads
-  - "DB1.X0.0"      # Bit 0 of byte 0 — a boolean flag
-  - "DB1.DW8"       # Unsigned 32-bit double word at offset 8
-  - "DB1.R16"       # 32-bit float at offset 16
-  - "DB1.S28.50"    # String of up to 50 chars starting at offset 28
+  # Data block reads
+  - "DB1.DBX0.0"                 # Bit 0 of byte 0, a boolean flag
+  - "DB1.DBD8"                   # Unsigned 32-bit double word at byte 8
+  - "DB1.DBD16:type=Real"        # 32-bit float at byte 16
+  - "DB1.DBB28:type=String[50]"  # String of up to 50 characters at byte 28
+  - "DB1.DBB80:type=DTL"         # Date and time at byte 80
 
-  # Process Inputs (PE) — reading from sensors, switches, etc.
-  - "PE.X0.0"       # Input bit 0 — e.g., a digital sensor
-  - "PE.X0.7"       # Input bit 7
-  - "PE.B2"         # Input byte at offset 2
-  - "PE.W4"         # Input word at offset 4 — e.g., an analog sensor value
+  # Inputs (I), reading from sensors, switches and so on
+  - "I0.0"                       # Input bit 0, for example a digital sensor
+  - "IW4"                        # Input word at byte 4, for example an analog value
 
-  # Process Outputs (PA) — reading back output states
-  - "PA.X0.0"       # Output bit 0 — e.g., a relay state
-  - "PA.W0"         # Output word at offset 0
+  # Outputs (Q), reading back output states
+  - "Q0.0"                       # Output bit 0, for example a relay state
 
-  # Merker / Flags (MK)
-  - "MK.X0.0"       # Merker bit — internal boolean flag
-  - "MK.W10"        # Merker word at offset 10
+  # Bit memory (M)
+  - "M0.0"                       # Merker bit, an internal flag
+  - "MW10:type=Int"              # Merker word at byte 10, as a signed number
 ```
+
+### The old address format
+
+The input still reads addresses in the old format, and one input can mix both formats. The old format is deprecated: at startup the input logs a warning for each old address, with the unified address to use instead, where one exists. The old format uses the area names of the Snap7 library: `PE` for inputs, `PA` for outputs and `MK` for bit memory.
+
+```text
+DB<number>.<type><offset>[.<extra>]
+<area>.<type><offset>[.<extra>]
+```
+
+| Old format | Unified address |
+|------------|----------------|
+| `DB1.X5.2` | `DB1.DBX5.2` |
+| `DB1.B10` | `DB1.DBB10` |
+| `DB1.C10` | `DB1.DBB10:type=Char` |
+| `DB1.W20` | `DB1.DBW20` |
+| `DB1.I20` | `DB1.DBW20:type=Int` |
+| `DB1.DW100` | `DB1.DBD100` |
+| `DB1.DI100` | `DB1.DBD100:type=DInt` |
+| `DB1.R200` | `DB1.DBD200:type=Real` |
+| `DB1.DT0` | `DB1.DBB0:type=DT` |
+| `DB1.S30.10` | `DB1.DBB30:type=String[10]` |
+| `MK.X0.0`, `MK.W10` | `M0.0`, `MW10` |
+| `PE.X0.0`, `PE.W0` | `I0.0`, `IW0` |
+| `PA.X0.0`, `PA.W0` | `Q0.0`, `QW0` |
+| `C.W0`, `T.W0` | `C0`, `T0` |
+
+Moving an address from the old format to a unified address changes two things downstream:
+
+* `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it.
+* `DT` changes its value. The old `DB1.DT0` sends Unix nanoseconds as a number. `DB1.DBB0:type=DT` sends text such as `2026-12-11T12:34:56.789`. Unix nanoseconds are too large for a 64-bit floating-point number, so `nodered_js` and the tag processor lose their last digits.
+
+A unified address reads every type as plain bytes and decodes them in benthos-umh, except `Bool`, counters and timers. The old format asks the PLC for typed values. A PLC can refuse such a request with `CPU : Invalid Transport size`. A CPU 1211C did so for the old `DT` in a test on 11 December 2026; its firmware was not recorded.
 
 ### If the PLC refuses an address
 
-If an address points at something the PLC does not give out, the read fails. The likeliest cause is a data block with optimized block access, which the PLC does not give out over PUT/GET. Others are a data block that does not exist and an offset past the end of a block. The log names the address and the PLC's reason, for example `the PLC refused DB99.W0: CPU : Item not available`.
+If an address points at something the PLC does not give out, the read fails. The likeliest cause is a data block with optimized block access, which the PLC does not give out over PUT/GET. Others are a data block that does not exist and an offset past the end of a block. The log names the address and the PLC's reason, for example `the PLC refused DB99.DBW0: CPU : Item not available`.
 
 The input then sends no value for any of its addresses, not only for the refused one, and logs the error on every read. A value for the refused address would be made up. Correct or remove that address: check the block number, the offset and the block's access setting against your PLC project.
 
-### Mapping from TIA Portal
+## Output
 
-When reading addresses from a TIA Portal project, map them like this:
+The input sends one message per address and read. The payload is the value: a number, `true` or `false`, or plain text. Each message carries two metadata fields:
 
-| TIA Portal | benthos-umh | Notes |
-|------------|-------------|-------|
-| `DB1.DBX 5.2` | `DB1.X5.2` | Data bit — drop "DB" prefix from type |
-| `DB1.DBB 10` | `DB1.B10` | Data byte |
-| `DB1.DBW 20` | `DB1.W20` | Data word |
-| `DB1.DBD 100` | `DB1.DW100` | Data double word (unsigned) |
-| `DB1.DBD 100` | `DB1.DI100` | Data double word (signed) — same offset, different type |
-| `DB1.DBD 200` | `DB1.R200` | Data real (float) |
-| `M 0.0` | `MK.X0.0` | Merker bit |
-| `MW 10` | `MK.W10` | Merker word |
-| `I 0.0` | `PE.X0.0` | Input bit |
-| `IW 0` | `PE.W0` | Input word |
-| `Q 0.0` | `PA.X0.0` | Output bit |
-| `QW 0` | `PA.W0` | Output word |
+| Metadata | Value | Example |
+|----------|-------|---------|
+| `s7_address` | The Siemens address, without options. It contains only characters a UNS topic allows, so it can serve as the tag name. Its dots split the topic: `DB5.DBD4` as tag name gives the virtual path `DB5` and the name `DBD4`. | `DB5.DBD4` |
+| `s7_unified_address` | The unified address, exactly as configured. It tells two reads of the same bytes as different types apart. | `DB5.DBD4:type=Real` |
 
-**Output**
+For an address in the old format, both fields hold the address as configured, such as `DB1.DW20`.
 
-Similar to the OPC UA input, this outputs for each address a single message with the payload being the value that was read. To distinguish messages, you can use meta("s7\_address") in a following benthos bloblang processor.
+## Batching behavior
 
-**Batching Behavior**
+The input splits its addresses into requests, because the S7 protocol limits each request:
 
-Addresses are automatically split into batches based on S7 protocol constraints:
+- A request holds at most 20 addresses.
+- The request and its reply must each fit into the PDU size the PLC set when the input connected.
 
-- **Max 20 items per request**: The S7 protocol limits AGReadMulti to 20 addresses per request
-- **PDU size**: The request and response must fit within the negotiated PDU size (typically 240-480 bytes depending on the PLC model)
-
-When more than 20 addresses are configured or the combined data exceeds PDU limits, multiple sequential requests are made. This has implications:
-
-- **Timing**: Addresses in different batches are read at slightly different times, resulting in different timestamps
-- **Performance**: More batches means more round-trips to the PLC, increasing total read time
+With more than 20 addresses, or more data than one reply holds, every read makes several requests one after the other. Addresses in different requests are read at slightly different times, and each extra request adds a round trip to the PLC.
