@@ -168,12 +168,30 @@ var _ = Describe("reliable delivery commit latency", Label("reliable_delivery"),
 		produce(GinkgoT(), addr, rec("umh.v1.acme.latency", `{"v":1}`))
 
 		var mu sync.Mutex
-		var ackedAt time.Time // when the consumer accepted the batch
+		var ackedAt time.Time     // when the consumer accepted the batch
+		var committedAt time.Time // when the acked offset was first seen committed, polled from the ack
 		stop := runReliableDeliveryStream(GinkgoT(), reliableDeliveryInputYAML(addr, group, `.*`), func(_ context.Context, _ service.MessageBatch) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if ackedAt.IsZero() {
 				ackedAt = time.Now()
+				// Poll the broker from the moment of the ack, so the
+				// measurement bounds the commit, not this spec's observation
+				// delay. The poller stops at the first seen commit or after
+				// 30s, outliving the Eventually that asserts on it.
+				go func() {
+					deadline := time.Now().Add(30 * time.Second)
+					for time.Now().Before(deadline) {
+						off, ok, err := committedOffsetE(addr, group)
+						if err == nil && ok && off >= int64(1) {
+							mu.Lock()
+							committedAt = time.Now()
+							mu.Unlock()
+							return
+						}
+						time.Sleep(25 * time.Millisecond)
+					}
+				}()
 			}
 			return nil
 		})
@@ -186,25 +204,22 @@ var _ = Describe("reliable delivery commit latency", Label("reliable_delivery"),
 		}).WithTimeout(20*time.Second).WithPolling(100*time.Millisecond).
 			Should(BeTrue(), "the record never reached the consumer")
 
+		// The 100ms commit_period must land the commit well inside a second
+		// of the ack. The offset is polled from the ack itself, on its own
+		// goroutine, so a delayed spec goroutine cannot inflate the measured
+		// latency: the measurement is the commit's, not the observation's.
+		Eventually(func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return !committedAt.IsZero()
+		}).WithTimeout(20*time.Second).WithPolling(50*time.Millisecond).
+			Should(BeTrue(), "the acked batch's offset was never seen committed; the commit period is 100ms")
+
 		mu.Lock()
 		acked := ackedAt
+		committed := committedAt
 		mu.Unlock()
-
-		// The 100ms commit_period must land the commit well inside a second
-		// of the ack; a failure reports the measured latency.
-		var committedAt time.Time
-		Eventually(func() bool {
-			off, ok, err := committedOffsetE(addr, group)
-			if err != nil || !ok || off < int64(1) {
-				return false
-			}
-			committedAt = time.Now()
-			return true
-		}).WithTimeout(1*time.Second).WithPolling(50*time.Millisecond).
-			Should(BeTrue(), func() string {
-				return fmt.Sprintf("the acked batch's offset was not committed within a second of the ack (the commit period is 100ms); %v elapsed since the ack", time.Since(acked))
-			})
-		latency := committedAt.Sub(acked)
+		latency := committed.Sub(acked)
 		Expect(latency).To(BeNumerically("<", time.Second),
 			func() string {
 				return fmt.Sprintf("commit latency was %v, want < 1s (the commit period is 100ms)", latency)
