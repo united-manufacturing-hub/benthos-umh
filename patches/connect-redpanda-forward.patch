@@ -151,10 +151,10 @@ index 5ac6a4d..b65870a 100644
  func redpandaPartitionAssignmentFromConfig(conf *service.ParsedConfig) ([]kgo.GroupBalancer, error) {
 diff --git a/public/components/kafka/redpandaforward/redpandaforward.go b/public/components/kafka/redpandaforward/redpandaforward.go
 new file mode 100644
-index 0000000..ae3a001
+index 0000000..b131ff5
 --- /dev/null
 +++ b/public/components/kafka/redpandaforward/redpandaforward.go
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +// Copyright 2026 UMH Systems GmbH
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -193,7 +193,8 @@ index 0000000..ae3a001
 +
 +// NewRedpandaInput builds a redpanda input with connect's own constructor,
 +// from a config parsed with a spec of ConfigFields. Records that key_pattern
-+// drops are never delivered; their offsets are still committed.
++// drops are never delivered. With a consumer_group, their offsets are still
++// committed.
 +func NewRedpandaInput(conf *service.ParsedConfig, res *service.Resources) (service.BatchInput, error) {
 +	return kafka.NewRedpandaInputFromConfig(conf, res)
 +}

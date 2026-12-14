@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/franz_reader_ordered.go b/internal/impl/kafka/franz_reader_ordered.go
-index a6c6296..ccafe3b 100644
+index a6c6296..32c9f01 100644
 --- a/internal/impl/kafka/franz_reader_ordered.go
 +++ b/internal/impl/kafka/franz_reader_ordered.go
 @@ -11,12 +11,16 @@
@@ -42,7 +42,7 @@ index a6c6296..ccafe3b 100644
 +// it together with unordered_processing.
 +func FranzReaderOrderedKeyPatternField() *service.ConfigField {
 +	return service.NewStringField(kroFieldKeyPattern).
-+		Description("An RE2 regular expression matched against each record's raw key. Records whose key does not match are dropped before a message is built and are counted in the `" + keyFilteredMetricName + "` metric. Their offsets are still committed, in order with the records that are delivered. A record without a key is matched as an empty key, so it is dropped unless the pattern matches the empty string. Cannot be combined with `unordered_processing`.").
++		Description("An RE2 regular expression matched against each record's raw key. Records whose key does not match are dropped before a message is built and are counted in the `" + keyFilteredMetricName + "` metric. With a consumer_group, their offsets are still committed, in order with the records that are delivered. A record without a key is matched as an empty key, so it is dropped unless the pattern matches the empty string. Cannot be combined with `unordered_processing`.").
 +		Default("").
 +		Advanced()
 +}
