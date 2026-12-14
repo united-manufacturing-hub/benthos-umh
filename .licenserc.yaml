@@ -48,6 +48,8 @@ header:
     - "**/LICENSE"
     - "**/NOTICE"
     - "**/NOTICES"
+    # The local tokenizer source retains its upstream MIT license.
+    - "third_party/tiktoken-go/*.go"
     - "CODEOWNERS"
     - "AUTHORS"
     - "Makefile"
