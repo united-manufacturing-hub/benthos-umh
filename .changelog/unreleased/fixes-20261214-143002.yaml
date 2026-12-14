@@ -1,0 +1,4 @@
+kind: fixes
+body: |-
+  OPC UA input (opcua) in subscription mode: one bad answer from the server could stop data on every subscription until the bridge reconnected; against a server that answers every request at once, the bridge sent requests as fast as it could and kept a CPU core busy; and after a reconnect a value could arrive twice. All three are fixed. (ENG-8404)
+time: 2026-12-14T14:30:02Z
