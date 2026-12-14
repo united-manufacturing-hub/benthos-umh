@@ -252,12 +252,18 @@ rm -rf .connect-patched.lock
 new_checkout
 mkdir .connect-patched.lock
 sh -c 'echo "$$" > .connect-patched.lock/pid'
-chmod a-w . .connect-patched.lock
-rc=0
-out="$(PATCH_CONNECT_LOCK_TIMEOUT=2 "$SCRIPT" 2>&1)" || rc=$?
-check "a takeover that cannot rename the pid file is still subject to the deadline" \
-  "1 1" "$rc $(grep -c 'still held by process' <<< "$out")"
-chmod u+w . .connect-patched.lock
+if [ "$(id -u)" = 0 ]; then
+  # Root ignores the write bits, so the takeover would succeed and the
+  # check would fail for the wrong reason.
+  echo "skip  a takeover that cannot rename the pid file is still subject to the deadline (running as root)"
+else
+  chmod a-w . .connect-patched.lock
+  rc=0
+  out="$(PATCH_CONNECT_LOCK_TIMEOUT=2 "$SCRIPT" 2>&1)" || rc=$?
+  check "a takeover that cannot rename the pid file is still subject to the deadline" \
+    "1 1" "$rc $(grep -c 'still held by process' <<< "$out")"
+  chmod u+w . .connect-patched.lock
+fi
 
 # A lock whose pid is missing or empty comes from a run killed between the
 # mkdir and the pid write, or from one that has not written it yet: it is
@@ -277,6 +283,28 @@ check "a pid-less lock younger than the grace is waited for, not taken over" \
 check "the waiting run leaves the pid-less lock in place" "yes" \
   "$([ -d .connect-patched.lock ] && [ ! -e .connect-patched.lock/pid ] && echo yes)"
 rm -rf .connect-patched.lock
+
+# A pid appearing restarts the grace: a waiter that has seen an owner drops
+# its seen marker, so a later pid-less state — a takeover's write window, say
+# — waits the full grace again instead of claiming at once on a stale marker.
+new_checkout
+mkdir .connect-patched.lock
+sleep 30 &
+holder=$!
+PATCH_CONNECT_LOCK_GRACE=5 PATCH_CONNECT_LOCK_TIMEOUT=60 "$SCRIPT" > out.marker 2>&1 &
+waiter=$!
+sleep 2
+echo "$holder" > .connect-patched.lock/pid
+sleep 3
+check "a waiter that has seen a pid gives up its grace marker" "yes" \
+  "$([ ! -e .connect-patched.lock/seen.$waiter ] && echo yes)"
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+wrc=0
+wait "$waiter" || wrc=$?
+check "the waiter recovers and rebuilds, leaving no lock behind" "0 yes" \
+  "$wrc $([ ! -e .connect-patched.lock ] && echo yes)"
+rm out.marker
 
 # An empty pid file is a token the in-place claim cannot take: the O_EXCL
 # create refuses to clobber the file. After the grace the run must keep

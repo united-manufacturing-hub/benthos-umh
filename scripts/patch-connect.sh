@@ -148,18 +148,27 @@ trap 'exit 143' TERM
 deadline=$(($(date +%s) + LOCK_TIMEOUT))
 until mkdir "$LOCK" 2>/dev/null && (set -o noclobber; echo "$$" > "$LOCK/pid"); do
   owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
+  # A pid means the lock has an owner again: drop any grace marker from an
+  # earlier pid-less period, so a later one waits the full grace again. A
+  # takeover holds the lock pid-less for a moment, and a stale marker must
+  # not let a waiter claim in that window.
+  if [ -n "$owner" ]; then rm -f "$LOCK/seen.$$"; fi
   if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && ! ps -p "$owner" > /dev/null 2>&1; then
     # A dead owner: rename its pid file aside. Of the waiters that observed
     # this owner only one wins the rename; the losers fall through and wait.
     if mv "$LOCK/pid" "$LOCK/pid.stale.$$" 2>/dev/null; then
       if [ "$(cat "$LOCK/pid.stale.$$" 2>/dev/null || true)" = "$owner" ]; then
         # The token names the owner we observed, so the lock is ours: write
-        # our own pid file in place. No other run can create it while we
-        # hold the only pid file.
-        echo "patch-connect: taking over the lock of process $owner, which has exited" >&2
-        (set -o noclobber; echo "$$" > "$LOCK/pid")
+        # our own pid file in place. No other run can create it while we hold
+        # the only pid file; if the write loses a race anyway (the lock was
+        # claimed around us), drop the dead owner's token and wait like any
+        # other loser instead of dying mid-takeover.
+        if (set -o noclobber; echo "$$" > "$LOCK/pid"); then
+          echo "patch-connect: taking over the lock of process $owner, which has exited" >&2
+          rm -f "$LOCK/pid.stale.$$"
+          break
+        fi
         rm -f "$LOCK/pid.stale.$$"
-        break
       fi
       # The pid file was recreated with a live owner's pid while we were
       # looking at it: put it back and wait. If the directory is gone, its
@@ -194,8 +203,12 @@ locked=1
 # from the snapshot and the patches are applied from it, so a patch edited
 # between the two would otherwise go into the copy unhashed. No test can
 # force such a mid-run edit. The absolute path is because git apply runs with
-# -C "$copy", where a relative path would name a file inside the copy.
-snap="$(cd "$(mktemp -d "$CONNECT_VENDOR.tmp.XXXXXX")" && pwd)"
+# -C "$copy", where a relative path would name a file inside the copy. The
+# assignment is split so a failed mktemp aborts before snap is set: on bash
+# builds where cd "" is a silent no-op, one nested assignment would leave
+# snap holding the checkout, which the EXIT trap would then delete.
+snap="$(mktemp -d "$CONNECT_VENDOR.tmp.XXXXXX")"
+snap="$(cd "$snap" && pwd)"
 for p in "${patches[@]}"; do
   cp "$p" "$snap/${p##*/}"
 done
