@@ -157,20 +157,23 @@ The input has two engines and their guarantees differ. This section describes bo
 
 **Delivery and acknowledgement.** At-least-once. A message stays in flight until your pipeline
 acknowledges it; a rejected message is redelivered until it is accepted, and the committed
-offset never moves past it. Offsets are committed at least every 100 milliseconds, and only
-after the whole batch has been acknowledged.
+offset never moves past it. Acknowledged offsets are committed on the engine's 100 ms commit
+schedule; a batch your pipeline rejects holds its partition's commit back until it is
+accepted.
 
 Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
 must tolerate:
 
-- **A restart redelivers everything since the last commit.** Offsets are committed at least
-  every 100 milliseconds, and only after a whole batch has been acknowledged, so at any moment
+- **A restart redelivers everything since the last commit.** Acknowledged offsets are
+  committed on the engine's 100 ms schedule, so at any moment
   the messages your output has already accepted but which are not yet committed will all be
-  delivered again if UMH Core stops. That is not one fetch. In testing, when the commit period
-  was still 5 seconds, 600 messages had been accepted
+  delivered again if UMH Core stops. That is usually one commit period's worth, but it is not a
+  guaranteed bound: a batch the output keeps rejecting holds its partition's commit back, so
+  after a long outage the replay reaches back to the oldest unacknowledged message. In testing,
+  when the commit period was still 5 seconds, 600 messages had been accepted
   downstream with nothing committed, and a restart at that point redelivered all 600; two
-  restarts close together delivered some messages three times. Reason about one commit period
-  of your throughput, not about a batch size. Your output must be idempotent on the *n*th arrival, not
+  restarts close together delivered some messages three times. Reason about the time since the
+  last commit, not about a batch size. Your output must be idempotent on the *n*th arrival, not
   just the second: for time-series data the topic and the timestamp are the key, so rewriting
   the same value is harmless, but anything that counts or appends is not safe. Each message
   carries `kafka_offset` and `kafka_partition` under the flag, so a deduplicator can
@@ -294,7 +297,9 @@ your pipeline sees, and a Kafka header named `kafka_key` (some producers set one
 as ordinary metadata and changes nothing. A keyless record, which a `.*` pattern accepts, is
 delivered with an empty `umh_topic` and rejected by the [`uns` output](../output/uns-output.md):
 one such record loses the whole batch it arrived in; with
-the flag, such records are dropped before your pipeline instead. If the flow is down longer
+the flag, such records are dropped before your pipeline instead, unless they carry a
+`kafka_key` header that matches your patterns (the exception in section 4 still applies). If
+the flow is down longer
 than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
 yet, and no metric counts their loss. The input
 suits a flow that must keep moving when a message cannot be processed; it does not suit a
@@ -362,7 +367,7 @@ What each old metric maps to:
 | `input_uns_poll_errors` | No equivalent. The engine logs poll errors and reconnects; a broker that keeps failing shows up as `input_connection_lost` followed by `input_connection_up`. |
 | `input_uns_batch_processing_time` (one poll and its processing) | No equivalent. `input_latency_ns` measures more: the time from a batch being read until your pipeline acknowledges it. |
 | `input_uns_connection_time` | No equivalent. |
-| `input_uns_records_commit_time` | No equivalent. The engine commits marked offsets on its own 5-second schedule, after the batch has been acknowledged; the commit is asynchronous, so its cost is not part of `input_latency_ns`, which ends at the acknowledgement. |
+| `input_uns_records_commit_time` | No equivalent. The engine commits marked offsets on its own 100 ms schedule, after the batch has been acknowledged; the commit is asynchronous, so its cost is not part of `input_latency_ns`, which ends at the acknowledgement. |
 
 For the standard consumer metrics (throughput, latency, connection state, and consumer-group
 lag), see the Redpanda Connect
