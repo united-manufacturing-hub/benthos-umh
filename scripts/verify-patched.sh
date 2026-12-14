@@ -82,7 +82,13 @@ current="$(vgit rev-parse -q --verify HEAD 2>/dev/null)" ||
   fail "cannot be checked: $CONNECT_VENDOR has no commit (run make patch-connect)"
 [ "$embedded" = "$current" ] ||
   fail "is built against copy $embedded, but $CONNECT_VENDOR is at $current"
-[ -z "$(vgit status --porcelain --ignored --untracked-files=all)" ] ||
+# A failed git status must reject the binary: a corrupt index can leave git
+# log working while status fails with no porcelain output, which would
+# otherwise read as a clean tree. git's own error is dropped: the fail
+# message is the whole explanation.
+tree="$(vgit status --porcelain --ignored --untracked-files=all 2>/dev/null)" ||
+  fail "cannot be checked: git status on $CONNECT_VENDOR failed (run make patch-connect)"
+[ -z "$tree" ] ||
   fail "cannot be checked: $CONNECT_VENDOR has edited or untracked files"
 
 echo "$bin is built against patched $CONNECT_PKG ($current)"

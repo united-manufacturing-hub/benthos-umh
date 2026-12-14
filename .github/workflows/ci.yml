@@ -230,11 +230,6 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
-      # Fetches every module, so make build below finds them in the cache.
-      # retry.sh marks each retry with a warning.
-      - name: Download modules
-        timeout-minutes: 10
-        run: .github/scripts/retry.sh go mod download
       # make build fails unless the binary is built against patched
       # Redpanda Connect (verify-patched).
       - name: Build
@@ -513,6 +508,17 @@ jobs:
     with:
       target: bundle
 
+  test-tiktoken:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: tiktoken
+
   # Posts the JUnit reports of all test jobs as one comment on the pull request.
   # Not part of the required checks: a failure to post must not block a merge.
   test-report:
@@ -536,6 +542,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-tiktoken
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # Using ubuntu-latest here on purpose, since it is faster for artifacts related interactions
     runs-on: ubuntu-latest
@@ -603,6 +610,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-tiktoken
     if: always()
     runs-on: ubuntu-latest
     steps:

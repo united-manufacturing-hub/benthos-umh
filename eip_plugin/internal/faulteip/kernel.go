@@ -40,7 +40,7 @@ var heldStates = map[string]bool{
 
 // ClientSockets returns the number of client sockets, of the connections
 // this server accepted, that the client has not closed, as the kernel sees
-// them. It is a second witness beside [TCPConnection.ClosedByClient],
+// them. It is a second witness beside [Conn.ClosedByClient],
 // independent of the server: it also sees a socket the server dropped while
 // the client still holds its end. A client that closed every socket it opened counts 0.
 //
@@ -61,8 +61,8 @@ func (s *Server) ClientSockets() (int, error) {
 	defer f.Close()
 
 	clientPorts := map[uint]bool{}
-	for _, c := range s.TCPConnections() {
-		clientPorts[uint(c.socket.RemoteAddr().(*net.TCPAddr).Port)] = true
+	for _, c := range s.Conns() {
+		clientPorts[uint(c.conn.RemoteAddr().(*net.TCPAddr).Port)] = true
 	}
 
 	return countHeld(bufio.NewScanner(f), s.Port(), clientPorts)

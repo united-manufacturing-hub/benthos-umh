@@ -10,7 +10,7 @@ benthos-umh extends Benthos (Redpanda Connect) with industrial protocol inputs, 
 
 ## Releases
 
-A bot ([`prepare-release.yml`](.github/workflows/prepare-release.yml)) keeps one release PR open against `staging`, titled "Release vX.Y.Z" (branch `release/next`). It runs `make release-changelog` on every push to `staging`. changie picks the version from the fragments' kinds (`auto` in `.changie.yaml`): `fixes` bumps the patch number, `new` and `improvements` the minor number. Without fragments there is no release PR. Never create a `vX.Y.Z` tag or release by hand.
+A bot ([`prepare-release.yml`](.github/workflows/prepare-release.yml)) keeps one release PR open against `staging`, titled "Release vX.Y.Z" (branch `release/next`). It runs `make release-changelog` on every push to `staging`. changie picks the version from the fragments' kinds (`auto` in `.changie.yaml`): `fixes` and `security` bump the patch number, `action`, `new`, `improvements` and `earlyaccess` the minor number. `action` is deliberately not `major`, because this is a 0.x and `major` would release v1.0.0. Without fragments there is no release PR. Never create a `vX.Y.Z` tag or release by hand.
 
 1. Review the changelog in the PR's diff; CI runs every test, PLC tests included. To fix an entry, fix its fragment on `staging`. To stop the release, request changes.
 2. Approve and merge it with a merge commit. [`release.yml`](.github/workflows/release.yml) ships the commit the PR was generated from: it builds the image and binaries, then tags it, publishes the GitHub Release, moves the image's `X.Y` and `latest` tags, and opens the umh-core version bump PR and the ManagementConsole schema PR.
@@ -35,8 +35,9 @@ make changelog   # installs changie into .tools/ on first use, prompts for kind 
 ./.tools/changie new --kind fixes --body "OPC UA browse no longer stalls on large address spaces (ENG-1234)"
 ```
 
-- Kinds: `new`, `improvements`, `fixes`. They match umh-core's kinds, so the release workflow can copy the fragments into umh-core. File a breaking change under `improvements` and say in the entry what breaks.
-- End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. The release workflow removes it when it copies the entry into umh-core.
+- Kinds: `action`, `new`, `improvements`, `fixes`, `security`, `earlyaccess`. They match umh-core's keys, so the release workflow can copy the fragments into umh-core. Which section an entry belongs in and how it is worded are on [the handbook's changelog page](https://engineering.umh.app/engineering/development-process/how-to-ship/changelog.md).
+- Write the entry only. `.changie.yaml` supplies each section's heading and, for Security updates and Early access, its opening sentence.
+- End the line with the uppercase Linear id in parentheses, e.g. `(ENG-1234)`. An entry that combines several tickets lists them in one pair, e.g. `(ENG-1234, ENG-1235)`. The release workflow removes them when it copies the entry into umh-core.
 - Describe the user-visible change in product language. No "Added"/"Fixed" lead-ins.
 - At release time, the release PR runs `make release-changelog VERSION=vX.Y.Z`, which batches the fragments into `.changelog/<version>.md`, moves them to `.changelog/<version>/` and regenerates `CHANGELOG.md`.
 
@@ -63,9 +64,16 @@ Write each entry like any other one. Start with the component's public name and 
 1. `make patch-connect` stops at the first patch that does not apply. The patches before it are applied in `.connect-patched/`, a throwaway git repository.
 2. In `.connect-patched/`, commit that state (`git add -A -f && git -c user.name=me -c user.email=me@localhost -c commit.gpgsign=false commit -qm base`). Apply the failing patch with `git apply --reject ../patches/<name>.patch` and fix each `.rej` hunk by hand.
 3. Delete the `.rej` files, run `git add -A -f` and write the patch back with `git diff --cached > ../patches/<name>.patch`. Run `make patch-connect` again for the next patch.
-4. Run `make test-connect-patches` and `make build`. `make build` fails if the binary is not patched.
+4. Run `make test-connect-patches`, `make test-connect-upstream` and `make build`. `make build` fails if the binary is not patched. Also run `make test-uns-patched`, which tests the `uns_beta` input against the patched copy; that target is added by #395, on top of these patches, so it exists only once that PR merges.
 
-`go version -m` shows Connect as `=> ./.connect-patched (devel)`, so vulnerability scanners that read the binary or the image do not match it against Connect's advisories. Scanners that read `go.mod` still see the pinned Connect version and match it. Check the [Connect advisories](https://github.com/redpanda-data/connect/security/advisories) for the pinned version by hand.
+A patch that applies is not yet correct. On every bump, read upstream's diff of `internal/impl/kafka/franz_reader_ordered.go`, even when the patches apply cleanly, and keep these rules:
+
+- The offset of every record the key filter drops still reaches the checkpointer. When the last record of a fetch is dropped, a placeholder (`isPlaceholder()`, `m == nil`) keeps its offset and is never delivered. Upstream code that reads `messageWithRecord.m` must handle a placeholder.
+- `pop` acks a batch that holds only placeholders itself, `push` collapses consecutive placeholders into one, and the commit stays behind the revoked-partition check in `releaseLocked`.
+- `connect-redpanda-forward.patch` calls a function that `connect-key-filter.patch` adds, so it must sort after it.
+- Every upstream file a patch touches carries the "Modified by UMH Systems GmbH" notice (Apache-2.0 §4(b)).
+
+`go version -m` shows Connect as `=> ./.connect-patched (devel)`, so vulnerability scanners that read the binary or the image do not match it against Connect's advisories. Scanners that read `go.mod` still see the pinned Connect version and match it. Check the [Connect advisories](https://github.com/redpanda-data/connect/security/advisories) for the pinned version by hand; ENG-8895 owns that check while we carry the patches.
 
 ## Layout
 

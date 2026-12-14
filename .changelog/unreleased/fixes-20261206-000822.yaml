@@ -1,8 +1,0 @@
-kind: fixes
-body: |-
-  Updated dependencies with known vulnerabilities:
-    - franz-go, now v1.22.4 — reachable only through the UNS input and output (uns) and the Kafka components kafka_franz, redpanda (input, output, cache and tracer), redpanda_migrator and ockam_kafka (GHSA-35vj-w9rx-j33h)
-    - franz-go kmsg, now v1.15.3 — reachable only through the same components (GHSA-35vj-w9rx-j33h)
-
-    Update to reduce your attack surface. (ENG-8643)
-time: 2026-12-06T00:08:22.040701836Z

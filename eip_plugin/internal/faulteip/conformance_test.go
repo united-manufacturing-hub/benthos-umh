@@ -60,7 +60,7 @@ func TestSpec_2_3_2_UnsupportedCommandGetsStatus0x0001(t *testing.T) {
 	}
 
 	// the session survives: a request that needs its handle still succeeds
-	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1)})
+	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: forwardOpen(serviceForwardOpen, 1, triad{})})
 	if reply, _, ok := readReply(conn, within); !ok || reply.status != 0 || !c.Open() {
 		t.Fatalf("the unsupported command broke the session: reply ok = %v, status 0x%04X", ok, reply.status)
 	}

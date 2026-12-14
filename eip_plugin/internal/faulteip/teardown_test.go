@@ -94,7 +94,7 @@ func TestAServerErrorFailsTheTest(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 	conn, handle := dialSession(t, srv)
 
-	// a SendRRData too short to carry a service
+	// a SendRRData too short to carry its item count
 	send(t, conn, request{cmd: cmdSendRRData, handle: handle, body: []byte{0, 0, 0, 0}})
 
 	deadline := time.Now().Add(within)
@@ -105,10 +105,7 @@ func TestAServerErrorFailsTheTest(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	tb.runCleanups()
-	if !strings.Contains(tb.errors.String(), "SendRRData request of 4 bytes has no service") {
-		t.Fatalf("the cleanup did not fail the test with the server's error; Errorf got %q", tb.errors.String())
-	}
+	expectCleanupReports(t, tb, "SendRRData request of 4 bytes ends before its item count")
 }
 
 // TestACleanServerPassesTheTest pins the other half: a server that ran into
