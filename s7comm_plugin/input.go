@@ -17,6 +17,7 @@ package s7comm_plugin
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -43,7 +44,8 @@ type input struct {
 }
 
 // readItem is one address to read: the string the user wrote, the item it
-// parses to and the decoder of its type.
+// parses to and the decoder of its type. kind names the type, so that the same
+// bytes may be read as two types but not twice as one.
 type readItem struct {
 	address string
 	decode  decoderFunc
@@ -57,17 +59,11 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 	parsedAddresses := make([]readItem, 0, len(addresses))
 
 	for _, address := range addresses {
-		item, token, err := parseAddress(address)
+		parsed, err := parseReadItem(address)
 		if err != nil {
 			return nil, fmt.Errorf("address %q: %w", address, err)
 		}
-
-		parsedAddresses = append(parsedAddresses, readItem{
-			address: address,
-			decode:  decoderFor(token),
-			kind:    string(token),
-			item:    item,
-		})
+		parsedAddresses = append(parsedAddresses, parsed)
 	}
 
 	// check for duplicates
@@ -85,6 +81,24 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 	}
 
 	return parsedAddresses, nil
+}
+
+// parseReadItem parses one address in the Siemens or the old format.
+func parseReadItem(address string) (readItem, error) {
+	if isUnifiedAddress(address) {
+		item, decode, kind, err := parseAddress(address)
+		if err != nil {
+			return readItem{}, err
+		}
+		return readItem{address: address, decode: decode, kind: kind, item: item}, nil
+	}
+
+	item, token, err := parseDeprecatedAddress(address)
+	if err != nil {
+		return readItem{}, err
+	}
+
+	return readItem{address: address, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
 }
 
 // configSpec defines the configuration options available for the input plugin.
@@ -126,13 +140,15 @@ var configSpec = service.NewConfigSpec().
 		Advanced().
 		Examples(false, true)).
 	Field(service.NewStringListField("addresses").
-		Description("S7 memory addresses to read. Addresses are automatically batched to respect "+
+		Description("Unified addresses to read: a Siemens address as TIA Portal shows it, without the leading %, then options such as :type=Real. Addresses are automatically batched to respect "+
 			"protocol limits (max 20 per request) and PDU size. "+
-			"Format: DB<n>.<type><offset>[.extra] for data blocks, AREA.<type><offset>[.extra] for others. "+
-			"Areas: DB (data block, requires block number), MK (marker), PE (input), PA (output), C (counter), T (timer). "+
-			"Types: X (bit), B (byte), W (word), DW (dword), I (int), DI (dint), R (real), DT (datetime), C (char), S (string). "+
-			"For bits (X), add bit number 0-7. For strings (S), add max length.").
-		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"}))
+			"Format: <area><size><offset>[.<bit>][:type=<Type>], for example DB5.DBD4:type=Real, DB5.DBX0.1, MW12:type=Int, I0.1. "+
+			"Areas: DB<n>.DB (data block), M (bit memory), I (input), Q (output), C<n> (counter), T<n> (timer). "+
+			"Size letters: X (bit, add the bit number 0-7), B (byte), W (word), D (double word). Without type= the size letter gives Bool, Byte, Word or DWord. "+
+			"Types: Bool, Byte, Char, Word, Int, S5Time, Date, DWord, DInt, Real, TOD, LReal, LTOD, DT, LDT, DTL, String[n], WString[n]. "+
+			"A type longer than 4 bytes uses B with its start byte, for example DB5.DBB12:type=LReal. "+
+			"The old format (DB1.DW20, MK.W0, PE.X0.1) is still read.").
+		Examples([]string{"DB5.DBD4:type=Real"}, []string{"DB5.DBX0.1"}, []string{"MW12:type=Int", "M10.1"}, []string{"DB5.DBB20:type=String[20]", "DB3.DBB160:type=DTL"}, []string{"DB1.DW20"}))
 
 // newInput parses the config into an input. It does not connect; Connect does.
 func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
@@ -296,7 +312,11 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 			// Note: Depending on your requirements, you may want to reset the buffer
 			// after creating each message or keep accumulating data in it.
 			msg := service.NewMessage(dataAsBytes)
-			msg.MetaSet("s7_address", item.address)
+			// As ads_unified_address and ads_symbol_name_original: the whole
+			// entry, and the address without its options, which fits a topic.
+			location, _, _ := strings.Cut(item.address, ":")
+			msg.MetaSet("s7_address", location)
+			msg.MetaSet("s7_unified_address", item.address)
 
 			// Append the new message to the msgs slice
 			msgs = append(msgs, msg)

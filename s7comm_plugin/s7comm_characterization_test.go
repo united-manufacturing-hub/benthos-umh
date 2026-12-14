@@ -192,12 +192,12 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 	Describe("the tokens of an address", func() {
 		It("keeps the expression that addresses are matched against", func() {
-			Expect(addressRegexp).To(Equal(
+			Expect(deprecatedAddressRegexp).To(Equal(
 				`^(?P<area>[A-Z]+)(?P<no>[0-9]*)\.(?P<type>[A-Z]+)(?P<start>[0-9]+)(?:\.(?P<extra>.*))?$`))
 		})
 
 		It("knows every type token: it parses, and its value decodes", func() {
-			tokens := tokensOf(typeCodes)
+			tokens := tokensOf(deprecatedTypeCodes)
 			Expect(tokens).To(ConsistOf("X", "B", "C", "S", "W", "I", "DW", "DI", "R", "DT"))
 
 			for _, token := range tokens {
@@ -215,7 +215,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		})
 
 		It("knows every area token", func() {
-			tokens := tokensOf(areaCodes)
+			tokens := tokensOf(deprecatedAreaCodes)
 			Expect(tokens).To(ConsistOf("PE", "PA", "MK", "DB", "C", "T"))
 
 			for _, token := range tokens {
@@ -600,25 +600,19 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 		It("warns about a block number on a non-DB area, and suggests the address without it", func() {
 			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [MK0.W6]")
 
-			Expect(warnings).To(ContainElement(And(ContainSubstring("deprecated format"), ContainSubstring(`"MK.W6"`))))
-		})
-
-		It("keeps the extra part of the address in the suggestion", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [PE1.X0.1]")
-
-			Expect(warnings).To(ContainElement(ContainSubstring(`"PE.X0.1"`)))
+			Expect(warnings).To(ContainElement(And(ContainSubstring("old format"), ContainSubstring(`"MW6"`), ContainSubstring("block number"))))
 		})
 
 		It("does not warn about an address it cannot read, the parser refuses it", func() {
 			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [garbage]")
 
-			Expect(warnings).NotTo(ContainElement(ContainSubstring("deprecated")))
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
-		It("does not warn about a DB address or an address without a block number", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [DB1.W0, MK.W6]")
+		It("does not warn about a unified address", func() {
+			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, C5]")
 
-			Expect(warnings).NotTo(ContainElement(ContainSubstring("deprecated")))
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
 		It("warns that batchMaxSize is ignored", func() {

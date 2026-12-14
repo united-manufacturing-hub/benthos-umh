@@ -1,0 +1,279 @@
+// Copyright 2024 UMH Systems GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package s7comm_plugin
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+)
+
+// This file implements the deprecated address format, such as DB1.DW20 or MK.W6.
+
+const (
+	deprecatedAddressRegexp = `^(?P<` + groupArea + `>[A-Z]+)(?P<` + groupNumber + `>[0-9]*)\.(?P<` + groupType + `>[A-Z]+)(?P<` +
+		groupStart + `>[0-9]+)(?:\.(?P<` + groupExtra + `>.*))?$`
+)
+
+var (
+	deprecatedRegexAddr = regexp.MustCompile(deprecatedAddressRegexp)
+	deprecatedAreaCodes = map[deprecatedAreaToken]int{
+		deprecatedAreaProcessInput:  areaCodeProcessInput,
+		deprecatedAreaProcessOutput: areaCodeProcessOutput,
+		deprecatedAreaMerker:        areaCodeMerker,
+		deprecatedAreaDataBlock:     areaCodeDataBlock,
+		deprecatedAreaCounter:       areaCodeCounter,
+		deprecatedAreaTimer:         areaCodeTimer,
+	}
+	deprecatedTypeCodes = map[deprecatedTypeToken]int{
+		deprecatedTypeBit:      typeCodeBit,
+		deprecatedTypeByte:     typeCodeByte,
+		deprecatedTypeChar:     typeCodeChar,
+		deprecatedTypeString:   typeCodeChar,
+		deprecatedTypeWord:     typeCodeWord,
+		deprecatedTypeInt:      typeCodeInt,
+		deprecatedTypeDWord:    typeCodeDWord,
+		deprecatedTypeDInt:     typeCodeDInt,
+		deprecatedTypeReal:     typeCodeReal,
+		deprecatedTypeDateTime: typeCodeDateTime,
+	}
+)
+
+// deprecatedAddressWarning returns the warning for an address in the old
+// format, with the unified address to use instead, or "" for any other address.
+func deprecatedAddressWarning(address string) string {
+	if isUnifiedAddress(address) || !deprecatedRegexAddr.MatchString(address) {
+		return ""
+	}
+	groups := make(map[string]string)
+	for i, name := range deprecatedRegexAddr.SubexpNames()[1:] {
+		groups[name] = deprecatedRegexAddr.FindStringSubmatch(address)[1:][i]
+	}
+	area := deprecatedAreaToken(groups[groupArea])
+
+	warning := fmt.Sprintf("address %q uses the deprecated old format", address)
+	if suggestion, ok := unifiedAddressOf(area, groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra]); ok {
+		warning += fmt.Sprintf(": use %q instead", suggestion)
+	}
+	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
+		warning += ". The block number is ignored for " + string(area)
+	}
+	if deprecatedTypeToken(groups[groupType]) == deprecatedTypeDateTime {
+		warning += ". The unified address sends text instead of Unix nanoseconds"
+	}
+
+	return warning
+}
+
+// siemensForms are the size letter and type= of each deprecated type token.
+var siemensForms = map[deprecatedTypeToken]struct {
+	letter sizeLetter
+	option string
+}{
+	deprecatedTypeBit:      {sizeBit, ""},
+	deprecatedTypeByte:     {sizeByte, ""},
+	deprecatedTypeChar:     {sizeByte, ":type=Char"},
+	deprecatedTypeWord:     {sizeWord, ""},
+	deprecatedTypeInt:      {sizeWord, ":type=Int"},
+	deprecatedTypeDWord:    {sizeDouble, ""},
+	deprecatedTypeDInt:     {sizeDouble, ":type=DInt"},
+	deprecatedTypeReal:     {sizeDouble, ":type=Real"},
+	deprecatedTypeDateTime: {sizeByte, ":type=DT"},
+	deprecatedTypeString:   {sizeByte, ":type=String[%s]"},
+}
+
+// siemensAreas are the Siemens names of the old areas outside a data block.
+var siemensAreas = map[deprecatedAreaToken]areaToken{
+	deprecatedAreaProcessInput:  areaInput,
+	deprecatedAreaProcessOutput: areaOutput,
+	deprecatedAreaMerker:        areaMerker,
+}
+
+// unifiedAddressOf returns the unified address of the parts of an old address. A
+// counter or timer has one only as a Word.
+func unifiedAddressOf(area deprecatedAreaToken, number string, token deprecatedTypeToken, start string, extra string) (string, bool) {
+	if area == deprecatedAreaCounter || area == deprecatedAreaTimer {
+		return string(area) + start, token == deprecatedTypeWord
+	}
+	form, known := siemensForms[token]
+	if !known {
+		return "", false
+	}
+
+	option := form.option
+	if token == deprecatedTypeString {
+		option = fmt.Sprintf(option, extra)
+	}
+	bit := ""
+	if token == deprecatedTypeBit {
+		bit = "." + extra
+	}
+
+	if area == deprecatedAreaDataBlock {
+		return fmt.Sprintf("DB%s.DB%s%s%s%s", number, form.letter, start, bit, option), true
+	}
+	letter := string(form.letter)
+	if token == deprecatedTypeBit {
+		letter = "" // M0.1, not MX0.1
+	}
+	siemens, known := siemensAreas[area]
+
+	return fmt.Sprintf("%s%s%s%s%s", siemens, letter, start, bit, option), known
+}
+
+// parseDeprecatedAddress parses an address in the deprecated format into the
+// item to request and its type token.
+func parseDeprecatedAddress(address string) (dataItem, deprecatedTypeToken, error) {
+	// Parse the address into the different parts
+	if !deprecatedRegexAddr.MatchString(address) {
+		return dataItem{}, "", fmt.Errorf("invalid address %q", address)
+	}
+	names := deprecatedRegexAddr.SubexpNames()[1:]
+	parts := deprecatedRegexAddr.FindStringSubmatch(address)[1:]
+	if len(names) != len(parts) {
+		return dataItem{}, "", fmt.Errorf("names %v do not match parts %v", names, parts)
+	}
+	groups := make(map[string]string, len(names))
+	for i, n := range names {
+		groups[n] = parts[i]
+	}
+
+	// Check that we do have the required entries in the address
+	if _, found := groups[groupArea]; !found {
+		return dataItem{}, "", errors.New("area is missing from address")
+	}
+
+	if _, found := groups[groupType]; !found {
+		return dataItem{}, "", errors.New("type is missing from address")
+	}
+	if _, found := groups[groupStart]; !found {
+		return dataItem{}, "", errors.New("start address is missing from address")
+	}
+	token := deprecatedTypeToken(groups[groupType])
+
+	// Lookup the item values from names and check the params
+	area := deprecatedAreaToken(groups[groupArea])
+	areaCode, found := deprecatedAreaCodes[area]
+	if !found {
+		return dataItem{}, "", errors.New("invalid area")
+	}
+	typeCode, found := deprecatedTypeCodes[token]
+	if !found {
+		return dataItem{}, "", errors.New("unknown data type")
+	}
+	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
+	var (
+		dbNumber int
+		err      error
+	)
+	switch area {
+	case deprecatedAreaDataBlock:
+		if groups[groupNumber] == "" {
+			return dataItem{}, "", errors.New("DB requires a block number (e.g., DB1.DW20)")
+		}
+		dbNumber, err = strconv.Atoi(groups[groupNumber])
+		if err != nil {
+			return dataItem{}, "", fmt.Errorf("invalid DB number: %w", err)
+		}
+	default:
+	}
+	start, err := strconv.Atoi(groups[groupStart])
+	if err != nil {
+		return dataItem{}, "", fmt.Errorf("invalid start address: %w", err)
+	}
+
+	// Check the amount parameter if any
+	var extra, bit int
+	switch token {
+	case deprecatedTypeString:
+		// We require an extra parameter
+		x := groups[groupExtra]
+		if x == "" {
+			return dataItem{}, "", errors.New("extra parameter required")
+		}
+
+		extra, err = strconv.Atoi(x)
+		if err != nil {
+			return dataItem{}, "", fmt.Errorf("invalid extra parameter: %w", err)
+		}
+		if extra < 1 {
+			return dataItem{}, "", fmt.Errorf("invalid extra parameter %d", extra)
+		}
+	case deprecatedTypeBit:
+		// We require an extra parameter
+		x := groups[groupExtra]
+		if x == "" {
+			return dataItem{}, "", errors.New("extra parameter required")
+		}
+
+		bit, err = strconv.Atoi(x)
+		if err != nil {
+			return dataItem{}, "", fmt.Errorf("invalid extra parameter: %w", err)
+		}
+		if bit < 0 || bit > 7 {
+			// Ensure bit address is valid
+			return dataItem{}, "", fmt.Errorf("invalid extra parameter: bit address %d out of range", bit)
+		}
+	default:
+		if groups[groupExtra] != "" {
+			return dataItem{}, "", errors.New("extra parameter specified but not used")
+		}
+	}
+
+	// Get the required buffer size
+	amount := 1
+	var buflen int
+	switch token {
+	case deprecatedTypeBit, deprecatedTypeByte, deprecatedTypeChar: // 8-bit types
+		buflen = 1
+	case deprecatedTypeWord, deprecatedTypeInt: // 16-bit types
+		buflen = 2
+	case deprecatedTypeDWord, deprecatedTypeDInt, deprecatedTypeReal: // 32-bit types
+		buflen = 4
+	case deprecatedTypeDateTime: // 8-byte
+		buflen = 8
+	case deprecatedTypeString:
+		buflen = extra + stringHeaderLength
+		amount = buflen
+	default:
+		return dataItem{}, "", errors.New("invalid data type")
+	}
+
+	// Setup the data item
+	item := dataItem{
+		AreaCode:   areaCode,
+		TypeCode:   typeCode,
+		Bit:        bit,
+		DBNumber:   dbNumber,
+		ByteOffset: start,
+		Amount:     amount,
+		Data:       make([]byte, buflen),
+	}
+
+	return item, token, nil
+}
+
+// sameRead reports whether two items read the same bytes: the same area, block,
+// offset, bit, type code, amount and buffer size.
+func (i dataItem) sameRead(other dataItem) bool {
+	return i.AreaCode == other.AreaCode &&
+		i.TypeCode == other.TypeCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		i.Bit == other.Bit &&
+		i.Amount == other.Amount &&
+		len(i.Data) == len(other.Data)
+}
