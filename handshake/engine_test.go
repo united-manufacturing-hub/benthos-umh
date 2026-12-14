@@ -451,6 +451,51 @@ func TestRun_RunsOnErrorWhenTheContextIsCancelled(t *testing.T) {
 	}
 }
 
+// A run whose context is already done never touches the machine: the script
+// never started, so there is no transaction to clean up after, and onError
+// would write to a machine the run never asked. The run is refused as
+// transient, so a message still queued at shutdown is safe to attempt again.
+func TestRun_RefusesARunWhoseContextIsAlreadyDone(t *testing.T) {
+	refused := func(t *testing.T, ctx context.Context, want error) {
+		t.Helper()
+		b := &fakeBinding{values: map[string]any{}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.Script = `opcua.write({nodeId: "Apply"}, true); return opcua.success({});`
+			c.OnSuccess = `opcua.write({nodeId: "SuccessMarker"}, true);`
+			c.OnError = `opcua.write({nodeId: "ErrorMarker"}, true);`
+		})
+		res := engine.Run(ctx, map[string]any{})
+		if res.Outcome != Transient {
+			t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+		}
+		if !errors.Is(res.Err, ErrNotStarted) {
+			t.Fatalf("Err does not name the refusal: %v", res.Err)
+		}
+		if !errors.Is(res.Err, want) {
+			t.Fatalf("Err does not name %v: %v", want, res.Err)
+		}
+		// The empty operation log proves neither the script nor a cleanup
+		// ran: a cleanup runs on a live clock, so its writes would be
+		// recorded. ErrNotStarted proves the same for the script, which
+		// would have been interrupted and classified differently.
+		if ops := b.snapshot(); len(ops) != 0 {
+			t.Fatalf("a refused run touched the machine: %v", ops)
+		}
+	}
+
+	t.Run("cancelled before the run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		refused(t, ctx, context.Canceled)
+	})
+
+	t.Run("deadline already expired", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 0)
+		defer cancel()
+		refused(t, ctx, context.DeadlineExceeded)
+	})
+}
+
 // The deadline is configuration, so repeating cannot fix it. A binding
 // that honors its context and returns ctx's own error when the deadline
 // fires mid-operation must not turn that stop into an unmarked, retryable

@@ -382,11 +382,27 @@ var builtinGlobals = sync.OnceValue(func() map[string]bool {
 	return names
 })
 
+// ErrNotStarted marks a run that was refused because its context was already
+// done when Run was called: the machine was never asked for anything, and
+// neither the script nor a cleanup ran. The Result's error wraps the
+// context's own error beside this sentinel, so a caller can tell a
+// cancellation from a deadline.
+var ErrNotStarted = errors.New("the run never started")
+
 // Run executes the handshake once for one message, where msg is the message as the
 // script sees it. Concurrent calls on the same Engine run one after another, because
 // a machine takes one transaction at a time. Canceling ctx ends the run as a deadline
-// does; OnError still runs.
+// does; OnError still runs. A run whose context is already done never starts: it
+// returns Transient with ErrNotStarted, and neither the script nor a cleanup runs.
 func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Result {
+	// A run whose context is already done never touches the machine: the
+	// script cannot send under a dead context, but onError would still
+	// write, on its own live clock, to a machine the script never touched,
+	// and classify would report Persistent for a message that is in fact
+	// safe to run again. The run is refused before any of that can happen.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return failed(Transient, fmt.Errorf("%w: %w", ErrNotStarted, ctxErr))
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
