@@ -154,9 +154,15 @@ var errEnded = errors.New("the script ended")
 type Outcome uint8
 
 const (
+	// Unknown is an outcome that was never set: the zero value, read by a Result
+	// constructed without its outcome. The engine never returns it, and it must
+	// never be treated as Delivered, so a result that forgot its outcome cannot
+	// reach the acknowledgement.
+	Unknown Outcome = iota
+
 	// Delivered is not an error: the machine received the write request and acted on
 	// it, and Result.Data holds what the script returned.
-	Delivered Outcome = iota
+	Delivered
 
 	// Transient means the fault could resolve on its own and the cleanup left the
 	// machine ready, so the message is safe to run again unchanged.

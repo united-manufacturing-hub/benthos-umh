@@ -24,6 +24,23 @@ import (
 	"time"
 )
 
+// The zero value of Outcome is Unknown, not Delivered, so a Result built
+// without its outcome can never read as a delivery: a caller that routes on
+// the outcome would send a failure to the acknowledgement.
+func TestOutcome_ZeroValueIsUnknownNotDelivered(t *testing.T) {
+	var zero Outcome
+	if zero != Unknown {
+		t.Fatalf("the zero Outcome is %v, want Unknown", zero)
+	}
+	if zero == Delivered {
+		t.Fatalf("the zero Outcome reads as Delivered")
+	}
+	var res Result
+	if res.Outcome != Unknown {
+		t.Fatalf("a zero Result has outcome %v, want Unknown", res.Outcome)
+	}
+}
+
 // A fault marked ErrPersistent is persistent; an unmarked error is
 // transient. The outcome follows the fault, not whether the script returned
 // it or a call threw it.

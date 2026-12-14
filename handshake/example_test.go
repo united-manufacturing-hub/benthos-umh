@@ -124,6 +124,8 @@ func Example() {
 	})
 
 	switch res.Outcome {
+	case handshake.Unknown:
+		fmt.Println("no outcome: treat as not delivered")
 	case handshake.Delivered:
 		fmt.Println("delivered:", res.Data)
 	case handshake.Transient:
