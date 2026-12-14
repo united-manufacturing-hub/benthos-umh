@@ -124,6 +124,17 @@ echo extra > .connect-patched/extra.go
 check "a copy with an untracked file fails" 1 "$(run bin/patched)"
 rm .connect-patched/extra.go
 
+# A corrupt index: git log still reads the commit, but git status fails, so
+# the copy cannot be checked; the failure must not read as a clean tree.
+echo broken > .connect-patched/.git/index
+check "a copy whose git status fails is refused with the reason" \
+  "verify-patched: bin/patched cannot be checked: git status on .connect-patched failed (run make patch-connect)" \
+  "$(why bin/patched)"
+# Restore the copy for the checks below: they need the copy the binary was
+# built against. A missing index is rebuilt from the commit by git reset.
+rm .connect-patched/.git/index
+cgit reset -q
+
 # A rebuilt copy, e.g. after a patch changed: the binary has the old commit.
 cgit commit -q --allow-empty -m newer
 check "a binary built against an earlier copy fails" 1 "$(run bin/patched)"

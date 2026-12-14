@@ -68,22 +68,31 @@ copy_subject() {
   git -C .connect-patched --git-dir=.git --work-tree=. log -1 --format=%s 2>/dev/null || true
 }
 
+# The copy's HEAD commit; empty when the copy has none. A rebuild creates a
+# new one even when its subject (the stamp) is the same, so this tells a
+# repair that kept the copy from a rebuild that replaced it.
+copy_commit() {
+  git -C .connect-patched --git-dir=.git --work-tree=. rev-parse HEAD 2>/dev/null || true
+}
+
 # Prints "same" when files $1 and $2 have the same bytes; nothing otherwise,
 # also when one of them is missing.
 same() {
   if cmp -s "$1" "$2"; then echo same; fi
 }
 
-# Runs the script; prints its exit code and whether it rebuilt the copy.
+# Runs the script; prints its exit code and whether it rebuilt the copy. A
+# run that reports the copy current and then rebuilds anyway counts as a
+# rebuild: the reuse path must exit before the rebuild.
 run() {
   local rc=0 out
   out="$("$SCRIPT" 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "$rc failed"
-  elif grep -q 'is current$' <<< "$out"; then
-    echo "$rc reused"
   elif grep -q '^patched ' <<< "$out"; then
     echo "$rc rebuilt"
+  elif grep -q 'is current$' <<< "$out"; then
+    echo "$rc reused"
   else
     echo "$rc unknown"
   fi
@@ -118,6 +127,11 @@ check "a new file that .gitignore matches rebuilds the copy" "0 rebuilt" "$(run)
 rm .connect-patched/ignored.txt
 check "a deleted file rebuilds the copy" "0 rebuilt" "$(run)"
 
+# A corrupt index leaves git log working while git status fails with no
+# porcelain output, which must count as not clean, not as clean.
+echo broken > .connect-patched/.git/index
+check "a copy whose git status fails is rebuilt" "0 rebuilt" "$(run)"
+
 # git apply skips the text before the diff, so the copy's files stay the same:
 # only the patch's bytes change.
 { echo 'Reworded description'; cat patches/b.patch; } > patches/b.patch.new
@@ -135,10 +149,26 @@ echo '// comment' >> go.mod
 check "a changed go.mod rebuilds the copy" "0 rebuilt" "$(run)"
 
 rm go.patched.mod
-check "a missing side modfile rebuilds the copy" "0 rebuilt" "$(run)"
+check "a missing side modfile is regenerated without a rebuild and is valid again" \
+  "0 reused ./.connect-patched" \
+  "$(run) $(go mod edit -json go.patched.mod | sed -n 's/.*"Path": "\(\.\/[^"]*\)".*/\1/p')"
 
 rm go.patched.sum
-check "a missing side sum file rebuilds the copy" "0 rebuilt" "$(run)"
+check "a missing side sum file is regenerated without a rebuild and is a copy of go.sum again" \
+  "0 reused same" "$(run) $(same go.sum go.patched.sum)"
+
+# The side files are compared byte for byte, not searched for the replace:
+# a malformed directive after the valid one must fail the comparison too.
+# The copy is still current, so it is repaired in place, not rebuilt.
+printf '\nreplace example.com/broken =>\n' >> go.patched.mod
+before_commit="$(copy_commit)"
+check "a side modfile that differs beyond the replace is repaired without a rebuild" \
+  "0 reused ./.connect-patched $before_commit" \
+  "$(run) $(go mod edit -json go.patched.mod | sed -n 's/.*"Path": "\(\.\/[^"]*\)".*/\1/p') $(copy_commit)"
+
+echo 'example.com/extra v1.0.0 h1:e=' >> go.patched.sum
+check "a side sum file that differs from go.sum is repaired without a rebuild" \
+  "0 reused same $before_commit" "$(run) $(same go.sum go.patched.sum) $(copy_commit)"
 
 echo 'example.com/x v1.0.0 h1:x=' > go.sum
 check "a changed go.sum rebuilds the copy and the rebuild copies the new go.sum" \
@@ -147,10 +177,13 @@ check "a changed go.sum rebuilds the copy and the rebuild copies the new go.sum"
 echo '# changed' >> "$SCRIPT"
 check "a changed script rebuilds the copy" "0 rebuilt" "$(run)"
 
-# A run interrupted after it wrote go.mod but before the replace.
+# A run interrupted after it copied go.mod but before the replace: the copy is
+# still current, so only the side modfile is regenerated.
 cp go.mod go.patched.mod
-check "a side modfile without the replace rebuilds the copy and the rebuild writes it" \
-  "0 rebuilt 1" "$(run) $(grep -c 'connect-patched' go.patched.mod 2>/dev/null || true)"
+before_commit="$(copy_commit)"
+check "a side modfile without the replace is regenerated without a rebuild and now replaces Connect with the copy" \
+  "0 reused 1 $before_commit" \
+  "$(run) $(grep -c 'connect-patched' go.patched.mod 2>/dev/null || true) $(copy_commit)"
 
 rm -rf .connect-patched/.git
 check "a copy without its .git rebuilds the copy" "0 rebuilt" "$(run)"
@@ -211,6 +244,21 @@ kill "$holder"
 wait "$holder" 2>/dev/null || true
 rm -rf .connect-patched.lock
 
+# A dead owner whose pid file cannot be renamed aside: the lock directory is
+# not writable, so the takeover fails on every attempt. The run must fall
+# through to the deadline and exit, not spin on the retry. The checkout is
+# unwritable too, so a takeover that wrongly succeeded could not have built
+# the copy either; the timeout message pins the path that failed.
+new_checkout
+mkdir .connect-patched.lock
+sh -c 'echo "$$" > .connect-patched.lock/pid'
+chmod a-w . .connect-patched.lock
+rc=0
+out="$(PATCH_CONNECT_LOCK_TIMEOUT=2 "$SCRIPT" 2>&1)" || rc=$?
+check "a takeover that cannot rename the pid file is still subject to the deadline" \
+  "1 1" "$rc $(grep -c 'still held by process' <<< "$out")"
+chmod u+w . .connect-patched.lock
+
 # A lock whose pid is missing or empty comes from a run killed between the
 # mkdir and the pid write, or from one that has not written it yet: it is
 # waited for a grace period and then taken over, leaving nothing behind.
@@ -221,12 +269,24 @@ check "a lock whose pid file is missing is taken over after the grace period" \
 check "the takeover leaves no lock or stale lock directory behind" "" \
   "$(ls -d .connect-patched.lock* 2>/dev/null || true)"
 
+# A pid-less lock younger than the grace is waited for, and left exactly as
+# it was: no pid file is written into it by the waiting run.
 mkdir .connect-patched.lock
-: > .connect-patched.lock/pid
 check "a pid-less lock younger than the grace is waited for, not taken over" \
   "1 failed" "$(PATCH_CONNECT_LOCK_GRACE=5 PATCH_CONNECT_LOCK_TIMEOUT=2 run)"
 check "the waiting run leaves the pid-less lock in place" "yes" \
-  "$([ -d .connect-patched.lock ] && [ -f .connect-patched.lock/pid ] && [ ! -s .connect-patched.lock/pid ] && echo yes)"
+  "$([ -d .connect-patched.lock ] && [ ! -e .connect-patched.lock/pid ] && echo yes)"
+rm -rf .connect-patched.lock
+
+# An empty pid file is a token the in-place claim cannot take: the O_EXCL
+# create refuses to clobber the file. After the grace the run must keep
+# falling through to the deadline instead of spinning on the failed claim,
+# and it must not touch the token it cannot take.
+mkdir .connect-patched.lock
+: > .connect-patched.lock/pid
+check "a lock whose empty pid file cannot be claimed is waited for until the deadline" \
+  "1 failed yes" \
+  "$(PATCH_CONNECT_LOCK_GRACE=1 PATCH_CONNECT_LOCK_TIMEOUT=2 run) $([ -f .connect-patched.lock/pid ] && [ ! -s .connect-patched.lock/pid ] && echo yes)"
 rm -rf .connect-patched.lock
 
 # A git repository the script must not fall through to when the copy has no
