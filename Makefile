@@ -61,15 +61,17 @@ install: install-tools
 clean:
 	rm -rf tmp/bin tmp/benthos-*.zip .tools/*
 
+# GOWORK=off: a go.work above the checkout would make go reject -modfile and
+# resolve the wrong modules for the patched recipes.
 .PHONY: run
 run: patch-connect
-	GOFLAGS="$(PATCHED_GOFLAGS)" go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
+	GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
 
 .PHONY: build
 build: patch-connect
 	@mkdir -p $(dir $(BENTHOS_BIN))
 	@commit=$$(git -C $(CONNECT_VENDOR) --git-dir=.git --work-tree=. rev-parse HEAD) && \
-	GOFLAGS="$(PATCHED_GOFLAGS)" go build \
+	GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go build \
        -ldflags "-s -w \
        -X github.com/redpanda-data/benthos/v4/internal/cli.Version=$(BENTHOS_VERSION) \
        -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$$(date -u +%Y-%m-%dT%H:%M:%SZ) \
@@ -89,14 +91,14 @@ patch-connect:
 # The tests the patches carry (TestUMHPatch*).
 .PHONY: test-connect-patches
 test-connect-patches: patch-connect
-	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -run '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -run '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
 
 # The patched packages' own unit tests, so a patch that breaks an upstream test
 # fails too. The integration tests skip themselves without a broker. Separate
 # from test-connect-patches because the kafka package takes minutes.
 .PHONY: test-connect-upstream
 test-connect-upstream: patch-connect
-	@GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout 15m -skip '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout 15m -skip '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
 
 .PHONY: test-scripts
 test-scripts:
@@ -105,9 +107,17 @@ test-scripts:
 	@scripts/patch-connect.test.sh
 	@scripts/verify-patched.test.sh
 
+# unpatch-connect refuses while a patch-connect run is active: removing its
+# lock would let a second run prepare the copy while the first still works,
+# and the first run's exit trap would remove a later run's lock. A lock whose
+# owner has died does not block the cleanup.
 .PHONY: unpatch-connect
 unpatch-connect:
-	@rm -rf go.patched.* .connect-patched .connect-patched.tmp.* .connect-patched.lock .connect-patched.lock.stale.* && \
+	@if [ -f .connect-patched.lock/pid ] && kill -0 $$(cat .connect-patched.lock/pid) 2>/dev/null; then \
+	  echo "error: a patch-connect run (pid $$(cat .connect-patched.lock/pid)) is active; retry when it finishes" >&2; \
+	  exit 1; \
+	fi
+	@rm -rf go.patched.* .connect-patched .connect-patched.tmp.* .connect-patched.lock && \
 	echo "removed go.patched.*, .connect-patched, its lock and temporary directories; the committed go.mod was never touched"
 
 .PHONY: lint
