@@ -166,9 +166,11 @@ whatever your payload carries. The plugin does not read, set or reorder by event
 
 **Errors.** A batch your pipeline rejects is not retried while the input keeps running, and
 there is no dead-letter queue. Once a later batch commits past it, its readings are gone;
-no metric counts the readings lost. The rejection itself is visible: the output's
-`output_error` counter rises by one for the batch it refused, and the log carries the
-error lines, the input's `Error processing the batch: …` among them.
+no metric counts the readings lost. The rejection itself is visible: a batch the output
+failed to write adds one to the output's `output_error` counter, and a batch refused under
+`error_handling.strict`, because a processor failed one of its messages, counts in
+`output_rejected` instead, one per failed message. The log carries the error lines, the
+input's `Error processing the batch: …` among them.
 
 **Limits.** Inside UMH Core the UNS topic has exactly one partition, so two flows sharing a
 `consumer_group` do not share the work: one receives everything and the other receives
@@ -177,17 +179,19 @@ sees, and a Kafka header named `kafka_key` (some producers set one) is forwarded
 ordinary metadata and changes nothing. A keyless record, which a `.*` pattern accepts, is
 delivered with an empty `umh_topic`. If your pipeline passes that metadata through
 unchanged, the [`uns` output](../output/uns-output.md) refuses the whole batch and writes
-none of it, so one such record loses every reading of the batch it arrived in; a pipeline
-whose processors set a new `umh_topic` — the tag processor in the quick start does — is
-not affected. If the flow is down longer than the UNS topic's retention — on a new UMH
+none of it, so one such record can lose every reading of the batch it arrived in — for
+good once an accepted batch has committed past it; until then, fixing the flow and
+restarting replays the batch (see After a rejection). A pipeline whose processors set a
+new `umh_topic` — the tag processor in the quick start does — is not affected. If the flow is down longer than the UNS topic's retention — on a new UMH
 Core instance seven days, because `umh.messages` uses `cleanup.policy = delete` — the UNS
 deletes the oldest readings the flow has not consumed yet, and no metric counts their
-loss. On an instance kept from an older configuration `umh.messages` is compacted
-instead: readings are not deleted by age, only superseded values are removed, so the
-latest value per topic survives however long the flow was down (see State above). The
-input suits a flow that must keep moving when a message cannot be processed; it does not
-suit a flow that must not lose readings. A restart replays uncommitted readings, so the
-output must tolerate duplicates.
+loss. On an instance kept from an older configuration whose `defaultTopicCleanupPolicy`
+is `compact` (or unset), `umh.messages` is compacted instead: readings are not deleted
+by age, only superseded values are removed, so the latest value per topic survives
+however long the flow was down (see State above). An older instance that sets `delete`
+explicitly keeps the seven-day deletion. The input suits a flow that must keep moving
+when a message cannot be processed; it does not suit a flow that must not lose readings.
+A restart replays uncommitted readings, so the output must tolerate duplicates.
 
 ## 5 Typical end-to-end flow
 
