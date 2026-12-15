@@ -179,7 +179,7 @@ var _ = Describe("Siemens addresses", func() {
 
 	It("gives a notice for an old address without suggesting a unified form the unified parser refuses", func() {
 		notice := deprecatedAddressNotice("DB1.S0.300")
-		Expect(notice).To(ContainSubstring("deprecated old format"))
+		Expect(notice).To(ContainSubstring("uses the old format"))
 		Expect(notice).NotTo(ContainSubstring("use "))
 	})
 

@@ -84,7 +84,7 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 	return parsedAddresses, nil
 }
 
-// parseReadItem parses one address in the Siemens or the old format.
+// parseReadItem parses one unified address or one address in the old format.
 func parseReadItem(address string) (readItem, error) {
 	if isUnifiedAddress(address) {
 		item, decode, kind, err := parseAddress(address)

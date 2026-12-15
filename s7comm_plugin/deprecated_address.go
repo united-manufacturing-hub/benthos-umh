@@ -64,21 +64,21 @@ func deprecatedAddressNotice(address string) string {
 	}
 	area := deprecatedAreaToken(groups[groupArea])
 
-	warning := fmt.Sprintf("address %q uses the deprecated old format", address)
+	notice := fmt.Sprintf("address %q uses the old format", address)
 	// A suggestion the unified parser refuses, such as String[300], is left out.
 	if suggestion, ok := unifiedAddressOf(area, groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra]); ok {
 		if _, _, _, err := parseAddress(suggestion); err == nil {
-			warning += fmt.Sprintf(": use %q instead", suggestion)
+			notice += fmt.Sprintf(": use %q instead", suggestion)
 		}
 	}
 	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
-		warning += ". The block number is ignored for " + string(area)
+		notice += ". The block number is ignored for " + string(area)
 	}
 	if deprecatedTypeToken(groups[groupType]) == deprecatedTypeDateTime {
-		warning += ". The unified address sends text instead of Unix nanoseconds"
+		notice += ". The unified address sends text instead of Unix nanoseconds"
 	}
 
-	return warning
+	return notice
 }
 
 // siemensForms are the size letter and type= of each deprecated type token.
