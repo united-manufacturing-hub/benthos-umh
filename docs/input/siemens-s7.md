@@ -217,3 +217,29 @@ The input splits its addresses into requests, because the S7 protocol limits eac
 - The request and its reply must each fit into the PDU size the PLC set when the input connected.
 
 With more than 20 addresses, or more data than one reply holds, every read makes several requests one after the other. Addresses in different requests are read at slightly different times, and each extra request adds a round trip to the PLC.
+
+## Delivery guarantees
+
+### Delivery and acknowledgement
+
+The input polls: it waits `timeBetweenReads`, reads every address, and waits again. An S7 read carries no acknowledgement, so the input acknowledges nothing to the PLC. A read that completes sends one message per address and hands them to the pipeline as one batch, which the pipeline delivers at least once. A read that fails sends nothing: the values it already read are discarded. The addresses are read again on the next read, so what is lost is that moment's value, not the address. A value that changes and changes back between two reads is missed: polling samples the PLC, it does not subscribe to changes.
+
+### State
+
+The input keeps its state in memory only: the connection, the PDU size the PLC set, and the requests it built from `addresses` when it connected. None of it survives a restart, and the input rebuilds all of it when it connects again. A value is never taken from state, only read fresh from the PLC.
+
+### Time
+
+The input sets no timestamp. Whatever timestamp a message carries is stamped after it leaves the input, for example by the [tag processor](../processing/tag-processor.md), so it is a processing time. The input hands the values to the pipeline right after the read. The requests of one read happen one after another, so values from different requests can come from different PLC cycles. Values that must belong together need a mechanism in the PLC, such as a data block the program holds unchanged while it is read. A date or time the PLC holds is data, as [Dates and times](#dates-and-times) says, and does not set the timestamp. The input checks none of the assumptions for time-series data itself.
+
+### Errors
+
+A request that fails, for example because the connection dropped, ends the read. The input logs `Failed to read batch <n>` and connects again. An address the PLC refuses also ends the read, but the connection stays open. The input then logs `the PLC refused <address>: <reason>` on every read. It sends no value for any address until the address is fixed, as [If the PLC refuses an address](#if-the-plc-refuses-an-address) describes. The input retries nothing within a read and has no dead-letter queue: every read starts fresh.
+
+### Limits
+
+* Polling misses a change that is shorter than `timeBetweenReads`. Do not count events by watching a value change; count them in the PLC and read the counter.
+* One refused address stops every value of the read (ENG-9023).
+* With `timeBetweenReads` longer than `timeout`, the input delivers no data (ENG-9007).
+* Each address must fit into one reply of the PLC, as [Data types](#data-types) describes.
+* The values of a read are held only in memory between the read and their delivery. A crash in that time loses them.
