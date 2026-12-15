@@ -163,7 +163,7 @@ func parseAddress(address string) (dataItem, decoderFunc, string, error) {
 		memory := memoryRegexp.FindStringSubmatch(location)
 		if memory == nil {
 			if rawOptions != "" {
-				return dataItem{}, nil, "", errors.New("options such as type= are allowed only after a Siemens address, such as DB5.DBW2:type=Int, not after the old format")
+				return dataItem{}, nil, "", fmt.Errorf("%q is not a Siemens address, such as DB5.DBW2 or MW12, so it cannot take options such as type=", location)
 			}
 			return dataItem{}, nil, "", errors.New("invalid address")
 		}
@@ -280,9 +280,11 @@ func parseOptions(raw string) (map[string]string, error) {
 
 	for _, option := range strings.Split(raw, ":") {
 		key, value, hasValue := strings.Cut(option, "=")
-		if key != optionType {
+		// Option names ignore case like type names do, so Type=Real works.
+		if !strings.EqualFold(key, optionType) {
 			return nil, fmt.Errorf("unknown option %q, the only option is type", key)
 		}
+		key = optionType
 		if !hasValue || value == "" {
 			return nil, fmt.Errorf("option %q needs a value, such as type=Int", key)
 		}
