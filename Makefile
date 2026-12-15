@@ -267,10 +267,9 @@ test-bundle:
 # third_party/tiktoken-go is its own module, so ./... from the root skips its
 # tests. The check after them fails if github.com/dlclark/regexp2 v1
 # (CVE-2026-77299) is linked into the binary again, for example because the
-# replace in go.mod stopped applying. The tests download the vocabulary files
-# from OpenAI into TIKTOKEN_CACHE_DIR, which CI caches between runs.
+# replace in go.mod stopped applying. The vocabulary files are embedded, so the
+# tests need no network access.
 .PHONY: test-tiktoken
-test-tiktoken: export TIKTOKEN_CACHE_DIR ?= $(HOME)/.cache/tiktoken
 test-tiktoken: $(GOTESTSUM)
 	@cd third_party/tiktoken-go && $(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(CURDIR)/$(JUNIT_REPORT)) -- -race ./...
 	@deps=$$(go list -deps ./cmd/benthos) || exit 1; \
@@ -291,9 +290,9 @@ test-downsampler:
 test-pkg-umh-topic:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/umh/topic/...
 
-.PHONY: test-pkg-compat
-test-pkg-compat:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compat/...
+.PHONY: test-pkg-compatibility
+test-pkg-compatibility:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compatibility/...
 
 .PHONY: bench-pkg-umh-topic
 bench-pkg-umh-topic:
