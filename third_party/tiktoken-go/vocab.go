@@ -43,9 +43,10 @@ var builtinVocabularies = map[string]vocabulary{
 	},
 }
 
-// embeddedVocabulary returns the embedded vocabulary for blobpath. ok is false
-// when blobpath is not a built-in vocabulary URL.
-func embeddedVocabulary(blobpath string) (contents []byte, ok bool, err error) {
+// embeddedVocabulary returns the embedded vocabulary for blobpath and whether
+// blobpath is a built-in vocabulary URL. The error is non-nil only when
+// blobpath is built-in and its embedded copy cannot be served.
+func embeddedVocabulary(blobpath string) ([]byte, bool, error) {
 	v, ok := builtinVocabularies[blobpath]
 	if !ok {
 		return nil, false, nil
@@ -59,7 +60,7 @@ func embeddedVocabulary(blobpath string) (contents []byte, ok bool, err error) {
 		return nil, true, fmt.Errorf("tiktoken: decompress embedded %s: %w", v.file, err)
 	}
 	defer zr.Close()
-	contents, err = io.ReadAll(zr)
+	contents, err := io.ReadAll(zr)
 	if err != nil {
 		return nil, true, fmt.Errorf("tiktoken: decompress embedded %s: %w", v.file, err)
 	}
