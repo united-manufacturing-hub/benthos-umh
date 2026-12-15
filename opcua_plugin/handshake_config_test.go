@@ -24,10 +24,11 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
-// These are the deprecation-path tests: the deprecated read-back
-// fields and the programmable handshake live under the same `handshake` key,
-// a config that sets both is refused, and a config that sets only the deprecated
-// fields keeps the deprecated read-back's behavior and defaults.
+// These are the deprecation-path tests: the deprecated read-back fields
+// live in their own `readback` block next to the programmable `handshake`
+// block, a config that sets both is refused, and a config that sets only
+// the readback fields keeps the deprecated read-back's behavior and
+// defaults.
 
 // parseOutputForTest runs one output config through the same parse the
 // stream builder performs, and returns the constructed output.
@@ -40,24 +41,24 @@ func parseOutputForTest(t *testing.T, yamlConfig string) (*OPCUAOutput, error) {
 	return newOPCUAOutput(conf, service.MockResources())
 }
 
-// deprecatedHandshakeYAML is a config that sets only the deprecated fields.
-const deprecatedHandshakeYAML = `
+// readbackYAML is a config that sets only the deprecated read-back fields.
+const readbackYAML = `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: true
   readbackTimeoutMs: 3000
   maxWriteAttempts: 3
   timeBetweenRetriesMs: 500
 `
 
-// A config with only the deprecated fields parses into the deprecated read-back's
+// A config with only the readback fields parses into the deprecated read-back's
 // fields, unchanged.
 func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) {
-	output, err := parseOutputForTest(t, deprecatedHandshakeYAML)
+	output, err := parseOutputForTest(t, readbackYAML)
 	if err != nil {
 		t.Fatalf("a config with only the deprecated fields must still parse: %v", err)
 	}
@@ -78,7 +79,7 @@ func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) 
 	}
 }
 
-// A partial deprecated config gets the deprecated defaults for the fields it omits.
+// A partial readback config gets the deprecated defaults for the fields it omits.
 func TestHandshakeConfig_PartialDeprecatedFieldsGetTheDeprecatedDefaults(t *testing.T) {
 	output, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
@@ -86,7 +87,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: false
 `)
 	if err != nil {
@@ -106,15 +107,25 @@ handshake:
 	}
 }
 
-// A config with no handshake block at all gets the deprecated defaults.
-func TestHandshakeConfig_NoHandshakeBlockGetsTheDeprecatedDefaults(t *testing.T) {
+// A config with no readback block at all gets the deprecated defaults, and
+// so does an empty one; an empty handshake block is just a config that
+// wrote no programmable field, which is the same thing.
+func TestHandshakeConfig_NoReadbackBlockGetsTheDeprecatedDefaults(t *testing.T) {
 	for name, yamlConfig := range map[string]string{
-		"no handshake block": `
+		"no readback block": `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
+`,
+		"empty readback block": `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+readback: {}
 `,
 		"empty handshake block": `
 endpoint: "opc.tcp://localhost:4840"
@@ -200,32 +211,30 @@ handshake:
 	defer output.handshakeEngine.Close()
 }
 
-// A config that sets a deprecated field and a programmable field is refused, and the error
-// names the two that conflict.
+// A config that sets a readback field and a handshake field is refused, and
+// the error names the two that conflict, with their blocks.
 func TestHandshakeConfig_DeprecatedAndProgrammableFieldsConflict(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
+readback:
   enabled: true
   readbackTimeoutMs: 2000
+handshake:
   script: |
     return opcua.success({});
 `)
 	if err == nil {
-		t.Fatal("a config that sets both shapes must be refused")
+		t.Fatal("a config that sets both blocks must be refused")
 	}
-	for _, want := range []string{"enabled", "script"} {
+	for _, want := range []string{"readback.enabled", "handshake.script"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error must name the conflicting field %q: %v", want, err)
 		}
 	}
 }
 
-// Every deprecated field conflicts with every programmable one, and each pair is named.
+// Every readback field conflicts with every handshake field, and each pair
+// is named.
 func TestHandshakeConfig_EveryDeprecatedFieldConflictsWithEveryProgrammableOne(t *testing.T) {
 	// One type-valid value per field, so the pair is refused for the
 	// conflict, not for its shape.
@@ -247,23 +256,59 @@ func TestHandshakeConfig_EveryDeprecatedFieldConflictsWithEveryProgrammableOne(t
 		for _, field := range programmableFields {
 			yamlConfig := `
 endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
+readback:
   ` + deprecated + `: ` + values[deprecated] + `
+handshake:
   ` + field + `: ` + values[field] + `
 `
 			_, err := parseOutputForTest(t, yamlConfig)
 			if err == nil {
-				t.Errorf("handshake.%s with handshake.%s must be refused", deprecated, field)
+				t.Errorf("readback.%s with handshake.%s must be refused", deprecated, field)
 				continue
 			}
 			if !strings.Contains(err.Error(), deprecated) || !strings.Contains(err.Error(), field) {
 				t.Errorf("the error must name both %q and %q: %v", deprecated, field, err)
 			}
 		}
+	}
+}
+
+// A read-back field still written under the handshake key, where it lived
+// before the blocks split, is refused with the field's new home rather than
+// dropped: dropping it would silently turn the read-back, on by default,
+// back on.
+func TestHandshakeConfig_AReadBackFieldUnderHandshakeNamesItsNewHome(t *testing.T) {
+	for name, yamlConfig := range map[string]string{
+		"enabled": `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  enabled: false
+`,
+		"maxWriteAttempts": `
+endpoint: "opc.tcp://localhost:4840"
+nodeMappings:
+  - nodeId: "ns=2;s=Setpoint"
+    valueFrom: "value"
+    dataType: "Int32"
+handshake:
+  maxWriteAttempts: 3
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseOutputForTest(t, yamlConfig)
+			if err == nil {
+				t.Fatal("a read-back field under handshake must be refused, not dropped")
+			}
+			for _, want := range []string{"readback", name} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error must say %q: %v", want, err)
+				}
+			}
+		})
 	}
 }
 
@@ -340,7 +385,7 @@ handshake:
 func TestHandshakeConfig_DeprecatedPathStillRequiresNodeMappings(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
-handshake:
+readback:
   enabled: true
 `)
 	if err == nil {
@@ -420,12 +465,9 @@ handshake:
 func TestHandshakeConfig_StreamBuilder(t *testing.T) {
 	bothBlocks := `
 endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
+readback:
   enabled: true
+handshake:
   script: |
     return opcua.success({});
 `
@@ -434,7 +476,7 @@ handshake:
 		yaml    string
 		wantErr bool
 	}{
-		{name: "only deprecated fields builds", yaml: deprecatedHandshakeYAML},
+		{name: "only readback fields builds", yaml: readbackYAML},
 		{name: "only programmable fields builds", yaml: programmableHandshakeYAML},
 		{name: "both is refused", yaml: bothBlocks, wantErr: true},
 		{
@@ -537,7 +579,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: true
   `+tc.yaml+`
 `)
@@ -567,7 +609,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: true
   ` + field + `: ` + value + `
 `
@@ -615,7 +657,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: false
   readbackTimeoutMs: `+value+`
 `)
@@ -640,7 +682,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-handshake:
+readback:
   enabled: false
   maxWriteAttempts: 1
   timeBetweenRetriesMs: `+value+`

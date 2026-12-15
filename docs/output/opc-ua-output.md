@@ -27,7 +27,7 @@ This enables use cases such as:
 
 > **Deprecation notice**
 >
-> The read-back fields of `handshake` below (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) are deprecated. They still work. `nodeMappings` is not deprecated. To check that the machine acted on a write, use the [programmable handshake](#the-programmable-handshake) instead. A config cannot combine the deprecated read-back fields with the programmable handshake, or `nodeMappings` with a script.
+> The read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) are deprecated. They still work, but they have moved from `handshake` into their own `readback` block: a config that still names one of them under `handshake` does not start (see [Migrating from the deprecated read-back](#migrating-from-the-deprecated-read-back)). A config that omits `readback` keeps the read-back with its defaults, exactly as before. `nodeMappings` is not deprecated. To check that the machine acted on a write, use the [programmable handshake](#the-programmable-handshake) instead. A config cannot set a `readback` field together with a field of the programmable handshake, or `nodeMappings` with a script.
 
 ```yaml
 output:
@@ -49,7 +49,7 @@ output:
         valueFrom: "enable_flag"
         dataType: "Boolean"     # OPC UA data type (required)
 
-    handshake:
+    readback:
       enabled: true               # enable read-back
       readbackTimeoutMs: 2000     # how long to wait for the new value to appear
 
@@ -82,11 +82,12 @@ The OPC UA output plugin supports the following commonly used data types for wri
 | Field                              | Description                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **nodeMappings** (array)           | <p>List of nodes to write to, each with:<br>- <code>nodeId</code>: The OPC UA Node ID, e.g., <code>"ns=2;s=MyVariable"</code><br>- <code>valueFrom</code>: The JSON field name (string) in your message containing the final value.<br>- <code>dataType</code>: The OPC UA data type for the value (e.g., <code>"Boolean"</code>, <code>"Int32"</code>, <code>"Double"</code>, etc.)</p> |
-| **handshake**                      | (Optional) Holds either the deprecated read-back fields below or the fields of the [programmable handshake](#the-programmable-handshake), never both.                                                                                                                                                                                                                                                     |
-| **handshake.enabled**              | **Deprecated.** Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
-| **handshake.readbackTimeoutMs**    | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads: above an hour it is a unit mistake far more often than an intention. With `enabled: false` the value is not used and not checked.                                                                                                        |
-| **handshake.maxWriteAttempts**     | **Deprecated.** Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
-| **handshake.timeBetweenRetriesMs** | **Deprecated.** Delay between write attempts (default 1000 ms). With `maxWriteAttempts` above 1, a negative value or one above 3600000 (one hour) is refused when the config loads. With one attempt the delay is not used and not checked.                                                                                                                                                                                                                                                                             |
+| **handshake**                      | (Optional) Holds the fields of the [programmable handshake](#the-programmable-handshake) below, and nothing else: the deprecated read-back fields have moved into their own `readback` block.                                                                                                                                                                                                                                                     |
+| **readback**                       | (Optional) Holds the deprecated read-back fields below. A config that omits the block gets their defaults. A config cannot set one of these fields together with a field of the programmable handshake.                                                                                                                                                                                                                                             |
+| **readback.enabled**               | **Deprecated.** Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
+| **readback.readbackTimeoutMs**     | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads: above an hour it is a unit mistake far more often than an intention. With `enabled: false` the value is not used and not checked.                                                                                                        |
+| **readback.maxWriteAttempts**      | **Deprecated.** Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
+| **readback.timeBetweenRetriesMs**  | **Deprecated.** Delay between write attempts (default 1000 ms). With `maxWriteAttempts` above 1, a negative value or one above 3600000 (one hour) is refused when the config loads. With one attempt the delay is not used and not checked.                                                                                                                                                                                                                                                                             |
 
 ***
 
@@ -115,7 +116,7 @@ output:
         valueFrom: "enable_flag"
         dataType: "Boolean"
 
-    handshake:
+    readback:
       enabled: true
       readbackTimeoutMs: 2000
       maxWriteAttempts: 3
@@ -144,12 +145,12 @@ By default, the plugin **reads back** each node it wrote to confirm the new valu
 1. **Benthos Message ACK**: If the read-back fails or times out, the output plugin fails. Benthos will _not_ acknowledge the message upstream, and you can configure fallback or retry strategies.
 2. **Consistent Setpoints**: If the OPC UA server discards or modifies the value, you’ll see an immediate error.
 
-> **Disable** the read-back by setting `handshake.enabled: false` if you prefer no check (faster, but less safe).
+> **Disable** the read-back by setting `readback.enabled: false` if you prefer no check (faster, but less safe).
 
 **Example**: If you disable the read-back:
 
 ```yaml
-handshake:
+readback:
   enabled: false
 ```
 
@@ -171,7 +172,7 @@ The programmable handshake runs your machine's handshake for every message. You 
 
 What happens to a message the output hands back depends on the bridge's input. Some inputs retry it without limit, a persistent one included, which holds up later messages. The `uns` input does not retry it at all: the message is lost once a later message is acknowledged. [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue) shows how to retry a limited number of times and keep every message that still fails.
 
-After every run, one of two cleanup blocks runs: `onSuccess` after a delivery, and `onError` after every other run. `onError` runs even when the script was stopped at its deadline (`maxScriptRuntimeMs`), or interrupted because the output is stopping, so the machine is not left half-way through the handshake.
+After every run, one of two cleanup blocks runs: `onSuccess` after a delivery, and `onError` after every other run. `onError` runs even when the script was stopped at its deadline (`maxScriptRuntimeMs`), or interrupted because the output is stopping, so the machine is not left half-way through the handshake. The one exception is a write that arrives while the output is already stopping: that run is refused before it starts, and neither the script nor a cleanup runs, because the machine was never asked for anything.
 
 > **A handshake does not prove which server answered.** The script trusts whatever server answers on `endpoint`. Anyone who can reach that address can pose as the machine and confirm a handshake the machine never saw. The output checks the server only with all three of these settings:
 >
@@ -377,7 +378,7 @@ This example does not make a repeated message harmless. If the connection drops 
 
 The output never retries a run by itself. It hands the message back with an error, and the bridge decides what happens next. When a run has an outcome, the error text starts with `handshake ended transient:` or `handshake ended persistent:`. A message that never reached the script, because the output could not connect, has no such prefix, and neither has a run interrupted because the output is stopping.
 
-The outcome has no field of its own yet. A `fallback` directly around the output puts the error text into the metadata field `fallback_error` of the message it passes on, so the next output can route on the prefix. A `retry` between them, as in the example below, replaces the error with `message failed to reach a target destination` once it runs out, and the prefix is lost.
+The outcome of a message the output hands back has no field of its own yet. A `fallback` directly around the output puts the error text into the metadata field `fallback_error` of the message it passes on, so the next output can route on the prefix. A `retry` between them, as in the example below, replaces the error with `message failed to reach a target destination` once it runs out, and the prefix is lost.
 
 What happens next depends on the bridge's input:
 
@@ -429,7 +430,7 @@ So choose `max_retries` and `backoff` to cover the longest time the machine can 
 
 A deadline must be between 1 and 3600000 (one hour). There is no way to turn a deadline off, because a cleanup block without one could stall the output forever with nothing in the log.
 
-The `handshake` block holds the settings for both ways of checking a write. It holds either the deprecated read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) or the fields above, never both. Only the fields you write count: the defaults of the deprecated read-back fields do not conflict with `script`.
+The `handshake` block holds the fields above, and nothing else: the deprecated read-back has moved into its own `readback` block (see [Basic Configuration](#basic-configuration)). A config that sets a `readback` field together with one of the fields above does not start.
 
 ### Refused at startup
 
@@ -437,14 +438,14 @@ The output does not start, and the error says why, when:
 
 - `script`, `onSuccess` or `onError` does not compile;
 - a field of the programmable handshake is set, but `script` is missing or empty;
-- a deprecated read-back field and a field of the programmable handshake are both set;
+- a `readback` field and a field of the programmable handshake are both set;
 - `nodeMappings` and a field of the programmable handshake are both set;
 - neither `script` nor a `nodeMappings` entry is set;
 - a deadline is below 1 or above 3600000;
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
 - it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
-- `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000 while `handshake.enabled` is true, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000 while `handshake.maxWriteAttempts` is above 1.
+- `readback.maxWriteAttempts` is below 1, `readback.readbackTimeoutMs` is below 1 or above 3600000 while `readback.enabled` is true, or `readback.timeBetweenRetriesMs` is below 0 or above 3600000 while `readback.maxWriteAttempts` is above 1.
 
 A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
@@ -624,7 +625,7 @@ The script ends by returning one of four endings: `success`, `error_not_ready`, 
 
 | How the run ended | Outcome | What the bridge should do |
 |---|---|---|
-| `return opcua.success(obj)` | delivered | Nothing. The message is acknowledged. `obj` is optional, and is written only to the output's debug log. |
+| `return opcua.success(obj)` | delivered | Nothing. The message is acknowledged. `obj` is optional, and goes to the output's sync response (see [The delivered run's result](#the-delivered-runs-result)). |
 | `return opcua.error_not_ready()` | transient | Retry later. The machine is busy or not in remote mode, which is a normal answer. |
 | `return opcua.error_transient(detail)` | transient | Retry later. |
 | `return opcua.error_persistent(detail)` | persistent | Send it to the dead-letter queue. |
@@ -635,7 +636,7 @@ The script ends by returning one of four endings: `success`, `error_not_ready`, 
 | A `wait_until` ran out. | transient, or persistent with `{ onTimeout: "persistent" }` | Transient: retry later. Persistent: send it to the dead-letter queue. |
 | The script reached its deadline. | persistent | Send it to the dead-letter queue. The deadline is configuration, so a retry will not help. A `wait_until` that reaches the deadline ends as a wait that ran out instead. |
 | `onError` did not finish. | persistent | Send it to the dead-letter queue. The machine's state is unknown. |
-| `onSuccess` did not finish. | delivered | Nothing. The machine has the data; the failure is logged as a warning. |
+| `onSuccess` did not finish. | delivered | Nothing. The machine has the data; the failure is logged as a warning, and the sync-response copy carries it in its `handshake_cleanup_error` metadata (see [The delivered run's result](#the-delivered-runs-result)). |
 | The message is not a JSON object. | persistent | Send it to the dead-letter queue. The script never runs, and neither does a cleanup block. |
 | Stopping the output interrupted the run. | none | The message is handed back without an outcome. Whether it is retried after the restart depends on the bridge's input. If `onError` did not finish, the run is persistent instead. A run that had already ended keeps its outcome, even if the stop came while `onError` ran. |
 
@@ -644,6 +645,12 @@ These statuses are persistent, because the server gives them again for the same 
 `BadTypeMismatch`, `BadNodeIdUnknown`, `BadNodeIdInvalid`, `BadAttributeIdInvalid`, `BadIndexRangeInvalid`, `BadIndexRangeNoData`, `BadNotWritable`, `BadNotReadable`, `BadOutOfRange`, `BadNotSupported`, `BadNotFound`, `BadObjectDeleted`, `BadWriteNotSupported`, `BadUserAccessDenied`, `BadServiceUnsupported`, `BadMethodInvalid`, `BadArgumentsMissing`, `BadInvalidArgument` and `BadTooManyArguments`.
 
 For a write or `call_method`, every other failing status is transient. A `read` or `wait_until` classifies an *Uncertain* status as [The statuses](#the-statuses) table does, so one that holds, such as `UncertainSensorNotAccurate`, is persistent; every other *Bad* status is transient there too.
+
+### The delivered run's result
+
+On a delivered run, the output adds a copy of the message to Benthos's sync-response store. The copy's payload is the object the script passed to `success()`, or JSON `null` when the script passed none. Its metadata carries `handshake_outcome: delivered`, and, when `onSuccess` did not finish, `handshake_cleanup_error` with the cleanup's error.
+
+A pipeline reads the sync response only where one is set up to read it. Nothing in benthos-umh reads it today, so standalone the copy is ignored. A future `destination` output will publish the copy as `extra.result` of the `_response.success` message.
 
 ### Cleanup blocks
 
@@ -664,11 +671,13 @@ A failed `read`, an *Uncertain* one included, is the exception, because a read c
 
 ### Migrating from the deprecated read-back
 
-The deprecated read-back still works. One thing changes on upgrade: some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000 when `maxWriteAttempts` is above 1. Any other config that uses only the deprecated read-back behaves as before, with one exception: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
+The deprecated read-back still works. Its fields have moved, though: they now live under a `readback` block of their own, no longer under `handshake`. A config that names one of them under `handshake` does not start; move it to `readback`, so `handshake.enabled: false` becomes `readback.enabled: false`. A config that omits the `readback` block keeps the read-back with its defaults, as before.
 
-When you move a config to the programmable handshake, remove `nodeMappings` and every deprecated read-back field (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) from it. The output does not start while one of them is set next to `script`.
+Some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000 when `maxWriteAttempts` is above 1. Otherwise a config that uses only the deprecated read-back behaves as before, with one exception: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
 
-- **A plain write with no check** (`handshake.enabled: false`): use a script that only writes and returns `opcua.success()`.
+When you move a config to the programmable handshake, remove `nodeMappings` and the whole `readback` block. The output does not start while a `readback` field is set together with `script`.
+
+- **A plain write with no check** (`readback.enabled: false`): use a script that only writes and returns `opcua.success()`.
 - **A write with read-back** (`enabled: true`): replace the `nodeMappings` with a script that writes, reads back and compares:
 
   ```yaml
@@ -694,7 +703,7 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
 - **State**: the output keeps nothing about a message. A repeated message runs the script again from the top, and nothing recognizes the repeat. The connection and its settings last as long as the output.
 - **Time**: the output does not read or check timestamps in the message. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. One case is not cut off at the deadline: sending a request to a server that has stopped taking data in. The OPC UA client bounds each chunk it sends only by its own 10-second request timeout, so a large write can run past the deadline by that much per chunk. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
 - **Errors**:
-  - Every run that ends with an outcome is handed back with the outcome in the error text (see [How a run ends](#how-a-run-ends)). A run that stopping the output interrupted, and a message that never reached the script because the output could not connect, are handed back without one. A delivered run is acknowledged, even while the output is stopping.
+  - Every run that does not deliver is handed back with the outcome in the error text (see [How a run ends](#how-a-run-ends)). A run that stopping the output interrupted, and a message that never reached the script because the output could not connect, are handed back without one. A delivered run is acknowledged, even while the output is stopping.
   - The output does not retry, and does not send anything to a dead-letter queue itself. The bridge's input decides, and the `uns` input loses the message (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)).
   - An error quotes at most about 128 bytes of a value that could not be converted. Other text, such as the `detail` a script passes, is not shortened.
   - A lost connection shows up as the error the call hit, such as `EOF` (the server closed the connection) or `write: broken pipe`, and is transient. With `autoReconnect` on, which is the default, the client rebuilds the session, and the reconnect is not logged. With it off, every later write fails until the output is restarted, so retries cannot fix it: one network interruption is enough to stop every write to the machine. Restart the bridge to recover, and set `autoReconnect: true`, or turn on **Auto Reconnect** in the bridge's advanced settings, to keep it from happening again.
@@ -707,7 +716,7 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
   - If nothing on the machine identifies a request, a repeated message can send an old recipe as the answer to a new request.
   - Nothing runs a failed cleanup block again, so the machine stays where the block left it until a person resets it.
   - A run that stopped part-way is not resumed; the message runs again from the top.
-  - The outcome has no field of its own yet. It is only in the error text, which a `fallback` directly around the output passes on in `fallback_error`, and which a `retry` between them replaces once it runs out. The object `success` returns reaches only the debug log.
+  - The outcome of a message the output hands back has no field of its own yet. It is only in the error text, which a `fallback` directly around the output passes on in `fallback_error`, and which a `retry` between them replaces once it runs out. The object `success` returns goes to the sync-response store (see [The delivered run's result](#the-delivered-runs-result)).
 
 ***
 
