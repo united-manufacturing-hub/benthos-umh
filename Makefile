@@ -212,6 +212,10 @@ test-join:
 test-join-redpanda:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./join_plugin/...
 
+.PHONY: test-expand
+test-expand:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./expand_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
