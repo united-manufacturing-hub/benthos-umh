@@ -47,6 +47,7 @@ type input struct {
 type readItem struct {
 	address string
 	decode  decoderFunc
+	kind    string
 	item    dataItem
 }
 
@@ -64,6 +65,7 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 		parsedAddresses = append(parsedAddresses, readItem{
 			address: address,
 			decode:  decoderFor(token),
+			kind:    string(token),
 			item:    item,
 		})
 	}
@@ -74,7 +76,9 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if i == j {
 				continue
 			}
-			if a.item.sameRead(b.item) {
+			// The type token counts too: C.W5 and C.I5 share the counter
+			// transport but decode differently, so they are two tags.
+			if a.kind == b.kind && a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
 		}

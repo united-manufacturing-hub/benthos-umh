@@ -144,6 +144,14 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Expect(err).To(MatchError(`duplicate address "DB6.S86.9"`))
 	})
 
+	It("reads a counter and a timer as Word and as Int, as staging did, but not twice the same way", func() {
+		_, err := parseAddresses([]string{"C.W5", "C.I5", "T.W3", "T.I3"})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = parseAddresses([]string{"C.W5", "C.W5"})
+		Expect(err).To(MatchError(`duplicate address "C.W5"`))
+	})
+
 	DescribeTable("the bytes of a read become a value",
 		func(address, bytesHex string, want any) {
 			parsed, err := parseAddresses([]string{address})
