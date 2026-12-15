@@ -228,6 +228,10 @@ test-reroute:
 test-send-on-trigger:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./send_on_trigger_plugin/...
 
+.PHONY: test-filter
+test-filter:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./filter_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
