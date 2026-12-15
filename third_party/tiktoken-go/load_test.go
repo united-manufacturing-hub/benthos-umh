@@ -1,0 +1,80 @@
+package tiktoken
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// countingTransport fails every request and counts it, so a test can show the
+// loader made none.
+type countingTransport struct{ requests atomic.Int32 }
+
+func (c *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	c.requests.Add(1)
+	return nil, errors.New("network access is not allowed in this test")
+}
+
+// noNetwork routes the default HTTP client through a transport that fails,
+// and points the vocabulary cache at an empty directory, so nothing a previous
+// run downloaded can stand in for the embedded copy.
+func noNetwork(t *testing.T) *countingTransport {
+	t.Helper()
+	transport := &countingTransport{}
+	previous := http.DefaultTransport
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	t.Setenv("TIKTOKEN_CACHE_DIR", t.TempDir())
+	t.Setenv("DATA_GYM_CACHE_DIR", "")
+	return transport
+}
+
+func TestBuiltinEncodingsLoadWithoutNetwork(t *testing.T) {
+	transport := noNetwork(t)
+
+	for _, name := range []string{MODEL_O200K_BASE, MODEL_CL100K_BASE, MODEL_P50K_BASE, MODEL_P50K_EDIT, MODEL_R50K_BASE} {
+		t.Run(name, func(t *testing.T) {
+			enc, err := getEncoding(name)
+			require.NoError(t, err)
+			assert.NotEmpty(t, enc.MergeableRanks)
+		})
+	}
+	assert.Zero(t, transport.requests.Load(), "the loader made a network request")
+}
+
+func TestOtherVocabularyURLsAreRefusedWithoutARequest(t *testing.T) {
+	transport := noNetwork(t)
+
+	for _, url := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"https://example.com/encodings/cl100k_base.tiktoken",
+		"http://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+	} {
+		_, err := NewDefaultBpeLoader().LoadTiktokenBpe(url)
+		assert.ErrorContains(t, err, "does not download vocabularies", url)
+	}
+	assert.Zero(t, transport.requests.Load(), "the loader made a network request")
+}
+
+func TestLocalVocabularyFileStillLoads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tiny.tiktoken")
+	require.NoError(t, os.WriteFile(path, []byte("YQ== 0\nYg== 1\n"), 0o600))
+
+	ranks, err := NewDefaultBpeLoader().LoadTiktokenBpe(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"a": 0, "b": 1}, ranks)
+}
+
+func TestEmbeddedVocabulariesMatchOpenAIHashes(t *testing.T) {
+	for url := range builtinVocabularies {
+		_, ok, err := embeddedVocabulary(url)
+		assert.True(t, ok, url)
+		assert.NoError(t, err, url)
+	}
+}

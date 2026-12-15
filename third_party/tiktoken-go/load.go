@@ -1,85 +1,38 @@
 package tiktoken
 
 import (
-	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/google/uuid"
 )
 
 type BpeLoader interface {
 	LoadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error)
 }
 
+// readFile returns a vocabulary from the copy embedded in the binary when
+// blobpath is one of the built-in vocabulary URLs, and reads blobpath from the
+// local file system otherwise. It never makes a network request: upstream
+// downloaded any http:// or https:// blobpath with http.Get, which Aikido
+// flagged as CWE-918 (ENG-9009) and which kept text_chunker from starting
+// without internet access (ENG-8738). Any other URL is refused.
 func readFile(blobpath string) ([]byte, error) {
-	if !strings.HasPrefix(blobpath, "http://") && !strings.HasPrefix(blobpath, "https://") {
-		file, err := os.Open(blobpath)
-		if err != nil {
-			return nil, err
-		}
-		defer file.Close()
-		return io.ReadAll(file)
-	}
-	// avoiding blobfile for public files helps avoid auth issues, like MFA prompts
-	resp, err := http.Get(blobpath)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
-}
-
-func readFileCached(blobpath string) ([]byte, error) {
 	if blobpath == "" {
 		return nil, fmt.Errorf("blobpath cannot be empty")
 	}
-
-	cacheDir := strings.TrimSpace(os.Getenv("TIKTOKEN_CACHE_DIR"))
-	if cacheDir == "" {
-		cacheDir = strings.TrimSpace(os.Getenv("DATA_GYM_CACHE_DIR"))
+	if contents, ok, err := embeddedVocabulary(blobpath); ok {
+		return contents, err
 	}
-
-	if cacheDir == "" {
-		cacheDir = filepath.Join(os.TempDir(), "data-gym-cache")
+	if strings.HasPrefix(blobpath, "http://") || strings.HasPrefix(blobpath, "https://") {
+		return nil, fmt.Errorf("tiktoken: %s is not a built-in vocabulary, and this build does not download vocabularies", blobpath)
 	}
-
-	cacheKey := fmt.Sprintf("%x", sha1.Sum([]byte(blobpath)))
-	cachePath := filepath.Join(cacheDir, cacheKey)
-	if _, err := os.Stat(cachePath); err == nil {
-		return os.ReadFile(cachePath)
-	}
-
-	contents, err := readFile(blobpath)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := os.MkdirAll(cacheDir, os.ModePerm); err != nil {
-		return nil, fmt.Errorf("failed to create cache directory: %w", err)
-	}
-
-	tmpFilename := fmt.Sprintf("%s.%s.tmp", cachePath, uuid.NewString())
-	if err := os.WriteFile(tmpFilename, contents, 0644); err != nil {
-		return nil, fmt.Errorf("failed to write temporary file: %w", err)
-	}
-
-	if err := os.Rename(tmpFilename, cachePath); err != nil {
-		os.Remove(tmpFilename) // Clean up on failure
-		return nil, fmt.Errorf("failed to rename temporary file: %w", err)
-	}
-
-	return contents, nil
+	return os.ReadFile(blobpath)
 }
 
 func loadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error) {
-	contents, err := readFileCached(tiktokenBpeFile)
+	contents, err := readFile(tiktokenBpeFile)
 	if err != nil {
 		return nil, err
 	}
