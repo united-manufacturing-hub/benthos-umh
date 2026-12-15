@@ -236,6 +236,10 @@ test-filter:
 test-map:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./map_plugin/...
 
+.PHONY: test-aggregate
+test-aggregate:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./aggregate_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
