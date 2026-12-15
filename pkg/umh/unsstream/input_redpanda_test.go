@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +44,10 @@ var (
 	dropComponent  = errclass.NewComponent("uns_stream_drop_test")
 	dropKinds      = DeclareKinds(dropComponent)
 	dropClassifier = dropComponent.Classifier()
+
+	countComponent  = errclass.NewComponent("uns_stream_count_test")
+	countKinds      = DeclareKinds(countComponent)
+	countClassifier = countComponent.Classifier()
 
 	// copyNotLive counts the messages the copy operator got with live false.
 	copyNotLive atomic.Int64
@@ -75,10 +81,26 @@ func (dropOperator) Handle(_ string, _ []byte, live bool) Result {
 	return Result{Outcome: "dropped"}
 }
 
-// Stateless operators against a real Redpanda: the input never reads the
-// messages before its consumer group's offset, emits each message after it
-// once, and commits while the operator emits nothing.
-var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), func() {
+// countOperator is a stateful operator: it counts the messages and emits
+// nothing.
+type countOperator struct {
+	messages int
+}
+
+func (o *countOperator) Handle(string, []byte, bool) Result {
+	o.messages++
+	return Result{Outcome: "counted"}
+}
+
+func (o *countOperator) Stats() string {
+	return fmt.Sprintf("%d messages", o.messages)
+}
+
+// Operators against a real Redpanda: for a stateless operator, the input
+// never reads the messages before its consumer group's offset, emits each
+// message after it once, and commits while the operator emits nothing. It
+// refuses a stateful operator on a compacted umh.messages.
+var _ = Describe("input with Redpanda", Ordered, Label("redpanda"), func() {
 	var (
 		container *redpanda.Container
 		broker    string
@@ -238,5 +260,85 @@ var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), fu
 		// ReadBatch can commit.
 		Eventually(func() int64 { return committed(ctx, "it-drop") }).WithTimeout(5 * time.Second).Should(Equal(last))
 		stop()
+	}, NodeTimeout(time.Minute))
+
+	// policy returns the cleanup.policy of umh.messages.
+	policy := func(ctx context.Context) string {
+		configs, err := admin.DescribeTopicConfigs(ctx, Topic)
+		Expect(err).NotTo(HaveOccurred())
+		topic, err := configs.On(Topic, nil)
+		Expect(err).NotTo(HaveOccurred())
+		for _, c := range topic.Configs {
+			if c.Key == "cleanup.policy" {
+				return c.MaybeValue()
+			}
+		}
+		return ""
+	}
+
+	// setDefaultPolicy sets the cleanup.policy of the topics without their
+	// own, as umh-core does with defaultTopicCleanupPolicy.
+	setDefaultPolicy := func(ctx context.Context, p string) {
+		url, err := container.AdminAPIAddress(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		body := fmt.Sprintf(`{"upsert":{"log_cleanup_policy":%q},"remove":[]}`, p)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url+"/v1/cluster_config", strings.NewReader(body))
+		Expect(err).NotTo(HaveOccurred())
+		resp, err := http.DefaultClient.Do(req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resp.Body.Close()).To(Succeed())
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		Eventually(func() string { return policy(ctx) }).WithTimeout(10 * time.Second).Should(Equal(p))
+	}
+
+	// setTopicPolicy gives umh.messages a cleanup.policy of its own, as the uns
+	// output does when it creates the topic.
+	setTopicPolicy := func(ctx context.Context, p string) {
+		resps, err := admin.AlterTopicConfigs(ctx, []kadm.AlterConfig{{Op: kadm.SetConfig, Name: "cleanup.policy", Value: &p}}, Topic)
+		Expect(err).NotTo(HaveOccurred())
+		for _, r := range resps {
+			Expect(r.Err).NotTo(HaveOccurred())
+		}
+		Eventually(func() string { return policy(ctx) }).WithTimeout(10 * time.Second).Should(Equal(p))
+	}
+
+	// connect connects an input and closes it again, and returns the error of
+	// Connect.
+	connect := func(ctx context.Context, group string, opts Options, newOperator func() Operator) error {
+		conf, err := service.NewConfigSpec().Fields(Fields()...).ParseYAML(fmt.Sprintf("consumer_group: %s\nbroker_address: %s\n", group, broker), nil)
+		Expect(err).NotTo(HaveOccurred())
+		in, err := NewInput(conf, service.MockResources(), opts, newOperator)
+		Expect(err).NotTo(HaveOccurred())
+		if err := in.Connect(ctx); err != nil {
+			return err
+		}
+		return in.Close(ctx)
+	}
+
+	It("refuses a stateful operator on a compacted umh.messages, and says what to change", func(ctx SpecContext) {
+		stateful := Options{Name: "uns_stream_count_test", Classifier: countClassifier, Kinds: countKinds}
+		newCount := func() Operator { return &countOperator{} }
+		stateless := Options{Name: "uns_stream_drop_test", Classifier: dropClassifier, Kinds: dropKinds}
+		newDrop := func() Operator { return dropOperator{} }
+
+		// umh-core without defaultTopicCleanupPolicy in its config.yaml.
+		setDefaultPolicy(ctx, "compact")
+		err := connect(ctx, "it-stateful", stateful, newCount)
+		Expect(err).To(MatchError(HavePrefix("[error_kind=uns_stream_count_test::topic_compacted error_owner=user] ")))
+		Expect(err).To(MatchError(ContainSubstring("Set defaultTopicCleanupPolicy: delete under internal.redpanda.redpandaServiceConfig.topic")))
+		Expect(countClassifier.Classify(err)).To(Equal(countKinds.topicCompacted))
+		Expect(committed(ctx, "it-stateful")).To(Equal(int64(-1)), "a refused input committed")
+		// A stateless operator reads only from its committed offset.
+		Expect(connect(ctx, "it-stateless", stateless, newDrop)).To(Succeed())
+		setDefaultPolicy(ctx, "delete")
+
+		// The policy that the uns output gives umh.messages when it creates it.
+		setTopicPolicy(ctx, "compact,delete")
+		err = connect(ctx, "it-stateful", stateful, newCount)
+		Expect(err).To(MatchError(ContainSubstring("rpk topic alter-config umh.messages --set cleanup.policy=delete")))
+		Expect(countClassifier.Classify(err)).To(Equal(countKinds.topicCompacted))
+
+		setTopicPolicy(ctx, "delete")
+		Expect(connect(ctx, "it-stateful", stateful, newCount)).To(Succeed())
 	}, NodeTimeout(time.Minute))
 })

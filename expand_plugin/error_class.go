@@ -24,7 +24,7 @@ import (
 var (
 	component = errclass.NewComponent("expand")
 
-	inputKinds     = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated
+	inputKinds     = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated, topic_compacted
 	kindNoArray    = component.UserKind("no_array")    // a message of the events tag holds no array in the field
 	kindIndexTaken = component.UserKind("index_taken") // a message already has the field the expand writes the position to
 

@@ -24,7 +24,7 @@ import (
 var (
 	component = errclass.NewComponent("filter")
 
-	inputKinds    = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated
+	inputKinds    = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated, topic_compacted
 	kindNoValue   = component.UserKind("no_value")    // events of a topic have the field missing or null
 	kindWrongType = component.UserKind("wrong_type")  // events of a topic hold a value of a type the condition cannot compare
 	kindInvalid   = component.UserKind("invalid")     // events of a topic have no timestamp_ms in milliseconds

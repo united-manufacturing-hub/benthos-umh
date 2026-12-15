@@ -20,8 +20,9 @@
 // A stateful operator keeps no state of its own. On every start, the input
 // reads umh.messages from its first offset and hands every message to a new
 // operator, which rebuilds its state from them: the retention of the UNS (7
-// days in umh-core) decides how far back the state reaches. A stateless
-// operator reads from where it emits.
+// days in umh-core) decides how far back the state reaches. The input refuses
+// a stateful operator on a compacted umh.messages, which holds only the newest
+// message of each UNS topic. A stateless operator reads from where it emits.
 //
 // The input emits from the offset its consumer group committed on. The
 // messages before it were handled before the restart. A new consumer group
@@ -37,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +46,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
 )
@@ -96,26 +99,29 @@ type Options struct {
 	Name string
 	// Classifier is the classifier of the operator's errclass component.
 	Classifier *errclass.Classifier
-	// Kinds are the Kinds of the errors the input logs itself, declared with
-	// DeclareKinds on the same component.
+	// Kinds are the Kinds of the errors the input logs itself, or returns to
+	// Benthos, declared with DeclareKinds on the same component.
 	Kinds Kinds
 }
 
-// Kinds are the Kinds of the errors an input logs itself.
+// Kinds are the Kinds of the errors an input logs itself, or returns to
+// Benthos.
 type Kinds struct {
 	readFailed     *errclass.Kind
 	commitFailed   *errclass.Kind
 	topicRecreated *errclass.Kind
+	topicCompacted *errclass.Kind
 }
 
-// DeclareKinds declares the Kinds of the errors an input logs itself on the
-// errclass component of its operator. Call it once per component, in the
-// package-level block that declares the component.
+// DeclareKinds declares the Kinds of the errors an input logs itself, or
+// returns to Benthos, on the errclass component of its operator. Call it once
+// per component, in the package-level block that declares the component.
 func DeclareKinds(c *errclass.Component) Kinds {
 	return Kinds{
 		readFailed:     c.UserKind("read_failed"),     // umh.messages cannot be read, e.g. Redpanda is down
 		commitFailed:   c.UserKind("commit_failed"),   // the consumer group offset cannot be committed
 		topicRecreated: c.UserKind("topic_recreated"), // the consumer group is past the end of umh.messages
+		topicCompacted: c.UserKind("topic_compacted"), // a stateful operator cannot rebuild its state from a compacted umh.messages
 	}
 }
 
@@ -157,6 +163,7 @@ func NewInput(conf *service.ParsedConfig, mgr *service.Resources, opts Options, 
 		newOperator: newOperator,
 		stateful:    stateful,
 		kinds:       opts.Kinds,
+		classifier:  opts.Classifier,
 		log:         errclass.NewLogger(mgr, opts.Classifier),
 		count:       mgr.Metrics().NewCounter(opts.Name+"_messages", "outcome"),
 	}
@@ -172,6 +179,7 @@ type input struct {
 	newOperator func() Operator
 	stateful    bool
 	kinds       Kinds
+	classifier  *errclass.Classifier
 	log         *errclass.Logger
 	count       *service.MetricCounter
 
@@ -189,9 +197,10 @@ type input struct {
 	committedAt time.Time  // when ReadBatch last tried to commit
 }
 
-// Connect finds the offsets to read from and to emit from, commits the
-// offsets to emit from that the consumer group has not committed, and starts
-// reading umh.messages with a new operator.
+// Connect finds the offsets to read from and to emit from, refuses a
+// compacted umh.messages for a stateful operator, commits the offsets to emit
+// from that the consumer group has not committed, and starts reading
+// umh.messages with a new operator.
 func (in *input) Connect(ctx context.Context) error {
 	clientID := "benthos-umh-" + in.name
 	query, err := kgo.NewClient(kgo.SeedBrokers(in.broker), kgo.ClientID(clientID))
@@ -200,6 +209,9 @@ func (in *input) Connect(ctx context.Context) error {
 	}
 	admin := kadm.NewClient(query)
 	offsets, err := in.offsetsAtStart(ctx, admin)
+	if err == nil && in.stateful {
+		err = in.checkNotCompacted(ctx, admin)
+	}
 	if err == nil {
 		// Without this commit, a new consumer group that is killed before
 		// its first commit starts at the end again, and never handles the
@@ -295,6 +307,41 @@ func (in *input) offsetsAtStart(ctx context.Context, admin *kadm.Client) (startO
 		}
 	})
 	return s, nil
+}
+
+// checkNotCompacted refuses a umh.messages whose cleanup.policy compacts it.
+// Compaction keeps only the newest message of each UNS topic, so a stateful
+// operator would rebuild its state from another history than the one it
+// handled live.
+func (in *input) checkNotCompacted(ctx context.Context, admin *kadm.Client) error {
+	configs, err := admin.DescribeTopicConfigs(ctx, Topic)
+	if err != nil {
+		return fmt.Errorf("reading the config of %s: %w", Topic, err)
+	}
+	topic, err := configs.On(Topic, nil)
+	if err == nil {
+		err = topic.Err
+	}
+	if err != nil {
+		return fmt.Errorf("reading the config of %s: %w", Topic, err)
+	}
+	for _, c := range topic.Configs {
+		policy := c.MaybeValue()
+		if c.Key != "cleanup.policy" || !strings.Contains(policy, "compact") {
+			continue
+		}
+		// umh-core sets the policy of the topics without their own. The uns
+		// output creates umh.messages with its own policy, which that
+		// setting does not change.
+		fix := "Set defaultTopicCleanupPolicy: delete under internal.redpanda.redpandaServiceConfig.topic in the config.yaml of umh-core"
+		if c.Source == kmsg.ConfigSourceDynamicTopicConfig {
+			fix = "The topic has this policy of its own: in the umh-core container, run rpk topic alter-config " + Topic + " --set cleanup.policy=delete"
+		}
+		return in.classifier.EnrichForLog(in.kinds.topicCompacted.Errorf(
+			"%s has cleanup.policy %s: Redpanda keeps only the newest message of each UNS topic, so the %s input cannot rebuild its state from it. %s",
+			Topic, policy, in.name, fix))
+	}
+	return nil
 }
 
 // ReadBatch reads umh.messages in order and returns what the operator emits

@@ -24,7 +24,7 @@ import (
 var (
 	component = errclass.NewComponent("send_on_trigger")
 
-	inputKinds     = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated
+	inputKinds     = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated, topic_compacted
 	kindLateChange = component.UserKind("late_change") // a value reached the UNS after triggers it applies to
 
 	classifier = component.Classifier()
