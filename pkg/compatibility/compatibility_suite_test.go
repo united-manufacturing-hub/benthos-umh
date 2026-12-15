@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package compat_test
+package compatibility_test
 
 import (
 	"testing"
@@ -21,7 +21,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func TestCompat(t *testing.T) {
+func TestCompatibility(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Compat Suite")
+	RunSpecs(t, "Compatibility Suite")
 }
