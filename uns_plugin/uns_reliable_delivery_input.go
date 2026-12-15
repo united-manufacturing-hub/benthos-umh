@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -185,6 +186,20 @@ func (i *reliableDeliveryInput) keepMatching(batch service.MessageBatch) service
 		// The legacy implementation sets kafka_msg_key to the raw key, so
 		// a pipeline that reads it keeps getting []byte either way.
 		msg.MetaSetMut("kafka_msg_key", []byte(key))
+		// The legacy implementation sets kafka_timestamp_ms as a decimal
+		// string, connect as an int64, so a mapping that reads
+		// @kafka_timestamp_ms would get another type after the switch. A
+		// producer header of that name has already replaced connect's value
+		// (a string, or []byte after setHeadersAsBytes); only its type is
+		// restored here, not the record timestamp.
+		if ts, ok := msg.MetaGetMut("kafka_timestamp_ms"); ok {
+			switch v := ts.(type) {
+			case int64:
+				msg.MetaSetMut("kafka_timestamp_ms", strconv.FormatInt(v, 10))
+			case []byte:
+				msg.MetaSetMut("kafka_timestamp_ms", string(v))
+			}
+		}
 		// Strip connect's internal header slice so it does not round-trip
 		// into downstream Kafka headers.
 		msg.MetaDelete(rpcnKafkaHeadersKey)

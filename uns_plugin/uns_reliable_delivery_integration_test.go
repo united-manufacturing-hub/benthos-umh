@@ -355,8 +355,9 @@ var _ = Describe("reliable delivery metadata contract", Label("reliable_delivery
 		Expect(m).To(HaveKey("h-empty"), "empty header must still appear in metadata")
 		Expect(m["h-empty"]).To(Equal(""), "empty header must read back as the empty string")
 
-		// Integer metadata stays a decimal string, not a string(rune).
-		Expect(m["kafka_timestamp_ms"]).To(MatchRegexp(`^\d+$`), "kafka_timestamp_ms must stay a decimal string")
+		// Integer metadata reads back as its decimal through MetaGet, not as a
+		// string(rune). The parity specs below check its type.
+		Expect(m["kafka_timestamp_ms"]).To(MatchRegexp(`^\d+$`), "kafka_timestamp_ms must read back as its decimal")
 		Expect(m).To(HaveKey("kafka_partition"))
 		Expect(m["kafka_partition"]).To(Equal("0"), "kafka_partition must stay its decimal string, not a control character")
 
@@ -1544,6 +1545,17 @@ uns:
 		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"),
 			"umh_topic stays a string: the uns output reads it as one")
 	})
+
+	DescribeTable("delivers kafka_timestamp_ms as a decimal string, as the legacy implementation does",
+		func(group, format string) {
+			m := metaOf(group, format+"  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
+				&kgo.Record{Key: []byte("umh.v1.acme.berlin._historian.a"), Value: []byte(`{"v":1}`), Timestamp: time.UnixMilli(1700000000123)})
+			Expect(m["kafka_timestamp_ms"]).To(Equal("1700000000123"),
+				"a mapping reading @kafka_timestamp_ms must get the legacy string, not connect's int64")
+		},
+		Entry("default metadata_format", "uns-parity-ts-string", ""),
+		Entry("metadata_format: bytes", "uns-parity-ts-bytes", "  metadata_format: bytes\n"),
+	)
 
 	It("delivers a Kafka header as a string under the default metadata_format", func() {
 		m := metaOf("uns-parity-hdr-string", "  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",

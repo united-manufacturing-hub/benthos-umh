@@ -21,6 +21,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // fakeBatchInput returns the queued batches in order and records each ack.
@@ -81,6 +82,35 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(meta(batch[0], "kafka_msg_key")).To(Equal("umh.v1.acme._raw.temp"))
 		_, hasHeaders := batch[0].MetaGet(rpcnKafkaHeadersKey)
 		Expect(hasHeaders).To(BeFalse())
+	})
+
+	It("delivers kafka_timestamp_ms as a decimal string, as the legacy implementation does", func() {
+		msg := keyedMessage("umh.v1.acme._raw.temp")
+		msg.MetaSetMut("kafka_timestamp_ms", int64(1700000000123)) // as connect sets it
+		fake.batches = []service.MessageBatch{{msg}}
+
+		batch, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(1))
+		// MetaGet stringifies, so it would hide an int64.
+		v, ok := batch[0].MetaGetMut("kafka_timestamp_ms")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal("1700000000123"))
+	})
+
+	It("keeps a kafka_timestamp_ms header a string under metadata_format: bytes", func() {
+		input.metadataFormat = MetadataFormatBytes
+		msg := keyedMessage("umh.v1.acme._raw.temp")
+		// Connect has already let the producer header replace its int64.
+		msg.MetaSetMut("kafka_timestamp_ms", "42")
+		msg.MetaSetMut(rpcnKafkaHeadersKey, []kgo.RecordHeader{{Key: "kafka_timestamp_ms", Value: []byte("42")}})
+		fake.batches = []service.MessageBatch{{msg}}
+
+		batch, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(1))
+		v, _ := batch[0].MetaGetMut("kafka_timestamp_ms")
+		Expect(v).To(Equal("42"), "setHeadersAsBytes sets the header as []byte; the engine turns it back into the legacy string")
 	})
 
 	It("drops messages without kafka_key, keyless and non-matching records", func() {
