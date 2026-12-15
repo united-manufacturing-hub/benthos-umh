@@ -380,6 +380,34 @@ func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
 	}
 }
 
+// A Write that arrives while the output is already stopping never starts:
+// the engine refuses it, and the run is handed back the same unclassed,
+// retryable error a mid-run stop produces, without touching the machine.
+func TestRunHandshake_AWriteThatNeverStartsIsHandedBackUnclassed(t *testing.T) {
+	fake := okMachine()
+	output := newHandshakeOutput(t, fake, `
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // already stopped when the Write arrives
+	err := output.runHandshake(ctx, structuredMessage(map[string]any{}))
+	if err == nil {
+		t.Fatal("a run that never started is not a delivery")
+	}
+	var outcome *handshake.OutcomeError
+	if errors.As(err, &outcome) {
+		t.Errorf("a run that never started must not carry a class, it ended %s: %v", outcome.Outcome, err)
+	}
+	if !strings.Contains(err.Error(), "interrupted") || !errors.Is(err, context.Canceled) {
+		t.Errorf("the error must say the stop interrupted the run: %v", err)
+	}
+	if len(fake.ops) != 0 {
+		t.Errorf("the machine must not be touched, it saw %v", fake.ops)
+	}
+}
+
 // A stop does not hide an onError that did not finish: the machine's state is
 // unknown, so the run stays persistent and names the cleanup.
 func TestRunHandshake_AStopKeepsAFailedCleanup(t *testing.T) {
