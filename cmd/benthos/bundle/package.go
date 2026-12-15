@@ -37,5 +37,6 @@ import (
 	_ "github.com/united-manufacturing-hub/benthos-umh/stream_processor_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/tag_processor_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/topic_browser_plugin"
+	_ "github.com/united-manufacturing-hub/benthos-umh/union_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/uns_plugin"
 )
