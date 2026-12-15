@@ -392,8 +392,10 @@ var ErrNotStarted = errors.New("the run never started")
 // Run executes the handshake once for one message, where msg is the message as the
 // script sees it. Concurrent calls on the same Engine run one after another, because
 // a machine takes one transaction at a time. Canceling ctx ends the run as a deadline
-// does; OnError still runs. A run whose context is already done never starts: it
-// returns Transient with ErrNotStarted, and neither the script nor a cleanup runs.
+// does; OnError still runs, unless the script had already reached success: a run the
+// machine confirmed is Delivered and runs OnSuccess instead, however its context
+// ended afterwards. A run whose context is already done never starts: it returns
+// Transient with ErrNotStarted, and neither the script nor a cleanup runs.
 func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Result {
 	// A run whose context is already done never touches the machine: the
 	// script cannot send under a dead context, but onError would still
