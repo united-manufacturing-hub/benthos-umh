@@ -68,13 +68,13 @@ func TestOtherVocabularyURLsAreRefusedWithoutARequest(t *testing.T) {
 	assert.Zero(t, transport.requests.Load(), "the loader made a network request")
 }
 
-func TestLocalVocabularyFileStillLoads(t *testing.T) {
+// The file exists, so the error proves the loader refused to read it.
+func TestLocalVocabularyFileIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tiny.tiktoken")
 	require.NoError(t, os.WriteFile(path, []byte("YQ== 0\nYg== 1\n"), 0o600))
 
-	ranks, err := NewDefaultBpeLoader().LoadTiktokenBpe(path)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]int{"a": 0, "b": 1}, ranks)
+	_, err := NewDefaultBpeLoader().LoadTiktokenBpe(path)
+	require.ErrorContains(t, err, "is not a built-in vocabulary")
 }
 
 func TestEmbeddedVocabulariesMatchOpenAIHashes(t *testing.T) {
