@@ -161,7 +161,7 @@ addresses:
 
 ### The old address format
 
-The input still reads addresses in the old format, and one input can mix both formats. The old format is deprecated: at startup the input logs a warning for each old address, with the unified address to use instead, where one exists. The old format uses the area names of the Snap7 library: `PE` for inputs, `PA` for outputs and `MK` for bit memory.
+The input still reads addresses in the old format, and one input can mix both formats. Use unified addresses in new bridges. At startup the input logs an info line for each old address, with the unified address to use instead, where one exists. The old format uses the area names of the Snap7 library: `PE` for inputs, `PA` for outputs and `MK` for bit memory.
 
 ```text
 DB<number>.<type><offset>[.<extra>]
