@@ -21,7 +21,7 @@ func readFile(blobpath string) ([]byte, error) {
 	if contents, ok, err := embeddedVocabulary(blobpath); ok {
 		return contents, err
 	}
-	return nil, fmt.Errorf("tiktoken: %s is not a built-in vocabulary, and this build does not download vocabularies or read local files", blobpath)
+	return nil, fmt.Errorf("tiktoken: %q is not a built-in vocabulary, and this build does not download vocabularies or read local files", blobpath)
 }
 
 func loadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error) {
