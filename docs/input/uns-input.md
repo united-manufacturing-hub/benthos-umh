@@ -81,7 +81,7 @@ input:
 |-------|-------------------|
 | `umh_topic` | **Single regex pattern** against the Kafka key (UMH topic). Default `.*`. Cannot be used with `umh_topics`. |
 | `umh_topics` | **List of regex patterns** against the Kafka key (UMH topic). Preferred for multiple filters. Cannot be used with `umh_topic`. The patterns are combined into one, and a record matching several is delivered once. |
-| `broker_address` | Comma-separated bootstrap list. Default `localhost:9092`. |
+| `broker_address` | Bootstrap broker address. Default `localhost:9092`. A comma-separated list works only with `reliable_delivery: true`; without it, the input reads the whole value as one address. |
 | `consumer_group` | Consumer-group ID (offset tracking). Default `uns_plugin`. Do not share a group between two flows: inside UMH Core the UNS topic has one partition, so only one flow in the group receives anything (see section 5, Limits). |
 | `topic` | **[DEPRECATED]** Use `umh_topic` instead. Still supported for backward compatibility. |
 | `metadata_format` | `string` (default) or `bytes` — whether a Kafka header reaches the pipeline as a string or as raw bytes. |
@@ -136,12 +136,18 @@ input:
     consumer_group: "analytics_reader"
 ```
 
-The flag needs an official benthos-umh release, or a binary built with `make build`. Any other
-build refuses it at startup.
+The flag needs a benthos-umh release that includes it: the first release after v0.21.0 whose
+changelog lists reliable delivery on the UNS input, or a binary built with `make build`. To check
+an instance, set the flag and deploy the flow. A release from before the flag refuses the field
+with `field compatibility not recognised`. A binary built without `make build` refuses the flag
+with `uns: compatibility.reliable_delivery is not available in this benthos-umh build`.
 
 The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and
-an explicit `false` all keep the previous behavior. Your existing fields, defaults, topic
-aliases and `metadata_format` work unchanged in both modes.
+an explicit `false` all keep the previous behavior. With the flag, your fields, their defaults,
+the topic aliases and `metadata_format` mean what they meant before, except for the changes
+listed below. Each message also carries more metadata: `kafka_key`,
+`kafka_partition`, `kafka_offset`, `kafka_timestamp_unix`, `kafka_tombstone_message` and
+`kafka_lag`.
 
 **What changes when you enable it**
 
@@ -158,7 +164,12 @@ aliases and `metadata_format` work unchanged in both modes.
   that has alerts or dashboards.
 - The engine requests records as soon as they exist: its Kafka fetch minimum is 1 byte, not the
   legacy engine's 1 MB, so a low-volume flow no longer waits up to a second for each fetch to fill up.
-- An empty or whitespace-only `umh_topics` element is rejected at startup; the legacy engine accepts it.
+- Some values the legacy engine accepts are refused at startup: an empty or whitespace-only
+  `umh_topics` element, an empty `consumer_group`, and a `kafka_topic` that is not a legal Kafka
+  topic name (1 to 249 of `a-z A-Z 0-9 . _ -`, and not `.` or `..`). The legacy engine starts
+  with an empty `consumer_group` or `kafka_topic` but fails every connection attempt.
+- `broker_address` is split on commas, so `broker1:9092,broker2:9092` gives two brokers. The
+  legacy engine reads the whole value as one address and cannot connect to a list.
 
 ## 5 Delivery guarantees
 
@@ -172,10 +183,12 @@ the batch in front of an output that rejects per message (see the last paragraph
 subsection), and a record whose `kafka_key` header fails your patterns (see Limits below). A
 message stays in flight until your pipeline acknowledges it; a rejected message is redelivered
 until it is accepted, and the committed offset never moves past it. Acknowledged offsets are
-committed on the engine's 100 ms commit schedule; a batch your pipeline rejects holds its partition's commit back until it is
-accepted.
+committed on the engine's 100 ms commit schedule; a batch your pipeline rejects holds its
+partition's commit back until it is accepted.
 
-Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
+The unit of acknowledgement is a batch of up to `max_yield_batch_bytes` of keys and values from
+one partition, 32 KB by default, which this input does not change. One fetch can become several
+batches, and records of consecutive fetches can share one. Two things follow that your pipeline
 must tolerate:
 
 - **A restart redelivers everything since the last commit.** Acknowledged offsets are
@@ -199,10 +212,13 @@ must tolerate:
   forwards all metadata. `kafka_topic` and `kafka_timestamp_ms` can be overridden the same
   way. On a topic such a producer writes to, do not trust these values for
   deduplication.
-- **One rejected message replays its batch.** The whole batch is sent again on every retry,
-  about once a second, for as long as the failure lasts, and its partition delivers nothing
-  else meanwhile (see Order for the exception). One rejected message among 500 produced
-  roughly 36 delivery attempts per message over an 80-second outage. The cost is duplicate
+- **One rejected message replays its batch.** When the output fails the whole batch with a
+  plain error, as the `uns` output does, the whole batch is sent again on every retry, about
+  once a second, for as long as the failure lasts. When the output reports which messages
+  failed, as `reject_errored` or a `switch` output with a `reject` case does, only those are
+  sent again. Either way, the partition delivers nothing else meanwhile (see Order for the
+  exception). With the `uns` output, one rejected message among 500 produced roughly 36
+  delivery attempts per message over an 80-second outage. The cost is duplicate
   writes at the system you forward to. Nothing is lost, unless a processor merges the batch
   (see the last paragraph of this subsection).
 
@@ -246,9 +262,16 @@ whatever your payload carries. The plugin does not read, set or reorder by event
 every time is redelivered forever, and the committed offset never moves past it (except for
 the batch-merging case below). That includes a message whose Kafka key is not a valid UMH
 topic: this input accepts any key matching your `umh_topics` patterns, while the `uns` output
-accepts only the UMH topic alphabet (`a-z A-Z 0-9 . _ -`), so a key outside it from a
-third-party producer will stall the flow until someone intervenes. Watch consumer-group lag to
-detect this.
+refuses a key that is not a valid UMH topic, such as one with an empty level or without a `_`
+data contract, so such a key from a third-party producer stalls the flow. `redpanda_nacks`
+increasing and `redpanda_lag` staying above zero show the stall (see [Metrics](#6-metrics)).
+
+The flow does not move on by itself. If the destination was down, fix it: the next retry
+delivers the batch. If the message will never be accepted, change the flow so it is dropped
+before the output, and deploy it again: narrow `umh_topics` so the key no longer matches, which
+drops the record before your pipeline and commits past it, or drop the message in a processor
+with `root = deleted()` under a condition that recognises it. Routing failed messages to a
+fallback output also unblocks the flow, but sends every later rejection there too.
 
 While such a message is redelivered, its partition delivers nothing else; the input keeps
 fetching until the partition's buffer is full, then stops. With a Kafka producer output (see
@@ -260,9 +283,11 @@ sentence "Fix the output error, route failed messages to a fallback output, or s
 auto_replay_nacks to false to drop them". The last of those actions is not available here:
 `auto_replay_nacks` is not
 a field of this input, because the engine pins it to `true` — that is what makes the delivery
-at-least-once. Your options are the first two: fix the output error, or route failed messages to
-a [fallback output](https://docs.redpanda.com/redpanda-connect/components/outputs/fallback), which
-tries a second destination when the first one rejects the message. Every rejected message also
+at-least-once. Of the warning's actions, the first two apply: fix the output error, or route
+failed messages to a
+[fallback output](https://docs.redpanda.com/redpanda-connect/components/outputs/fallback), which
+tries a second destination when the first one rejects the message. The paragraph above lists the
+other ways to unblock the flow. Every rejected message also
 counts in the engine's `redpanda_nacks` counter, with `topic` and `partition` labels.
 
 **Limits.** Inside UMH Core the UNS topic has exactly one partition, so two flows sharing a
@@ -282,7 +307,7 @@ message it cannot process.
 message.** If a processor collapses the batch into one message — `archive` does — and the
 output rejects individual messages — a `switch` output with a `reject` case does — Benthos maps
 the rejection back to the first source message only: it replays that one and, once it is
-accepted, commits the whole fetch with it, so the other readings of the batch are never
+accepted, commits the whole batch with it, so the other readings of the batch are never
 redelivered. In a test with ten readings, tag1 to tag10, the input replayed tag1 and committed
 past tag2–tag10, silently. The mapping is made by Benthos's automatic nack replay, which this
 engine inherits; it is not specific to this input and is tracked in ENG-8934. An output that
@@ -408,8 +433,10 @@ absent counter means zero:
   in `redpanda_key_filtered_records_total` instead. A record whose real key matches but whose
   `kafka_key` header is empty is also counted here. A non-zero value therefore means a producer
   is writing keyless records to the topic, or records with an empty `kafka_key` header. The
-  engine acknowledges a counted record, so it is never redelivered. A keyless record whose
-  `kafka_key` header matches your patterns is delivered and is not counted here.
+  engine acknowledges a counted record, so it is never redelivered. Under a pattern that matches
+  an empty key, such as `.*`, a keyless record whose `kafka_key` header matches your patterns is
+  delivered and is not counted here; under a narrower pattern, such as `umh\.v1\..*`, the Kafka
+  reader drops it first and counts it in `redpanda_key_filtered_records_total`.
 - `dropped_unmatched_key` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
   overrides the record key in the metadata. The record is lost: the engine acknowledges it, so
@@ -419,17 +446,24 @@ The counters appear under these bare names, carrying the `path` and `label` labe
 the emitting component, in whatever metrics exporter you configure. Delivered records increment
 none of them.
 
+`input_received` does not show a stall: a flow stuck on a rejected message keeps it moving,
+because every redelivery counts again. To detect a stall, alert on `redpanda_nacks` increasing
+(it counts the rejected messages again on every retry, about once a second), or on `redpanda_lag`
+staying above zero without falling. `redpanda_lag` is the distance from the end of the partition
+to the committed offset, refreshed every 5 seconds, so it grows only while producers keep writing.
+
 There is no `input_received` equivalent for a filtered record, because the engine never builds a
 message for one — so while a flow works through a backlog that matches none of your patterns,
-`redpanda_key_filtered_records_total` is the only number that moves.
+`redpanda_key_filtered_records_total` is the only counter that moves, and `redpanda_lag` falls as
+the engine commits past the filtered records.
 
 What each old metric maps to:
 
 | Without the flag | With the flag |
 | --- | --- |
-| `input_uns_connected` (gauge, 1 while connected) | No gauge. The counters `input_connection_up`, `input_connection_failed` and `input_connection_lost` count connection events; alert on an increase of `input_connection_lost`, or on `input_received` going quiet. |
-| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivered records; the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) count the rest — but the drop counters count every filtering pass, so during retries their sum with `input_received` can exceed the records actually consumed (see the note above). Treat the sum as an upper bound, not a record count. `redpanda_lag` and `input_pending` show the backlog not yet consumed. |
-| `input_uns_records_filtered` (records that passed your `umh_topics` patterns) | `input_received` — the same number: the messages this input delivers. |
+| `input_uns_connected` (gauge, 1 while connected) | No gauge. The counters `input_connection_up`, `input_connection_failed` and `input_connection_lost` count connection events; alert on an increase of `input_connection_lost`. For a stalled flow, see the note above the table. |
+| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivery attempts of the records your patterns accept, redeliveries included; the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) count the rest. During retries `input_received` counts every pass again, and so do the two `dropped_` counters when the whole batch is replayed, so the sum can exceed the records actually consumed. Treat it as an upper bound, not a record count. `redpanda_lag` and `input_pending` show the backlog not yet committed. |
+| `input_uns_records_filtered` (records that passed your `umh_topics` patterns) | `input_received`, but only while nothing is rejected: every redelivery counts again. A record rejected 12 times and then accepted adds 13 where the old counter added 1, and when the output fails the whole batch, every record of that batch adds as many. The old counter counted each record once, because the legacy engine does not redeliver while it runs. |
 | `input_uns_connection_errors` | `input_connection_failed`. The old counter was never incremented, so it never moved either. |
 | `input_uns_poll_errors` | No equivalent. The engine logs poll errors and reconnects; a broker that keeps failing shows up as `input_connection_lost` followed by `input_connection_up`. |
 | `input_uns_batch_processing_time` (one poll and its processing) | No equivalent. `input_latency_ns` measures more: the time from a batch being read until your pipeline acknowledges it. |
@@ -461,4 +495,6 @@ Use this pattern when you need to tap into the Unified Namespace, enrich / trans
   Start with `.*` (or `[".*"]` for umh_topics), verify the flow works, then tighten the pattern.
 
 - **"consumer group lag grows forever"** – your pipeline never ACKs.
-  Check downstream processors / outputs for errors; the input only commits on ACK.
+  Check downstream processors / outputs for errors; the input only commits on ACK. With
+  `reliable_delivery: true`, a message the output rejects every time holds the commit: watch
+  `redpanda_nacks` and see [Delivery guarantees](#5-delivery-guarantees), Errors.
