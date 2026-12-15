@@ -747,3 +747,97 @@ func TestClassify_ACaughtSuccessUnderADeadContextStaysPersistent(t *testing.T) {
 		t.Fatalf("Err does not name the cancellation: %v", res.Err)
 	}
 }
+
+// A not-ready the ending's own throw stopped is Transient even when the
+// context died before the run was classified: the script's declaration
+// that the machine is ready to be asked again is a fact about the
+// machine, and a cancellation in the window between the declaration
+// and the classification does not change the machine, so the message
+// must be retried, not dead-lettered. The cleanup that follows still
+// demotes the run when it does not finish, so the Transient the caller
+// sees still means the machine was handed back. As with success, the
+// window is not deterministically constructible through Run, so this
+// drives classify directly, on the run state and run error the ending's
+// throw leaves behind.
+func TestClassify_ANotReadyTheThrowStoppedStaysTransientUnderADeadContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endNotReady}
+	// The error runProgram returns for the ending's uncaught throw:
+	// settleException renders it and keeps errEnded reachable underneath.
+	runErr := &scriptError{text: "the script ended", cause: errEnded}
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Transient {
+		t.Fatalf("outcome %v, err %v: a not-ready the ending's throw stopped stays transient",
+			res.Outcome, res.Err)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "machine not ready") {
+		t.Fatalf("Err must name the machine's unreadiness, got %v", res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a failed run carries no data, got %v", res.Data)
+	}
+}
+
+// The same rescue for the fault the script reported: a transient ending
+// the ending's own throw stopped keeps both its class and its detail
+// under a dead context, for the declaration is a fact about the
+// machine and the cancelled context is only a fact about our own
+// process.
+func TestClassify_ATransientFaultTheThrowStoppedStaysTransientUnderADeadContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endTransient, detail: "the oven door is open"}
+	// The error runProgram returns for the ending's uncaught throw:
+	// settleException renders it and keeps errEnded reachable underneath.
+	runErr := &scriptError{text: "the script ended", cause: errEnded}
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Transient {
+		t.Fatalf("outcome %v, err %v: a transient fault the ending's throw stopped stays transient",
+			res.Outcome, res.Err)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "script reported a transient fault") {
+		t.Fatalf("Err must name the reported fault, got %v", res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "the oven door is open") {
+		t.Fatalf("Err must carry the script's detail, got %v", res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a failed run carries no data, got %v", res.Data)
+	}
+}
+
+// The boundary the rescue stops at: the same dead context and the same
+// recorded transient ending, but the script caught the ending's throw
+// and carried on, so the clock's interrupt, not errEnded, is its run
+// error. The run stays Persistent, and the message still names the
+// ending the script did not stop for: the rescue does not extend past
+// the ending's own throw.
+func TestClassify_ACaughtTransientEndingUnderADeadContextStaysPersistent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endTransient, detail: "machine busy"}
+	// The error runProgram returns when the clock stops a script: the
+	// watcher's interrupt, which wrapRunError wraps once.
+	runErr := fmt.Errorf("script was stopped before it ended: %w", context.Canceled)
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Persistent {
+		t.Fatalf("outcome %v, err %v: a caught ending does not rescue a run the clock stopped",
+			res.Outcome, res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a run the clock stopped carries no data, got %v", res.Data)
+	}
+	if !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("Err does not name the cancellation: %v", res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "after an ending it did not stop for") {
+		t.Fatalf("Err must still name the ending the script did not stop for, got %v", res.Err)
+	}
+}

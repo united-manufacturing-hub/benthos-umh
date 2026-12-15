@@ -26,23 +26,28 @@ import (
 // Whether the machine got the data is decided here; the cleanup that runs
 // afterwards can only make a failure persistent.
 //
-// The order of the cases is the precedence, and the first case is its one
-// exception: a success the ending's own throw stopped is Delivered even
-// when the context died before this classification, because a fact about
-// the machine, that it confirmed, outranks a fact about our own process
-// once the machine fact exists. A deadline that lands in the same instant
-// behaves the same way: the ending's throw, not the clock, is what
-// stopped the script. The throw must be what stopped it (errors.Is(runErr,
-// errEnded)): a script that merely caught the ending carried on, and the
-// clock that stopped that run still decides. The context decides every
-// run without that fact: a run whose own clock ran out is never a
-// delivery, however it ended on the way -- the ending functions abort by
-// throwing, a throw is catchable, and an ending decides the outcome only
-// when the script stopped for it. Below that, an explicit ending outranks
-// a binding fault, because a script that reached an ending caught
-// whatever failed and chose how to finish. A fault decides the outcome
-// on its own only when the script did not catch it, that is, when the
-// run's error carries it.
+// The order of the cases is the precedence, and its exception is the
+// endings that declare a fact about the machine: a success, the
+// machine's own confirmation, and a transient ending, the script's
+// declaration that the machine is ready to be asked again. Such a
+// declaration outranks the context when the ending's own throw stopped
+// the script, because a fact about the machine outranks a fact about
+// our own process once the machine fact exists. A deadline that lands
+// in the same instant behaves the same way: the ending's throw, not
+// the clock, is what stopped the script. The throw must be what
+// stopped it (errors.Is(runErr, errEnded)): a script that merely caught
+// the ending carried on, and the clock that stopped that run still
+// decides. A wait timeout declares nothing about the machine: it is a
+// fact about the clock, not the machine, so the context case decides
+// it. The context decides every run without a declared fact: a run
+// whose own clock ran out is never a delivery, however it ended on
+// the way -- the ending functions abort by throwing, a throw is
+// catchable, and an ending decides the outcome only when the script
+// stopped for it. Below that, an explicit ending outranks a binding
+// fault, because a script that reached an ending caught whatever
+// failed and chose how to finish. A fault decides the outcome on its
+// own only when the script did not catch it, that is, when the run's
+// error carries it.
 func classify(ctx context.Context, rs *runState, runErr error) Result {
 	switch {
 	case rs.end == endSuccess && (errors.Is(runErr, errEnded) || ctx.Err() == nil):
@@ -51,6 +56,21 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		// delivery stands either way, carrying the data the
 		// acknowledgement path forwards.
 		return Result{Outcome: Delivered, Data: rs.data}
+	case rs.end == endNotReady && errors.Is(runErr, errEnded):
+		// The declaration is a fact about the machine, the cancelled
+		// context a fact about our own process, and the machine's fact
+		// outranks ours once the ending's own throw stopped the
+		// script. A script that caught the ending and was stopped by
+		// the clock is not rescued: the interrupt, not errEnded, is
+		// its run error, so the context case below decides it. The
+		// cleanup that follows still demotes the run when it does not
+		// finish, so the Transient the caller sees still means the
+		// machine was handed back.
+		return failed(Transient, detailErr("machine not ready", rs.detail))
+	case rs.end == endTransient && errors.Is(runErr, errEnded):
+		// The same rescue, for the fault the script reported: the
+		// declaration stands however our own process's clock ended.
+		return failed(Transient, detailErr("script reported a transient fault", rs.detail))
 	case ctx.Err() != nil:
 		// The run's own clock ran out, so the script never finished. A
 		// script that catches an ending carries on until the clock stops
