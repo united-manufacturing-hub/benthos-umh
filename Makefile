@@ -204,6 +204,14 @@ test-uns:
 test-uns-redpanda:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
 
+.PHONY: test-join
+test-join:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./join_plugin/...
+
+.PHONY: test-join-redpanda
+test-join-redpanda:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./join_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
