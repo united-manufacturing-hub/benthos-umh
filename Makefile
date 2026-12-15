@@ -204,6 +204,10 @@ test-uns:
 test-uns-redpanda:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
 
+.PHONY: test-derive
+test-derive:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./derive_plugin/...
+
 .PHONY: test-join
 test-join:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./join_plugin/...
