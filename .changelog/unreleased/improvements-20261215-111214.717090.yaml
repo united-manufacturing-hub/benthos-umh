@@ -1,0 +1,3 @@
+kind: improvements
+body: Beckhoff ADS input (ads) warnings and errors keep their `error_kind` after a library update, and two new kinds name causes on the PLC side: `ads::plc_overloaded` for a PLC that cannot carry the subscription load, and `ads::plc_capability_missing` for a PLC that lacks a feature, such as a TwinCAT 2 project without an online-change counter. The log messages from the ADS library changed wording with this release (ENG-9210)
+time: 2026-12-15T11:12:14.71709+01:00

@@ -40,16 +40,14 @@ The `transmissionMode` field controls how the PLC's internal notification handle
 |------|-------|-------------|
 | `serverOnChange` | 4 | Default. The PLC checks the value every `cycleTime` and sends a notification only when it changed. The check runs in the target's default task. |
 | `serverCycle` | 3 | The PLC sends the current value every `cycleTime`, whether or not it changed. Use for a steady stream or a heartbeat. |
-| `serverOnChange2` | 6 | `OnChangeInContext`: the same check, bound to the task that owns the variable instead of the default task, which makes the timing task-synchronous. Falls back to `serverOnChange` for any symbol whose ContextMask is 0 |
-| `serverCycle2` | 5 | `CyclicInContext`: as `serverCycle`, bound to the task that owns the variable. Falls back to `serverCycle` for any symbol whose ContextMask is 0 |
+| `serverOnChange2` | 6 | `OnChangeInContext`: the same check, run in a PLC task instead of the default task, which makes the timing task-synchronous. A variable local to a PROGRAM is checked in the task that owns it. A global variable is checked in the task whose cycle equals `cycleTime`; with no such task, or a `cycleTime` of 0, the input falls back to `serverOnChange` and logs a warning that lists the task cycles that would work |
+| `serverCycle2` | 5 | `CyclicInContext`: as `serverCycle`, run in a PLC task like `serverOnChange2`, with the same fallback to `serverCycle` |
 
 **Choosing a mode:**
 - Use `serverOnChange` (default) for event-driven data where only changes matter
 - Use `serverCycle` for periodic snapshots regardless of changes
-- The `2` variants are safe to set on any PLC, because a symbol with ContextMask 0 falls back to the
-  v1 equivalent. They only change behavior for variables local to a PROGRAM POU in a multi-task
-  project; a GVL variable or a single-task project always has ContextMask 0. Beckhoff describes
-  these as [`CyclicInContext` and `OnChangeInContext`](https://infosys.beckhoff.com/content/1033/tcadsnetref/7313078411.html) and advises against them in the default
+- Use a `2` variant to sample in step with a PLC task. For a global variable, set `cycleTime` to the
+  cycle of the task that writes it. Beckhoff describes these as [`CyclicInContext` and `OnChangeInContext`](https://infosys.beckhoff.com/content/1033/tcadsnetref/7313078411.html) and advises against them in the default
   case
 
 ## Full example: TwinCAT 3
@@ -112,7 +110,7 @@ input:
     password: "1"
     # Read mode
     readType: "notification"
-    transmissionMode: "serverOnChange"     # the v2 modes would fall back to this anyway
+    transmissionMode: "serverOnChange"     # default; see Transmission modes for the 2 variants
     cycleTime: 100ms
     maxDelay: 100ms
     intervalTime: 1s                       # readType: interval only

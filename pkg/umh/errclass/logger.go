@@ -171,8 +171,9 @@ func (l *Logger) Infof(format string, args ...any) {
 
 // Slog returns l as a *slog.Logger, for a library that logs through log/slog.
 // The Classifier classifies the library's warning and error records by its
-// rules, in order. A MessageIs rule matches the record's message. The other
-// rules match the first error value among the record's fields; slog passes
+// rules, in order. A MessageIs rule matches the record's message, and an
+// AttrIs rule one of its string fields. The other rules match the first error
+// value among the record's fields; slog passes
 // that value on as an error, not as text. Records below debug
 // level, such as a library's trace level, are dropped, because Benthos has no
 // level for them.
@@ -213,7 +214,11 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 		kvs = append(kvs, a.Key, a.Value.Any())
 	}
 	if r.Level >= slog.LevelWarn {
-		kind := h.c.ClassifyMessage(r.Message, firstError(attrs))
+		var fields map[string]string
+		if h.c.matchesAttrs {
+			fields = stringAttrs(attrs)
+		}
+		kind := h.c.classifyRecord(r.Message, fields, firstError(attrs))
 		kvs = append(kvs, errfield.KindKey, kind.name, errfield.OwnerKey, string(kind.Owner()))
 	}
 	l := h.out.With(kvs...)
@@ -239,6 +244,19 @@ func firstError(attrs []slog.Attr) error {
 		}
 	}
 	return nil
+}
+
+// stringAttrs returns the string values among attrs, which appendFlat has
+// resolved, by key. A later attribute with the same key wins, as it does in
+// the Benthos log line.
+func stringAttrs(attrs []slog.Attr) map[string]string {
+	m := make(map[string]string, len(attrs))
+	for _, a := range attrs {
+		if a.Value.Kind() == slog.KindString {
+			m[a.Key] = a.Value.String()
+		}
+	}
+	return m
 }
 
 // appendFlat appends a to dst with prefix in front of its key, after resolving

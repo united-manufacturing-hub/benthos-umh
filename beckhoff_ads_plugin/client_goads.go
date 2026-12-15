@@ -261,13 +261,13 @@ const (
 	dropEstablished
 )
 
-// connectDropKind maps a Connect error onto a dropKind. The sentinels are on
+// connectDropKind maps a Connect error onto a dropKind. The codes are on
 // Connect's error only; a running session's drop never reaches the caller.
 func connectDropKind(err error) dropKind {
 	switch {
-	case errors.Is(err, adsLib.ErrRouteNotServed):
+	case errors.Is(err, adsLib.CodeRouteNotServed):
 		return dropRouteNotServed
-	case errors.Is(err, adsLib.ErrEstablishedDropped):
+	case errors.Is(err, adsLib.CodeTCPDroppedEstablished):
 		return dropEstablished
 	default:
 		return dropUnknown

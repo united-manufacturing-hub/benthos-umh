@@ -1,0 +1,3 @@
+kind: improvements
+body: Beckhoff ADS input (ads) keeps its notification subscriptions through PLC overload and short link stalls. A subscription the PLC refuses at the first attempt is retried instead of dropped, a large symbol list is subscribed in chunks of up to 100, and the input stops subscribing before it would fill the PLC router, which on TwinCAT 2 stopped the whole runtime until a power cycle. The input now uses go-ads v2.4.0 (ENG-9210)
+time: 2026-12-15T11:12:14.702595+01:00

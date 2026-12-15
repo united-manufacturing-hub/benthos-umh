@@ -544,7 +544,7 @@ func (a *AdsCommInput) logConnectFailure(err error) {
 	switch {
 	case isRouteFault(err):
 		// Before isTransportGone: route activation wraps the probe's
-		// ErrTransportClosed, so a route the PLC will not serve would otherwise
+		// closed transport, so a route the PLC will not serve would otherwise
 		// be logged as a short drop.
 		a.Log.Error(fmt.Errorf("%w; hint: %s", err, routeFaultHint))
 	case isTransportGone(err):

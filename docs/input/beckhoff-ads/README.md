@@ -39,7 +39,8 @@ Two limits worth knowing up front:
 
 - Beckhoff recommends [no more than **550 notifications per device**](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/115880971.html). Above that, read in
   fewer, larger pieces (a struct instead of its members) or switch to `readType: interval`, which
-  reads with sum commands.
+  reads with sum commands. A PLC past its capacity goes silent instead of refusing; see
+  [Limits and sizing](how-it-works.md#limits-and-sizing).
 - A PLC serves **one connection per client address**. A second client from the same address
   displaces the first. That second client can be another instance of this input, or an engineering
   station behind the same NAT gateway.
