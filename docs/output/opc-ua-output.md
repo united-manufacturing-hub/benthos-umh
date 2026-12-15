@@ -439,6 +439,7 @@ The output does not start, and the error says why, when:
 - `script`, `onSuccess` or `onError` does not compile;
 - a field of the programmable handshake is set, but `script` is missing or empty;
 - a `readback` field and a field of the programmable handshake are both set;
+- a read-back field is still named under `handshake`, where it lived before the move to `readback`;
 - `nodeMappings` and a field of the programmable handshake are both set;
 - neither `script` nor a `nodeMappings` entry is set;
 - a deadline is below 1 or above 3600000;
@@ -648,7 +649,7 @@ For a write or `call_method`, every other failing status is transient. A `read` 
 
 ### The delivered run's result
 
-On a delivered run, the output adds a copy of the message to Benthos's sync-response store. The copy's payload is the object the script passed to `success()`, or JSON `null` when the script passed none. Its metadata carries `handshake_outcome: delivered`, and, when `onSuccess` did not finish, `handshake_cleanup_error` with the cleanup's error.
+On a delivered run, the output adds a copy of the message to Benthos's sync-response store. The copy's payload is the object the script passed to `success()`, or JSON `null` when the script passed none. Its metadata carries `handshake_outcome: delivered`, and, when `onSuccess` did not finish, `handshake_cleanup_error` with the cleanup's error. The copy is a copy of the whole message, so it also carries the message's other metadata, whatever the bridge's input and processors put there.
 
 A pipeline reads the sync response only where one is set up to read it. Nothing in benthos-umh reads it today, so standalone the copy is ignored. A future `destination` output will publish the copy as `extra.result` of the `_response.success` message.
 
