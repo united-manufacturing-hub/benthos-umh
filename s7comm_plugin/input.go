@@ -187,8 +187,10 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 	}
 
 	for _, address := range addresses {
-		if warning := deprecatedAddressWarning(address); warning != "" {
-			mgr.Logger().Warn(warning)
+		// Info, not a warning: the old format stays supported until the
+		// product meeting agrees to deprecate it (engineering handbook).
+		if notice := deprecatedAddressNotice(address); notice != "" {
+			mgr.Logger().Info(notice)
 		}
 	}
 

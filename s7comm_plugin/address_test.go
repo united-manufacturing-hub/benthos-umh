@@ -142,9 +142,9 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a counter", "C5", "0012", uint16(18)),
 	)
 
-	DescribeTable("an address in the old format is warned about, with its unified address",
+	DescribeTable("an address in the old format gets a notice with its unified address",
 		func(address, want string) {
-			Expect(deprecatedAddressWarning(address)).To(ContainSubstring(want))
+			Expect(deprecatedAddressNotice(address)).To(ContainSubstring(want))
 		},
 		Entry("data block bit", "DB1.X5.2", `use "DB1.DBX5.2"`),
 		Entry("data block byte", "DB1.B10", `use "DB1.DBB10"`),
@@ -167,9 +167,9 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a block number on a non-DB area, which is ignored", "PE1.X0.1", `use "I0.1"`),
 	)
 
-	DescribeTable("an address that is not warned about",
+	DescribeTable("an address that gets no notice",
 		func(address string) {
-			Expect(deprecatedAddressWarning(address)).To(BeEmpty())
+			Expect(deprecatedAddressNotice(address)).To(BeEmpty())
 		},
 		Entry("a Siemens data block word", "DB1.DBW0"),
 		Entry("a Siemens data block word with a type", "DB1.DBW0:type=Int"),
@@ -177,10 +177,10 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("an address no format accepts", "garbage"),
 	)
 
-	It("warns about an old address without suggesting a unified form the unified parser refuses", func() {
-		warning := deprecatedAddressWarning("DB1.S0.300")
-		Expect(warning).To(ContainSubstring("deprecated old format"))
-		Expect(warning).NotTo(ContainSubstring("use "))
+	It("gives a notice for an old address without suggesting a unified form the unified parser refuses", func() {
+		notice := deprecatedAddressNotice("DB1.S0.300")
+		Expect(notice).To(ContainSubstring("deprecated old format"))
+		Expect(notice).NotTo(ContainSubstring("use "))
 	})
 
 	It("reads the same bytes as two types, but not the same address twice", func() {

@@ -52,9 +52,9 @@ var (
 	}
 )
 
-// deprecatedAddressWarning returns the warning for an address in the old
+// deprecatedAddressNotice returns the notice for an address in the old
 // format, with the unified address to use instead, or "" for any other address.
-func deprecatedAddressWarning(address string) string {
+func deprecatedAddressNotice(address string) string {
 	if isUnifiedAddress(address) || !deprecatedRegexAddr.MatchString(address) {
 		return ""
 	}

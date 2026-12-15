@@ -462,22 +462,26 @@ s7comm:
 	})
 })
 
-// logRecorder keeps what a stream logs, so a test can see the warnings the
-// input raises while it is created.
+// logRecorder keeps what a stream logs, so a test can see the warnings and
+// info lines the input logs while it is created.
 type logRecorder struct {
 	mutex    sync.Mutex
 	warnings []string
+	infos    []string
 }
 
 func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
 
 func (r *logRecorder) Handle(_ context.Context, record slog.Record) error {
-	if record.Level != slog.LevelWarn {
-		return nil
-	}
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	r.warnings = append(r.warnings, record.Message)
+	switch record.Level {
+	case slog.LevelWarn:
+		r.warnings = append(r.warnings, record.Message)
+	case slog.LevelInfo:
+		r.infos = append(r.infos, record.Message)
+	default:
+	}
 	return nil
 }
 
@@ -485,9 +489,22 @@ func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
 func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
 
 // warningsOf creates the input from the YAML and returns the warnings it logs.
+func warningsOf(inputYAML string) []string {
+	warnings, _ := logsOf(inputYAML)
+	return warnings
+}
+
+// infosOf creates the input from the YAML and returns the info lines it logs.
+func infosOf(inputYAML string) []string {
+	_, infos := logsOf(inputYAML)
+	return infos
+}
+
+// logsOf creates the input from the YAML and returns the warnings and info
+// lines it logs.
 // The device is a closed port, so the stream fails to connect fast and the
 // context ends it.
-func warningsOf(inputYAML string) []string {
+func logsOf(inputYAML string) ([]string, []string) {
 	recorder := &logRecorder{}
 	builder := service.NewStreamBuilder()
 	builder.SetLogger(slog.New(recorder))
@@ -509,7 +526,7 @@ func warningsOf(inputYAML string) []string {
 
 	recorder.mutex.Lock()
 	defer recorder.mutex.Unlock()
-	return append([]string(nil), recorder.warnings...)
+	return append([]string(nil), recorder.warnings...), append([]string(nil), recorder.infos...)
 }
 
 func byteAddresses(count int) []string {
@@ -597,22 +614,23 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 	Describe("what the input warns about when it is created", func() {
 		const device = "tcpDevice: 127.0.0.1:1\n"
 
-		It("warns about a block number on a non-DB area, and suggests the address without it", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [MK0.W6]")
+		It("logs an old address at info, not as a warning, with the unified address to use", func() {
+			warnings, infos := logsOf("s7comm:\n  " + device + "  addresses: [MK0.W6]")
 
-			Expect(warnings).To(ContainElement(And(ContainSubstring("old format"), ContainSubstring(`"MW6"`), ContainSubstring("block number"))))
-		})
-
-		It("does not warn about an address it cannot read, the parser refuses it", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [garbage]")
-
+			Expect(infos).To(ContainElement(And(ContainSubstring("old format"), ContainSubstring(`"MW6"`), ContainSubstring("block number"))))
 			Expect(warnings).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
-		It("does not warn about a unified address", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, C5]")
+		It("logs nothing about the format of an address it cannot read, the parser refuses it", func() {
+			warnings, infos := logsOf("s7comm:\n  " + device + "  addresses: [garbage]")
 
-			Expect(warnings).NotTo(ContainElement(ContainSubstring("old format")))
+			Expect(append(warnings, infos...)).NotTo(ContainElement(ContainSubstring("old format")))
+		})
+
+		It("logs nothing about the format of a unified address", func() {
+			infos := infosOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, C5]")
+
+			Expect(infos).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
 		It("warns that batchMaxSize is ignored", func() {
