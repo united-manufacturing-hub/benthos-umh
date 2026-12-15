@@ -122,7 +122,9 @@ input:
 
 `compatibility.reliable_delivery: true` routes this input to an engine that keeps every message
 in flight until your pipeline acknowledges it. A rejected message is redelivered until it is
-accepted, and the committed offset never moves past it.
+accepted, and the committed offset never moves past it. Two cases still lose readings: a
+processor that merges the batch in front of an output that rejects per message, and a record
+whose `kafka_key` header fails your patterns (see [Delivery guarantees](#5-delivery-guarantees)).
 
 ```yaml
 input:
@@ -144,7 +146,9 @@ aliases and `metadata_format` work unchanged in both modes.
 **What changes when you enable it**
 
 - A rejected message is redelivered until it is accepted instead of being lost, so a destination
-  that is temporarily down no longer costs you the readings sent while it was down.
+  that is temporarily down no longer costs you the readings sent while it was down. A
+  batch-merging processor in front of an output that rejects per message is the exception (see
+  [Delivery guarantees](#5-delivery-guarantees)).
 - A record with an empty or absent Kafka key is dropped rather than delivered. The default `.*`
   pattern used to pass such records through, and the `uns` output rejects them forever, so this
   removes a way to stall your own flow. The exception is a keyless record with a Kafka header
@@ -163,10 +167,12 @@ The input has two engines and their guarantees differ. This section describes bo
 
 ### With `reliable_delivery: true`
 
-**Delivery and acknowledgement.** At-least-once. A message stays in flight until your pipeline
-acknowledges it; a rejected message is redelivered until it is accepted, and the committed
-offset never moves past it. Acknowledged offsets are committed on the engine's 100 ms commit
-schedule; a batch your pipeline rejects holds its partition's commit back until it is
+**Delivery and acknowledgement.** At-least-once, with two exceptions: a processor that merges
+the batch in front of an output that rejects per message (see the last paragraph of this
+subsection), and a record whose `kafka_key` header fails your patterns (see Limits below). A
+message stays in flight until your pipeline acknowledges it; a rejected message is redelivered
+until it is accepted, and the committed offset never moves past it. Acknowledged offsets are
+committed on the engine's 100 ms commit schedule; a batch your pipeline rejects holds its partition's commit back until it is
 accepted.
 
 Because the unit of acknowledgement is a whole Kafka fetch, two things follow that your pipeline
@@ -186,19 +192,35 @@ must tolerate:
   the same value is harmless, but anything that counts or appends is not safe. Each message
   carries `kafka_offset` and `kafka_partition` under the flag, so a deduplicator can
   recognise a repeat by its Kafka offset, which the default engine does not expose
-  (ENG-6692).
-- **One rejected message replays its batch.** Messages the output already accepted are sent
-  again on every retry, about once a second, for as long as the failure lasts. One rejected
-  message among 500 produced roughly 36 delivery attempts per message over an 80-second outage.
-  Nothing is lost; the cost is duplicate writes at the system you forward to.
+  (ENG-6692). A producer can override both: a Kafka header named `kafka_offset` or
+  `kafka_partition` replaces the value, the same way a `kafka_key` header replaces the key
+  (see Limits below). The `uns` output never writes such headers, so only a producer other
+  than the `uns` output can do this, such as a third-party client or a Kafka output that
+  forwards all metadata. `kafka_topic` and `kafka_timestamp_ms` can be overridden the same
+  way. On a topic such a producer writes to, do not trust these values for
+  deduplication.
+- **One rejected message replays its batch.** The whole batch is sent again on every retry,
+  about once a second, for as long as the failure lasts, and its partition delivers nothing
+  else meanwhile (see Order for the exception). One rejected message among 500 produced
+  roughly 36 delivery attempts per message over an 80-second outage. The cost is duplicate
+  writes at the system you forward to. Nothing is lost, unless a processor merges the batch
+  (see the last paragraph of this subsection).
 
 **Order.** Within one delivery pass, messages for a given topic arrive in the order they were
 written. A redelivery restarts at the beginning of its batch, so a consumer that tracks the
-stream sees it go backwards and repeat. A redelivered batch can be written after a later batch
-for the same topic, so the last value written to your destination can be
-stale (ENG-8935). A processor that
-accumulates state, such as a counter or a projection, must tolerate the rewind as well as the
-duplicates.
+stream sees it go backwards and repeat. While a batch is in flight, its partition delivers
+nothing else, so a redelivered batch is never written after a later one. Once the batch is
+accepted, the last value written is the newest again.
+
+The exception is an output that hands messages to a Kafka producer: `redpanda`,
+`redpanda_common`, `redpanda_migrator`, `kafka_franz` or `ockam_kafka`, also inside
+`fallback`, `switch` or `broker`. It releases the partition as soon as a batch is handed to the producer, before
+Kafka accepts it. Later batches are then delivered while a rejected one retries, so a
+redelivered batch can be written after a later batch for the same topic, and the last value
+written to your destination can be stale (ENG-8935).
+
+A processor that accumulates state, such as a counter or a projection, must tolerate the
+rewind as well as the duplicates.
 
 **State.** The plugin keeps none. The read position lives in the Kafka consumer group and
 survives a restart. A new `consumer_group` always starts at the oldest available message, and
@@ -216,12 +238,17 @@ to `LogAppendTime` carries the broker's store time. Event time, if you need it, 
 whatever your payload carries. The plugin does not read, set or reorder by event time.
 
 **Errors.** There is no retry limit and no dead-letter queue. A message your pipeline rejects
-every time is redelivered forever, and the committed offset never moves past it. Later messages
-on its partition are still delivered for a while, but none of them is committed, and once the
-partition's buffer is full that partition stops. That includes a message whose Kafka key is not a valid UMH topic: this input accepts any key matching
-your `umh_topics` patterns, while the `uns` output accepts only the UMH topic alphabet
-(`a-z A-Z 0-9 . _ -`), so a key outside it from a third-party producer will stall the flow until
-someone intervenes. Watch consumer-group lag to detect this.
+every time is redelivered forever, and the committed offset never moves past it (except for
+the batch-merging case below). That includes a message whose Kafka key is not a valid UMH
+topic: this input accepts any key matching your `umh_topics` patterns, while the `uns` output
+accepts only the UMH topic alphabet (`a-z A-Z 0-9 . _ -`), so a key outside it from a
+third-party producer will stall the flow until someone intervenes. Watch consumer-group lag to
+detect this.
+
+While such a message is redelivered, its partition delivers nothing else; the input keeps
+fetching until the partition's buffer is full, then stops. With a Kafka producer output (see
+Order), later messages are still delivered until that buffer is full, but none of them is
+committed.
 
 While the redelivery lasts, the engine logs a warning at most once every 10 seconds, with the
 sentence "Fix the output error, route failed messages to a fallback output, or set
@@ -238,9 +265,11 @@ counts in the engine's `redpanda_nacks` counter, with `topic` and `partition` la
 (ENG-8936).
 A producer that sets a Kafka header literally named `kafka_key` overrides the record key, so a
 message can be delivered, and written back, under a different topic; keep `umh_topics` as narrow
-as you can, since a spoofed topic still has to match your patterns. If the flow is down longer
-than the UNS topic's retention, the UNS deletes the oldest readings the flow has not consumed
-yet, and no metric counts their loss. The engine suits forwarding UNS data
+as you can, since a spoofed topic still has to match your patterns. A `kafka_key` header that
+fails your patterns also drops a record whose real key matches them. The engine acknowledges
+that record, so it is never redelivered. Narrow patterns do not prevent this loss. If the flow
+is down longer than the UNS topic's retention, the UNS deletes the oldest readings the flow
+has not consumed yet, and no metric counts their loss. The engine suits forwarding UNS data
 to systems that tolerate duplicates; it does not suit, yet, a flow that must give up on a
 message it cannot process.
 
@@ -373,10 +402,13 @@ absent counter means zero:
   otherwise accept (for example under `.*`). Under narrower patterns, keyless records are counted
   in `redpanda_key_filtered_records_total` instead. A non-zero value means a producer is writing
   keyless records to the topic. A keyless record whose `kafka_key` header matches your patterns
-  is delivered and is not counted here.
+  is delivered and is not counted here. A record whose real key matches but whose `kafka_key`
+  header is empty is also counted here. The engine acknowledges it, so it is never
+  redelivered.
 - `dropped_unmatched_key` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
-  overrides the record key in the metadata. Remove that header from the producer.
+  overrides the record key in the metadata. The record is lost: the engine acknowledges it, so
+  it is never redelivered. Remove that header from the producer.
 
 The counters appear under these bare names, carrying the `path` and `label` labels that identify
 the emitting component, in whatever metrics exporter you configure. Delivered records increment
