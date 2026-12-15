@@ -14,10 +14,8 @@ type BpeLoader interface {
 
 // readFile returns a vocabulary from the copy embedded in the binary when
 // blobpath is one of the built-in vocabulary URLs, and reads blobpath from the
-// local file system otherwise. It never makes a network request: upstream
-// downloaded any http:// or https:// blobpath with http.Get, which Aikido
-// flagged as CWE-918 (ENG-9009) and which kept text_chunker from starting
-// without internet access (ENG-8738). Any other URL is refused.
+// local file system otherwise. It never makes a network request: every other
+// http:// or https:// path is refused.
 func readFile(blobpath string) ([]byte, error) {
 	if blobpath == "" {
 		return nil, fmt.Errorf("blobpath cannot be empty")

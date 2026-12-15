@@ -38,6 +38,12 @@ func noNetwork(t *testing.T) *countingTransport {
 func TestBuiltinEncodingsLoadWithoutNetwork(t *testing.T) {
 	transport := noNetwork(t)
 
+	// getEncoding caches encodings for the life of the process. Clear the
+	// cache so this test reaches the loader whatever ran before it.
+	l.Lock()
+	encodingMap = make(map[string]*Encoding)
+	l.Unlock()
+
 	for _, name := range []string{MODEL_O200K_BASE, MODEL_CL100K_BASE, MODEL_P50K_BASE, MODEL_P50K_EDIT, MODEL_R50K_BASE} {
 		t.Run(name, func(t *testing.T) {
 			enc, err := getEncoding(name)
@@ -57,7 +63,7 @@ func TestOtherVocabularyURLsAreRefusedWithoutARequest(t *testing.T) {
 		"http://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
 	} {
 		_, err := NewDefaultBpeLoader().LoadTiktokenBpe(url)
-		assert.ErrorContains(t, err, "does not download vocabularies", url)
+		require.ErrorContains(t, err, "does not download vocabularies", url)
 	}
 	assert.Zero(t, transport.requests.Load(), "the loader made a network request")
 }
