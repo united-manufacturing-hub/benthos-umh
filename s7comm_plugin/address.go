@@ -35,13 +35,7 @@ var (
 		areaMerker:    areaCodeMerker,
 		areaInput:     areaCodeProcessInput,
 		areaOutput:    areaCodeProcessOutput,
-		areaCounter:   areaCodeCounter,
 		areaTimer:     areaCodeTimer,
-	}
-
-	counterTypeCodes = map[areaToken]int{
-		areaCounter: typeCodeCounter,
-		areaTimer:   typeCodeTimer,
 	}
 
 	// dataTypes are the types type= names, keyed by lowercase name.
@@ -143,7 +137,13 @@ func parseAddress(address string) (dataItem, decoderFunc, string, error) {
 	}
 
 	if match := counterRegexp.FindStringSubmatch(location); match != nil {
-		return counterItem(areaToken(match[1]), match[2], options)
+		// A PLC likely sends a counter BCD-coded (Sharp7 decodes it so), which
+		// is not verified on a PLC with counters, so a unified address leaves
+		// counters out for now.
+		if areaToken(match[1]) == areaCounter {
+			return dataItem{}, nil, "", fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s, which sends the counter's raw word", match[2])
+		}
+		return timerItem(match[2], options)
 	}
 
 	var (
@@ -310,20 +310,19 @@ func parseBit(raw string) (int, error) {
 	return bit, nil
 }
 
-// counterItem returns the item of a counter or timer, decoded as a Word, or a
-// timer as S5Time. It needs the counter or timer transport: gos7 multiplies
-// any other start by 8.
+// timerItem returns the item of a timer, decoded as a Word or as S5Time. It
+// needs the timer transport: gos7 multiplies any other start by 8.
 //
 // See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
-func counterItem(area areaToken, rawNumber string, options map[string]string) (dataItem, decoderFunc, string, error) {
+func timerItem(rawNumber string, options map[string]string) (dataItem, decoderFunc, string, error) {
 	decode, name := decoderFunc(decodeWord), "Word"
 	if typeName, given := options[optionType]; given {
 		switch {
 		case strings.EqualFold(typeName, "Word"):
-		case area == areaTimer && strings.EqualFold(typeName, "S5Time"):
+		case strings.EqualFold(typeName, "S5Time"):
 			decode, name = decodeS5Time, "S5Time"
 		default:
-			return dataItem{}, nil, "", errors.New("a counter is read as a Word, a timer as a Word or type=S5Time")
+			return dataItem{}, nil, "", errors.New("a timer is read as a Word or with type=S5Time")
 		}
 	}
 	number, err := strconv.Atoi(rawNumber)
@@ -332,8 +331,8 @@ func counterItem(area areaToken, rawNumber string, options map[string]string) (d
 	}
 
 	item := dataItem{
-		AreaCode:   areaCodes[area],
-		TypeCode:   counterTypeCodes[area],
+		AreaCode:   areaCodeTimer,
+		TypeCode:   typeCodeTimer,
 		ByteOffset: number,
 		Amount:     1,
 		Data:       make([]byte, 2),

@@ -147,7 +147,7 @@ var configSpec = service.NewConfigSpec().
 		Description("Unified addresses to read: a Siemens address as TIA Portal shows it, without the leading %, then options such as :type=Real. Addresses are automatically batched to respect "+
 			"protocol limits (max 20 per request) and PDU size. "+
 			"Format: <area><size><offset>[.<bit>][:type=<Type>], for example DB5.DBD4:type=Real, DB5.DBX0.1, MW12:type=Int, I0.1. "+
-			"Areas: DB<n>.DB (data block), M (bit memory), I (input), Q (output), C<n> (counter), T<n> (timer). "+
+			"Areas: DB<n>.DB (data block), M (bit memory), I (input), Q (output), T<n> (timer); counters only in the old format (C.W5). "+
 			"Size letters: X (bit, add the bit number 0-7), B (byte), W (word), D (double word). Without type= the size letter gives Bool, Byte, Word or DWord. "+
 			"Types: Bool, Byte, Char, Word, Int, S5Time, Date, DWord, DInt, Real, TOD, LReal, LTOD, DT, LDT, DTL, String[n], WString[n]. "+
 			"A type longer than 4 bytes uses B with its start byte, for example DB5.DBB12:type=LReal. "+

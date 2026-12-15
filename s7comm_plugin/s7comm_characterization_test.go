@@ -628,7 +628,7 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 		})
 
 		It("logs nothing about the format of a unified address", func() {
-			infos := infosOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, C5]")
+			infos := infosOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, T3]")
 
 			Expect(infos).NotTo(ContainElement(ContainSubstring("old format")))
 		})

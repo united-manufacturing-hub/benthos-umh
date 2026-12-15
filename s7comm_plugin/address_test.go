@@ -62,7 +62,6 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("input bit", "I0.1", parsedItem{0x81, 0x01, 0, 0, 1, 1, 1}),
 		Entry("input byte", "IB2", parsedItem{0x81, 0x02, 0, 2, 1, 0, 1}),
 		Entry("output double word", "QD4", parsedItem{0x82, 0x02, 0, 4, 4, 0, 4}),
-		Entry("counter, with the counter transport so gos7 does not multiply the number by 8", "C5", parsedItem{0x1C, 0x1C, 0, 5, 1, 0, 2}),
 		Entry("timer, with the timer transport", "T3", parsedItem{0x1D, 0x1D, 0, 3, 1, 0, 2}),
 		Entry("timer as S5Time, with the timer transport", "T3:type=S5Time", parsedItem{0x1D, 0x1D, 0, 3, 1, 0, 2}),
 	)
@@ -74,8 +73,8 @@ var _ = Describe("Siemens addresses", func() {
 		},
 		Entry("a leading percent sign from TIA Portal", "%DB5.DBW2", "remove the %"),
 		Entry("a colon with nothing after it", "DB5.DBW2:", "nothing after the colon"),
-		Entry("a counter as S5Time, which only a timer can be", "C5:type=S5Time", "a counter is read as a Word"),
-		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer as a Word or type=S5Time"),
+		Entry("a counter, left out until its BCD coding is verified", "C5", "use the old format C.W5"),
+		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer is read as a Word or with type=S5Time"),
 		Entry("lowercase area and size letters, which neither format accepts", "db1.dbw0", "areas and size letters in capitals"),
 		Entry("a percent sign on a merker", "%MW12", "remove the %"),
 		Entry("an unknown type", "DB5.DBW2:type=Foo", `unknown type "Foo"`),
@@ -98,7 +97,6 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("the same option twice", "DB5.DBW2:type=Int:type=Word", `option "type" is given twice`),
 		Entry("an option on an address in the old format", "DB5.W2:type=Int", `"DB5.W2" is not a Siemens address`),
 		Entry("an option on an address no format reads", "MX0.1:type=Bool", `"MX0.1" is not a Siemens address`),
-		Entry("a type on a counter", "C5:type=Int", "a counter is read as a Word"),
 		Entry("a block number too large for an int", "DB99999999999999999999.DBW0", "invalid DB number"),
 		Entry("an offset too large for an int", "DB5.DBW99999999999999999999", "invalid offset"),
 	)
@@ -141,7 +139,6 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("LDT, nanoseconds since 1970, as written on the office PLC", "DB1.DBB0:type=LDT", "18f03327ab268f40", "2026-12-11T12:34:56.789000000"),
 		Entry("DTL, as written on the office PLC", "DB1.DBB0:type=DTL", "07ea0c0b050c22382f072f40", "2026-12-11T12:34:56.789000000"),
 		Entry("a merker word as Int", "MW0:type=Int", "8000", int16(-32768)),
-		Entry("a counter", "C5", "0012", uint16(18)),
 	)
 
 	DescribeTable("an address in the old format gets a notice with its unified address",
@@ -164,7 +161,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("input word", "PE.W0", `use "IW0"`),
 		Entry("output bit", "PA.X0.1", `use "Q0.1"`),
 		Entry("output real", "PA.R4", `use "QD4:type=Real"`),
-		Entry("counter", "C.W0", `use "C0"`),
+		Entry("counter, which has no unified address yet", "C.W0", `"C.W0" uses the old format`),
 		Entry("timer", "T.W3", `use "T3"`),
 		Entry("a block number on a non-DB area, which is ignored", "PE1.X0.1", `use "I0.1"`),
 	)
