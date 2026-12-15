@@ -224,6 +224,10 @@ test-union:
 test-reroute:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./reroute_plugin/...
 
+.PHONY: test-send-on-trigger
+test-send-on-trigger:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./send_on_trigger_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
