@@ -77,7 +77,7 @@ The area names the part of the PLC memory that an address reads.
 | `Q` | Output | Process image of the outputs (actuators, relays) | `QW0`, `Q0.1` |
 | `M` | Bit memory (Merker) | Internal flags and words | `MW10`, `M0.0` |
 | `C<n>` | Counter | Counter `n`, read as a Word | `C5` |
-| `T<n>` | Timer | Timer `n`, read as a Word | `T3` |
+| `T<n>` | Timer | Timer `n`, read as a Word, or in milliseconds with `type=S5Time` | `T3`, `T3:type=S5Time` |
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
@@ -108,9 +108,9 @@ Name a type with `type=`. It must fit the size letter. A type longer than 4 byte
 
 Type names are not case-sensitive. Areas and size letters are: write them in capitals, as in `DB1.DBW0`. The input also accepts `Time_Of_Day`, `LTime_Of_Day` and `Date_And_Time` for `TOD`, `LTOD` and `DT`.
 
-An address must fit into one reply from the PLC. The PLC sets the reply size, the PDU size, when the input connects; the input asks for 480 bytes. A reply holds 25 bytes besides the data, so at a PDU size of 240 a `String` holds up to 212 characters and a `WString` up to 105. An address that does not fit stops the input at startup with `exceeds PDU size`.
+An address must fit into one reply from the PLC. The PLC sets the reply size, the PDU size, when the input connects; the input asks for 480 bytes. A reply holds 25 bytes besides the data, so at a PDU size of 240 a `String` holds up to 212 characters and a `WString` up to 105. An address that does not fit keeps the input from connecting: it logs `exceeds PDU size` on every attempt.
 
-The same address with the same type may appear only once. Reading the same bytes as two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, is allowed.
+The same address with the same type may appear only once. Reading the same bytes as two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, is allowed. Both messages then carry the same `s7_address`, so with `s7_address` as tag name both values land on one topic. Set a tag name per address from `s7_unified_address` instead.
 
 The input does not decode SInt, USInt, UInt, UDInt, LInt, ULInt, LWord, Time, LTime and WChar. Read them as the type of the same size, for example `DInt` for `Time` (milliseconds), `Word` for `UInt` or two `DWord` addresses for `LInt`. The error message names the type to use.
 
