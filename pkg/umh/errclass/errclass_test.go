@@ -357,6 +357,15 @@ var _ = Describe("Logger.Slog", func() {
 		Expect((*recs)[0].attrs).To(HaveKeyWithValue("error_kind", "test::bad_config"))
 	})
 
+	It("matches an AttrIs rule by the last value of a repeated key, as the log line shows it", func() {
+		log, recs := capture()
+		log.Slog().With("code", "lib.bad_config").Warn("overwritten by a number", "code", 7)
+		log.Slog().With("code", "something.else").Warn("overwritten by a string", "code", "lib.bad_config")
+
+		Expect((*recs)[0].attrs).To(HaveKeyWithValue("error_kind", "test::unclassified"))
+		Expect((*recs)[1].attrs).To(HaveKeyWithValue("error_kind", "test::bad_config"))
+	})
+
 	It("tags a record nothing classified as unclassified, and leaves Info untagged", func() {
 		log, recs := capture()
 		log.Slog().Warn("nobody classified this")

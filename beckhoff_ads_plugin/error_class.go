@@ -144,9 +144,10 @@ var codeKinds = []codeKind{
 	{adsLib.CodeNotifDroppedAfterRestore, kindPLCOverloaded},
 	{adsLib.CodeNotifRecoveryFlapping, kindPLCOverloaded},
 
-	// The PLC lacks a feature. The input keeps reading; the user can add the
-	// feature in the PLC project, and nothing in this input can.
+	// The PLC lacks a feature or does not report something. The input keeps
+	// reading; nothing in this input can change it.
 	{adsLib.CodeCapabilityNoOnlineChangeCounter, kindPLCCapabilityMissing},
+	{adsLib.CodeRouterMemoryUnreadable, kindPLCCapabilityMissing},
 
 	// Settings that go-ads warns would overload the PLC or deliver other
 	// samples than configured. The user changes cycleTime, maxDelay or the

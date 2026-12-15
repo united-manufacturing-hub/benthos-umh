@@ -796,6 +796,7 @@ var codeKindContract = map[string]*errclass.Kind{
 	"ads.runtime.not_running":                 kindPLCNotRunning,
 	"ads.notif.paused_not_running":            kindPLCNotRunning,
 	"ads.capability.no_online_change_counter": kindPLCCapabilityMissing,
+	"ams.router.memory_unreadable":            kindPLCCapabilityMissing,
 	"ams.router.mailbox_full":                 kindPLCOverloaded,
 	"ams.router.memory_falling":               kindPLCOverloaded,
 	"ams.router.memory_low":                   kindPLCOverloaded,
@@ -931,7 +932,6 @@ var deliberatelyUnclassified = map[string]string{
 	"ads.symbol.changed_unsignalled":       "go-ads subscribed the symbols again",
 	"ads.symbol.stale_detected":            "go-ads reloads the symbols itself; a failed reload is logged on its own",
 	"ads.symbol.reload_cap_exhausted":      "go-ads reports ReasonReloadCapExhausted as a session event, which onSessionEvent logs",
-	"ams.router.memory_unreadable":         "go-ads subscribes without the router check",
 	"ams.route.source_ip_mismatch":         "a hint for hostIP; the connect may still succeed",
 	"ams.route.peer_listen_failed":         "a local port conflict; no Kind yet",
 

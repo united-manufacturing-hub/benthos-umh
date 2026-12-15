@@ -1145,6 +1145,14 @@ var _ = Describe("connectHint", func() {
 		Expect(hint).To(ContainSubstring("not a configuration error"))
 	})
 
+	It("points at the route table when the PLC answered no ADS request", func() {
+		err := fmt.Errorf("connect: %w", adsLib.CodeRouteSilent)
+		hint := connectHint(err)
+		Expect(connectDropKind(err)).To(Equal(dropRouteSilent))
+		Expect(hint).To(ContainSubstring("route table"))
+		Expect(hint).NotTo(ContainSubstring("runtimePort"))
+	})
+
 	It("leaves an unrelated error unclassified", func() {
 		Expect(connectDropKind(errors.New("boom"))).To(Equal(dropUnknown))
 	})

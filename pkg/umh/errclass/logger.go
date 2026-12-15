@@ -254,6 +254,8 @@ func stringAttrs(attrs []slog.Attr) map[string]string {
 	for _, a := range attrs {
 		if a.Value.Kind() == slog.KindString {
 			m[a.Key] = a.Value.String()
+		} else {
+			delete(m, a.Key)
 		}
 	}
 	return m
