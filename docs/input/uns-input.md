@@ -297,7 +297,8 @@ nothing. A producer that sets a Kafka header literally named `kafka_key` overrid
 key, so a message can be delivered, and written back, under a different topic; keep
 `umh_topics` as narrow as you can, since a spoofed topic still has to match your patterns. A
 `kafka_key` header that is empty or fails your patterns also drops a record whose real key
-matches them. The engine acknowledges that record, so it is never redelivered. Narrow
+matches them. That record never reaches your pipeline and is committed with its batch, so it is
+lost. Narrow
 patterns do not prevent this loss. If the flow is down longer than the UNS topic's retention,
 the UNS deletes the oldest readings the flow has not consumed yet, and no metric counts their
 loss. The engine suits forwarding UNS data
@@ -433,15 +434,17 @@ absent counter means zero:
   in `redpanda_key_filtered_records_total` instead. A record whose real key matches but whose
   `kafka_key` header is empty is also counted here. A non-zero value therefore means a producer
   is writing keyless records to the topic, or records with an empty `kafka_key` header. The
-  engine acknowledges a counted record, so it is never redelivered. Under a pattern that matches
+  record never reaches your pipeline and is committed with its batch, so it is lost; a replay of
+  that batch filters and counts it again. Under a pattern that matches
   an empty key, such as `.*`, a keyless record whose `kafka_key` header matches your patterns is
   delivered and is not counted here; under a narrower pattern, such as `umh\.v1\..*`, the engine
   drops it while fetching and counts it in `redpanda_key_filtered_records_total`.
 - `dropped_unmatched_key` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata is a non-empty value that did not (an empty one counts in `dropped_keyless`). This
-  happens when a producer sets a Kafka header named `kafka_key`, which
-  overrides the record key in the metadata. The record is lost: the engine acknowledges it, so
-  it is never redelivered. Remove that header from the producer.
+  happens when a producer sets a Kafka header named `kafka_key`, which overrides the record key
+  in the metadata. The record is lost: it never reaches your pipeline and is committed with its
+  batch; a replay of that batch filters and counts it again. Remove that header from the
+  producer.
 
 The counters appear under these bare names, carrying the `path` and `label` labels that identify
 the emitting component, in whatever metrics exporter you configure. Delivered records increment
@@ -463,8 +466,8 @@ What each old metric maps to:
 | Without the flag | With the flag |
 | --- | --- |
 | `input_uns_connected` (gauge, 1 while connected) | No gauge. The counters `input_connection_up`, `input_connection_failed` and `input_connection_lost` count connection events; alert on an increase of `input_connection_lost`. For a stalled flow, see the note above the table. |
-| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivery attempts of the records your patterns accept, redeliveries included; the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) count the rest. During retries `input_received` counts every pass again, and so do the two `dropped_` counters when the whole batch is replayed, so the sum can exceed the records actually consumed. Treat it as an upper bound, not a record count. `redpanda_lag` and `input_pending` show the backlog not yet committed. |
-| `input_uns_records_filtered` (records that passed your `umh_topics` patterns) | `input_received`, but only while nothing is rejected: every redelivery counts again. A record rejected 12 times and then accepted adds 13 where the old counter added 1, and when the output fails the whole batch, every record of that batch adds as many. The old counter counted each record once, because the default engine does not redeliver while it runs. |
+| `input_uns_records_received` (every record consumed, before the filter) | No single metric. `input_received` counts delivery attempts of the records your patterns accept, redeliveries included; the three drop counters above (`redpanda_key_filtered_records_total`, `dropped_keyless`, `dropped_unmatched_key`) count the rest. These metrics do not add up to the records consumed: records the engine has fetched but not yet handed to your pipeline count nowhere, and during retries `input_received` counts every pass again, as do the two `dropped_` counters when the whole batch is replayed. `redpanda_lag` and `input_pending` show the backlog not yet committed. |
+| `input_uns_records_filtered` (records that passed your `umh_topics` patterns) | `input_received`, with two differences. Records the engine drops after your patterns accepted them (keyless records under a pattern such as `.*`, and records whose `kafka_key` header is empty or fails your patterns) count in `dropped_keyless` or `dropped_unmatched_key` instead, where the old counter counted them. And every redelivery counts again. A record rejected 12 times and then accepted adds 13 where the old counter added 1, and when the output fails the whole batch, every record of that batch adds as many. The old counter counted each record once, because the default engine does not redeliver while it runs. |
 | `input_uns_connection_errors` | `input_connection_failed`. The old counter was never incremented, so it never moved either. |
 | `input_uns_poll_errors` | No equivalent. The engine logs poll errors and reconnects; a broker that keeps failing shows up as `input_connection_lost` followed by `input_connection_up`. |
 | `input_uns_batch_processing_time` (one poll and its processing) | No equivalent. `input_latency_ns` measures more: the time from a batch being read until your pipeline acknowledges it. |
