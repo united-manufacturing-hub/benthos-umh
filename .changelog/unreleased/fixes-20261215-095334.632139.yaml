@@ -1,0 +1,3 @@
+kind: fixes
+body: Siemens S7 input (s7comm) reads the counter or timer an address names. `C.W5` read counter 40 and `T.W3` read timer 24, so flows that read counters or timers get different values after the update. (ENG-9022)
+time: 2026-12-15T09:53:34.632139+01:00

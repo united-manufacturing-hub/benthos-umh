@@ -114,6 +114,19 @@ func parseAddress(address string) (dataItem, typeToken, error) {
 	if !found {
 		return dataItem{}, "", errors.New("unknown data type")
 	}
+	// A counter or timer is 16 bits and needs its own transport: gos7
+	// multiplies the start of any other transport by 8.
+	//
+	// See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
+	if token == typeWord || token == typeInt {
+		switch area {
+		case areaCounter:
+			typeCode = typeCodeCounter
+		case areaTimer:
+			typeCode = typeCodeTimer
+		default:
+		}
+	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
 	var (
 		dbNumber int
