@@ -49,7 +49,8 @@ func (s Set) Enabled(f *Flag) bool {
 }
 
 // Parse reads the compatibility block from a plugin's parsed config. Unknown
-// keys are ignored and logged at Info. It returns an error for a recognized
+// keys are ignored and logged as one warning, because a misspelled flag
+// silently keeps the previous behavior. It returns an error for a recognized
 // key that is not a boolean, for a key that matches a flag except for case,
 // and for the YAML merge key "<<", which Benthos does not expand here. log may
 // be nil.
@@ -95,15 +96,17 @@ func (f *Flags) Parse(conf *service.ParsedConfig, log *service.Logger) (Set, err
 		}
 	}
 	if len(unknownKeys) > 0 {
-		// One line for all of them: customer configs carry a handful of
-		// retired keys forever, and one line per key would flood the log on
-		// every construction.
+		// At Warn: an unknown key is most often a misspelled flag, which
+		// leaves the plugin on its previous behavior with no other sign. One
+		// line for all of them: customer configs carry a handful of retired
+		// keys forever, and one line per key would flood the log on every
+		// construction.
 		sort.Strings(unknownKeys)
 		quoted := make([]string, len(unknownKeys))
 		for i, k := range unknownKeys {
 			quoted[i] = fmt.Sprintf("%q", k)
 		}
-		log.Infof("Ignoring the unknown compatibility keys %s. They have no effect. This plugin recognizes the following keys: %s.", strings.Join(quoted, ", "), f.recognizedKeys())
+		log.Warnf("Ignoring the unknown compatibility keys %s. They have no effect, so check them for typos. This plugin recognizes the following keys: %s.", strings.Join(quoted, ", "), f.recognizedKeys())
 	}
 	return set, nil
 }

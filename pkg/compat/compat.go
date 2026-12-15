@@ -45,7 +45,8 @@
 // Every flag defaults to false: a missing compatibility block, a missing key
 // and an explicit false all leave the plugin on its previous behavior. Keys
 // the plugin does not recognize are ignored rather than rejected, because
-// retired flags stay in customer configs forever.
+// retired flags stay in customer configs forever. They are logged as a
+// warning, because a misspelled flag would otherwise go unnoticed.
 package compat
 
 import (

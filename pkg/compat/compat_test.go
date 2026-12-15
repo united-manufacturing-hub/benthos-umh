@@ -201,7 +201,7 @@ var _ = Describe("compat", func() {
 			Expect(out).NotTo(ContainSubstring("level=ERROR"))
 		})
 
-		It("logs an unknown key at Info level, naming it and the recognized keys", func() {
+		It("logs an unknown key as a warning, naming it and the recognized keys", func() {
 			log, buf := captureLogger()
 			conf, err := spec.ParseYAML("compatibility:\n  retired_key: true\n", nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -209,14 +209,13 @@ var _ = Describe("compat", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			out := buf.String()
-			Expect(out).To(ContainSubstring("level=INFO"))
+			Expect(out).To(ContainSubstring("level=WARN"))
 			Expect(out).To(ContainSubstring("retired_key"))
 			Expect(out).To(ContainSubstring("flag_a"))
 			Expect(out).To(ContainSubstring("flag_b"))
-			Expect(out).NotTo(ContainSubstring("level=WARN"))
 		})
 
-		It("logs all unknown keys together in one Info line, in a stable order", func() {
+		It("logs all unknown keys together in one warning, in a stable order", func() {
 			// One line per construction, not one line per key: retired keys
 			// stay in customer configs forever, and a config with many of
 			// them must not flood the log.
@@ -227,7 +226,8 @@ var _ = Describe("compat", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			out := buf.String()
-			Expect(strings.Count(out, "level=INFO")).To(Equal(1))
+			Expect(strings.Count(out, "level=WARN")).To(Equal(1))
+			Expect(out).NotTo(ContainSubstring("level=INFO"))
 			Expect(out).To(ContainSubstring("retired_one"))
 			Expect(out).To(ContainSubstring("retired_two"))
 			Expect(strings.Index(out, "retired_one")).To(BeNumerically("<", strings.Index(out, "retired_two")))
