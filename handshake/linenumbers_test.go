@@ -53,7 +53,7 @@ func TestCompile_AUsersFirstLineIsLineOne(t *testing.T) {
 	// Syntax errors count lines too, and from the same origin.
 	if _, _, err := compile("script", "this is not javascript;;;"); err == nil {
 		t.Fatal("that was supposed to be a syntax error")
-	} else if !strings.Contains(err.Error(), "Line 1:") {
+	} else if !strings.Contains(err.Error(), "script:1:") {
 		t.Errorf("a syntax error on the user's first line should report line 1, got %v", err)
 	}
 
