@@ -28,6 +28,7 @@ import (
 	_ "github.com/united-manufacturing-hub/benthos-umh/filter_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/historian_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/join_plugin"
+	_ "github.com/united-manufacturing-hub/benthos-umh/map_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/modbus_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/nodered_js_plugin"
 	_ "github.com/united-manufacturing-hub/benthos-umh/opcua_plugin"

@@ -232,6 +232,10 @@ test-send-on-trigger:
 test-filter:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./filter_plugin/...
 
+.PHONY: test-map
+test-map:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./map_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
