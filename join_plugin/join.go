@@ -49,8 +49,8 @@ const (
 	Joined      Outcome = "joined"       // event joined, every field had a value at its time
 	Unmatched   Outcome = "unmatched"    // event joined, at least one field had no value at its time
 	Replayed    Outcome = "replayed"     // event before the resume point, handled before the restart
-	Late        Outcome = "late"         // time-series event older than the last one of its topic, skipped
-	Repeat      Outcome = "repeat"       // time-series event with the timestamp of the last one, skipped
+	Late        Outcome = "late"         // time-series message older than the last one of its topic, skipped
+	Repeat      Outcome = "repeat"       // time-series message with the timestamp of the last one of its topic, skipped
 	Invalid     Outcome = "invalid"      // no JSON object with timestamp_ms in milliseconds, skipped
 	Changed     Outcome = "changed"      // a value of a joined tag changed the history
 	ChangedLate Outcome = "changed_late" // like Changed, but at or before an event the join already handled there
@@ -67,6 +67,7 @@ type Joiner struct {
 	fields    map[string]string                        // tag path -> output field
 	history   map[string]map[string]*unsstream.History // location -> output field -> history
 	lastEvent map[string]int64                         // location -> timestamp_ms of its newest event
+	lastValue map[string]int64                         // UNS topic of a joined tag -> timestamp_ms of its newest time-series value
 }
 
 // NewJoiner returns a Joiner with an empty history.
@@ -80,6 +81,7 @@ func NewJoiner(cfg JoinConfig) *Joiner {
 		fields:    fields,
 		history:   map[string]map[string]*unsstream.History{},
 		lastEvent: map[string]int64{},
+		lastValue: map[string]int64{},
 	}
 }
 
@@ -93,7 +95,7 @@ func (j *Joiner) Handle(umhTopic string, payload []byte, live bool) (*Message, O
 		return nil, Ignored
 	}
 	if field, joined := j.fields[tag]; joined {
-		return nil, j.applyValue(location, field, payload)
+		return nil, j.applyValue(umhTopic, location, field, payload)
 	}
 	if tag != j.cfg.Events {
 		return nil, Ignored
@@ -158,14 +160,30 @@ func (j *Joiner) join(location string, fields map[string]json.RawMessage, ts int
 }
 
 // applyValue adds a message of a joined tag to the history of its location.
-func (j *Joiner) applyValue(location string, field string, payload []byte) Outcome {
+func (j *Joiner) applyValue(umhTopic string, location string, field string, payload []byte) Outcome {
 	fields, ts, ok := unsstream.ParsePayload(payload)
 	if !ok {
 		return Invalid
 	}
+	timeSeries := unsstream.IsTimeSeries(fields) // before Value, which changes fields
 	value, err := unsstream.Value(fields)
 	if err != nil {
 		return Invalid
+	}
+	// Time-series data never goes back in time within a topic. A value that
+	// does is a repeat or late, and the join skips it. A timestamp_ms is
+	// never 0, so the first value of a topic is never skipped. A relational
+	// value that arrives late is a correction, and goes in its place by
+	// timestamp_ms.
+	if timeSeries {
+		last := j.lastValue[umhTopic]
+		switch {
+		case ts == last:
+			return Repeat
+		case ts < last:
+			return Late
+		}
+		j.lastValue[umhTopic] = ts
 	}
 	byField := j.history[location]
 	if byField == nil {
