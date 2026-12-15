@@ -220,6 +220,10 @@ test-expand:
 test-union:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./union_plugin/...
 
+.PHONY: test-reroute
+test-reroute:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./reroute_plugin/...
+
 .PHONY: test-historian
 test-historian:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!postgres' ./historian_plugin/...
