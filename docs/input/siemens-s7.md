@@ -80,7 +80,7 @@ The area names the part of the PLC memory that an address reads.
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
-Counters have no unified address yet: `C5` is refused. Read a counter with the old format, `C.W5`, which sends its raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters.
+Counters have no unified address yet: `C5` is refused. Read a counter with the old format, `C.W5`, which sends its raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters (ENG-9166).
 
 ### Data types
 
@@ -244,4 +244,6 @@ A request that fails, for example because the connection dropped, ends the read.
 * One refused address stops every value of the read (ENG-9023).
 * With `timeBetweenReads` longer than `timeout`, the input delivers no data (ENG-9007).
 * Each address must fit into one reply of the PLC, as [Data types](#data-types) describes.
+* Counters are read only as their raw word, through the old format (ENG-9166).
+* A DB number above 65535 or a byte offset above 2,097,151 reads other data without an error (ENG-9167).
 * The values of a read are held only in memory between the read and their delivery. A crash in that time loses them.
