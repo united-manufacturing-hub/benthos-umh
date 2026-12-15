@@ -24,6 +24,23 @@ import (
 	"time"
 )
 
+// The zero value of Outcome is Unknown, not Delivered, so a Result built
+// without its outcome can never read as a delivery: a caller that routes on
+// the outcome would send a failure to the acknowledgement.
+func TestOutcome_ZeroValueIsUnknownNotDelivered(t *testing.T) {
+	var zero Outcome
+	if zero != Unknown {
+		t.Fatalf("the zero Outcome is %v, want Unknown", zero)
+	}
+	if zero == Delivered {
+		t.Fatalf("the zero Outcome reads as Delivered")
+	}
+	var res Result
+	if res.Outcome != Unknown {
+		t.Fatalf("a zero Result has outcome %v, want Unknown", res.Outcome)
+	}
+}
+
 // A fault marked ErrPersistent is persistent; an unmarked error is
 // transient. The outcome follows the fault, not whether the script returned
 // it or a call threw it.
@@ -764,5 +781,158 @@ func TestClassify_NamesTheFailedOperationOnce(t *testing.T) {
 	}
 	if !strings.Contains(res.Err.Error(), "read Ready failed: the server returned status UncertainSensorNotAccurate") {
 		t.Errorf("unexpected message: %v", res.Err)
+	}
+}
+
+// A success the ending's own throw stopped is Delivered even when the
+// context died before the run was classified: the machine confirmed, and
+// a cancellation in the window between the confirmation and the
+// classification does not unconfirm it, so the flow must not write to
+// the machine twice. The delivery carries its data, because the
+// acknowledgement path forwards the result object as it is. The window
+// is not deterministically constructible through Run, where a mid-run
+// cancel makes the watcher's interrupt beat success() at the next VM
+// instruction, so this drives classify directly, on the run state and
+// run error a stopped success leaves behind.
+func TestClassify_ASuccessTheThrowStoppedStaysDeliveredUnderADeadContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endSuccess, data: map[string]any{"confirmed": true}}
+	// The error runProgram returns for the ending's uncaught throw:
+	// settleException renders it and keeps errEnded reachable underneath.
+	runErr := &scriptError{text: "the script ended", cause: errEnded}
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v: a success the ending's throw stopped stays delivered",
+			res.Outcome, res.Err)
+	}
+	if !reflect.DeepEqual(res.Data, map[string]any{"confirmed": true}) {
+		t.Fatalf("the delivery's data was lost: %v", res.Data)
+	}
+	if res.Err != nil {
+		t.Fatalf("a delivery carries no fault: %v", res.Err)
+	}
+}
+
+// The boundary the rescue stops at: the same dead context and the same
+// recorded success, but the script caught the ending's throw and carried
+// on, so the clock's interrupt, not errEnded, is its run error. The run
+// is today's conservative Persistent with no data, because a caught
+// success may stand for a transaction the clock cut in half.
+func TestClassify_ACaughtSuccessUnderADeadContextStaysPersistent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endSuccess, data: map[string]any{"confirmed": true}}
+	// The error runProgram returns when the clock stops a script: the
+	// watcher's interrupt, which wrapRunError wraps once.
+	runErr := fmt.Errorf("script was stopped before it ended: %w", context.Canceled)
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Persistent {
+		t.Fatalf("outcome %v, err %v: a caught success does not rescue a run the clock stopped",
+			res.Outcome, res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a run the clock stopped carries no data, got %v", res.Data)
+	}
+	if !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("Err does not name the cancellation: %v", res.Err)
+	}
+}
+
+// A not-ready the ending's own throw stopped is Transient even when the
+// context died before the run was classified: the script's declaration
+// that the machine is ready to be asked again is a fact about the
+// machine, and a cancellation in the window between the declaration
+// and the classification does not change the machine, so the message
+// must be retried, not dead-lettered. The cleanup that follows still
+// demotes the run when it does not finish, so the Transient the caller
+// sees still means the machine was handed back. As with success, the
+// window is not deterministically constructible through Run, so this
+// drives classify directly, on the run state and run error the ending's
+// throw leaves behind.
+func TestClassify_ANotReadyTheThrowStoppedStaysTransientUnderADeadContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endNotReady}
+	// The error runProgram returns for the ending's uncaught throw:
+	// settleException renders it and keeps errEnded reachable underneath.
+	runErr := &scriptError{text: "the script ended", cause: errEnded}
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Transient {
+		t.Fatalf("outcome %v, err %v: a not-ready the ending's throw stopped stays transient",
+			res.Outcome, res.Err)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "machine not ready") {
+		t.Fatalf("Err must name the machine's unreadiness, got %v", res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a failed run carries no data, got %v", res.Data)
+	}
+}
+
+// The same rescue for the fault the script reported: a transient ending
+// the ending's own throw stopped keeps both its class and its detail
+// under a dead context, for the declaration is a fact about the
+// machine and the cancelled context is only a fact about our own
+// process.
+func TestClassify_ATransientFaultTheThrowStoppedStaysTransientUnderADeadContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endTransient, detail: "the oven door is open"}
+	// The error runProgram returns for the ending's uncaught throw:
+	// settleException renders it and keeps errEnded reachable underneath.
+	runErr := &scriptError{text: "the script ended", cause: errEnded}
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Transient {
+		t.Fatalf("outcome %v, err %v: a transient fault the ending's throw stopped stays transient",
+			res.Outcome, res.Err)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "script reported a transient fault") {
+		t.Fatalf("Err must name the reported fault, got %v", res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "the oven door is open") {
+		t.Fatalf("Err must carry the script's detail, got %v", res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a failed run carries no data, got %v", res.Data)
+	}
+}
+
+// The boundary the rescue stops at: the same dead context and the same
+// recorded transient ending, but the script caught the ending's throw
+// and carried on, so the clock's interrupt, not errEnded, is its run
+// error. The run stays Persistent, and the message still names the
+// ending the script did not stop for: the rescue does not extend past
+// the ending's own throw.
+func TestClassify_ACaughtTransientEndingUnderADeadContextStaysPersistent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rs := &runState{ctx: ctx, end: endTransient, detail: "machine busy"}
+	// The error runProgram returns when the clock stops a script: the
+	// watcher's interrupt, which wrapRunError wraps once.
+	runErr := fmt.Errorf("script was stopped before it ended: %w", context.Canceled)
+
+	res := classify(ctx, rs, runErr)
+
+	if res.Outcome != Persistent {
+		t.Fatalf("outcome %v, err %v: a caught ending does not rescue a run the clock stopped",
+			res.Outcome, res.Err)
+	}
+	if res.Data != nil {
+		t.Fatalf("a run the clock stopped carries no data, got %v", res.Data)
+	}
+	if !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("Err does not name the cancellation: %v", res.Err)
+	}
+	if !strings.Contains(res.Err.Error(), "after an ending it did not stop for") {
+		t.Fatalf("Err must still name the ending the script did not stop for, got %v", res.Err)
 	}
 }
