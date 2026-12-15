@@ -25,7 +25,7 @@ import (
 var (
 	component = errclass.NewComponent("aggregate")
 
-	inputKinds = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated
+	inputKinds = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated, topic_compacted
 
 	classifier = component.Classifier()
 )

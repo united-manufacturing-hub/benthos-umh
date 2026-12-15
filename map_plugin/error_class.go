@@ -26,7 +26,7 @@ import (
 var (
 	component = errclass.NewComponent("map")
 
-	inputKinds       = unsstream.DeclareKinds(component)   // read_failed, commit_failed, topic_recreated
+	inputKinds       = unsstream.DeclareKinds(component)   // read_failed, commit_failed, topic_recreated, topic_compacted
 	kindMissingField = component.UserKind("missing_field") // a field that rename or cast names is missing
 	kindCastFailed   = component.UserKind("cast_failed")   // a value cannot be cast without changing it
 	kindConflict     = component.UserKind("conflict")      // rename or add would replace a field the payload has

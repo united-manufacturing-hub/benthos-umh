@@ -24,7 +24,7 @@ import (
 var (
 	component = errclass.NewComponent("derive")
 
-	inputKinds            = unsstream.DeclareKinds(component)        // read_failed, commit_failed, topic_recreated
+	inputKinds            = unsstream.DeclareKinds(component)        // read_failed, commit_failed, topic_recreated, topic_compacted
 	kindCalculationFailed = component.UserKind("calculation_failed") // the calculation of an event failed or returned no valid payload
 	kindFormatChanged     = component.UserKind("format_changed")     // a result would mix time-series and relational payloads in one topic
 	kindLateChange        = component.UserKind("late_change")        // a change of a with tag reached the UNS after events it applies to
