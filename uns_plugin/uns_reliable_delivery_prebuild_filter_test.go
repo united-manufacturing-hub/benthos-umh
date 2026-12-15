@@ -36,8 +36,10 @@ import (
 var _ = Describe("reliable delivery key_pattern pre-filter", Label("reliable_delivery"), func() {
 	It("keeps a select_one drain within its allocation budget", func() {
 		const corpus = 100000
-		// The patched build measures about 2.1 allocations per record.
-		const budget = 3.0
+		// The patched build measures about 2.1 allocations per record, and
+		// about 2.9 under -race. A regression builds the non-matching records
+		// again at about 32 per record, so 10 catches it with room for both.
+		const budget = 10.0
 		const measuredRuns = 3
 
 		t := GinkgoT()

@@ -40,9 +40,7 @@ const reliableFetchMinBytes = 1
 // config. auto_replay_nacks is pinned true for at-least-once delivery, and
 // client_id, commit_period and the fetch settings are pinned so a connect
 // default change cannot alter them. The commit period is kgo's 100 ms
-// floor, the smallest value connect accepts, so a crash or kill replays at
-// most 100 ms of acked readings instead of connect's 5 s default - write
-// flows then rarely write to a PLC twice (ENG-5105 review). The fetch minimum
+// floor, so acked readings are committed soon after the ack. The fetch minimum
 // is 1 byte - connect's own default - so a sparse stream is not delayed by
 // the legacy engine's 1 MB minimum.
 func redpandaConfigYAML(target redpandaTarget) (string, error) {
