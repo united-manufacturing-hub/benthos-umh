@@ -16,7 +16,6 @@ package reroute_plugin
 
 import (
 	"fmt"
-	"math"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -33,13 +32,28 @@ const (
 	partTag = "._raw.part_event"
 )
 
+// where returns the condition on field that a where config with comparison
+// gives, such as where("line", "equals: 2").
+func where(field string, comparison string) unsstream.Where {
+	yaml := fmt.Sprintf("where:\n  field: %s\n  %s\n", field, comparison)
+	parsed, err := service.NewConfigSpec().Field(unsstream.WhereField()).ParseYAML(yaml, nil)
+	if err != nil {
+		panic(err)
+	}
+	w, err := unsstream.ParseWhere(parsed)
+	if err != nil {
+		panic(err)
+	}
+	return w
+}
+
 // byLine sends the part events of the MES to their line.
 var byLine = Config{
 	From:   "acme.cologne.mes",
 	Events: "_raw.part_event",
 	Routes: []Route{
-		{Where: Where{Field: "line", Op: Equals, Value: 1}, To: "acme.cologne.packaging.line-1"},
-		{Where: Where{Field: "line", Op: Equals, Value: 2}, To: "acme.cologne.packaging.line-2"},
+		{Where: where("line", "equals: 1"), To: "acme.cologne.packaging.line-1"},
+		{Where: where("line", "equals: 2"), To: "acme.cologne.packaging.line-2"},
 	},
 }
 
@@ -70,8 +84,8 @@ func event(fields string) []byte {
 }
 
 // oneRoute returns the config of one route from the MES to line 2.
-func oneRoute(where Where) Config {
-	return Config{From: byLine.From, Events: byLine.Events, Routes: []Route{{Where: where, To: "acme.cologne.packaging.line-2"}}}
+func oneRoute(w unsstream.Where) Config {
+	return Config{From: byLine.From, Events: byLine.Events, Routes: []Route{{Where: w, To: "acme.cologne.packaging.line-2"}}}
 }
 
 // rerouter returns the Rerouter of a valid config.
@@ -106,17 +120,17 @@ var _ = Describe("Rerouter", func() {
 
 	It("writes an event only to the first route it meets", func() {
 		r = rerouter(Config{From: byLine.From, Events: byLine.Events, Routes: []Route{
-			{Where: Where{Field: "line", Op: GreaterThan, Value: 1}, To: "acme.cologne.packaging.new-lines"},
-			{Where: Where{Field: "line", Op: Equals, Value: 2}, To: "acme.cologne.packaging.line-2"},
+			{Where: where("line", "greater_than: 1"), To: "acme.cologne.packaging.new-lines"},
+			{Where: where("line", "equals: 2"), To: "acme.cologne.packaging.line-2"},
 		}})
 		res := r.Handle(mes+partTag, part(t0, 2, 7), true)
 		Expect(res.Messages).To(HaveLen(1))
 		Expect(res.Messages[0].Topic).To(Equal("umh.v1.acme.cologne.packaging.new-lines._raw.part_event"))
 	})
 
-	DescribeTable("a condition",
-		func(where Where, fields string, want string) {
-			res := rerouter(oneRoute(where)).Handle(mes+partTag, event(fields), true)
+	DescribeTable("counts what the condition finds in an event",
+		func(fields string, want string) {
+			res := rerouter(oneRoute(where("line", "equals: 2"))).Handle(mes+partTag, event(fields), true)
 			Expect(res.Outcome).To(Equal(want))
 			if want == Rerouted {
 				Expect(res.Messages).To(HaveLen(1))
@@ -124,43 +138,21 @@ var _ = Describe("Rerouter", func() {
 				Expect(res.Messages).To(BeEmpty())
 			}
 		},
-		Entry("equals a number", Where{Field: "line", Op: Equals, Value: 2}, `"line":2`, Rerouted),
-		Entry("equals the same number written otherwise", Where{Field: "line", Op: Equals, Value: 2}, `"line":2.0`, Rerouted),
-		Entry("equals: another number", Where{Field: "line", Op: Equals, Value: 2}, `"line":3`, Unmatched),
-		Entry("equals: a string is no number", Where{Field: "line", Op: Equals, Value: 2}, `"line":"2"`, WrongType),
-		Entry("equals: null is no number", Where{Field: "line", Op: Equals, Value: 2}, `"line":null`, WrongType),
-		Entry("equals a string", Where{Field: "status", Op: Equals, Value: "error"}, `"status":"error"`, Rerouted),
-		Entry("equals: strings are case-sensitive", Where{Field: "status", Op: Equals, Value: "error"}, `"status":"Error"`, Unmatched),
-		Entry("equals a boolean", Where{Field: "scrap", Op: Equals, Value: true}, `"scrap":true`, Rerouted),
-		Entry("equals an object, by its fields",
-			Where{Field: "order", Op: Equals, Value: map[string]any{"id": "ORD-1", "qty": 5}}, `"order":{"qty":5.0,"id":"ORD-1"}`, Rerouted),
-		Entry("equals: integers compare exactly",
-			Where{Field: "serial", Op: Equals, Value: int64(9_007_199_254_740_993)}, `"serial":9007199254740992`, Unmatched),
-		Entry("not_equals another value", Where{Field: "line", Op: NotEquals, Value: 2}, `"line":1`, Rerouted),
-		Entry("not_equals: the value", Where{Field: "line", Op: NotEquals, Value: 2}, `"line":2`, Unmatched),
-		Entry("not_equals: a string is no number", Where{Field: "line", Op: NotEquals, Value: 2}, `"line":"1"`, WrongType),
-		Entry("one_of a listed value", Where{Field: "line", Op: OneOf, Value: []any{1, 2}}, `"line":2`, Rerouted),
-		Entry("one_of: a value not listed", Where{Field: "line", Op: OneOf, Value: []any{1, 2}}, `"line":3`, Unmatched),
-		Entry("one_of: a type not listed", Where{Field: "line", Op: OneOf, Value: []any{1, 2}}, `"line":"2"`, WrongType),
-		Entry("one_of values of several types", Where{Field: "line", Op: OneOf, Value: []any{2, "2"}}, `"line":"2"`, Rerouted),
-		Entry("greater_than", Where{Field: "value", Op: GreaterThan, Value: 100.0}, `"value":100.5`, Rerouted),
-		Entry("greater_than: the same number", Where{Field: "value", Op: GreaterThan, Value: 100.0}, `"value":100`, Unmatched),
-		Entry("greater_than: a string is no number", Where{Field: "value", Op: GreaterThan, Value: 100.0}, `"value":"101"`, WrongType),
-		Entry("greater_than: a number no float holds", Where{Field: "value", Op: GreaterThan, Value: 100.0}, `"value":1e400`, WrongType),
-		Entry("less_than", Where{Field: "value", Op: LessThan, Value: 0.0}, `"value":-0.5`, Rerouted),
-		Entry("less_than: a greater number", Where{Field: "value", Op: LessThan, Value: 0.0}, `"value":0.5`, Unmatched),
-		Entry("a field the payload lacks", Where{Field: "line", Op: Equals, Value: 2}, `"part":"P-7"`, FieldMissing),
-		Entry("a nested key, which is no top-level field",
-			Where{Field: "order.id", Op: Equals, Value: "ORD-1"}, `"order":{"id":"ORD-1"}`, FieldMissing),
+		Entry("met: rerouted", `"line":2`, Rerouted),
+		Entry("not met: unmatched", `"line":3`, Unmatched),
+		Entry("no field: no_value", `"part":"P-7"`, NoValue),
+		Entry("null: no_value", `"line":null`, NoValue),
+		Entry("a string: wrong_type", `"line":"2"`, WrongType),
+		Entry("an object: wrong_type", `"line":{"id":2}`, WrongType),
 	)
 
 	It("counts an event that meets no route by the first route that cannot compare it", func() {
 		r = rerouter(Config{From: byLine.From, Events: byLine.Events, Routes: []Route{
-			{Where: Where{Field: "line", Op: Equals, Value: 1}, To: "acme.cologne.packaging.line-1"},
-			{Where: Where{Field: "station", Op: Equals, Value: "S-1"}, To: "acme.cologne.packaging.station-1"},
+			{Where: where("line", "equals: 1"), To: "acme.cologne.packaging.line-1"},
+			{Where: where("station", "equals: S-1"), To: "acme.cologne.packaging.station-1"},
 		}})
 		Expect(r.Handle(mes+partTag, event(`"line":3,"station":"S-2"`), true).Outcome).To(Equal(Unmatched))
-		Expect(r.Handle(mes+partTag, event(`"line":3`), true).Outcome).To(Equal(FieldMissing))
+		Expect(r.Handle(mes+partTag, event(`"line":3`), true).Outcome).To(Equal(NoValue))
 		Expect(r.Handle(mes+partTag, event(`"line":"1","station":"S-2"`), true).Outcome).To(Equal(WrongType))
 		Expect(r.Handle(mes+partTag, event(`"line":"1"`), true).Outcome).To(Equal(WrongType))
 		// A route the event meets counts, whatever the routes before it
@@ -221,8 +213,8 @@ var _ = Describe("Rerouter", func() {
 		// holds part of the topic it reads, in its order, so timestamp_ms
 		// only grows there and never repeats.
 		r = rerouter(Config{From: byLine.From, Events: "_raw.temperature", Routes: []Route{
-			{Where: Where{Field: "value", Op: GreaterThan, Value: 80}, To: "acme.cologne.packaging.hot"},
-			{Where: Where{Field: "value", Op: LessThan, Value: 20}, To: "acme.cologne.packaging.cold"},
+			{Where: where("value", "greater_than: 80"), To: "acme.cologne.packaging.hot"},
+			{Where: where("value", "less_than: 20"), To: "acme.cologne.packaging.cold"},
 		}})
 		last := map[string]int64{}
 		written := 0
@@ -291,16 +283,6 @@ var _ = Describe("Config", func() {
 			byLine.Routes[0],
 			{Where: byLine.Routes[1].Where, To: byLine.From},
 		}}, "route 2: to: must differ from from"),
-		Entry("a condition without field", oneRoute(Where{Op: Equals, Value: 2}), "route 1: where: field:"),
-		Entry("a condition without comparison", oneRoute(Where{Field: "line"}), "route 1: where: give one of equals, not_equals"),
-		Entry("an unknown comparison", oneRoute(Where{Field: "line", Op: "contains", Value: "2"}), "where: give one of"),
-		Entry("equals without value", oneRoute(Where{Field: "line", Op: Equals}), "where: equals: give a value"),
-		Entry("not_equals null", oneRoute(Where{Field: "line", Op: NotEquals, Value: nil}), "where: not_equals: give a value"),
-		Entry("one_of without a list", oneRoute(Where{Field: "line", Op: OneOf, Value: 2}), "where: one_of: give a list"),
-		Entry("one_of with an empty list", oneRoute(Where{Field: "line", Op: OneOf, Value: []any{}}), "where: one_of: give a list"),
-		Entry("one_of with null", oneRoute(Where{Field: "line", Op: OneOf, Value: []any{1, nil}}), "where: one_of: give a value"),
-		Entry("greater_than a string", oneRoute(Where{Field: "value", Op: GreaterThan, Value: "100"}), "where: greater_than: give a number"),
-		Entry("a value JSON cannot hold", oneRoute(Where{Field: "value", Op: LessThan, Value: math.Inf(1)}), "where: less_than:"),
 	)
 
 	It("is read from YAML", func() {
@@ -313,32 +295,6 @@ var _ = Describe("Config", func() {
 		_, err = newInput(parsed, service.MockResources())
 		Expect(err).NotTo(HaveOccurred())
 	})
-
-	DescribeTable("compares a YAML value as a JSON value",
-		func(comparison string, fields string, want string) {
-			parsed, err := configSpec().ParseYAML(`
-consumer_group: reroute-test
-from: acme.cologne.mes
-events: _raw.part_event
-routes:
-  - where:
-      field: line
-      `+comparison+`
-    to: acme.cologne.packaging.line-2
-`, nil)
-			Expect(err).NotTo(HaveOccurred())
-			cfg, err := parseConfig(parsed)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(rerouter(cfg).Handle(mes+partTag, event(fields), true).Outcome).To(Equal(want))
-		},
-		Entry("a number", "equals: 2", `"line":2`, Rerouted),
-		Entry("a number, which is no string", "equals: 2", `"line":"2"`, WrongType),
-		Entry("a quoted number, which is a string", `equals: "2"`, `"line":"2"`, Rerouted),
-		Entry("a word, which is a string", "equals: L2", `"line":"L2"`, Rerouted),
-		Entry("a list", "one_of: [1, 2]", `"line":2`, Rerouted),
-		Entry("a list of words", "one_of: [L1, L2]", `"line":"L2"`, Rerouted),
-		Entry("a limit", "greater_than: 1.5", `"line":2`, Rerouted),
-	)
 
 	DescribeTable("refuses YAML",
 		func(routes string, message string) {
@@ -360,27 +316,7 @@ routes:
       equals: 2
       one_of: [2, 3]
     to: acme.cologne.packaging.line-2
-`, "route 1: where: give only one of"),
-		Entry("a condition without comparison", `
-routes:
-  - where:
-      field: line
-    to: acme.cologne.packaging.line-2
-`, "route 1: where: give one of"),
-		Entry("equals without value", `
-routes:
-  - where:
-      field: line
-      equals:
-    to: acme.cologne.packaging.line-2
-`, "route 1: where: equals: give a value"),
-		Entry("greater_than a word", `
-routes:
-  - where:
-      field: line
-      greater_than: high
-    to: acme.cologne.packaging.line-2
-`, "greater_than"),
+`, "route 1: where: set exactly one of"),
 		Entry("a route without where", `
 routes:
   - to: acme.cologne.packaging.line-2

@@ -21,7 +21,8 @@ import (
 
 // The Kinds of the warnings and errors the reroute input logs. umh-core
 // groups log lines by them. The reroute itself logs no warning: it counts
-// every event it does not write in reroute_messages.
+// every event it does not write in reroute_messages, as unmatched, no_value,
+// wrong_type or invalid.
 var (
 	component = errclass.NewComponent("reroute")
 

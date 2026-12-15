@@ -16,7 +16,6 @@ package filter_plugin
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -34,9 +33,24 @@ const (
 	errorsTag = "._errors.status"
 )
 
+// where returns the condition on field that a where config with comparison
+// gives, such as where("status", "equals: error").
+func where(field string, comparison string) unsstream.Where {
+	yaml := fmt.Sprintf("where:\n  field: %s\n  %s\n", field, comparison)
+	parsed, err := service.NewConfigSpec().Field(unsstream.WhereField()).ParseYAML(yaml, nil)
+	if err != nil {
+		panic(err)
+	}
+	w, err := unsstream.ParseWhere(parsed)
+	if err != nil {
+		panic(err)
+	}
+	return w
+}
+
 var errorFilter = FilterConfig{
 	Events: "_raw.status",
-	Where:  Where{Field: "status", Equals: "error"},
+	Where:  where("status", "equals: error"),
 	Output: "_errors.status",
 }
 
@@ -88,7 +102,7 @@ var _ = Describe("Filter", func() {
 	})
 
 	It("keeps the payload byte for byte, so a time-series event stays time-series", func() {
-		f = NewFilter(FilterConfig{Events: "_raw.temperature", Where: Where{Field: "value", GreaterThan: 25}, Output: "_alarm.temperature"})
+		f = NewFilter(FilterConfig{Events: "_raw.temperature", Where: where("value", "greater_than: 25"), Output: "_alarm.temperature"})
 		payload := []byte(`{ "timestamp_ms": 1765800000000, "value": 25.5 }`)
 		res := f.Handle(capper1+"._raw.temperature", payload, true)
 		Expect(res.Outcome).To(Equal(string(Kept)))
@@ -114,7 +128,7 @@ var _ = Describe("Filter", func() {
 	})
 
 	It("forwards time-series events as their topic has them: it creates no disorder and hides none", func() {
-		f = NewFilter(FilterConfig{Events: "_raw.temperature", Where: Where{Field: "value", GreaterThan: 25}, Output: "_alarm.temperature"})
+		f = NewFilter(FilterConfig{Events: "_raw.temperature", Where: where("value", "greater_than: 25"), Output: "_alarm.temperature"})
 		var in []msg
 		for _, p := range [][]byte{
 			ts(t0, "25.5"),
@@ -158,13 +172,11 @@ var _ = Describe("Filter", func() {
 		Expect(res.Messages).To(BeEmpty())
 	})
 
-	DescribeTable("compares the field as a JSON value of the condition's type",
-		func(where Where, value string, want Outcome) {
-			where.Field = "status"
-			f = NewFilter(FilterConfig{Events: "_raw.status", Where: where, Output: "_errors.status"})
+	DescribeTable("counts what the condition finds in an event",
+		func(status string, want Outcome) {
 			payload := fmt.Sprintf(`{"timestamp_ms":%d,"code":1}`, t0)
-			if value != "" {
-				payload = fmt.Sprintf(`{"timestamp_ms":%d,"code":1,"status":%s}`, t0, value)
+			if status != "" {
+				payload = fmt.Sprintf(`{"timestamp_ms":%d,"code":1,"status":%s}`, t0, status)
 			}
 			res := f.Handle(capper1+statusTag, []byte(payload), true)
 			Expect(res.Outcome).To(Equal(string(want)))
@@ -174,47 +186,12 @@ var _ = Describe("Filter", func() {
 				Expect(res.Messages).To(BeEmpty())
 			}
 		},
-		Entry("equals error: error", Where{Equals: "error"}, `"error"`, Kept),
-		Entry("equals error: error with an escape", Where{Equals: "error"}, `"error"`, Kept),
-		Entry("equals error: ok", Where{Equals: "error"}, `"ok"`, Dropped),
-		Entry("equals error: no field", Where{Equals: "error"}, ``, NoField),
-		Entry("equals error: null", Where{Equals: "error"}, `null`, NoField),
-		Entry("equals error: a number", Where{Equals: "error"}, `503`, NoField),
-		Entry("equals error: an object", Where{Equals: "error"}, `{"text":"error"}`, NoField),
-		Entry("equals error: a list", Where{Equals: "error"}, `["error"]`, NoField),
-		Entry("equals 2: 2", Where{Equals: 2}, `2`, Kept),
-		Entry("equals 2: 2.0", Where{Equals: 2}, `2.0`, Kept),
-		Entry("equals 2: 2e0", Where{Equals: 2}, `2e0`, Kept),
-		Entry("equals 2: 3", Where{Equals: 2}, `3`, Dropped),
-		Entry(`equals 2: "2"`, Where{Equals: 2}, `"2"`, NoField),
-		Entry("equals 9007199254740993: 9007199254740992", Where{Equals: 9007199254740993}, `9007199254740992`, Dropped),
-		Entry("equals true: true", Where{Equals: true}, `true`, Kept),
-		Entry("equals true: false", Where{Equals: true}, `false`, Dropped),
-		Entry(`equals true: "true"`, Where{Equals: true}, `"true"`, NoField),
-		Entry("not_equals ok: error", Where{NotEquals: "ok"}, `"error"`, Kept),
-		Entry("not_equals ok: ok", Where{NotEquals: "ok"}, `"ok"`, Dropped),
-		Entry("not_equals ok: no field", Where{NotEquals: "ok"}, ``, NoField),
-		Entry("not_equals ok: null", Where{NotEquals: "ok"}, `null`, NoField),
-		Entry("not_equals ok: a number", Where{NotEquals: "ok"}, `0`, NoField),
-		Entry("one_of warning, error: warning", Where{OneOf: []any{"warning", "error"}}, `"warning"`, Kept),
-		Entry("one_of warning, error: error", Where{OneOf: []any{"warning", "error"}}, `"error"`, Kept),
-		Entry("one_of warning, error: ok", Where{OneOf: []any{"warning", "error"}}, `"ok"`, Dropped),
-		Entry("one_of warning, error: a number", Where{OneOf: []any{"warning", "error"}}, `1`, NoField),
-		Entry("one_of 1, one: 1", Where{OneOf: []any{1, "one"}}, `1`, Kept),
-		Entry("one_of 1, one: one", Where{OneOf: []any{1, "one"}}, `"one"`, Kept),
-		Entry("one_of 1, one: 2", Where{OneOf: []any{1, "one"}}, `2`, Dropped),
-		Entry("one_of 1, one: true", Where{OneOf: []any{1, "one"}}, `true`, NoField),
-		Entry("greater_than 100: 101", Where{GreaterThan: 100}, `101`, Kept),
-		Entry("greater_than 100: 100.000001", Where{GreaterThan: 100}, `100.000001`, Kept),
-		Entry("greater_than 100: 100", Where{GreaterThan: 100}, `100`, Dropped),
-		Entry("greater_than 100: -1e3", Where{GreaterThan: 100}, `-1e3`, Dropped),
-		Entry("greater_than 100: 1e999999999, too large for float64", Where{GreaterThan: 100}, `1e999999999`, Kept),
-		Entry(`greater_than 100: "101"`, Where{GreaterThan: 100}, `"101"`, NoField),
-		Entry("less_than 0.1: 0.09", Where{LessThan: 0.1}, `0.09`, Kept),
-		Entry("less_than 0.1: -1", Where{LessThan: 0.1}, `-1`, Kept),
-		Entry("less_than 0.1: 0.1", Where{LessThan: 0.1}, `0.1`, Dropped),
-		Entry("less_than 0.1: 0.10", Where{LessThan: 0.1}, `0.10`, Dropped),
-		Entry("less_than 0.1: null", Where{LessThan: 0.1}, `null`, NoField),
+		Entry("met: kept", `"error"`, Kept),
+		Entry("not met: dropped", `"ok"`, Dropped),
+		Entry("no field: no_value", ``, NoValue),
+		Entry("null: no_value", `null`, NoValue),
+		Entry("a number: wrong_type", `503`, WrongType),
+		Entry("an object: wrong_type", `{"text":"error"}`, WrongType),
 	)
 
 	DescribeTable("drops an invalid event",
@@ -234,16 +211,30 @@ var _ = Describe("Filter", func() {
 
 	Describe("warnings", func() {
 		noStatus := []byte(fmt.Sprintf(`{"timestamp_ms":%d,"code":503}`, t0))
+		nullStatus := []byte(fmt.Sprintf(`{"timestamp_ms":%d,"status":null}`, t0))
+		numberStatus := []byte(fmt.Sprintf(`{"timestamp_ms":%d,"status":503}`, t0))
 		inSeconds := []byte(`{"timestamp_ms":1765800000,"status":"error"}`)
 
-		It("warns once per topic about events without a value to compare", func() {
+		It("warns once per topic about events without a value", func() {
 			res := f.Handle(capper1+statusTag, noStatus, true)
-			Expect(res.Outcome).To(Equal(string(NoField)))
-			Expect(res.Warning).To(MatchError(ContainSubstring(`field "status" is missing, null or of a type that equals cannot compare`)))
-			Expect(classifier.Classify(res.Warning)).To(Equal(kindNoField))
+			Expect(res.Outcome).To(Equal(string(NoValue)))
+			Expect(res.Warning).To(MatchError(ContainSubstring(`where status equals "error": the field is missing or null`)))
+			Expect(classifier.Classify(res.Warning)).To(Equal(kindNoValue))
 
 			Expect(f.Handle(capper1+statusTag, noStatus, true).Warning).NotTo(HaveOccurred())
+			Expect(f.Handle(capper1+statusTag, nullStatus, true).Warning).NotTo(HaveOccurred())
 			Expect(f.Handle(capper2+statusTag, noStatus, true).Warning).To(HaveOccurred())
+		})
+
+		It("warns once per topic about events with a value of the wrong type", func() {
+			res := f.Handle(capper1+statusTag, numberStatus, true)
+			Expect(res.Outcome).To(Equal(string(WrongType)))
+			Expect(res.Warning).To(MatchError(ContainSubstring(`where status equals "error": the field holds a value of a type the condition cannot compare`)))
+			Expect(classifier.Classify(res.Warning)).To(Equal(kindWrongType))
+
+			Expect(f.Handle(capper1+statusTag, numberStatus, true).Warning).NotTo(HaveOccurred())
+			Expect(f.Handle(capper1+statusTag, noStatus, true).Warning).To(HaveOccurred())
+			Expect(f.Handle(capper2+statusTag, numberStatus, true).Warning).To(HaveOccurred())
 		})
 
 		It("warns once per topic about invalid events", func() {
@@ -288,41 +279,16 @@ var _ = Describe("FilterConfig", func() {
 			FilterConfig{Events: "_raw.status", Where: errorFilter.Where, Output: "_errors..status"}, "output:"),
 		Entry("an output that is the events tag",
 			FilterConfig{Events: "_raw.status", Where: errorFilter.Where, Output: "_raw.status"}, "output: must differ from events"),
-		Entry("a condition without field",
-			FilterConfig{Events: "_raw.status", Where: Where{Equals: "error"}, Output: "_errors.status"}, "where.field:"),
-		Entry("a condition without comparison",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status"}, Output: "_errors.status"}, "where: set exactly one of"),
-		Entry("two comparisons",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status", Equals: "error", NotEquals: "ok"}, Output: "_errors.status"}, "where: set exactly one of"),
-		Entry("an empty one_of",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status", OneOf: []any{}}, Output: "_errors.status"}, "where.one_of: name at least one value"),
-		Entry("a list to compare with",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status", Equals: []any{"error"}}, Output: "_errors.status"}, "where.equals: [error] is not a string, a number or true/false"),
-		Entry("an object to compare with",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status", NotEquals: map[string]any{"a": 1}}, Output: "_errors.status"}, "where.not_equals: map[a:1] is not a string"),
-		Entry("null in one_of",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "status", OneOf: []any{"error", nil}}, Output: "_errors.status"}, "where.one_of: <nil> is not a string"),
-		Entry("a string for greater_than",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "code", GreaterThan: "100"}, Output: "_errors.status"}, "where.greater_than: 100 is not a number"),
-		Entry("an infinity for less_than",
-			FilterConfig{Events: "_raw.status", Where: Where{Field: "code", LessThan: math.Inf(1)}, Output: "_errors.status"}, "where.less_than: +Inf is not a number"),
 	)
 
-	It("never forwards for a value that validate refuses", func() {
-		f := NewFilter(FilterConfig{Events: "_raw.status", Where: Where{Field: "code", GreaterThan: "100"}, Output: "_errors.status"})
-		res := f.Handle(capper1+statusTag, []byte(fmt.Sprintf(`{"timestamp_ms":%d,"code":"101"}`, t0)), true)
-		Expect(res.Outcome).To(Equal(string(NoField)))
-		Expect(res.Messages).To(BeEmpty())
-	})
-
 	// yamlWith returns the example config with the given lines in where.
-	yamlWith := func(where ...string) string {
+	yamlWith := func(lines ...string) string {
 		return `
 consumer_group: capper-errors
 events: _raw.status
 where:
   field: status
-  ` + strings.Join(where, "\n  ") + `
+  ` + strings.Join(lines, "\n  ") + `
 output: _errors.status
 `
 	}
@@ -338,28 +304,6 @@ output: _errors.status
 		Expect(err).NotTo(HaveOccurred())
 	})
 
-	DescribeTable("keeps the type YAML gives a value",
-		func(comparison string, value string, want Outcome) {
-			parsed, err := configSpec().ParseYAML(yamlWith(comparison), nil)
-			Expect(err).NotTo(HaveOccurred())
-			cfg, err := parseConfig(parsed)
-			Expect(err).NotTo(HaveOccurred())
-			payload := fmt.Sprintf(`{"timestamp_ms":%d,"status":%s}`, t0, value)
-			Expect(NewFilter(cfg).Handle(capper1+statusTag, []byte(payload), true).Outcome).To(Equal(string(want)))
-		},
-		Entry("equals: 2 matches the number 2", "equals: 2", `2`, Kept),
-		Entry(`equals: 2 cannot compare the string "2"`, "equals: 2", `"2"`, NoField),
-		Entry(`equals: "2" matches the string "2"`, `equals: "2"`, `"2"`, Kept),
-		Entry("equals: true matches true", "equals: true", `true`, Kept),
-		Entry("equals: 2.5 matches 2.50", "equals: 2.5", `2.50`, Kept),
-		Entry("equals: a large integer exactly", "equals: 9007199254740993", `9007199254740992`, Dropped),
-		Entry("not_equals: ok forwards error", "not_equals: ok", `"error"`, Kept),
-		Entry("one_of: a list", "one_of: [warning, error]", `"warning"`, Kept),
-		Entry("one_of: a list in block style", "one_of:\n    - warning\n    - error", `"error"`, Kept),
-		Entry("greater_than: an integer", "greater_than: 100", `101`, Kept),
-		Entry("less_than: a decimal", "less_than: 0.1", `0.1`, Dropped),
-	)
-
 	DescribeTable("refuses in YAML",
 		func(config string, message string) {
 			parsed, err := configSpec().ParseYAML(config, nil)
@@ -368,16 +312,7 @@ output: _errors.status
 			}
 			Expect(err).To(MatchError(ContainSubstring(message)))
 		},
-		Entry("two comparisons", yamlWith("equals: error", "not_equals: ok"), "where: set exactly one of"),
-		Entry("no comparison", yamlWith(), "where: set exactly one of"),
-		Entry("null", yamlWith("equals: null"), "where.equals: set a value"),
-		Entry("an empty value", yamlWith("equals:"), "where.equals: set a value"),
-		Entry("an empty one_of", yamlWith("one_of: []"), "where: set exactly one of"),
-		Entry("one_of without a list", yamlWith("one_of: error"), "expected array value, got !!str"),
-		Entry("a list for equals", yamlWith("equals: [error]"), "where.equals: [error] is not a string"),
-		Entry("a string for greater_than", yamlWith(`greater_than: "100"`), "field 'greater_than': yaml: unmarshal errors"),
-		Entry("no field", strings.Replace(yamlWith("equals: error"), "field: status", "", 1), "field 'field' is required"),
-		Entry("an empty field", strings.Replace(yamlWith("equals: error"), "field: status", `field: ""`, 1), "where.field: name a top-level key"),
+		Entry("a condition that unsstream.ParseWhere refuses", yamlWith("equals: error", "not_equals: ok"), "where: set exactly one of"),
 		Entry("no where", "consumer_group: g\nevents: _raw.status\noutput: _errors.status\n", "field 'where.field' is required"),
 		Entry("an output that is the events tag", strings.Replace(yamlWith("equals: error"), "_errors.status", "_raw.status", 1), "output: must differ from events"),
 	)

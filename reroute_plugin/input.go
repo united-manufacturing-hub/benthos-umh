@@ -16,7 +16,6 @@ package reroute_plugin
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
 
@@ -41,8 +40,10 @@ of the first route in `+"`routes`"+` whose `+"`where`"+` condition the event mee
 route stays where it is, and the reroute writes nothing for it. Send the messages to the `+"`uns`"+` output.
 
 A condition compares one top-level field of the payload, `+"`value`"+` for time-series, with a value of the
-same JSON type: `+"`equals: 2`"+` matches the number 2, not the string "2". An event without the field, or
-with a field of another type, does not meet the condition.
+same JSON type: `+"`equals: 2`"+` matches the number 2, not the string "2". An event without the field or with
+null in it has no value, and one with a value of another type has the wrong type: neither meets the
+condition. An event that meets no route counts as unmatched, or as no_value or wrong_type by the first route
+that cannot compare it.
 
 The reroute reads one topic and writes each event at most once, unchanged, in the order it reads them. A
 topic it writes thus holds events of that one topic only, in their order: an event is late or a repeat
@@ -60,31 +61,7 @@ starts with the events that arrive after the start.`).
 				Description("The tag path of the events, the part of the UNS topic after the location path. A rerouted event keeps it.").
 				Example("_raw.part_event"),
 			service.NewObjectListField("routes",
-				service.NewObjectField("where",
-					service.NewStringField("field").
-						Description("A top-level key of the payload; `value` for time-series.").
-						Example("line"),
-					service.NewAnyField("equals").
-						Description("The field holds this value.").
-						Optional().
-						Example(2),
-					service.NewAnyField("not_equals").
-						Description("The field holds another value of the same JSON type.").
-						Optional().
-						Example(2),
-					service.NewAnyListField("one_of").
-						Description("The field holds one of these values.").
-						Optional().
-						Example([]any{1, 2}),
-					service.NewFloatField("greater_than").
-						Description("The field holds a number greater than this one.").
-						Optional().
-						Example(100),
-					service.NewFloatField("less_than").
-						Description("The field holds a number less than this one.").
-						Optional().
-						Example(0),
-				).Description("The condition an event meets to take the route: a field and exactly one of equals, not_equals, one_of, greater_than and less_than. An event without the field, or with a field of another JSON type than the value, does not meet it."),
+				unsstream.WhereField(),
 				service.NewStringField("to").
 					Description("The location path the event is written to, under its tag path. It must differ from `from`.").
 					Example("acme.cologne.packaging.line-2"),
@@ -137,32 +114,13 @@ func parseConfig(conf *service.ParsedConfig) (Config, error) {
 	return cfg, cfg.validate()
 }
 
-// parseRoute reads one route. Benthos gives a one_of that is not in the
-// config as an empty list, so an empty one_of counts as not given.
+// parseRoute reads one route.
 func parseRoute(conf *service.ParsedConfig) (Route, error) {
 	var r Route
 	var err error
 	if r.To, err = conf.FieldString("to"); err != nil {
 		return r, err
 	}
-	if r.Where.Field, err = conf.FieldString("where", "field"); err != nil {
-		return r, err
-	}
-	for _, op := range ops {
-		if !conf.Contains("where", op) {
-			continue
-		}
-		var value any
-		if value, err = conf.FieldAny("where", op); err != nil {
-			return r, err
-		}
-		if list, isList := value.([]any); isList && op == OneOf && len(list) == 0 {
-			continue
-		}
-		if r.Where.Op != "" {
-			return r, fmt.Errorf("where: give only one of %s", strings.Join(ops, ", "))
-		}
-		r.Where.Op, r.Where.Value = op, value
-	}
-	return r, nil
+	r.Where, err = unsstream.ParseWhere(conf)
+	return r, err
 }

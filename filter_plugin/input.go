@@ -15,8 +15,6 @@
 package filter_plugin
 
 import (
-	"fmt"
-
 	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/unsstream"
@@ -37,9 +35,10 @@ func configSpec() *service.ConfigSpec {
 The filter reads umh.messages. For every message of the tag in `+"`events`"+`, at any location, it checks the
 condition in `+"`where`"+` on one field of the payload. It forwards a message that meets it, unchanged, to the
 tag in `+"`output`"+` at the same location, so a time-series payload stays time-series and a relational one
-relational. It drops the others. A message without the field, with null in it, or with a value of another type
-than the condition's, such as the string "2" for `+"`equals: 2`"+`, never meets the condition. Send the messages
-to the `+"`uns`"+` output.
+relational. It drops the others. A message without the field or with null in it has no value, and one with a
+value of another type than the condition's, such as the string "2" for `+"`equals: 2`"+`, has the wrong type.
+The filter drops both, counts them as no_value and wrong_type, and warns once per topic. Send the messages to
+the `+"`uns`"+` output.
 
 The filter keeps no state: whether it forwards a message depends on that message alone. It forwards in the
 order of umh.messages, from the offset its consumer group committed on, so after a restart it forwards the
@@ -49,33 +48,7 @@ its start.`).
 			service.NewStringField("events").
 				Description("The tag path of the messages to filter, the part of the UNS topic after the location path. The filter reads it at every location.").
 				Example("_raw.status"),
-			service.NewObjectField("where",
-				service.NewStringField("field").
-					Description("A top-level key of the payload. For a time-series payload, `value`.").
-					Example("status"),
-				service.NewAnyField("equals").
-					Description("Forwards a message whose field has this value: a string, a number or true/false. `2` is the number 2, not the string \"2\".").
-					Example("error").
-					Optional(),
-				service.NewAnyField("not_equals").
-					Description("Forwards a message whose field has another value of the same type: `not_equals: ok` forwards every status that is a string other than ok.").
-					Example("ok").
-					Optional(),
-				service.NewAnyListField("one_of").
-					Description("Forwards a message whose field has one of these values.").
-					Example([]any{"warning", "error"}).
-					Optional(),
-				service.NewFloatField("greater_than").
-					Description("Forwards a message whose field is a number greater than this one.").
-					Example(100).
-					Optional(),
-				service.NewFloatField("less_than").
-					Description("Forwards a message whose field is a number less than this one.").
-					Example(0).
-					Optional(),
-			).
-				Description("The condition a message must meet to be forwarded: `field` and exactly one of `equals`, `not_equals`, `one_of`, `greater_than` and `less_than`.").
-				Example(map[string]any{"field": "status", "equals": "error"}),
+			unsstream.WhereField(),
 			service.NewStringField("output").
 				Description("The tag path the messages are forwarded to, at their location. It must differ from `events`.").
 				Example("_errors.status"),
@@ -102,45 +75,11 @@ func parseConfig(conf *service.ParsedConfig) (FilterConfig, error) {
 	if cfg.Events, err = conf.FieldString("events"); err != nil {
 		return cfg, err
 	}
-	if cfg.Where, err = parseWhere(conf.Namespace("where")); err != nil {
+	if cfg.Where, err = unsstream.ParseWhere(conf); err != nil {
 		return cfg, err
 	}
 	if cfg.Output, err = conf.FieldString("output"); err != nil {
 		return cfg, err
 	}
 	return cfg, cfg.validate()
-}
-
-// parseWhere reads the condition. Each value keeps the type YAML gives it, so
-// that equals: 2 is a number and equals: "2" a string. A comparison the config
-// does not set stays nil.
-func parseWhere(conf *service.ParsedConfig) (Where, error) {
-	var w Where
-	var err error
-	if w.Field, err = conf.FieldString("field"); err != nil {
-		return w, err
-	}
-	for name, v := range map[string]*any{
-		"equals":       &w.Equals,
-		"not_equals":   &w.NotEquals,
-		"greater_than": &w.GreaterThan,
-		"less_than":    &w.LessThan,
-	} {
-		if !conf.Contains(name) {
-			continue
-		}
-		if *v, err = conf.FieldAny(name); err != nil {
-			return w, err
-		}
-		if *v == nil {
-			return w, fmt.Errorf("where.%s: set a value; null never matches, as a field with null has no value", name)
-		}
-	}
-	// Benthos refuses a one_of that is no list, and gives a missing one the
-	// default []. An empty or missing one_of counts as not set.
-	list, _ := conf.FieldAny("one_of")
-	if values, _ := list.([]any); len(values) > 0 {
-		w.OneOf = values
-	}
-	return w, nil
 }
