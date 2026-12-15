@@ -25,10 +25,12 @@
 //
 // The input emits from the offset its consumer group committed on. The
 // messages before it were handled before the restart. A new consumer group
-// emits from the end of umh.messages at the start. The input commits an
-// offset only once the output acknowledged everything emitted for the
-// messages before it, so after a crash it emits those messages again: at
-// least once.
+// emits from the end of umh.messages at the start, and commits that offset
+// before it reads. The input commits an offset only once the output
+// acknowledged everything emitted for the messages before it, so after a
+// crash it emits those messages again: at least once. It commits when the
+// output acknowledges a batch and, while the operator emits nothing, at most
+// once a second.
 package unsstream
 
 import (
@@ -49,6 +51,10 @@ import (
 // Topic is the Kafka topic that holds the whole UNS. The Kafka key of a
 // message is its UNS topic.
 const Topic = "umh.messages"
+
+// commitInterval is the shortest time between two commits while the operator
+// emits nothing.
+const commitInterval = time.Second
 
 // Operator handles the messages of umh.messages, one at a time and in offset
 // order. The input never calls it concurrently.
@@ -179,10 +185,12 @@ type input struct {
 	read    int
 	rebuilt bool
 
-	commitMu sync.Mutex // one commit at a time, so the consumer group never moves back
+	commitMu    sync.Mutex // one commit at a time, so the consumer group never moves back
+	committedAt time.Time  // when ReadBatch last tried to commit
 }
 
-// Connect finds the offsets to read from and to emit from, and starts
+// Connect finds the offsets to read from and to emit from, commits the
+// offsets to emit from that the consumer group has not committed, and starts
 // reading umh.messages with a new operator.
 func (in *input) Connect(ctx context.Context) error {
 	clientID := "benthos-umh-" + in.name
@@ -190,7 +198,14 @@ func (in *input) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating a Kafka client for %s: %w", in.broker, err)
 	}
-	offsets, err := in.offsetsAtStart(ctx, kadm.NewClient(query))
+	admin := kadm.NewClient(query)
+	offsets, err := in.offsetsAtStart(ctx, admin)
+	if err == nil {
+		// Without this commit, a new consumer group that is killed before
+		// its first commit starts at the end again, and never handles the
+		// messages that arrived in between.
+		err = in.commitOffsets(ctx, admin, offsets.uncommitted)
+	}
 	query.Close()
 	if err != nil {
 		return err
@@ -231,9 +246,10 @@ func (in *input) Connect(ctx context.Context) error {
 
 // startOffsets are offsets of umh.messages at the start, per partition.
 type startOffsets struct {
-	first  map[int32]int64 // the first message
-	end    map[int32]int64 // after the last message
-	resume map[int32]int64 // the first message to emit for
+	first       map[int32]int64 // the first message
+	end         map[int32]int64 // after the last message
+	resume      map[int32]int64 // the first message to emit for
+	uncommitted map[int32]int64 // the resume offsets the consumer group has not committed
 }
 
 // offsetsAtStart returns the offsets of umh.messages at the start. The input
@@ -260,7 +276,7 @@ func (in *input) offsetsAtStart(ctx context.Context, admin *kadm.Client) (startO
 		return none, fmt.Errorf("reading the offsets of consumer group %s: %w", in.group, err)
 	}
 
-	s := startOffsets{first: map[int32]int64{}, end: map[int32]int64{}, resume: map[int32]int64{}}
+	s := startOffsets{first: map[int32]int64{}, end: map[int32]int64{}, resume: map[int32]int64{}, uncommitted: map[int32]int64{}}
 	firsts.Each(func(o kadm.ListedOffset) { s.first[o.Partition] = o.Offset })
 	lasts.Each(func(o kadm.ListedOffset) {
 		p := o.Partition
@@ -269,9 +285,11 @@ func (in *input) offsetsAtStart(ctx context.Context, admin *kadm.Client) (startO
 		switch {
 		case !ok || c.Err != nil || c.At < 0:
 			// A new consumer group emits for the messages that arrive from now on.
+			s.uncommitted[p] = o.Offset
 		case c.At > o.Offset:
 			in.log.Warn(in.kinds.topicRecreated.Errorf("consumer group %s is at offset %d of partition %d, past its end %d: %s was recreated, so the input emits for the messages that arrive from now on",
 				in.group, c.At, p, o.Offset, Topic))
+			s.uncommitted[p] = o.Offset
 		default:
 			s.resume[p] = c.At
 		}
@@ -284,7 +302,7 @@ func (in *input) offsetsAtStart(ctx context.Context, admin *kadm.Client) (startO
 // nothing, and ReadBatch reads on.
 func (in *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
 	for {
-		fetches := in.client.PollFetches(ctx)
+		fetches := in.poll(ctx)
 		if fetches.IsClientClosed() {
 			return nil, nil, service.ErrNotConnected
 		}
@@ -320,7 +338,33 @@ func (in *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.A
 		if len(batch) > 0 {
 			return batch, in.ack(handled), nil
 		}
+		// No acknowledgement commits the messages of a fetch that emitted
+		// nothing. Without this commit, an operator that rarely emits would
+		// rarely commit, and its consumer group would show a lag it does not
+		// have.
+		if time.Since(in.committedAt) >= commitInterval {
+			in.commit(ctx)
+			in.committedAt = time.Now()
+		}
 	}
+}
+
+// poll returns the next fetch of umh.messages. While offsets wait for their
+// commit, it returns no fetch once the commit is due, so that ReadBatch
+// commits them even if no message arrives.
+func (in *input) poll(ctx context.Context) kgo.Fetches {
+	if len(in.offsets.toCommit()) == 0 {
+		return in.client.PollFetches(ctx)
+	}
+	due, cancel := context.WithDeadline(ctx, in.committedAt.Add(commitInterval))
+	defer cancel()
+	fetches := in.client.PollFetches(due)
+	// A poll that ends at the deadline takes no message from the client, so
+	// returning no fetch loses none.
+	if ctx.Err() == nil && errors.Is(fetches.Err0(), context.DeadlineExceeded) {
+		return nil
+	}
+	return fetches
 }
 
 // ack returns the function that the output calls once it wrote the batch.
@@ -341,18 +385,27 @@ func (in *input) commit(ctx context.Context) {
 	in.commitMu.Lock()
 	defer in.commitMu.Unlock()
 	offsets := in.offsets.toCommit()
-	if len(offsets) == 0 {
+	if err := in.commitOffsets(ctx, in.admin, offsets); err != nil {
+		in.log.Warn(err)
 		return
+	}
+	in.offsets.markCommitted(offsets)
+}
+
+// commitOffsets commits offsets of umh.messages, by partition, for the
+// consumer group.
+func (in *input) commitOffsets(ctx context.Context, admin *kadm.Client, offsets map[int32]int64) error {
+	if len(offsets) == 0 {
+		return nil
 	}
 	commit := kadm.Offsets{Topic: {}}
 	for p, at := range offsets {
 		commit[Topic][p] = kadm.Offset{Topic: Topic, Partition: p, At: at, LeaderEpoch: -1}
 	}
-	if err := in.admin.CommitAllOffsets(ctx, in.group, commit); err != nil {
-		in.log.Warn(in.kinds.commitFailed.Errorf("committing offsets %v of consumer group %s: %w", offsets, in.group, err))
-		return
+	if err := admin.CommitAllOffsets(ctx, in.group, commit); err != nil {
+		return in.kinds.commitFailed.Errorf("committing offsets %v of consumer group %s: %w", offsets, in.group, err)
 	}
-	in.offsets.markCommitted(offsets)
+	return nil
 }
 
 // logRebuilt logs once, when a stateful operator has read umh.messages up to

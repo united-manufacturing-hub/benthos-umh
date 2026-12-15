@@ -16,6 +16,7 @@ package unsstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/testcontainers/testcontainers-go/modules/redpanda"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
@@ -37,8 +39,14 @@ var (
 	copyKinds      = DeclareKinds(copyComponent)
 	copyClassifier = copyComponent.Classifier()
 
+	dropComponent  = errclass.NewComponent("uns_stream_drop_test")
+	dropKinds      = DeclareKinds(dropComponent)
+	dropClassifier = dropComponent.Classifier()
+
 	// copyNotLive counts the messages the copy operator got with live false.
 	copyNotLive atomic.Int64
+	// dropped counts the messages the drop operator got with live true.
+	dropped atomic.Int64
 )
 
 // copyOperator is a stateless operator: it copies every message of _raw.in
@@ -56,13 +64,26 @@ func (copyOperator) Handle(umhTopic string, payload []byte, live bool) Result {
 	return Result{Outcome: "copied", Messages: []Message{{Topic: TopicOf(location, "_raw.out"), Payload: payload}}}
 }
 
-// A stateless operator against a real Redpanda: it never reads the messages
-// before its consumer group's offset, and emits each message after it once.
+// dropOperator is a stateless operator that emits nothing, like a filter that
+// drops every message.
+type dropOperator struct{}
+
+func (dropOperator) Handle(_ string, _ []byte, live bool) Result {
+	if live {
+		dropped.Add(1)
+	}
+	return Result{Outcome: "dropped"}
+}
+
+// Stateless operators against a real Redpanda: the input never reads the
+// messages before its consumer group's offset, emits each message after it
+// once, and commits while the operator emits nothing.
 var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), func() {
 	var (
 		container *redpanda.Container
 		broker    string
 		client    *kgo.Client
+		admin     *kadm.Client
 		next      int64 = 1_765_800_000_000
 	)
 
@@ -72,6 +93,10 @@ var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), fu
 			return NewInput(conf, mgr, Options{Name: "uns_stream_copy_test", Classifier: copyClassifier, Kinds: copyKinds},
 				func() Operator { return copyOperator{} })
 		})).To(Succeed())
+		Expect(service.RegisterBatchInput("uns_stream_drop_test", spec, func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+			return NewInput(conf, mgr, Options{Name: "uns_stream_drop_test", Classifier: dropClassifier, Kinds: dropKinds},
+				func() Operator { return dropOperator{} })
+		})).To(Succeed())
 
 		var err error
 		container, err = redpanda.Run(ctx, "redpandadata/redpanda:latest")
@@ -80,7 +105,8 @@ var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), fu
 		Expect(err).NotTo(HaveOccurred())
 		client, err = kgo.NewClient(kgo.SeedBrokers(broker))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = kadm.NewClient(client).CreateTopic(ctx, 1, 1, nil, Topic)
+		admin = kadm.NewClient(client)
+		_, err = admin.CreateTopic(ctx, 1, 1, nil, Topic)
 		Expect(err).NotTo(HaveOccurred())
 	}, NodeTimeout(3*time.Minute))
 
@@ -102,12 +128,36 @@ var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), fu
 		}
 	}
 
-	// run starts the input in a stream and returns the topics it emitted and
+	// committed returns the offset the consumer group committed on
+	// umh.messages, or -1 if it has none.
+	committed := func(ctx context.Context, group string) int64 {
+		offsets, err := admin.FetchOffsets(ctx, group)
+		if errors.Is(err, kerr.GroupIDNotFound) {
+			return -1
+		}
+		Expect(err).NotTo(HaveOccurred())
+		o, ok := offsets.Lookup(Topic, 0)
+		if !ok {
+			return -1
+		}
+		return o.At
+	}
+
+	// end returns the offset after the last message of umh.messages.
+	end := func(ctx context.Context) int64 {
+		ends, err := admin.ListEndOffsets(ctx, Topic)
+		Expect(err).NotTo(HaveOccurred())
+		o, ok := ends.Lookup(Topic, 0)
+		Expect(ok).To(BeTrue())
+		return o.Offset
+	}
+
+	// run starts an input in a stream and returns the topics it emitted and
 	// a function that stops the stream.
-	run := func() (func() []string, func()) {
+	run := func(input string, group string) (func() []string, func()) {
 		b := service.NewStreamBuilder()
 		Expect(b.SetLoggerYAML("level: warn")).To(Succeed())
-		Expect(b.AddInputYAML(fmt.Sprintf("uns_stream_copy_test:\n  consumer_group: it-copy\n  broker_address: %s\n", broker))).To(Succeed())
+		Expect(b.AddInputYAML(fmt.Sprintf("%s:\n  consumer_group: %s\n  broker_address: %s\n", input, group, broker))).To(Succeed())
 		var mu sync.Mutex
 		var out []string
 		Expect(b.AddConsumerFunc(func(_ context.Context, m *service.Message) error {
@@ -138,18 +188,55 @@ var _ = Describe("stateless input with Redpanda", Ordered, Label("redpanda"), fu
 	It("starts a new consumer group at the end, and a restart where it stopped", func(ctx SpecContext) {
 		produce(ctx, 3) // before the first start: never emitted, never read
 
-		outputs, stop := run()
+		outputs, stop := run("uns_stream_copy_test", "it-copy")
 		Consistently(outputs).WithTimeout(2 * time.Second).Should(BeEmpty())
 		produce(ctx, 2)
 		Eventually(outputs).WithTimeout(10 * time.Second).Should(Equal([]string{"umh.v1.acme._raw.out", "umh.v1.acme._raw.out"}))
 		stop()
 
 		produce(ctx, 2) // while stopped: emitted after the restart, once
-		outputs, stop = run()
+		outputs, stop = run("uns_stream_copy_test", "it-copy")
 		Eventually(outputs).WithTimeout(10 * time.Second).Should(HaveLen(2))
 		Consistently(outputs).WithTimeout(2 * time.Second).Should(HaveLen(2))
 		stop()
 
 		Expect(copyNotLive.Load()).To(BeZero(), "a stateless input read messages before its offset")
 	}, NodeTimeout(2*time.Minute))
+
+	It("commits where a new consumer group starts before it reads, so that it resumes there", func(ctx SpecContext) {
+		produce(ctx, 2) // before the first start: never read
+		start := end(ctx)
+
+		_, stop := run("uns_stream_drop_test", "it-new")
+		// No message arrives after the start, so only Connect can commit.
+		Eventually(func() int64 { return committed(ctx, "it-new") }).WithTimeout(30 * time.Second).Should(Equal(start))
+		// The input read nothing, so Close commits nothing: as if it was
+		// killed.
+		stop()
+		Expect(committed(ctx, "it-new")).To(Equal(start))
+
+		before := dropped.Load()
+		produce(ctx, 2) // while stopped: handled after the restart
+		_, stop = run("uns_stream_drop_test", "it-new")
+		Eventually(dropped.Load).WithTimeout(30 * time.Second).Should(Equal(before + 2))
+		stop()
+	}, NodeTimeout(2*time.Minute))
+
+	It("commits what it read while the operator emits nothing", func(ctx SpecContext) {
+		before := dropped.Load()
+		_, stop := run("uns_stream_drop_test", "it-drop")
+		// The input needs a moment to connect. Write a message every 100 ms
+		// until the operator got one.
+		Eventually(func() int64 {
+			produce(ctx, 1)
+			return dropped.Load()
+		}).WithPolling(100 * time.Millisecond).WithTimeout(30 * time.Second).Should(BeNumerically(">", before))
+		produce(ctx, 5)
+		last := end(ctx)
+
+		// The output acknowledges no batch, and the stream runs on: only
+		// ReadBatch can commit.
+		Eventually(func() int64 { return committed(ctx, "it-drop") }).WithTimeout(5 * time.Second).Should(Equal(last))
+		stop()
+	}, NodeTimeout(time.Minute))
 })
