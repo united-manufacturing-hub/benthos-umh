@@ -244,5 +244,5 @@ In most UMH deployments, the default value is sufficient as Kafka runs on the sa
 Default: "string" for new configs.`).
 			Default("string").
 			LintRule(`root = if this == "string" || this == "bytes" { null } else { "must be 'string' or 'bytes'" }`)).
-		Field(compatibility.Field())
+		Field(compatibilityFlags.Field())
 }

@@ -22,15 +22,15 @@ import (
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/twmb/franz-go/pkg/kgo"
 
-	"github.com/united-manufacturing-hub/benthos-umh/pkg/compat"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
-// compatibility declares the uns input's compatibility flags. reliable_delivery
+// compatibilityFlags declares the uns input's compatibility flags. reliable_delivery
 // routes the input to the engine that keeps a message in flight until the
 // pipeline acknowledges it; without it the input keeps its previous behavior.
 var (
-	compatibility    = compat.New()
-	reliableDelivery = compatibility.Declare("reliable_delivery",
+	compatibilityFlags = compatibility.New()
+	reliableDelivery   = compatibilityFlags.Declare("reliable_delivery",
 		"Keep every message in flight until the pipeline acknowledges it, redelivering a rejected message until it is accepted, instead of advancing past it. Changes which metrics the input emits; see the UNS input documentation before enabling it.")
 )
 
@@ -61,7 +61,7 @@ func newUnsInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Ba
 		return nil, err
 	}
 
-	flags, err := compatibility.Parse(conf, mgr.Logger())
+	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
 	if err != nil {
 		return nil, err
 	}

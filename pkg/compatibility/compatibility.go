@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package compat provides compatibility flags: the standard way for a
+// Package compatibility provides compatibility flags: the standard way for a
 // benthos-umh plugin to keep its previous behavior working until a customer
 // opts in to a new behavior.
 //
@@ -20,8 +20,8 @@
 // flags once, at package level:
 //
 //	var (
-//		compatibility  = compat.New()
-//		correctTagPath = compatibility.Declare("correct_tag_path",
+//		compatibilityFlags = compatibility.New()
+//		correctTagPath     = compatibilityFlags.Declare("correct_tag_path",
 //			"Publish a tag under its browse path without its own name.")
 //	)
 //
@@ -29,12 +29,12 @@
 //
 //	spec := service.NewConfigSpec().
 //		Field(service.NewStringField("endpoint")).
-//		Field(compatibility.Field())
+//		Field(compatibilityFlags.Field())
 //
 // Third, read the flags in the plugin's constructor, where a logger is
 // available:
 //
-//	flags, err := compatibility.Parse(conf, mgr.Logger())
+//	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
 //	if err != nil {
 //		return nil, err
 //	}
@@ -47,7 +47,7 @@
 // the plugin does not recognize are ignored rather than rejected, because
 // retired flags stay in customer configs forever. Parse logs them as one
 // warning.
-package compat
+package compatibility
 
 import (
 	"fmt"

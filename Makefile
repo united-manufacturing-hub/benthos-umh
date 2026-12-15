@@ -307,9 +307,9 @@ test-downsampler:
 test-pkg-umh-topic:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/umh/topic/...
 
-.PHONY: test-pkg-compat
-test-pkg-compat:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compat/...
+.PHONY: test-pkg-compatibility
+test-pkg-compatibility:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compatibility/...
 
 .PHONY: bench-pkg-umh-topic
 bench-pkg-umh-topic:

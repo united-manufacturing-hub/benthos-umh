@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package compat_test
+package compatibility_test
 
 import (
 	"bytes"
@@ -24,13 +24,13 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/redpanda-data/benthos/v4/public/service"
 
-	compat "github.com/united-manufacturing-hub/benthos-umh/pkg/compat"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
 // newTestFlags declares two flags, as a plugin with a couple of compatibility
 // flags would.
-func newTestFlags() (*compat.Flags, *compat.Flag, *compat.Flag, *service.ConfigSpec) {
-	c := compat.New()
+func newTestFlags() (*compatibility.Flags, *compatibility.Flag, *compatibility.Flag, *service.ConfigSpec) {
+	c := compatibility.New()
 	flagA := c.Declare("flag_a", "First flag description.")
 	flagB := c.Declare("flag_b", "Second flag description.")
 	spec := service.NewConfigSpec().Field(c.Field())
@@ -40,7 +40,7 @@ func newTestFlags() (*compat.Flags, *compat.Flag, *compat.Flag, *service.ConfigS
 // parseFlags parses YAML against spec and reads the compatibility block with
 // c. It fails the test on any error except the one being tested, so callers
 // that expect an error must use spec.ParseYAML directly.
-func parseFlags(c *compat.Flags, spec *service.ConfigSpec, yml string) compat.Set {
+func parseFlags(c *compatibility.Flags, spec *service.ConfigSpec, yml string) compatibility.Set {
 	conf, err := spec.ParseYAML(yml, nil)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred())
 	set, err := c.Parse(conf, nil)
@@ -71,11 +71,11 @@ func inputConfigView(env *service.Environment, name string) (*service.ConfigView
 	return view, found
 }
 
-var _ = Describe("compat", func() {
+var _ = Describe("compatibility", func() {
 	var (
-		c     *compat.Flags
-		flagA *compat.Flag
-		flagB *compat.Flag
+		c     *compatibility.Flags
+		flagA *compatibility.Flag
+		flagB *compatibility.Flag
 		spec  *service.ConfigSpec
 	)
 
@@ -147,7 +147,7 @@ var _ = Describe("compat", func() {
 				// The error reaches the operator wrapped as
 				// "failed to init input ... : <message>", so it must not carry a
 				// Go package name.
-				Expect(err.Error()).NotTo(ContainSubstring("compat:"))
+				Expect(err.Error()).NotTo(ContainSubstring("compatibility:"))
 			},
 			Entry("a string", entry{`"not a bool"`, `the string "not a bool"`}),
 			Entry("a bool-looking string", entry{`"true"`, `the string "true"`}),
@@ -260,7 +260,7 @@ var _ = Describe("compat", func() {
 	})
 
 	It("checks the flag's owner on the Set returned for a nil config", func() {
-		other := compat.New()
+		other := compatibility.New()
 		foreignFlag := other.Declare("foreign_flag", "Declared on another Flags.")
 		set, err := c.Parse(nil, nil)
 		Expect(err).NotTo(HaveOccurred())
@@ -270,7 +270,7 @@ var _ = Describe("compat", func() {
 
 	Describe("the zero value of Set", func() {
 		It("reports every declared flag as off", func() {
-			var set compat.Set
+			var set compatibility.Set
 			Expect(set.Enabled(flagA)).To(BeFalse())
 			Expect(set.Enabled(flagB)).To(BeFalse())
 		})
@@ -278,7 +278,7 @@ var _ = Describe("compat", func() {
 
 	Describe("separate Flags in one process", func() {
 		It("do not recognize each other's keys", func() {
-			other := compat.New()
+			other := compatibility.New()
 			otherFlag := other.Declare("flag_a", "Some other plugin's flag of the same name.")
 
 			set := parseFlags(c, spec, "compatibility:\n  flag_a: true\n")
@@ -290,7 +290,7 @@ var _ = Describe("compat", func() {
 			Expect(otherSet.Enabled(otherFlag)).To(BeTrue())
 
 			// A key only c knows about is unknown to other, and vice versa.
-			third := compat.New()
+			third := compatibility.New()
 			thirdFlag := third.Declare("flag_c", "A key c does not declare.")
 			thirdSet := parseFlags(third, spec, "compatibility:\n  flag_a: true\n")
 			Expect(thirdSet.Enabled(thirdFlag)).To(BeFalse())
@@ -300,7 +300,7 @@ var _ = Describe("compat", func() {
 	Describe("programming errors", func() {
 		It("panics when a flag is declared twice with the same name", func() {
 			// Field has already been called on c, so use a fresh Flags.
-			fresh := compat.New()
+			fresh := compatibility.New()
 			fresh.Declare("flag_a", "First declaration.")
 			Expect(func() {
 				fresh.Declare("flag_a", "Declared again.")
@@ -308,7 +308,7 @@ var _ = Describe("compat", func() {
 		})
 
 		It("panics when two flags differ only in case", func() {
-			fresh := compat.New()
+			fresh := compatibility.New()
 			fresh.Declare("flag_a", "First declaration.")
 			Expect(func() {
 				fresh.Declare("Flag_A", "Same key in other casing.")
@@ -317,7 +317,7 @@ var _ = Describe("compat", func() {
 
 		It("panics when Declare is called with an empty name", func() {
 			Expect(func() {
-				compat.New().Declare("", "Declared without a name.")
+				compatibility.New().Declare("", "Declared without a name.")
 			}).To(PanicWith(ContainSubstring("empty flag name")))
 		})
 
@@ -325,14 +325,14 @@ var _ = Describe("compat", func() {
 			// An empty description would render a dangling "- flag_a: " line
 			// in the Management Console and "is enabled: " in the log.
 			Expect(func() {
-				compat.New().Declare("flag_a", "")
+				compatibility.New().Declare("flag_a", "")
 			}).To(PanicWith(ContainSubstring("empty description")))
 		})
 
 		It("panics when Enabled is called with a nil flag, even on the zero Set", func() {
 			// A nil flag is a programming error regardless of the Set, so
 			// the zero Set's short-circuit must not swallow it.
-			var zero compat.Set
+			var zero compatibility.Set
 			Expect(func() {
 				zero.Enabled(nil)
 			}).To(Panic())
@@ -344,7 +344,7 @@ var _ = Describe("compat", func() {
 		})
 
 		It("panics when Enabled is called with a flag from another Flags", func() {
-			other := compat.New()
+			other := compatibility.New()
 			foreignFlag := other.Declare("foreign_flag", "Declared on another Flags.")
 
 			set := parseFlags(c, spec, "compatibility:\n  flag_a: true\n")
@@ -399,7 +399,7 @@ var _ = Describe("compat", func() {
 				// A package-level spec variable initializes before an init
 				// function that declares flags; this turns that silent gap
 				// into a startup panic.
-				fresh := compat.New()
+				fresh := compatibility.New()
 				fresh.Declare("early_flag", "Declared before Field.")
 				_ = fresh.Field()
 				Expect(func() {
@@ -409,7 +409,7 @@ var _ = Describe("compat", func() {
 
 			It("is sensible for a Flags with no declared flags", func() {
 				env := service.NewEnvironment()
-				empty := compat.New()
+				empty := compatibility.New()
 				spec := service.NewConfigSpec().Field(empty.Field())
 				err := env.RegisterInput("empty_description_probe", spec, func(_ *service.ParsedConfig, _ *service.Resources) (service.Input, error) {
 					Fail("must not be constructed")
