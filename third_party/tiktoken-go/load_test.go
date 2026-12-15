@@ -21,17 +21,15 @@ func (c *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("network access is not allowed in this test")
 }
 
-// noNetwork routes the default HTTP client through a transport that fails. It
-// also points TIKTOKEN_CACHE_DIR at an empty directory, so a vocabulary that an
-// older build of this package downloaded and cached cannot hide a download.
+// noNetwork routes the default HTTP client through a transport that fails, so
+// a test using it fails loudly if the loader ever makes a request again. The
+// loader reads no cache directory, so none is set.
 func noNetwork(t *testing.T) *countingTransport {
 	t.Helper()
 	transport := &countingTransport{}
 	previous := http.DefaultTransport
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = previous })
-	t.Setenv("TIKTOKEN_CACHE_DIR", t.TempDir())
-	t.Setenv("DATA_GYM_CACHE_DIR", "")
 	return transport
 }
 
