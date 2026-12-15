@@ -174,6 +174,17 @@ func parseDeprecatedAddress(address string) (dataItem, deprecatedTypeToken, erro
 	if !found {
 		return dataItem{}, "", errors.New("unknown data type")
 	}
+	// A counter or timer is 16 bits; as in counterItem, it needs its own
+	// transport or gos7 reads the counter at 8 times the number.
+	if token == deprecatedTypeWord || token == deprecatedTypeInt {
+		switch area {
+		case deprecatedAreaCounter:
+			typeCode = typeCodeCounter
+		case deprecatedAreaTimer:
+			typeCode = typeCodeTimer
+		default:
+		}
+	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
 	var (
 		dbNumber int

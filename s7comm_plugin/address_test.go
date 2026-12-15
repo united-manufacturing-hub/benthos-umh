@@ -61,8 +61,8 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("input bit", "I0.1", parsedItem{0x81, 0x01, 0, 0, 1, 1, 1}),
 		Entry("input byte", "IB2", parsedItem{0x81, 0x02, 0, 2, 1, 0, 1}),
 		Entry("output double word", "QD4", parsedItem{0x82, 0x02, 0, 4, 4, 0, 4}),
-		Entry("counter", "C5", parsedItem{0x1C, 0x04, 0, 5, 1, 0, 2}),
-		Entry("timer", "T3", parsedItem{0x1D, 0x04, 0, 3, 1, 0, 2}),
+		Entry("counter, with the counter transport so gos7 does not multiply the number by 8", "C5", parsedItem{0x1C, 0x1C, 0, 5, 1, 0, 2}),
+		Entry("timer, with the timer transport", "T3", parsedItem{0x1D, 0x1D, 0, 3, 1, 0, 2}),
 	)
 
 	DescribeTable("an address that is rejected",

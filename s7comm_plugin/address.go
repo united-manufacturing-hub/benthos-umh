@@ -39,6 +39,11 @@ var (
 		areaTimer:     areaCodeTimer,
 	}
 
+	counterTypeCodes = map[areaToken]int{
+		areaCounter: typeCodeCounter,
+		areaTimer:   typeCodeTimer,
+	}
+
 	// dataTypes are the types type= names, keyed by lowercase name.
 	dataTypes = map[string]dataType{
 		"bool":          {name: "Bool", letter: sizeBit, length: 1, decode: decodeBool},
@@ -300,7 +305,10 @@ func parseBit(raw string) (int, error) {
 	return bit, nil
 }
 
-// counterItem returns the item of a counter or timer, read as a Word.
+// counterItem returns the item of a counter or timer, decoded as a Word. It
+// needs the counter or timer transport: gos7 multiplies any other start by 8.
+//
+// See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
 func counterItem(area areaToken, rawNumber string, options map[string]string) (dataItem, decoderFunc, string, error) {
 	if len(options) > 0 {
 		return dataItem{}, nil, "", errors.New("a counter and timer take no type, they are read as a Word")
@@ -312,7 +320,7 @@ func counterItem(area areaToken, rawNumber string, options map[string]string) (d
 
 	item := dataItem{
 		AreaCode:   areaCodes[area],
-		TypeCode:   typeCodeWord,
+		TypeCode:   counterTypeCodes[area],
 		ByteOffset: number,
 		Amount:     1,
 		Data:       make([]byte, 2),
