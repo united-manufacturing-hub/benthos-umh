@@ -668,6 +668,7 @@ func TestRun_ACleanupWaitThatHeldIsNotAFailedCleanup(t *testing.T) {
 
 func TestOutcome_String(t *testing.T) {
 	for o, want := range map[Outcome]string{
+		Unknown:     "unknown",
 		Delivered:   "delivered",
 		Transient:   "transient",
 		Persistent:  "persistent",

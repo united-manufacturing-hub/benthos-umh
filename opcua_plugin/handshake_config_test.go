@@ -62,8 +62,8 @@ func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) 
 	if err != nil {
 		t.Fatalf("a config with only the deprecated fields must still parse: %v", err)
 	}
-	if !output.HandshakeEnabled {
-		t.Error("HandshakeEnabled: got false, want true")
+	if !output.ReadbackEnabled {
+		t.Error("ReadbackEnabled: got false, want true")
 	}
 	if output.ReadbackTimeoutMs != 3000 {
 		t.Errorf("ReadbackTimeoutMs: got %d, want 3000", output.ReadbackTimeoutMs)
@@ -93,8 +93,8 @@ readback:
 	if err != nil {
 		t.Fatalf("partial deprecated config must parse: %v", err)
 	}
-	if output.HandshakeEnabled {
-		t.Error("HandshakeEnabled: got true, want false")
+	if output.ReadbackEnabled {
+		t.Error("ReadbackEnabled: got true, want false")
 	}
 	if output.ReadbackTimeoutMs != 2000 {
 		t.Errorf("ReadbackTimeoutMs: got %d, want the default 2000", output.ReadbackTimeoutMs)
@@ -141,8 +141,8 @@ handshake: {}
 			if err != nil {
 				t.Fatalf("must parse: %v", err)
 			}
-			if !output.HandshakeEnabled {
-				t.Error("HandshakeEnabled: got false, want true")
+			if !output.ReadbackEnabled {
+				t.Error("ReadbackEnabled: got false, want true")
 			}
 			if output.ReadbackTimeoutMs != 2000 {
 				t.Errorf("ReadbackTimeoutMs: got %d, want 2000", output.ReadbackTimeoutMs)
@@ -266,8 +266,8 @@ handshake:
 				t.Errorf("readback.%s with handshake.%s must be refused", deprecated, field)
 				continue
 			}
-			if !strings.Contains(err.Error(), deprecated) || !strings.Contains(err.Error(), field) {
-				t.Errorf("the error must name both %q and %q: %v", deprecated, field, err)
+			if !strings.Contains(err.Error(), "readback."+deprecated) || !strings.Contains(err.Error(), "handshake."+field) {
+				t.Errorf("the error must name both readback.%s and handshake.%s: %v", deprecated, field, err)
 			}
 		}
 	}
@@ -628,7 +628,7 @@ readback:
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseOutputForTest(t, config(tc.field, tc.value))
 			if err == nil {
-				t.Fatalf("handshake.%s: %s was accepted", tc.field, tc.value)
+				t.Fatalf("readback.%s: %s was accepted", tc.field, tc.value)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("refused for the wrong reason: %v", err)
@@ -640,7 +640,7 @@ readback:
 	// boundary is the rule and not an off-by-one.
 	for _, field := range []string{"readbackTimeoutMs", "timeBetweenRetriesMs"} {
 		if _, err := parseOutputForTest(t, config(field, "3600000")); err != nil {
-			t.Errorf("handshake.%s: exactly the limit must be allowed, got %v", field, err)
+			t.Errorf("readback.%s: exactly the limit must be allowed, got %v", field, err)
 		}
 	}
 }
@@ -665,7 +665,7 @@ readback:
 			t.Errorf("readbackTimeoutMs: %s with the read-back disabled was refused: %v", value, err)
 			continue
 		}
-		if output.HandshakeEnabled {
+		if output.ReadbackEnabled {
 			t.Errorf("readbackTimeoutMs: %s: the read-back should stay disabled", value)
 		}
 	}

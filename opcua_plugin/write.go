@@ -38,7 +38,7 @@ type OPCUAOutput struct {
 	NodeMappings []NodeMapping
 
 	// The deprecated read-back, from the readback block
-	HandshakeEnabled     bool
+	ReadbackEnabled      bool
 	ReadbackTimeoutMs    int
 	MaxWriteAttempts     int
 	TimeBetweenRetriesMs int
@@ -58,7 +58,7 @@ type NodeMapping struct {
 
 // The deprecated read-back's defaults, for a config that omits a field.
 const (
-	defaultHandshakeEnabled     = true
+	defaultReadbackEnabled      = true
 	defaultReadbackTimeoutMs    = 2000
 	defaultMaxWriteAttempts     = 1
 	defaultTimeBetweenRetriesMs = 1000
@@ -140,7 +140,7 @@ const bothBlocksFormat = "the config sets both the deprecated read-back field re
 
 // movedFormat refuses a read-back field under the handshake key, where the
 // fields lived before they moved into their own block. Its argument is the
-// field.
+// field, passed twice.
 const movedFormat = "the handshake block sets the read-back field %s: " +
 	"the read-back fields live in the readback block, so write readback.%s instead"
 
@@ -375,7 +375,7 @@ func buildHandshakeEngine(handshakeConf *service.ParsedConfig, conn *OPCUAConnec
 // refuses numbers that cannot work.
 func (o *OPCUAOutput) parseDeprecatedReadback(readbackConf *service.ParsedConfig) error {
 	var err error
-	if o.HandshakeEnabled, err = optionalField(readbackConf, "enabled", defaultHandshakeEnabled, (*service.ParsedConfig).FieldBool); err != nil {
+	if o.ReadbackEnabled, err = optionalField(readbackConf, "enabled", defaultReadbackEnabled, (*service.ParsedConfig).FieldBool); err != nil {
 		return err
 	}
 	if o.ReadbackTimeoutMs, err = optionalField(readbackConf, "readbackTimeoutMs", defaultReadbackTimeoutMs, (*service.ParsedConfig).FieldInt); err != nil {
@@ -392,7 +392,7 @@ func (o *OPCUAOutput) parseDeprecatedReadback(readbackConf *service.ParsedConfig
 	// one fails every read-back and the message is retried forever. The
 	// timeout is read only when the read-back is enabled, so a disabled one
 	// keeps accepting any value, as it did before these checks existed.
-	if o.HandshakeEnabled {
+	if o.ReadbackEnabled {
 		if o.ReadbackTimeoutMs < 1 {
 			return fmt.Errorf("readback.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
 				"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
@@ -601,10 +601,10 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 				return writeErr
 			}
 
-			// If handshake is enabled, verify the write
-			if o.HandshakeEnabled {
+			// If the read-back is enabled, verify the write
+			if o.ReadbackEnabled {
 				if err := o.verifyWrite(ctx, nodeID, variant); err != nil {
-					writeErr = fmt.Errorf("handshake verification failed for node %s (attempt %d/%d): %w",
+					writeErr = fmt.Errorf("read-back verification failed for node %s (attempt %d/%d): %w",
 						write.nodeID, attempt, o.MaxWriteAttempts, err)
 					o.Log.Warnf("%v", writeErr)
 					if attempt < o.MaxWriteAttempts {
