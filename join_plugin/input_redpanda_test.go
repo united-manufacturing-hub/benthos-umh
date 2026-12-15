@@ -27,6 +27,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/redpanda"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/unsstream"
 )
 
 const itGroup = "it-temperature-with-order"
@@ -85,7 +87,7 @@ var _ = Describe("join input with Redpanda", Ordered, Label("redpanda"), func() 
 		client, err = kgo.NewClient(kgo.SeedBrokers(broker))
 		Expect(err).NotTo(HaveOccurred())
 		admin = kadm.NewClient(client)
-		_, err = admin.CreateTopic(ctx, 1, 1, nil, unsKafkaTopic)
+		_, err = admin.CreateTopic(ctx, 1, 1, nil, unsstream.Topic)
 		Expect(err).NotTo(HaveOccurred())
 	}, NodeTimeout(3*time.Minute))
 
@@ -100,7 +102,7 @@ var _ = Describe("join input with Redpanda", Ordered, Label("redpanda"), func() 
 
 	// produce writes a message to umh.messages and returns its offset.
 	produce := func(ctx context.Context, umhTopic string, payload []byte) int64 {
-		r, err := client.ProduceSync(ctx, &kgo.Record{Topic: unsKafkaTopic, Key: []byte(umhTopic), Value: payload}).First()
+		r, err := client.ProduceSync(ctx, &kgo.Record{Topic: unsstream.Topic, Key: []byte(umhTopic), Value: payload}).First()
 		Expect(err).NotTo(HaveOccurred())
 		return r.Offset
 	}
@@ -159,7 +161,7 @@ join:
 	committed := func(ctx context.Context) int64 {
 		offsets, err := admin.FetchOffsets(ctx, itGroup)
 		Expect(err).NotTo(HaveOccurred())
-		o, ok := offsets.Lookup(unsKafkaTopic, 0)
+		o, ok := offsets.Lookup(unsstream.Topic, 0)
 		Expect(ok).To(BeTrue())
 		return o.At
 	}
@@ -190,9 +192,9 @@ join:
 			Expect(*o.order).To(Equal("ORD-1"))
 			Expect(*o.orderTs).To(Equal(t0))
 		}
-		ends, err := admin.ListEndOffsets(ctx, unsKafkaTopic)
+		ends, err := admin.ListEndOffsets(ctx, unsstream.Topic)
 		Expect(err).NotTo(HaveOccurred())
-		end, _ := ends.Lookup(unsKafkaTopic, 0)
+		end, _ := ends.Lookup(unsstream.Topic, 0)
 		Expect(committed(ctx)).To(Equal(end.Offset))
 	}, SpecTimeout(time.Minute))
 

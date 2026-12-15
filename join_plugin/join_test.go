@@ -168,9 +168,9 @@ var _ = Describe("Joiner", func() {
 			Expect(order(filler1, t0+10_000, "ORD-2")).To(Equal(Changed))
 
 			for at, want := range map[int64]string{t0 + 5_000: "ORD-1", t0 + 15_000: "ORD-2", t0 + 25_000: "ORD-3"} {
-				c, ok := j.history["acme.cologne.packaging.filler-1"]["order_number"].at(at)
+				v, _, ok := j.history["acme.cologne.packaging.filler-1"]["order_number"].At(at)
 				Expect(ok).To(BeTrue())
-				Expect(string(c.value)).To(Equal(`"` + want + `"`))
+				Expect(string(v)).To(Equal(`"` + want + `"`))
 			}
 		})
 
@@ -196,15 +196,16 @@ var _ = Describe("Joiner", func() {
 			order(filler1, t0+20_000, "ORD-2")
 			Expect(order(filler1, t0+10_000, "ORD-2")).To(Equal(Changed))
 			h := j.history["acme.cologne.packaging.filler-1"]["order_number"]
-			Expect(h.changes).To(HaveLen(2))
-			Expect(h.changes[1].ts).To(Equal(t0 + 10_000))
+			Expect(h.Len()).To(Equal(2))
+			_, from, _ := h.At(t0 + 30_000)
+			Expect(from).To(Equal(t0 + 10_000))
 		})
 
 		It("keeps the first of two messages with the same timestamp_ms", func() {
 			order(filler1, t0, "ORD-1")
 			Expect(order(filler1, t0, "ORD-9")).To(Equal(Unchanged))
-			c, _ := j.history["acme.cologne.packaging.filler-1"]["order_number"].at(t0)
-			Expect(string(c.value)).To(Equal(`"ORD-1"`))
+			v, _, _ := j.history["acme.cologne.packaging.filler-1"]["order_number"].At(t0)
+			Expect(string(v)).To(Equal(`"ORD-1"`))
 		})
 
 		It("adds a relational payload without its timestamp_ms", func() {
@@ -286,11 +287,12 @@ with:
 output: _with_order.temperature
 `, nil)
 		Expect(err).NotTo(HaveOccurred())
-		in, err := newJoinInput(parsed, service.MockResources())
+		cfg, err := parseConfig(parsed)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(in.cfg).To(Equal(orderJoin))
-		Expect(in.group).To(Equal("temperature-with-order"))
-		Expect(in.broker).To(Equal("localhost:9092"))
+		Expect(cfg).To(Equal(orderJoin))
+		Expect(parsed.FieldString("broker_address")).To(Equal("localhost:9092"))
+		_, err = newInput(parsed, service.MockResources())
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("needs a consumer group", func() {
@@ -301,54 +303,8 @@ with:
 output: _with_order.temperature
 `, nil)
 		if err == nil {
-			_, err = newJoinInput(parsed, service.MockResources())
+			_, err = newInput(parsed, service.MockResources())
 		}
 		Expect(err).To(MatchError(ContainSubstring("consumer_group")))
-	})
-})
-
-var _ = Describe("offsetTracker", func() {
-	It("commits nothing before the resume point", func() {
-		t := newOffsetTracker(map[int32]int64{0: 100}, map[int32]int64{0: 0})
-		t.read(0, 50)
-		Expect(t.toCommit()).To(BeEmpty())
-		t.read(0, 99)
-		Expect(t.toCommit()).To(BeEmpty())
-		t.read(0, 100)
-		Expect(t.toCommit()).To(Equal(map[int32]int64{0: 101}))
-	})
-
-	It("commits up to the first event the output has not acknowledged", func() {
-		t := newOffsetTracker(map[int32]int64{0: 10}, nil)
-		first := t.emit(0, 10)
-		t.read(0, 10)
-		second := t.emit(0, 12)
-		t.read(0, 12)
-		t.read(0, 13)
-		Expect(t.toCommit()).To(BeEmpty())
-
-		// Acknowledged out of order: the first event still holds the commit.
-		t.ack([]*emitted{second})
-		Expect(t.toCommit()).To(BeEmpty())
-
-		t.ack([]*emitted{first})
-		Expect(t.toCommit()).To(Equal(map[int32]int64{0: 14}))
-		t.markCommitted(map[int32]int64{0: 14})
-		Expect(t.toCommit()).To(BeEmpty())
-	})
-
-	It("keeps the partitions apart", func() {
-		t := newOffsetTracker(map[int32]int64{0: 0, 1: 0}, nil)
-		t.emit(0, 0)
-		t.read(0, 0)
-		t.read(1, 0)
-		Expect(t.toCommit()).To(Equal(map[int32]int64{1: 1}))
-	})
-
-	It("counts messages deleted by the retention as handled", func() {
-		t := newOffsetTracker(map[int32]int64{0: 5}, map[int32]int64{0: 40})
-		Expect(t.toCommit()).To(Equal(map[int32]int64{0: 40}))
-		Expect(t.reached(map[int32]int64{0: 40})).To(BeTrue())
-		Expect(t.reached(map[int32]int64{0: 41})).To(BeFalse())
 	})
 })

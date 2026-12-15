@@ -16,27 +16,21 @@
 // one UNS tag the value that other tags had at the message's timestamp_ms,
 // at the same location, and writes the result back to the UNS.
 //
-// The join keeps no state of its own. It reads umh.messages from the start
-// on every start and rebuilds the history of the other tags from it, so the
-// UNS retention (7 days in umh-core) is its cache.
+// The join keeps no state of its own. It runs in the unsstream input, which
+// reads umh.messages from the start on every start, so the join rebuilds the
+// history of the other tags from it: the UNS retention (7 days in umh-core)
+// is its cache.
 package join_plugin
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/topic"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/unsstream"
 )
-
-// minTimestampMs is the smallest timestamp_ms the join accepts (1973-03-03).
-// A smaller value is 0 or a time in seconds.
-const minTimestampMs = 100_000_000_000
 
 // JoinConfig names the tags the join combines. A tag is given by its tag
 // path, the part of the UNS topic after the location path, such as
@@ -64,18 +58,15 @@ const (
 )
 
 // Message is a joined message for the UNS.
-type Message struct {
-	Topic   string
-	Payload []byte
-}
+type Message = unsstream.Message
 
 // Joiner applies the messages of umh.messages one by one, in the order of
 // the topic. It is not safe for concurrent use.
 type Joiner struct {
 	cfg       JoinConfig
-	fields    map[string]string                 // tag path -> output field
-	history   map[string]map[string]*tagHistory // location -> output field -> history
-	lastEvent map[string]int64                  // location -> timestamp_ms of its newest event
+	fields    map[string]string                        // tag path -> output field
+	history   map[string]map[string]*unsstream.History // location -> output field -> history
+	lastEvent map[string]int64                         // location -> timestamp_ms of its newest event
 }
 
 // NewJoiner returns a Joiner with an empty history.
@@ -87,7 +78,7 @@ func NewJoiner(cfg JoinConfig) *Joiner {
 	return &Joiner{
 		cfg:       cfg,
 		fields:    fields,
-		history:   map[string]map[string]*tagHistory{},
+		history:   map[string]map[string]*unsstream.History{},
 		lastEvent: map[string]int64{},
 	}
 }
@@ -97,7 +88,7 @@ func NewJoiner(cfg JoinConfig) *Joiner {
 // joined before a restart, so Handle only updates the state with them.
 // Handle returns a message only for a live event.
 func (j *Joiner) Handle(umhTopic string, payload []byte, live bool) (*Message, Outcome) {
-	location, tag, ok := splitTopic(umhTopic)
+	location, tag, ok := unsstream.SplitTopic(umhTopic)
 	if !ok {
 		return nil, Ignored
 	}
@@ -110,15 +101,15 @@ func (j *Joiner) Handle(umhTopic string, payload []byte, live bool) (*Message, O
 
 	// Time-series data never goes back in time within a topic. A message
 	// that does is a repeat or late, and the join skips it.
-	fields, ts, ok := parsePayload(payload)
+	fields, ts, ok := unsstream.ParsePayload(payload)
 	last, seen := j.lastEvent[location]
 	var skip Outcome
 	switch {
 	case !ok:
 		skip = Invalid
-	case isTimeSeries(fields) && seen && ts == last:
+	case unsstream.IsTimeSeries(fields) && seen && ts == last:
 		skip = Repeat
-	case isTimeSeries(fields) && seen && ts < last:
+	case unsstream.IsTimeSeries(fields) && seen && ts < last:
 		skip = Late
 	default:
 		j.lastEvent[location] = max(last, ts)
@@ -138,7 +129,7 @@ func (j *Joiner) Stats() (int, int) {
 	changes := 0
 	for _, byField := range j.history {
 		for _, h := range byField {
-			changes += len(h.changes)
+			changes += h.Len()
 		}
 	}
 	return len(j.history), changes
@@ -151,8 +142,8 @@ func (j *Joiner) join(location string, fields map[string]json.RawMessage, ts int
 	outcome := Joined
 	for field := range j.cfg.With {
 		value, valueTs := json.RawMessage("null"), json.RawMessage("null")
-		if c, ok := j.history[location][field].at(ts); ok {
-			value, valueTs = c.value, strconv.AppendInt(nil, c.ts, 10)
+		if v, at, ok := j.history[location][field].At(ts); ok {
+			value, valueTs = v, strconv.AppendInt(nil, at, 10)
 		} else {
 			outcome = Unmatched
 		}
@@ -168,25 +159,25 @@ func (j *Joiner) join(location string, fields map[string]json.RawMessage, ts int
 
 // applyValue adds a message of a joined tag to the history of its location.
 func (j *Joiner) applyValue(location string, field string, payload []byte) Outcome {
-	fields, ts, ok := parsePayload(payload)
+	fields, ts, ok := unsstream.ParsePayload(payload)
 	if !ok {
 		return Invalid
 	}
-	value, err := lookupValue(fields)
+	value, err := unsstream.Value(fields)
 	if err != nil {
 		return Invalid
 	}
 	byField := j.history[location]
 	if byField == nil {
-		byField = map[string]*tagHistory{}
+		byField = map[string]*unsstream.History{}
 		j.history[location] = byField
 	}
 	h := byField[field]
 	if h == nil {
-		h = &tagHistory{}
+		h = &unsstream.History{}
 		byField[field] = h
 	}
-	if !h.add(ts, value) {
+	if !h.Add(ts, value) {
 		return Unchanged
 	}
 	// An event at or after ts that the join already handled got the value
@@ -197,104 +188,12 @@ func (j *Joiner) applyValue(location string, field string, payload []byte) Outco
 	return Changed
 }
 
-// tagHistory holds the values of one tag at one location, sorted by
-// timestamp_ms. A value holds from its timestamp until the next change.
-type tagHistory struct {
-	changes []change
-}
-
-type change struct {
-	ts    int64
-	value json.RawMessage
-}
-
-// at returns the value that was valid at ts: the last change at or before ts.
-func (h *tagHistory) at(ts int64) (change, bool) {
-	if h == nil {
-		return change{}, false
-	}
-	i := sort.Search(len(h.changes), func(i int) bool { return h.changes[i].ts > ts })
-	if i == 0 {
-		return change{}, false
-	}
-	return h.changes[i-1], true
-}
-
-// add records that the tag has value from ts on, and reports whether that
-// changed the history. A message that arrives late is put in its place by
-// timestamp_ms. The history keeps only changes: a message that repeats the
-// value valid at its time adds nothing. Of two messages with the same
-// timestamp_ms, the first one counts.
-func (h *tagHistory) add(ts int64, value json.RawMessage) bool {
-	i := sort.Search(len(h.changes), func(i int) bool { return h.changes[i].ts > ts })
-	if i > 0 && (h.changes[i-1].ts == ts || bytes.Equal(h.changes[i-1].value, value)) {
-		return false
-	}
-	h.changes = slices.Insert(h.changes, i, change{ts: ts, value: value})
-	if i+1 < len(h.changes) && bytes.Equal(h.changes[i+1].value, value) {
-		h.changes = slices.Delete(h.changes, i+1, i+2)
-	}
-	return true
-}
-
-// splitTopic splits a UNS topic into its location path and its tag path,
-// which starts at the first level that starts with "_" (the data contract):
-// umh.v1.acme.cologne.filler-1._raw.temperature is acme.cologne.filler-1
-// and _raw.temperature. It reports false for a key that is no UNS topic.
-func splitTopic(umhTopic string) (string, string, bool) {
-	rest, ok := strings.CutPrefix(umhTopic, "umh.v1.")
-	if !ok {
-		return "", "", false
-	}
-	i := strings.Index(rest, "._")
-	if i <= 0 {
-		return "", "", false
-	}
-	return rest[:i], rest[i+1:], true
-}
-
-// parsePayload reads a UNS payload: a JSON object with timestamp_ms, the
-// event time as an integer in milliseconds since 1970.
-func parsePayload(payload []byte) (map[string]json.RawMessage, int64, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
-		return nil, 0, false
-	}
-	ts, err := strconv.ParseInt(string(fields["timestamp_ms"]), 10, 64)
-	if err != nil || ts < minTimestampMs {
-		return nil, 0, false
-	}
-	return fields, ts, true
-}
-
-// isTimeSeries reports whether a parsed payload is time-series data: only
-// timestamp_ms and value. Anything else is relational data.
-func isTimeSeries(fields map[string]json.RawMessage) bool {
-	_, ok := fields["value"]
-	return ok && len(fields) == 2
-}
-
-// lookupValue returns what a message of a joined tag adds to an event: the
-// value of a time-series payload, or a relational payload without its
-// timestamp_ms.
-func lookupValue(fields map[string]json.RawMessage) (json.RawMessage, error) {
-	if isTimeSeries(fields) {
-		var buf bytes.Buffer
-		if err := json.Compact(&buf, fields["value"]); err != nil {
-			return nil, err
-		}
-		return buf.Bytes(), nil
-	}
-	delete(fields, "timestamp_ms")
-	return json.Marshal(fields)
-}
-
 // validate checks the tag paths and the output fields.
 func (c JoinConfig) validate() error {
-	if err := validateTag(c.Events); err != nil {
+	if err := unsstream.ValidateTag(c.Events); err != nil {
 		return fmt.Errorf("events: %w", err)
 	}
-	if err := validateTag(c.Output); err != nil {
+	if err := unsstream.ValidateTag(c.Output); err != nil {
 		return fmt.Errorf("output: %w", err)
 	}
 	if c.Output == c.Events {
@@ -308,24 +207,13 @@ func (c JoinConfig) validate() error {
 		if field == "" || field == "timestamp_ms" || field == "value" || strings.HasSuffix(field, "_timestamp_ms") {
 			return fmt.Errorf("with: %q cannot be an output field: timestamp_ms, value and *_timestamp_ms are taken", field)
 		}
-		if err := validateTag(tag); err != nil {
+		if err := unsstream.ValidateTag(tag); err != nil {
 			return fmt.Errorf("with.%s: %w", field, err)
 		}
 		if other, ok := used[tag]; ok {
 			return fmt.Errorf("with.%s: %s is already used by %s", field, tag, other)
 		}
 		used[tag] = "with." + field
-	}
-	return nil
-}
-
-// validateTag checks a tag path, such as _raw.temperature.
-func validateTag(tag string) error {
-	if !strings.HasPrefix(tag, "_") {
-		return fmt.Errorf("%q must start with a data contract, such as _raw.temperature", tag)
-	}
-	if _, err := topic.NewUnsTopic("umh.v1.location." + tag); err != nil {
-		return fmt.Errorf("%q is not a valid tag path: %w", tag, err)
 	}
 	return nil
 }

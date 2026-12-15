@@ -14,17 +14,18 @@
 
 package join_plugin
 
-import "github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
+import (
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/unsstream"
+)
 
 // The Kinds of the warnings and errors the join input logs. umh-core groups
 // log lines by them.
 var (
 	component = errclass.NewComponent("join")
 
-	kindReadFailed     = component.UserKind("read_failed")     // umh.messages cannot be read, e.g. Redpanda is down
-	kindCommitFailed   = component.UserKind("commit_failed")   // the consumer group offset cannot be committed
-	kindLateChange     = component.UserKind("late_change")     // a change reached the UNS after events it applies to
-	kindTopicRecreated = component.UserKind("topic_recreated") // the consumer group is past the end of umh.messages
+	inputKinds     = unsstream.DeclareKinds(component) // read_failed, commit_failed, topic_recreated
+	kindLateChange = component.UserKind("late_change") // a change reached the UNS after events it applies to
 
 	classifier = component.Classifier()
 )
