@@ -3,7 +3,6 @@ package tiktoken
 import (
 	"encoding/base64"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -13,9 +12,8 @@ type BpeLoader interface {
 }
 
 // readFile returns a vocabulary from the copy embedded in the binary when
-// blobpath is one of the built-in vocabulary URLs, and reads blobpath from the
-// local file system otherwise. It never makes a network request: every other
-// http:// or https:// path is refused.
+// blobpath is one of the built-in vocabulary URLs, and refuses every other
+// path: this build makes no network request and reads no file.
 func readFile(blobpath string) ([]byte, error) {
 	if blobpath == "" {
 		return nil, fmt.Errorf("blobpath cannot be empty")
@@ -23,10 +21,7 @@ func readFile(blobpath string) ([]byte, error) {
 	if contents, ok, err := embeddedVocabulary(blobpath); ok {
 		return contents, err
 	}
-	if strings.HasPrefix(blobpath, "http://") || strings.HasPrefix(blobpath, "https://") {
-		return nil, fmt.Errorf("tiktoken: %s is not a built-in vocabulary, and this build does not download vocabularies", blobpath)
-	}
-	return os.ReadFile(blobpath)
+	return nil, fmt.Errorf("tiktoken: %s is not a built-in vocabulary, and this build does not download vocabularies or read local files", blobpath)
 }
 
 func loadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error) {
