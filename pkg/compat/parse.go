@@ -49,11 +49,10 @@ func (s Set) Enabled(f *Flag) bool {
 }
 
 // Parse reads the compatibility block from a plugin's parsed config. Unknown
-// keys are ignored and logged as one warning, because a misspelled flag
-// silently keeps the previous behavior. It returns an error for a recognized
-// key that is not a boolean, for a key that matches a flag except for case,
-// and for the YAML merge key "<<", which Benthos does not expand here. log may
-// be nil.
+// keys are ignored and logged as one warning. It returns an error for a
+// recognized key that is not a boolean, for a key that matches a flag except
+// for case, and for the YAML merge key "<<", which Benthos does not expand
+// here. log may be nil.
 func (f *Flags) Parse(conf *service.ParsedConfig, log *service.Logger) (Set, error) {
 	if conf == nil {
 		return Set{flags: f}, nil

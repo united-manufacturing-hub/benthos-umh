@@ -98,7 +98,7 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(v).To(Equal("1700000000123"))
 	})
 
-	It("keeps a kafka_timestamp_ms header a string under metadata_format: bytes", func() {
+	It("delivers a kafka_timestamp_ms header as a string under metadata_format: bytes", func() {
 		input.metadataFormat = MetadataFormatBytes
 		msg := keyedMessage("umh.v1.acme._raw.temp")
 		// Connect has already let the producer header replace its int64.
@@ -110,7 +110,7 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(batch).To(HaveLen(1))
 		v, _ := batch[0].MetaGetMut("kafka_timestamp_ms")
-		Expect(v).To(Equal("42"), "setHeadersAsBytes sets the header as []byte; the engine turns it back into the legacy string")
+		Expect(v).To(Equal("42"), "setHeadersAsBytes sets the header as []byte; the engine turns it back into the string type the legacy implementation delivers. Unlike the legacy implementation, the header's value replaces the record timestamp.")
 	})
 
 	It("drops messages without kafka_key, keyless and non-matching records", func() {
