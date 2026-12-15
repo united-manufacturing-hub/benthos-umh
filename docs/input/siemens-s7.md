@@ -76,10 +76,11 @@ The area names the part of the PLC memory that an address reads.
 | `I` | Input | Process image of the inputs (sensors, switches) | `IW0`, `I0.1` |
 | `Q` | Output | Process image of the outputs (actuators, relays) | `QW0`, `Q0.1` |
 | `M` | Bit memory (Merker) | Internal flags and words | `MW10`, `M0.0` |
-| `C<n>` | Counter | Counter `n`, read as a Word | `C5` |
 | `T<n>` | Timer | Timer `n`, read as a Word, or in milliseconds with `type=S5Time` | `T3`, `T3:type=S5Time` |
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
+
+Counters have no unified address yet: `C5` is refused. Read a counter with the old format, `C.W5`, which sends its raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters.
 
 ### Data types
 
@@ -183,7 +184,8 @@ DB<number>.<type><offset>[.<extra>]
 | `MK.X0.0`, `MK.W10` | `M0.0`, `MW10` |
 | `PE.X0.0`, `PE.W0` | `I0.0`, `IW0` |
 | `PA.X0.0`, `PA.W0` | `Q0.0`, `QW0` |
-| `C.W0`, `T.W0` | `C0`, `T0` |
+| `T.W0` | `T0` |
+| `C.W0` | none yet, keep `C.W0` |
 
 Moving an address from the old format to a unified address changes two things downstream:
 
