@@ -63,6 +63,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("output double word", "QD4", parsedItem{0x82, 0x02, 0, 4, 4, 0, 4}),
 		Entry("counter, with the counter transport so gos7 does not multiply the number by 8", "C5", parsedItem{0x1C, 0x1C, 0, 5, 1, 0, 2}),
 		Entry("timer, with the timer transport", "T3", parsedItem{0x1D, 0x1D, 0, 3, 1, 0, 2}),
+		Entry("timer as S5Time, with the timer transport", "T3:type=S5Time", parsedItem{0x1D, 0x1D, 0, 3, 1, 0, 2}),
 	)
 
 	DescribeTable("an address that is rejected",
@@ -71,6 +72,10 @@ var _ = Describe("Siemens addresses", func() {
 			Expect(err).To(MatchError(ContainSubstring(want)))
 		},
 		Entry("a leading percent sign from TIA Portal", "%DB5.DBW2", "remove the %"),
+		Entry("a colon with nothing after it", "DB5.DBW2:", "nothing after the colon"),
+		Entry("a counter as S5Time, which only a timer can be", "C5:type=S5Time", "a counter is read as a Word"),
+		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer as a Word or type=S5Time"),
+		Entry("lowercase area and size letters, which neither format accepts", "db1.dbw0", "areas and size letters in capitals"),
 		Entry("a percent sign on a merker", "%MW12", "remove the %"),
 		Entry("an unknown type", "DB5.DBW2:type=Foo", `unknown type "Foo"`),
 		Entry("a type that is not supported, with the type to use instead", "DB5.DBW2:type=UInt", "use Word"),
@@ -91,7 +96,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("an option without a value", "DB5.DBW2:type", `option "type" needs a value`),
 		Entry("the same option twice", "DB5.DBW2:type=Int:type=Word", `option "type" is given twice`),
 		Entry("an option on an address in the old format", "DB5.W2:type=Int", "only after a Siemens address"),
-		Entry("a type on a counter", "C5:type=Int", "counter and timer take no type"),
+		Entry("a type on a counter", "C5:type=Int", "a counter is read as a Word"),
 		Entry("a block number too large for an int", "DB99999999999999999999.DBW0", "invalid DB number"),
 		Entry("an offset too large for an int", "DB5.DBW99999999999999999999", "invalid offset"),
 	)
@@ -120,6 +125,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("S5Time with the 100 ms base", "DB1.DBW0:type=S5Time", "1999", int64(99900)),
 		Entry("S5Time with the 1 s base", "DB1.DBW0:type=S5Time", "2001", int64(1000)),
 		Entry("S5Time with the 10 s base, its maximum", "DB1.DBW0:type=S5Time", "3999", int64(9990000)),
+		Entry("a timer as S5Time", "T3:type=S5Time", "2001", int64(1000)),
 		Entry("Date, days since 1990-01-01, as written on the office PLC", "DB1.DBW0:type=Date", "34b5", "2026-12-11"),
 		Entry("Date at its first day", "DB1.DBW0:type=Date", "0000", "1990-01-01"),
 		Entry("Date after 2079, where a signed day count would wrap", "DB1.DBW0:type=Date", "9c40", "2099-07-08"),
@@ -170,6 +176,12 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a Siemens merker word", "MW6"),
 		Entry("an address no format accepts", "garbage"),
 	)
+
+	It("warns about an old address without suggesting a unified form the unified parser refuses", func() {
+		warning := deprecatedAddressWarning("DB1.S0.300")
+		Expect(warning).To(ContainSubstring("deprecated old format"))
+		Expect(warning).NotTo(ContainSubstring("use "))
+	})
 
 	It("reads the same bytes as two types, but not the same address twice", func() {
 		_, err := parseAddresses([]string{"DB1.DBW0", "DB1.DBW0:type=Int"})

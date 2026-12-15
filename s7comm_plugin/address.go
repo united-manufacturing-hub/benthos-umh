@@ -133,7 +133,10 @@ func parseAddress(address string) (dataItem, decoderFunc, string, error) {
 		return dataItem{}, nil, "", errors.New("remove the %: TIA Portal shows it, the address does not take it (DB5.DBW2, not %DB5.DBW2)")
 	}
 
-	location, rawOptions, _ := strings.Cut(address, ":")
+	location, rawOptions, hasOptions := strings.Cut(address, ":")
+	if hasOptions && rawOptions == "" {
+		return dataItem{}, nil, "", errors.New("nothing after the colon: remove it, or add an option such as type=Int")
+	}
 	options, err := parseOptions(rawOptions)
 	if err != nil {
 		return dataItem{}, nil, "", err
@@ -305,13 +308,21 @@ func parseBit(raw string) (int, error) {
 	return bit, nil
 }
 
-// counterItem returns the item of a counter or timer, decoded as a Word. It
-// needs the counter or timer transport: gos7 multiplies any other start by 8.
+// counterItem returns the item of a counter or timer, decoded as a Word, or a
+// timer as S5Time. It needs the counter or timer transport: gos7 multiplies
+// any other start by 8.
 //
 // See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
 func counterItem(area areaToken, rawNumber string, options map[string]string) (dataItem, decoderFunc, string, error) {
-	if len(options) > 0 {
-		return dataItem{}, nil, "", errors.New("a counter and timer take no type, they are read as a Word")
+	decode, name := decoderFunc(decodeWord), "Word"
+	if typeName, given := options[optionType]; given {
+		switch {
+		case strings.EqualFold(typeName, "Word"):
+		case area == areaTimer && strings.EqualFold(typeName, "S5Time"):
+			decode, name = decodeS5Time, "S5Time"
+		default:
+			return dataItem{}, nil, "", errors.New("a counter is read as a Word, a timer as a Word or type=S5Time")
+		}
 	}
 	number, err := strconv.Atoi(rawNumber)
 	if err != nil {
@@ -326,5 +337,5 @@ func counterItem(area areaToken, rawNumber string, options map[string]string) (d
 		Data:       make([]byte, 2),
 	}
 
-	return item, decodeWord, "Word", nil
+	return item, decode, name, nil
 }

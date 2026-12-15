@@ -65,8 +65,11 @@ func deprecatedAddressWarning(address string) string {
 	area := deprecatedAreaToken(groups[groupArea])
 
 	warning := fmt.Sprintf("address %q uses the deprecated old format", address)
+	// A suggestion the unified parser refuses, such as String[300], is left out.
 	if suggestion, ok := unifiedAddressOf(area, groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra]); ok {
-		warning += fmt.Sprintf(": use %q instead", suggestion)
+		if _, _, _, err := parseAddress(suggestion); err == nil {
+			warning += fmt.Sprintf(": use %q instead", suggestion)
+		}
 	}
 	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
 		warning += ". The block number is ignored for " + string(area)

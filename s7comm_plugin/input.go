@@ -16,6 +16,7 @@ package s7comm_plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -93,6 +94,9 @@ func parseReadItem(address string) (readItem, error) {
 		return readItem{address: address, decode: decode, kind: kind, item: item}, nil
 	}
 
+	if !deprecatedRegexAddr.MatchString(address) {
+		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12 with areas and size letters in capitals, nor an address in the old format")
+	}
 	item, token, err := parseDeprecatedAddress(address)
 	if err != nil {
 		return readItem{}, err
