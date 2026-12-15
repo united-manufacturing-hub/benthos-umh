@@ -214,10 +214,15 @@ accepted, the last value written is the newest again.
 
 The exception is an output that hands messages to a Kafka producer: `redpanda`,
 `redpanda_common`, `redpanda_migrator`, `kafka_franz` or `ockam_kafka`, also inside
-`fallback`, `switch` or `broker`. It releases the partition as soon as a batch is handed to the producer, before
-Kafka accepts it. Later batches are then delivered while a rejected one retries, so a
-redelivered batch can be written after a later batch for the same topic, and the last value
-written to your destination can be stale (ENG-8935).
+`fallback`, `switch` or `broker`. It releases the partition as soon as every record of a
+batch is handed to the producer, before Kafka accepts it. Later batches are then delivered
+while a rejected one retries, so a redelivered batch can be written after a later batch for
+the same topic, and the last value written to your destination can be stale (ENG-8935). A
+batch in which this input dropped a record never reaches that point, because the dropped
+record is never handed to the producer: a keyless record under a pattern such as `.*`, or a
+record whose `kafka_key` header fails your patterns (see Limits). Its partition stays blocked
+until the batch is accepted, as with any other output. A keyless record under a narrower
+pattern is dropped earlier, by the Kafka reader, and does not hold the partition.
 
 A processor that accumulates state, such as a counter or a projection, must tolerate the
 rewind as well as the duplicates.
@@ -400,11 +405,11 @@ absent counter means zero:
   delivered, check your patterns.
 - `dropped_keyless` — a record with an empty or absent Kafka key that your patterns would
   otherwise accept (for example under `.*`). Under narrower patterns, keyless records are counted
-  in `redpanda_key_filtered_records_total` instead. A non-zero value means a producer is writing
-  keyless records to the topic. A keyless record whose `kafka_key` header matches your patterns
-  is delivered and is not counted here. A record whose real key matches but whose `kafka_key`
-  header is empty is also counted here. The engine acknowledges it, so it is never
-  redelivered.
+  in `redpanda_key_filtered_records_total` instead. A record whose real key matches but whose
+  `kafka_key` header is empty is also counted here. A non-zero value therefore means a producer
+  is writing keyless records to the topic, or records with an empty `kafka_key` header. The
+  engine acknowledges a counted record, so it is never redelivered. A keyless record whose
+  `kafka_key` header matches your patterns is delivered and is not counted here.
 - `dropped_unmatched_key` — a record whose Kafka key matched your patterns, but whose `kafka_key`
   metadata did not. This happens when a producer sets a Kafka header named `kafka_key`, which
   overrides the record key in the metadata. The record is lost: the engine acknowledges it, so
