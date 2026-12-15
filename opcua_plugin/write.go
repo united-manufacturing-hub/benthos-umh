@@ -628,9 +628,10 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 var errOutputStopping = errors.New("the output is stopping")
 
 // runHandshake runs one message through the configured handshake script.
-// The output never retries a handshake itself: it hands the message back as
-// a *handshake.OutcomeError, whose text carries the class, and the flow
-// decides what to do with it.
+// The output never retries a handshake itself: a run that did not deliver is
+// handed back as a *handshake.OutcomeError, whose text carries the class, and
+// the flow decides what to do with it. A delivered run adds the script's
+// result to the message's sync-response store, for a caller that reads one.
 func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) error {
 	content, err := msg.AsStructured()
 	if err != nil {
@@ -689,7 +690,20 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	if result.CleanupErr != nil {
 		o.Log.Warnf("handshake delivered, but onSuccess did not finish: %v", result.CleanupErr)
 	}
-	o.Log.Debugf("handshake delivered: %v", result.Data)
+	// The script's result is the message's answer. A delivered run hands it
+	// back through the sync-response store, as a copy of the message: the
+	// result as payload, the outcome as metadata, and a cleanup that did not
+	// finish named beside it. The copy is made first, so the message the
+	// pipeline acknowledges keeps the write request as its payload. The store
+	// exists only where the pipeline reads sync responses; without one,
+	// AddSyncResponse reports the missing store and the delivery stands.
+	resp := msg.Copy()
+	resp.SetStructured(result.Data)
+	resp.MetaSetMut("handshake_outcome", "delivered")
+	if result.CleanupErr != nil {
+		resp.MetaSetMut("handshake_cleanup_error", result.CleanupErr.Error())
+	}
+	_ = resp.AddSyncResponse()
 	return nil
 }
 

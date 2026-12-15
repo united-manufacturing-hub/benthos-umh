@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -123,6 +124,122 @@ func TestRunHandshake_DeliveredReturnsNil(t *testing.T) {
 	}
 	if got, ok := written.Value().(int32); !ok || got != 7 {
 		t.Errorf("the script wrote %v (%T), want int32(7)", written.Value(), written.Value())
+	}
+}
+
+// A delivered run hands the script's result back through the sync-response
+// store: the payload is what success returned, the metadata says delivered,
+// and the message the pipeline acknowledges keeps the write request.
+func TestRunHandshake_DeliveredAddsTheResultAsASyncResponse(t *testing.T) {
+	fake := okMachine()
+	output := newHandshakeOutput(t, fake, `
+		opcua.write({ nodeId: "ns=2;s=Value", dataType: "Int32" }, msg.payload.value);
+		return opcua.success({ taken: true });
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	orig, store := structuredMessage(map[string]any{
+		"payload": map[string]any{"value": json.Number("7")},
+	}).WithSyncResponseStore()
+	if err := output.runHandshake(context.Background(), orig); err != nil {
+		t.Fatalf("a delivered run is not an error: %v", err)
+	}
+
+	batches := store.Read()
+	if len(batches) != 1 || len(batches[0]) != 1 {
+		t.Fatalf("a delivered run adds exactly one response, got %d batches", len(batches))
+	}
+	res := batches[0][0]
+	data, err := res.AsStructured()
+	if err != nil {
+		t.Fatalf("the response payload should be structured: %v", err)
+	}
+	if !reflect.DeepEqual(data, map[string]any{"taken": true}) {
+		t.Errorf("the response payload should be the script's result, got %#v", data)
+	}
+	if v, ok := res.MetaGet("handshake_outcome"); !ok || v != "delivered" {
+		t.Errorf("the response should say delivered, got %q (found %v)", v, ok)
+	}
+	if _, ok := res.MetaGet("handshake_cleanup_error"); ok {
+		t.Error("a clean onSuccess must not leave a cleanup error in the response")
+	}
+	// The response is a copy: the original message keeps the write request.
+	origData, err := orig.AsStructured()
+	if err != nil {
+		t.Fatalf("the original message should still parse: %v", err)
+	}
+	if _, keeps := origData.(map[string]any)["payload"]; !keeps {
+		t.Errorf("the original message must keep the write request, got %#v", origData)
+	}
+}
+
+// A delivered run whose onSuccess did not finish still delivers, and the
+// cleanup failure rides along as metadata. A success without an argument
+// has no data, which the response renders as JSON null.
+func TestRunHandshake_ADeliveredCleanupFailureRidesAlongAsMetadata(t *testing.T) {
+	fake := okMachine()
+	fake.writeFn = func(_ context.Context, req *ua.WriteRequest) (*ua.WriteResponse, error) {
+		if req.NodesToWrite[0].NodeID.String() == "ns=2;s=Done" {
+			return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusBadNotWritable}}, nil
+		}
+		return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusOK}}, nil
+	}
+	output := newHandshakeOutput(t, fake, `
+		return opcua.success();
+	`, `
+		opcua.write({ nodeId: "ns=2;s=Done", dataType: "Boolean" }, true);
+	`, "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	msg, store := structuredMessage(map[string]any{}).WithSyncResponseStore()
+	if err := output.runHandshake(context.Background(), msg); err != nil {
+		t.Fatalf("a delivered run is not an error, however the cleanup ended: %v", err)
+	}
+
+	batches := store.Read()
+	if len(batches) != 1 || len(batches[0]) != 1 {
+		t.Fatalf("a delivered run adds exactly one response, got %d batches", len(batches))
+	}
+	res := batches[0][0]
+	if v, ok := res.MetaGet("handshake_outcome"); !ok || v != "delivered" {
+		t.Errorf("the outcome must still be delivered, got %q (found %v)", v, ok)
+	}
+	if v, ok := res.MetaGet("handshake_cleanup_error"); !ok || !strings.Contains(v, "onSuccess did not finish") {
+		t.Errorf("the response must name the cleanup that did not finish, got %q (found %v)", v, ok)
+	}
+	if b, err := res.AsBytes(); err != nil || string(b) != "null" {
+		t.Errorf("a success without data renders the payload as null, got %q (err %v)", b, err)
+	}
+}
+
+// A run that did not deliver adds nothing: the error, not a response, is
+// how a failed run reaches the flow.
+func TestRunHandshake_ARunThatDidNotDeliverAddsNoResponse(t *testing.T) {
+	output := newHandshakeOutput(t, okMachine(), `
+		return opcua.error_not_ready();
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	msg, store := structuredMessage(map[string]any{}).WithSyncResponseStore()
+	if err := output.runHandshake(context.Background(), msg); err == nil {
+		t.Fatal("a transient run must still be handed back as an error")
+	}
+	if batches := store.Read(); len(batches) != 0 {
+		t.Errorf("a run that did not deliver must add no response, got %d", len(batches))
+	}
+}
+
+// Outside a pipeline with sync responses there is no store; the missing
+// store is ignored and the delivery stands exactly as before.
+func TestRunHandshake_DeliveredWithoutAStoreStillAcks(t *testing.T) {
+	output := newHandshakeOutput(t, okMachine(), `
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
+	if err != nil {
+		t.Fatalf("no store must not turn a delivery into an error: %v", err)
 	}
 }
 
