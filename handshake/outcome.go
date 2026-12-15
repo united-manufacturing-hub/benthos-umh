@@ -180,10 +180,12 @@ func detailErr(what string, detail any) error {
 	return fmt.Errorf("%s: %s", what, b)
 }
 
-// String returns the outcome's name as the flow reads it: "delivered",
-// "transient" or "persistent".
+// String returns the outcome's name as the flow reads it: "unknown",
+// "delivered", "transient" or "persistent".
 func (o Outcome) String() string {
 	switch o {
+	case Unknown:
+		return "unknown"
 	case Delivered:
 		return "delivered"
 	case Transient:
