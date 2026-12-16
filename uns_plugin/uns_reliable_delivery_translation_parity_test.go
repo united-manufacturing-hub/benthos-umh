@@ -62,5 +62,7 @@ var _ = Describe("reliable delivery translation to the redpanda input", Label("r
 		Expect(conf.FieldString("fetch_min_bytes")).To(Equal(strconv.FormatFloat(reliableFetchMinBytes, 'f', -1, 64)))
 		Expect(conf.FieldDuration("fetch_max_wait")).To(Equal(defaultFetchMaxWaitTime))
 		Expect(conf.FieldDuration("conn_idle_timeout")).To(Equal(defaultConnIdleTimeout))
+		Expect(conf.FieldString("max_yield_batch_bytes")).To(Equal(reliableMaxYieldBatchBytes))
+		Expect(conf.FieldString("partition_buffer_bytes")).To(Equal(reliablePartitionBufferBytes))
 	})
 })
