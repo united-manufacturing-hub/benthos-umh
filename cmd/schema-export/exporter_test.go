@@ -736,7 +736,8 @@ var _ = Describe("anonymous container configs (e.g. switch, group_by)", func() {
 		for _, child := range branches.Children {
 			if child.Name == "processors" {
 				found = true
-				// benthos lint rejects a workflow branch without processors.
+				// benthos lint accepts a workflow branch without processors, but
+				// the pipeline then fails to start, so the schema requires them.
 				Expect(child.Required).To(BeTrue(), "a workflow branch must keep its required processors")
 			}
 		}
