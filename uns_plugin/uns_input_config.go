@@ -223,8 +223,9 @@ func RegisterConfigSpec() *service.ConfigSpec {
 			Optional()).
 		Field(service.NewStringField("broker_address").
 			Description(`
-The Kafka broker address to connect to. This can be a single address or multiple addresses
-separated by commas. For example: "localhost:9092" or "broker1:9092,broker2:9092".
+The Kafka broker address to connect to, for example "localhost:9092". With
+compatibility.reliable_delivery set to true, this can also be a comma-separated list such as
+"broker1:9092,broker2:9092"; without it, the input reads the whole value as one address.
 
 In most UMH deployments, the default value is sufficient as Kafka runs on the same host.
 		`).
@@ -242,5 +243,6 @@ In most UMH deployments, the default value is sufficient as Kafka runs on the sa
 
 Default: "string" for new configs.`).
 			Default("string").
-			LintRule(`root = if this == "string" || this == "bytes" { null } else { "must be 'string' or 'bytes'" }`))
+			LintRule(`root = if this == "string" || this == "bytes" { null } else { "must be 'string' or 'bytes'" }`)).
+		Field(compatibilityFlags.Field())
 }
