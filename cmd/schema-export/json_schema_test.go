@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -705,11 +706,16 @@ var _ = Describe("JSON Schema Generator", func() {
 				Type: "string",
 				Kind: "3darray",
 			}
+			var warned bytes.Buffer
+			original := warnings
+			warnings = &warned
+			DeferCleanup(func() { warnings = original })
 
 			result := convertFieldToJSONSchema(field)
 
 			Expect(result["type"]).To(Equal("string"), "the element type is all that is known")
 			Expect(result).NotTo(HaveKey("items"))
+			Expect(warned.String()).To(ContainSubstring(`unrecognized Benthos kind "3darray"`))
 		})
 
 		// workflow's branches map each branch name to a branch object whose

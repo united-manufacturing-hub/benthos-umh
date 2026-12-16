@@ -18,10 +18,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"sort"
 )
+
+// warnings receives what the export cannot translate. Tests swap it to check
+// what was reported.
+var warnings io.Writer = os.Stderr
 
 // orderedMap serializes its keys in insertion order, preserving Go struct field declaration order.
 // Use set() to add entries; MarshalJSON emits them in the order they were inserted.
@@ -100,7 +105,7 @@ func mapBenthosBaseType(t string) (string, bool) {
 	case "input", "output", "processor", "scanner":
 		return "object", true
 	default:
-		fmt.Fprintf(os.Stderr, "warning: unrecognized Benthos type %q, producing unconstrained schema\n", t)
+		fmt.Fprintf(warnings, "warning: unrecognized Benthos type %q, producing unconstrained schema\n", t)
 		return "", false
 	}
 }
@@ -155,7 +160,7 @@ func benthosTypeToJSONSchemaType(benthosType string, kind string) map[string]int
 	// A kind we do not know falls through to the element type below, losing
 	// the container — the workflow.order bug class — so say so.
 	if kind != "" && kind != "scalar" {
-		fmt.Fprintf(os.Stderr, "warning: unrecognized Benthos kind %q, producing the element type only\n", kind)
+		fmt.Fprintf(warnings, "warning: unrecognized Benthos kind %q, producing the element type only\n", kind)
 	}
 
 	if !known {
