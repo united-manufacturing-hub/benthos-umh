@@ -72,6 +72,7 @@ jobs:
       pkg: ${{ steps.filter.outputs.pkg }}
       cmd: ${{ steps.filter.outputs.cmd }}
       gomod: ${{ steps.filter.outputs.gomod }}
+      plugins: ${{ steps.filter.outputs.plugins }}
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout
@@ -157,6 +158,10 @@ jobs:
               - 'cmd/**'
             gomod:
               - '{go.{mod,sum},third_party/**}'
+            # Every plugin's config spec, which the schema export reads.
+            plugins:
+              - '*_plugin/**'
+              - '!*_plugin/**/*.md'
             scripts:
               - '{.github/scripts/**,.github/workflows/ci.yml,scripts/**}'
   fossa:
@@ -508,6 +513,19 @@ jobs:
     with:
       target: bundle
 
+  test-schema-export:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.cmd == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true' ||
+       needs.detect-changes.outputs.plugins == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: schema-export
+
   test-tiktoken:
     needs: [detect-changes, lint]
     if: |
@@ -542,6 +560,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
       - test-tiktoken
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # Using ubuntu-latest here on purpose, since it is faster for artifacts related interactions
@@ -610,6 +629,7 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
       - test-tiktoken
     if: always()
     runs-on: ubuntu-latest
