@@ -70,6 +70,7 @@ jobs:
       pkg: ${{ steps.filter.outputs.pkg }}
       cmd: ${{ steps.filter.outputs.cmd }}
       gomod: ${{ steps.filter.outputs.gomod }}
+      plugins: ${{ steps.filter.outputs.plugins }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -148,6 +149,10 @@ jobs:
               - 'cmd/**'
             gomod:
               - '{go.{mod,sum},third_party/**}'
+            # Every plugin's config spec, which the schema export reads.
+            plugins:
+              - '*_plugin/**'
+              - '!*_plugin/**/*.md'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
@@ -456,7 +461,8 @@ jobs:
       needs.lint.result == 'success' &&
       (needs.detect-changes.outputs.all == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
-       needs.detect-changes.outputs.gomod == 'true')
+       needs.detect-changes.outputs.gomod == 'true' ||
+       needs.detect-changes.outputs.plugins == 'true')
     uses: ./.github/workflows/test-unit.yml
     with:
       target: schema-export
