@@ -203,3 +203,8 @@ dist
 .git
 .gitignore
 Dockerfile
+
+# The patched Redpanda Connect copy, its lock and temporary directories, and
+# the side modfile: the image builds its own (see Makefile patch-connect).
+.connect-patched*
+go.patched.*

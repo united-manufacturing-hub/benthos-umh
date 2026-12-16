@@ -4,7 +4,7 @@
   "commitMessagePrefix": "[renovate]chore(deps):",
   "enabledManagers": ["dockerfile", "gomod", "github-actions", "custom.regex"],
   "labels": ["dependencies", "skip-changelog-guard"],
-  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "postUpdateOptions": ["gomodTidyE", "gomodUpdateImportPaths"],
   "minimumReleaseAge": "7 days",
   "timezone": "Europe/Berlin",
   "schedule": ["* * * * 0"],
@@ -37,6 +37,13 @@
       "groupSlug": "all-deps"
     },
     {
+      "description": "Redpanda Connect gets its own pull request: patches/ must apply to the new version, so a bump that breaks them must not hold back the other dependency and security updates",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/redpanda-data/connect/v4", "github.com/redpanda-data/connect/public/bundle/free/v4", "github.com/redpanda-data/benthos/v4"],
+      "groupName": "Redpanda Connect",
+      "groupSlug": "redpanda-connect"
+    },
+    {
       "description": "The go directive is updated by the custom manager above, from the same source as the Dockerfile",
       "matchDepNames": ["go"],
       "matchManagers": ["gomod"],
@@ -47,6 +54,15 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["golang"],
       "minimumReleaseAge": "0 days"
+    },
+    {
+      "description": "Go fixes vulnerabilities in its standard library by releasing a new version. GitHub raises no alert for a Docker image, so vulnerabilityAlerts never brings that version forward. New Go versions therefore get their own pull request at any time. A rebuilt image of the same version (digest) stays in All dependencies.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["golang"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "groupName": "golang",
+      "groupSlug": "golang",
+      "schedule": ["at any time"]
     },
     {
       "description": "Pin gosnowflake to v1 - v2 is a breaking major requiring code changes",

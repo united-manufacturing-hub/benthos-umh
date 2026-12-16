@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package compat_test
+package compatibility_test
 
 import (
 	"context"
@@ -28,7 +28,7 @@ import (
 	_ "github.com/redpanda-data/benthos/v4/public/components/pure"
 	"github.com/redpanda-data/benthos/v4/public/service"
 
-	compat "github.com/united-manufacturing-hub/benthos-umh/pkg/compat"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
 // stubInput is an input that blocks until its context is cancelled, so a
@@ -49,13 +49,13 @@ func (stubInput) Close(_ context.Context) error { return nil }
 // what the stream linter sees. This is the path that proves an AnyMap field
 // keeps unknown compatibility keys valid.
 var _ = Describe("through the real public config surface", func() {
-	const pluginName = "throwaway_compat"
+	const pluginName = "throwaway_compatibility"
 
 	var (
-		env            *service.Environment
-		compatibility  *compat.Flags
-		correctTagPath *compat.Flag
-		enabled        *bool
+		env                *service.Environment
+		compatibilityFlags *compatibility.Flags
+		correctTagPath     *compatibility.Flag
+		enabled            *bool
 		// constructed receives the error Parse returned, once the input
 		// constructor has run. Sending after writing enabled orders the two.
 		constructed chan error
@@ -63,17 +63,17 @@ var _ = Describe("through the real public config surface", func() {
 
 	BeforeEach(func() {
 		env = service.NewEnvironment()
-		compatibility = compat.New()
-		correctTagPath = compatibility.Declare("correct_tag_path",
+		compatibilityFlags = compatibility.New()
+		correctTagPath = compatibilityFlags.Declare("correct_tag_path",
 			"Publish a tag under its browse path without its own name.")
 		enabled = new(bool)
 		constructed = make(chan error, 1)
 
 		spec := service.NewConfigSpec().
 			Field(service.NewStringField("endpoint")).
-			Field(compatibility.Field())
+			Field(compatibilityFlags.Field())
 		err := env.RegisterInput(pluginName, spec, func(conf *service.ParsedConfig, mgr *service.Resources) (service.Input, error) {
-			flags, err := compatibility.Parse(conf, mgr.Logger())
+			flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
 			if err == nil {
 				*enabled = flags.Enabled(correctTagPath)
 			}
@@ -191,7 +191,7 @@ var _ = Describe("through the real public config surface", func() {
 
 		// What this file asserts about Parse's own output is only what only
 		// this path can assert: that the flag reached the constructor. The
-		// log content itself is pinned deterministically in compat_test.go.
+		// log content itself is pinned deterministically in compatibility_test.go.
 		// (Reading a log buffer here raced against a Benthos goroutine that
 		// outlives Run.)
 

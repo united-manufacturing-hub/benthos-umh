@@ -21,7 +21,7 @@ import (
 
 	"github.com/gopcua/opcua/ua"
 
-	compat "github.com/united-manufacturing-hub/benthos-umh/pkg/compat"
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
 const (
@@ -108,15 +108,15 @@ type tagTopicParts struct {
 	group string
 }
 
-// compatibility is the set of compatibility flags the OPC UA input
+// compatibilityFlags is the set of compatibility flags the OPC UA input
 // recognizes inside its `compatibility` config block.
-var compatibility = compat.New()
+var compatibilityFlags = compatibility.New()
 
 // correctTagPath is the compatibility flag correct_tag_path: publish a tag
 // under its browse path without the tag's own name, which opcua_tag_name
 // already carries. Off by default because switching it moves affected tags
 // to a new topic and leaves their history behind on the old one (ENG-7953).
-var correctTagPath = compatibility.Declare("correct_tag_path",
+var correctTagPath = compatibilityFlags.Declare("correct_tag_path",
 	"Publishes tags whose browse name also appears earlier in their browse path under their correct topic, including tags inside a folder of the same name, which do not publish at all today. Off by default: switching it on moves the affected tags to a new topic and leaves their history behind on the old one.")
 
 // tagTopicPartsOf returns the topic parts of n in this input's compatibility
