@@ -66,9 +66,9 @@ func newUnsInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Ba
 		return nil, err
 	}
 	if flags.Enabled(reliableDelivery) {
-		// newReliableDeliveryInput validates more strictly than the legacy
+		// newReliableDeliveryInput validates more strictly than the default
 		// engine, and its checks only run when reliable_delivery is on, so
-		// they never reject a legacy config.
+		// they never reject a config the default engine accepts.
 		return newReliableDeliveryInput(config, mgr)
 	}
 

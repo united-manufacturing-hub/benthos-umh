@@ -145,9 +145,9 @@ func ensureTopic(b testingT, addr string) {
 	}
 }
 
-// benchInputYAML builds a uns input config. reliable selects the new engine
-// through the compatibility flag; both implementations are reached through the
-// same plugin name now that reliable delivery has no registration of its own.
+// benchInputYAML builds a uns input config. reliable selects the
+// reliable-delivery engine through the compatibility flag; otherwise the
+// config reaches the default engine.
 func benchInputYAML(reliable bool, addr string, group string, topics string) string {
 	compatibility := ""
 	if reliable {
@@ -214,7 +214,7 @@ func startRedpandaBroker(b dockerT) string {
 	b.Helper()
 	skipWithoutDocker(b)
 	ctx := context.Background()
-	container, err := redpanda.Run(ctx, "redpandadata/redpanda:latest")
+	container, err := redpanda.Run(ctx, "redpandadata/redpanda:v24.3.18")
 	if err != nil {
 		b.Fatalf("start redpanda container: %v", err)
 	}

@@ -455,12 +455,10 @@ var _ = Describe("reliable delivery metadata contract", Label("reliable_delivery
 	})
 })
 
-// Only records whose Kafka key matches a umh_topics pattern are delivered, and
-// a keyless record never matches (see umhTopicsFilter.matches). The ack of the
-// kept records also commits past the dropped ones.
 // A tombstone is a record with a key and no value. Kafka uses it to mark a key
-// deleted, and a compacted UNS topic carries them. reliable delivery delivers it: the key
-// matches, so the message reaches the pipeline with an empty body.
+// deleted, and a compacted UNS topic carries them. The reliable-delivery engine
+// delivers it: the key matches, so the message reaches the pipeline with an
+// empty body.
 var _ = Describe("reliable delivery tombstone", Label("reliable_delivery"), func() {
 	It("delivers a tombstone as an empty message carrying its umh_topic", func() {
 		addr := startBroker(GinkgoT())
@@ -510,6 +508,9 @@ uns:
 	})
 })
 
+// Only records whose Kafka key matches a umh_topics pattern are delivered, and
+// a keyless record never matches (see umhTopicsFilter.matches). The ack of the
+// kept records also commits past the dropped ones.
 var _ = Describe("reliable delivery umh_topics key filter", Label("reliable_delivery"), func() {
 	It("delivers only matching keys, drops keyless records, and commits past the dropped offsets", func() {
 		addr := startBroker(GinkgoT())
@@ -587,20 +588,8 @@ var _ = Describe("reliable delivery umh_topics key filter", Label("reliable_deli
 	})
 })
 
-// Benthos discards an empty batch without calling its AckFunc. ReadBatch acks
-// an all-filtered poll itself, so the offset advances and the partition does
-// not stall.
-// The pull request says "A keyless record with that header is delivered under
-// the header's topic too." The UAT found that holds only under a pattern that
-// matches the empty key: a narrow pattern drops the record in connect's
-// pre-filter, which matches the raw key, before the header is ever read.
-//
-// These two specs are about the KEYLESS case, which no existing spec covers.
-// The suite already pins the keyed case ("stamps a spoofed kafka_key header
-// over the real record key", in this file) and keyless records
-// without a header ("drops a keyless record under an explicit match-everything
-// filter"). The gap is a keyless record that carries the header, which is the
-// shape the pull request describes.
+// A keyless record carrying a kafka_key header is dropped under a narrow
+// pattern and delivered under ".*".
 var _ = Describe("reliable delivery keyless record carrying a kafka_key header", Label("reliable_delivery"), func() {
 	It("drops it under a narrow pattern, because the pre-filter reads the raw key and never sees the header", func() {
 		registerCaptureExporter()
@@ -745,11 +734,12 @@ uns:
 // pre-filter drops every record of the fetch and keeps a placeholder for the
 // last one, and the placeholder carries the commit (see
 // patches/connect-key-filter.patch). This spec pins that placeholder commit.
-// The adapter's own fallback - ReadBatch acking a batch that reached it and
-// was emptied by its own filter (a keyless record under a match-empty
-// pattern, a spoofed kafka_key header) - is pinned by the reliable delivery
-// ReadBatch unit specs in uns_reliable_delivery_read_batch_test.go, which
-// run in the unpatched lane.
+// A batch that reaches ReadBatch and is emptied by its own filter (a keyless
+// record under a match-empty pattern, a spoofed kafka_key header) is acked by
+// ReadBatch itself, because Benthos discards an empty batch without calling its
+// AckFunc; otherwise the offset would not advance and the partition would
+// stall. The ReadBatch unit specs in uns_reliable_delivery_read_batch_test.go
+// pin that fallback and run in the unpatched lane.
 var _ = Describe("reliable delivery all-filtered poll commit", Label("reliable_delivery"), func() {
 	It("is carried by the key_pattern pre-filter's placeholder while the consumer receives nothing", func() {
 		addr := startBroker(GinkgoT())
@@ -871,7 +861,7 @@ var _ = Describe("reliable delivery start-from-earliest", Label("reliable_delive
 // commit_period: auto_replay_nacks replays the whole poll, ReadBatch drops the
 // filtered record again, and no commit tick moves the offset past the NACKed
 // record. Once the record is acked the offset commits past both.
-// It is also the reliable-delivery counterpart of the legacy
+// It is also the reliable-delivery engine's counterpart of the default engine's
 // TestUNSInput_DoesNotCommitPastNACK (moved to ENG-5094): the offset commits
 // only after success.
 var _ = Describe("reliable delivery mixed-batch NACK redelivery", Label("reliable_delivery"), func() {
@@ -960,17 +950,11 @@ var _ = Describe("reliable delivery mixed-batch NACK redelivery", Label("reliabl
 	})
 })
 
-// A restarted stream on the same consumer group resumes from the committed
-// offset, with no loss and no replay. The log holds one match at offset 0 and
-// then 1500 non-matching records, which span whole fetches. Connect's
-// key_pattern pre-filter omits them; the placeholder it keeps for each poll's
-// last omitted record carries the commit to the high-water mark.
 // A rejected message replays its whole batch, so a message the pipeline already
-// accepted is delivered again on every replay. The UAT measured 67 repeat
-// deliveries of each accepted sibling during a 67-second downstream outage. A
-// consumer of reliable delivery must therefore be idempotent, and this spec fails if the
-// input ever stops replaying the accepted siblings — which is what a move to
-// per-message acks would do, and is why it is pinned here.
+// accepted is delivered again on every replay. A consumer of the
+// reliable-delivery engine must therefore be idempotent; this spec fails if the
+// input stops replaying the accepted siblings, which is what a move to
+// per-message acks would do.
 var _ = Describe("reliable delivery batch replay", Label("reliable_delivery"), func() {
 	It("redelivers the messages a batch-mate's rejection replays, and loses none once the rejection stops", func() {
 		addr := startBroker(GinkgoT())
@@ -1046,6 +1030,11 @@ uns:
 	})
 })
 
+// A restarted stream on the same consumer group resumes from the committed
+// offset, with no loss and no replay. The log holds one match at offset 0 and
+// then 1500 non-matching records, which span whole fetches. Connect's
+// key_pattern pre-filter omits them; the placeholder it keeps for each poll's
+// last omitted record carries the commit to the high-water mark.
 var _ = Describe("reliable delivery gapless restart", Label("reliable_delivery"), func() {
 	It("resumes a restarted consumer group from the committed offset with no loss and no replay across a long omitted run", func() {
 		addr := startBroker(GinkgoT())
@@ -1495,11 +1484,12 @@ uns:
 // detection lands; the counter is not registered yet.
 
 // ENG-8183 requires the public uns configuration to keep working when it is
-// routed to the new engine: the same defaults, the same topic aliases, and the
-// same metadata types. These specs pin the parts a user can observe from a
-// pipeline.
+// routed to the reliable-delivery engine: the same defaults, the same topic
+// aliases, and the same metadata types. These specs pin the parts a user can
+// observe from a pipeline.
 var _ = Describe("uns metadata parity across compatibility routing", Label("reliable_delivery"), func() {
-	// metaOf runs one record through the new engine and returns its metadata.
+	// metaOf runs one record through the reliable-delivery engine and returns
+	// its metadata.
 	metaOf := func(group string, extraYAML string, record *kgo.Record) map[string]any {
 		addr := startBroker(GinkgoT())
 		produce(GinkgoT(), addr, record)
@@ -1535,23 +1525,23 @@ uns:
 		return m
 	}
 
-	It("delivers kafka_msg_key as []byte, as the legacy implementation does", func() {
+	It("delivers kafka_msg_key as []byte, as the default engine does", func() {
 		m := metaOf("uns-parity-msgkey", "  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
 			rec("umh.v1.acme.berlin._historian.a", `{"v":1}`))
 		Expect(m).To(HaveKey("kafka_msg_key"))
 		Expect(m["kafka_msg_key"]).To(BeAssignableToTypeOf([]byte(nil)),
-			"the legacy implementation sets kafka_msg_key to the raw record key, so a pipeline reading it must keep getting []byte after routing")
+			"the default engine sets kafka_msg_key to the raw record key, so a pipeline reading it must keep getting []byte after routing")
 		Expect(m["kafka_msg_key"]).To(Equal([]byte("umh.v1.acme.berlin._historian.a")))
 		Expect(m["umh_topic"]).To(Equal("umh.v1.acme.berlin._historian.a"),
 			"umh_topic stays a string: the uns output reads it as one")
 	})
 
-	DescribeTable("delivers kafka_timestamp_ms as a decimal string, as the legacy implementation does",
+	DescribeTable("delivers kafka_timestamp_ms as a decimal string, as the default engine does",
 		func(group, format string) {
 			m := metaOf(group, format+"  umh_topics:\n    - \"umh\\\\.v1\\\\.acme\\\\..+\"\n",
 				&kgo.Record{Key: []byte("umh.v1.acme.berlin._historian.a"), Value: []byte(`{"v":1}`), Timestamp: time.UnixMilli(1700000000123)})
 			Expect(m["kafka_timestamp_ms"]).To(Equal("1700000000123"),
-				"a mapping reading @kafka_timestamp_ms must get the legacy string, not connect's int64")
+				"a mapping reading @kafka_timestamp_ms must get the default engine's string, not connect's int64")
 		},
 		Entry("default metadata_format", "uns-parity-ts-string", ""),
 		Entry("metadata_format: bytes", "uns-parity-ts-bytes", "  metadata_format: bytes\n"),
@@ -1591,8 +1581,8 @@ uns:
 
 	// A producer sets headers; the record key is the broker's. If a header
 	// could overwrite umh_topic, a record that passed the umh_topics filter
-	// would be written under a topic the filter never matched. The legacy
-	// processor sets the reserved keys after the headers for this reason, and
+	// would be written under a topic the filter never matched. The default
+	// engine sets the reserved keys after the headers for this reason, and
 	// the engine must do the same under metadata_format: bytes, where it
 	// sets the headers again itself.
 	It("does not let a producer header overwrite umh_topic or kafka_msg_key", func() {

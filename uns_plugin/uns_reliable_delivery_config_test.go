@@ -22,9 +22,8 @@ import (
 )
 
 var _ = Describe("uns compatibility routing and config validation", Label("reliable_delivery"), func() {
-	// parseAndConstruct goes through the public uns config, which is the only
-	// way a user reaches either implementation now that the reliable-delivery
-	// engine has no registration of its own.
+	// parseAndConstruct goes through the public uns config, the only way to
+	// reach either engine.
 	parseAndConstruct := func(body string) (service.BatchInput, error) {
 		parsed, err := RegisterConfigSpec().ParseYAML(body, nil)
 		if err != nil {
@@ -34,12 +33,12 @@ var _ = Describe("uns compatibility routing and config validation", Label("relia
 	}
 
 	// reliable prefixes a config with the compatibility flag that selects the
-	// new engine.
+	// reliable-delivery engine.
 	reliable := func(body string) string {
 		return "compatibility:\n  reliable_delivery: true\n" + body
 	}
 
-	DescribeTable("the new engine rejects invalid config",
+	DescribeTable("the reliable-delivery engine rejects invalid config",
 		func(body string, wantErr types.GomegaMatcher) {
 			_, err := parseAndConstruct(reliable(body))
 			Expect(err).To(MatchError(wantErr))
@@ -70,13 +69,13 @@ var _ = Describe("uns compatibility routing and config validation", Label("relia
 			ContainSubstring("invalid umh_topics pattern at index 0:")),
 	)
 
-	It("builds the new engine when the flag is true", func() {
+	It("builds the reliable-delivery engine when the flag is true", func() {
 		in, err := parseAndConstruct(reliable("consumer_group: \"g\"\numh_topics: [\".*\"]\n"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(in).To(BeAssignableToTypeOf(&reliableDeliveryInput{}))
 	})
 
-	DescribeTable("the legacy implementation is selected unless the flag is explicitly true",
+	DescribeTable("the default engine is selected unless the flag is explicitly true",
 		func(body string) {
 			in, err := parseAndConstruct(body)
 			Expect(err).NotTo(HaveOccurred())
@@ -94,12 +93,10 @@ var _ = Describe("uns compatibility routing and config validation", Label("relia
 		Expect(err).To(MatchError(ContainSubstring("reliable_delivery")))
 	})
 
-	// The uns defaults - consumer_group: uns_plugin from the schema, the
-	// umh_topics: ".*" fallback from ParseFromBenthos - mean configs the
-	// preview plugin rejected are now accepted. Preserving them is what
-	// ENG-8183 requires, so each entry also asserts the effective values
-	// the engine is built from, not just the engine type.
-	DescribeTable("uns defaults survive routing to the new engine",
+	// The uns defaults (consumer_group: uns_plugin, umh_topics: [".*"]) must
+	// reach this engine (ENG-8183), so each entry also asserts the effective
+	// values the engine is built from, not just the engine type.
+	DescribeTable("uns defaults survive routing to the reliable-delivery engine",
 		func(body string, wantConsumerGroup string, wantUmhTopics []string) {
 			in, err := parseAndConstruct(reliable(body))
 			Expect(err).NotTo(HaveOccurred())
