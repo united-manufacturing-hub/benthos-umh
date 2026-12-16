@@ -35,6 +35,7 @@ var _ = Describe("detectSource", func() {
 		Entry("sparkplug_b", "sparkplug_b", "benthos-umh"),
 		Entry("tag_processor", "tag_processor", "benthos-umh"),
 		Entry("uns", "uns", "benthos-umh"),
+		Entry("ads", "ads", "benthos-umh"),
 		// Upstream Benthos plugins
 		Entry("kafka", "kafka", "upstream"),
 		Entry("http_client", "http_client", "upstream"),

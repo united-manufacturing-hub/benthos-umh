@@ -92,7 +92,7 @@ test: setup-test-deps
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
-	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/... ./cmd/tools/generate_plugins/...
 
 # faulteip's tests use plain testing, which Ginkgo cannot report, so
 # gotestsum runs them and writes their JUnit report; every other eip package,
