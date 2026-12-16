@@ -84,7 +84,7 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(hasHeaders).To(BeFalse())
 	})
 
-	It("delivers kafka_timestamp_ms as a decimal string, as the legacy implementation does", func() {
+	It("delivers kafka_timestamp_ms as a decimal string, as the default engine does", func() {
 		msg := keyedMessage("umh.v1.acme._raw.temp")
 		msg.MetaSetMut("kafka_timestamp_ms", int64(1700000000123)) // as connect sets it
 		fake.batches = []service.MessageBatch{{msg}}
@@ -110,7 +110,7 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(batch).To(HaveLen(1))
 		v, _ := batch[0].MetaGetMut("kafka_timestamp_ms")
-		Expect(v).To(Equal("42"), "setHeadersAsBytes sets the header as []byte; the engine turns it back into the string type the legacy implementation delivers. Unlike the legacy implementation, the header's value replaces the record timestamp.")
+		Expect(v).To(Equal("42"), "setHeadersAsBytes sets the header as []byte; the engine turns it back into the string type the default engine delivers. Unlike the default engine, the header's value replaces the record timestamp.")
 	})
 
 	It("drops messages without kafka_key, keyless and non-matching records", func() {
@@ -127,6 +127,42 @@ var _ = Describe("reliable delivery ReadBatch", func() {
 		Expect(meta(batch[0], "umh_topic")).To(Equal("umh.v1.acme._raw.temp"))
 		Expect(fake.acks).To(BeEmpty(), "a delivered batch is acked by the pipeline, not by reliable delivery")
 	})
+
+	It("drops a record whose kafka_key header is null, even under \".*\"", func() {
+		filter, err := newUmhTopicsFilter([]string{".*"})
+		Expect(err).NotTo(HaveOccurred())
+		input.keyFilter = filter
+		// Connect stores a header with a null value as nil metadata, and that
+		// header replaces the record key. MetaGet would read it as "null".
+		nullKey := service.NewMessage([]byte("v"))
+		nullKey.MetaSetMut("kafka_key", nil)
+		nullKey.MetaSetMut(rpcnKafkaHeadersKey, []kgo.RecordHeader{{Key: "kafka_key", Value: nil}})
+		fake.batches = []service.MessageBatch{
+			{nullKey},
+			{keyedMessage("umh.v1.acme._raw.temp")},
+		}
+
+		batch, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(batch).To(HaveLen(1))
+		Expect(meta(batch[0], "umh_topic")).To(Equal("umh.v1.acme._raw.temp"),
+			"the null-keyed record must be dropped as keyless, not delivered under the topic \"null\" that the uns output rejects forever")
+		Expect(fake.acks).To(Equal([]error{nil}), "the emptied batch is acked by ReadBatch itself")
+	})
+
+	DescribeTable("reads kafka_key as the filter key",
+		func(set func(*service.Message), want string) {
+			msg := service.NewMessage(nil)
+			set(msg)
+			Expect(kafkaKey(msg)).To(Equal(want))
+		},
+		Entry("missing", func(*service.Message) {}, ""),
+		Entry("null header", func(m *service.Message) { m.MetaSetMut("kafka_key", nil) }, ""),
+		Entry("empty string", func(m *service.Message) { m.MetaSetMut("kafka_key", "") }, ""),
+		Entry("string", func(m *service.Message) { m.MetaSetMut("kafka_key", "umh.v1.a") }, "umh.v1.a"),
+		Entry("bytes", func(m *service.Message) { m.MetaSetMut("kafka_key", []byte("umh.v1.a")) }, "umh.v1.a"),
+		Entry("other type falls back to MetaGet", func(m *service.Message) { m.MetaSetMut("kafka_key", int64(7)) }, "7"),
+	)
 
 	It("acks a fully filtered batch itself and returns the next batch", func() {
 		fake.batches = []service.MessageBatch{

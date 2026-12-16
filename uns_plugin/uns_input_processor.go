@@ -36,18 +36,9 @@ func NewMessageProcessor(topicPatterns []string, metrics *UnsInputMetrics, metad
 		return nil, fmt.Errorf("at least one topic pattern must be provided")
 	}
 
-	// Validate individual pattern first
-	for i, pattern := range topicPatterns {
-		if _, err := regexp.Compile(pattern); err != nil {
-			return nil, fmt.Errorf("invalid regex pattern at index %d: %s - %w", i, pattern, err)
-		}
-	}
-	// Combine all patterns into one: (?:pattern1)|(?:pattern2)|(?:pattern3)
-	combinedPattern := joinTopicPatterns(topicPatterns)
-
-	topicRegex, err := regexp.Compile(combinedPattern)
+	topicRegex, err := compileTopicPatterns(topicPatterns)
 	if err != nil {
-		return nil, fmt.Errorf("failed to compile combined regex pattern: %w", err)
+		return nil, err
 	}
 
 	return &MessageProcessor{
@@ -57,17 +48,24 @@ func NewMessageProcessor(topicPatterns []string, metrics *UnsInputMetrics, metad
 	}, nil
 }
 
-// joinTopicPatterns wraps each pattern in its own non-capturing group and
-// joins them with | into one alternation, (?:p1)|(?:p2)|... . Both engines
-// (NewMessageProcessor and newUmhTopicsFilter) build their combined umh_topics
-// pattern through this helper, so the same configuration matches the same keys
-// in either engine. The caller validates each pattern first.
-func joinTopicPatterns(patterns []string) string {
+// compileTopicPatterns compiles the umh_topics patterns into one alternation,
+// (?:p1)|(?:p2)|..., so the same configuration matches the same keys in both
+// engines (NewMessageProcessor and newUmhTopicsFilter). Each pattern is
+// compiled on its own first so the error names the one that fails; RE2's size
+// limit applies to the whole alternation, so the join can still fail.
+func compileTopicPatterns(patterns []string) (*regexp.Regexp, error) {
 	wrapped := make([]string, len(patterns))
 	for i, pattern := range patterns {
-		wrapped[i] = fmt.Sprintf("(?:%s)", pattern)
+		if _, err := regexp.Compile(pattern); err != nil {
+			return nil, fmt.Errorf("invalid umh_topics pattern at index %d: %q: %w", i, pattern, err)
+		}
+		wrapped[i] = "(?:" + pattern + ")"
 	}
-	return strings.Join(wrapped, "|")
+	re, err := regexp.Compile(strings.Join(wrapped, "|"))
+	if err != nil {
+		return nil, fmt.Errorf("the umh_topics patterns together are too large for RE2: use fewer or simpler patterns: %w", err)
+	}
+	return re, nil
 }
 
 // ProcessRecord processes a single Kafka record and returns a Benthos message if it matches any of the topic regexes

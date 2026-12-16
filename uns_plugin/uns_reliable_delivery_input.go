@@ -15,7 +15,7 @@
 // The reliable-delivery engine consumes one Kafka topic through connect's
 // redpanda input and delivers only the records whose Kafka key matches
 // umh_topics. The uns input routes to it when the compatibility flag
-// reliable_delivery is true; otherwise it uses the legacy implementation in
+// reliable_delivery is true; otherwise it uses the default engine in
 // uns_input.go. It has no plugin registration of its own.
 
 package uns_plugin
@@ -34,10 +34,7 @@ import (
 
 // redpandaTarget names the Kafka consumer the reliable-delivery engine builds
 // from connect's redpanda input: the brokers to dial, the topic to read, the
-// group to commit under, and the umh_topics filter as one alternation. Named
-// fields keep a topic/consumer-group swap from compiling silently on the way
-// through buildReliableDeliveryInner, redpandaConfigYAML and the unpatched
-// stub.
+// group to commit under, and the umh_topics filter as one alternation.
 type redpandaTarget struct {
 	seedBrokers   []string
 	kafkaTopic    string
@@ -159,10 +156,7 @@ func (i *reliableDeliveryInput) Close(ctx context.Context) error {
 func (i *reliableDeliveryInput) keepMatching(batch service.MessageBatch) service.MessageBatch {
 	kept := make(service.MessageBatch, 0, len(batch))
 	for _, msg := range batch {
-		// A message without kafka_key reads as an empty key: connect sets
-		// kafka_key on every message it builds, so only a hand-built one
-		// lacks it.
-		key, _ := msg.MetaGet("kafka_key")
+		key := kafkaKey(msg)
 		if !i.keyFilter.matches(key) {
 			if key == "" {
 				i.keylessCounter.Incr(1)
@@ -173,8 +167,8 @@ func (i *reliableDeliveryInput) keepMatching(batch service.MessageBatch) service
 		}
 		// Set the headers again first, then the reserved keys, so a producer
 		// header named umh_topic or kafka_msg_key cannot overwrite the value
-		// taken from the record key. The legacy processor orders it the
-		// same way (uns_input_processor.go). Getting this backwards lets
+		// taken from the record key. The default engine orders it the same
+		// way (uns_input_processor.go). Getting this backwards lets
 		// a record that passed the umh_topics filter be written under a
 		// topic the filter never saw.
 		if i.metadataFormat == MetadataFormatBytes {
@@ -183,15 +177,15 @@ func (i *reliableDeliveryInput) keepMatching(batch service.MessageBatch) service
 		// The uns output reads umh_topic as the Kafka key and rejects a
 		// record without it.
 		msg.MetaSetMut("umh_topic", key)
-		// The legacy implementation sets kafka_msg_key to the raw key, so
-		// a pipeline that reads it keeps getting []byte either way.
+		// The default engine sets kafka_msg_key to the raw key, so a
+		// pipeline that reads it keeps getting []byte with either engine.
 		msg.MetaSetMut("kafka_msg_key", []byte(key))
-		// The legacy implementation sets kafka_timestamp_ms as a decimal
-		// string, connect as an int64, so a mapping that reads
-		// @kafka_timestamp_ms would get another type after the switch. A
-		// producer header of that name has already replaced connect's value
-		// (a string, or []byte after setHeadersAsBytes); only its type is
-		// restored here, not the record timestamp.
+		// The default engine sets kafka_timestamp_ms as a decimal string,
+		// connect as an int64, so a mapping that reads @kafka_timestamp_ms
+		// would get another type after the switch. A producer header of that
+		// name has already replaced connect's value (a string, or []byte after
+		// setHeadersAsBytes); only its type is restored here, not the record
+		// timestamp.
 		if ts, ok := msg.MetaGetMut("kafka_timestamp_ms"); ok {
 			switch v := ts.(type) {
 			case int64:
@@ -208,15 +202,35 @@ func (i *reliableDeliveryInput) keepMatching(batch service.MessageBatch) service
 	return kept
 }
 
+// kafkaKey returns the key keepMatching filters on: the kafka_key metadata,
+// which connect sets to the record key and a producer header of that name
+// replaces. A missing key, a keyless record and a header with a null value
+// all read as the empty key. MetaGet would turn a null header into the
+// literal key "null", which the uns output rejects forever.
+func kafkaKey(msg *service.Message) string {
+	v, ok := msg.MetaGetMut("kafka_key")
+	if !ok || v == nil {
+		return ""
+	}
+	switch k := v.(type) {
+	case string:
+		return k
+	case []byte:
+		return string(k)
+	}
+	key, _ := msg.MetaGet("kafka_key")
+	return key
+}
+
 // umhTopicsFilter is the compiled umh_topics filter: the configured patterns
 // combined into one alternation, matched against each record's Kafka key.
 type umhTopicsFilter struct {
 	re *regexp.Regexp
 }
 
-// newUmhTopicsFilter compiles the umh_topics patterns into one alternation,
-// (?:p1)|(?:p2)|..., joined by the same helper the uns input uses. An empty
-// list or an empty element is rejected because it would match every key.
+// newUmhTopicsFilter compiles the umh_topics patterns with
+// compileTopicPatterns, as the default engine does. An empty list or an empty element is rejected
+// because it would match every key.
 func newUmhTopicsFilter(patterns []string) (*umhTopicsFilter, error) {
 	if len(patterns) == 0 {
 		return nil, errors.New(`umh_topics must not be empty: to read the whole namespace, set umh_topics: [".*"]`)
@@ -225,16 +239,10 @@ func newUmhTopicsFilter(patterns []string) (*umhTopicsFilter, error) {
 		if strings.TrimSpace(pattern) == "" {
 			return nil, fmt.Errorf("umh_topics pattern at index %d must not be empty or whitespace-only (an empty pattern matches every key)", i)
 		}
-		// Compile each pattern on its own so the error names the culprit.
-		if _, err := regexp.Compile(pattern); err != nil {
-			return nil, fmt.Errorf("invalid umh_topics pattern at index %d: %q: %w", i, pattern, err)
-		}
 	}
-	// RE2's size limit applies to the whole alternation, so the join can
-	// still fail.
-	re, err := regexp.Compile(joinTopicPatterns(patterns))
+	re, err := compileTopicPatterns(patterns)
 	if err != nil {
-		return nil, fmt.Errorf("the umh_topics patterns together are too large for RE2: use fewer or simpler patterns: %w", err)
+		return nil, err
 	}
 	return &umhTopicsFilter{re: re}, nil
 }
@@ -263,7 +271,7 @@ func isLegalKafkaTopicName(name string) bool {
 const rpcnKafkaHeadersKey = "__rpcn_kafka_headers"
 
 // setHeadersAsBytes sets each Kafka header again as []byte, which is what the
-// legacy implementation does under metadata_format: bytes. Connect stores the
+// default engine does under metadata_format: bytes. Connect stores the
 // raw header list beside the per-key string values, so this reproduces the
 // original bytes exactly rather than converting a string back.
 func setHeadersAsBytes(msg *service.Message) {
