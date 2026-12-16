@@ -1,0 +1,60 @@
+package tiktoken
+
+import (
+	"encoding/base64"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type BpeLoader interface {
+	LoadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error)
+}
+
+// readFile returns a vocabulary from the copy embedded in the binary when
+// blobpath is one of the built-in vocabulary URLs, and refuses every other
+// path: this build makes no network request and reads no file.
+func readFile(blobpath string) ([]byte, error) {
+	if blobpath == "" {
+		return nil, fmt.Errorf("blobpath cannot be empty")
+	}
+	if contents, ok, err := embeddedVocabulary(blobpath); ok {
+		return contents, err
+	}
+	return nil, fmt.Errorf("tiktoken: %q is not a built-in vocabulary, and this build does not download vocabularies or read local files", blobpath)
+}
+
+func loadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error) {
+	contents, err := readFile(tiktokenBpeFile)
+	if err != nil {
+		return nil, err
+	}
+
+	bpeRanks := make(map[string]int)
+	for _, line := range strings.Split(string(contents), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, " ")
+		token, err := base64.StdEncoding.DecodeString(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		rank, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return nil, err
+		}
+		bpeRanks[string(token)] = rank
+	}
+	return bpeRanks, nil
+}
+
+type defaultBpeLoader struct{}
+
+func (l *defaultBpeLoader) LoadTiktokenBpe(tiktokenBpeFile string) (map[string]int, error) {
+	return loadTiktokenBpe(tiktokenBpeFile)
+}
+
+func NewDefaultBpeLoader() BpeLoader {
+	return &defaultBpeLoader{}
+}

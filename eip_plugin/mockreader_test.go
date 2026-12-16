@@ -26,6 +26,10 @@ type MockCIPReader struct {
 	IsConnected bool
 	Tags        map[string]any
 
+	// ReadErr, when set, fails every Read and disconnects the client, as
+	// gologix does on a transport error
+	ReadErr error
+
 	// let's ignore this for now
 	Attrs map[[3]uint16]*gologix.CIPItem
 }
@@ -53,6 +57,11 @@ func (m *MockCIPReader) Connected() bool {
 }
 
 func (m *MockCIPReader) Read(tag string, data any) error {
+	if m.ReadErr != nil {
+		m.IsConnected = false
+		return m.ReadErr
+	}
+
 	val, ok := m.Tags[tag]
 	if !ok {
 		return fmt.Errorf("mock CIP: tag '%s' does not exist", tag)

@@ -85,8 +85,10 @@ var OPCUAConnectionConfigSpec = service.NewConfigSpec().
 		Examples(false, true).
 		Advanced()).
 	Field(service.NewBoolField("autoReconnect").
-		Description("Set to true to automatically reconnect to the OPC UA server when the connection is lost.").
-		Default(false).
+		Description("Whether the bridge rebuilds a lost session by itself. With false, an output fails "+
+			"every write after a connection loss until it is restarted, and an input in subscription mode "+
+			"stops delivering unless useHeartbeat is on.").
+		Default(true).
 		Examples(false, true).
 		Advanced()).
 	Field(service.NewIntField("reconnectIntervalInSeconds").

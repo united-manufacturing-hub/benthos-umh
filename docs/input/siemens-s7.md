@@ -135,6 +135,12 @@ addresses:
   - "MK.W10"        # Merker word at offset 10
 ```
 
+### If the PLC refuses an address
+
+If an address points at something the PLC does not give out, the read fails. The likeliest cause is a data block with optimized block access, which the PLC does not give out over PUT/GET. Others are a data block that does not exist and an offset past the end of a block. The log names the address and the PLC's reason, for example `the PLC refused DB99.W0: CPU : Item not available`.
+
+The input then sends no value for any of its addresses, not only for the refused one, and logs the error on every read. A value for the refused address would be made up. Correct or remove that address: check the block number, the offset and the block's access setting against your PLC project.
+
 ### Mapping from TIA Portal
 
 When reading addresses from a TIA Portal project, map them like this:
@@ -157,8 +163,6 @@ When reading addresses from a TIA Portal project, map them like this:
 **Output**
 
 Similar to the OPC UA input, this outputs for each address a single message with the payload being the value that was read. To distinguish messages, you can use meta("s7\_address") in a following benthos bloblang processor.
-
-The PLC can reject an address, for example when the data block does not exist or the offset is out of range. The input then leaves that address out of the read cycle. It logs a warning with the reason from the PLC. The metric `rejected_address_reads` counts these reads, with the address as a label. The other addresses keep their messages. When the PLC rejects every configured address, the input reports an error on each read cycle.
 
 **Batching Behavior**
 

@@ -4,7 +4,7 @@
   "commitMessagePrefix": "[renovate]chore(deps):",
   "enabledManagers": ["dockerfile", "gomod", "github-actions", "custom.regex"],
   "labels": ["dependencies", "skip-changelog-guard"],
-  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "postUpdateOptions": ["gomodTidyE", "gomodUpdateImportPaths"],
   "minimumReleaseAge": "7 days",
   "timezone": "Europe/Berlin",
   "schedule": ["* * * * 0"],
@@ -37,6 +37,13 @@
       "groupSlug": "all-deps"
     },
     {
+      "description": "Redpanda Connect gets its own pull request: patches/ must apply to the new version, so a bump that breaks them must not hold back the other dependency and security updates",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/redpanda-data/connect/v4", "github.com/redpanda-data/connect/public/bundle/free/v4", "github.com/redpanda-data/benthos/v4"],
+      "groupName": "Redpanda Connect",
+      "groupSlug": "redpanda-connect"
+    },
+    {
       "description": "The go directive is updated by the custom manager above, from the same source as the Dockerfile",
       "matchDepNames": ["go"],
       "matchManagers": ["gomod"],
@@ -49,9 +56,31 @@
       "minimumReleaseAge": "0 days"
     },
     {
+      "description": "Go fixes vulnerabilities in its standard library by releasing a new version. GitHub raises no alert for a Docker image, so vulnerabilityAlerts never brings that version forward. New Go versions therefore get their own pull request at any time. A rebuilt image of the same version (digest) stays in All dependencies.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["golang"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "groupName": "golang",
+      "groupSlug": "golang",
+      "schedule": ["at any time"]
+    },
+    {
       "description": "Pin gosnowflake to v1 - v2 is a breaking major requiring code changes",
       "matchDepNames": ["github.com/snowflakedb/gosnowflake"],
       "allowedVersions": "<2.0.0"
+    },
+    {
+      "description": "The build takes gologix from the UMH fork through the replace directive in go.mod, so a bump of this require line would change nothing in the binary.",
+      "matchDepNames": ["github.com/danomagnum/gologix"],
+      "matchManagers": ["gomod"],
+      "enabled": false
+    },
+    {
+      "description": "A new fork tag changes what the EtherNet/IP input does, so it is bumped by hand, with a changelog fragment and a line in the go.mod comment. The fork also carries upstream's tags, which lack our patches, so only -umh.N tags are allowed should this rule ever be enabled.",
+      "matchDepNames": ["github.com/united-manufacturing-hub/gologix"],
+      "matchManagers": ["gomod"],
+      "allowedVersions": "/-umh\\.\\d+$/",
+      "enabled": false
     },
     {
       "matchPackagePatterns": ["^github\\.com/RuneRoven/go-ads/v2"],

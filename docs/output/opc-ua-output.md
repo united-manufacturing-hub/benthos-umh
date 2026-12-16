@@ -26,6 +26,11 @@ output:
     # endpoint, username, password, securityMode, securityPolicy, serverCertificateFingerprint, clientCertificate
     # see OPC UA Input for more information
 
+    autoReconnect: true     # default. The bridge rebuilds a lost session by
+                            # itself. With false, one network interruption
+                            # stops every later write until the bridge is
+                            # restarted.
+
     # Static configuration example
     nodeMappings:
       - nodeId: "ns=2;s=MySetpoint"
@@ -206,3 +211,15 @@ For many industrial use cases, you might need more than just writing a value and
 
 With Benthos, the “at least once” acknowledgment ensures that if writing fails, the message can be retried or routed. This plugin’s minimal default handshake (read-back from the same node) is a strong start for safer OPC UA setpoints, and we’ll grow it over time if more advanced scenarios are needed.
 
+
+***
+
+## Delivery guarantees
+
+- **Delivery**: a message is delivered when the write was sent and, with the read-back enabled, the node read back as the value that was written. A failed write is retried inside the output up to `maxWriteAttempts`, with `timeBetweenRetriesMs` between attempts; only after the last one does the message go back to the flow.
+- **State**: the output keeps no state about a message. A message that arrives twice is written twice. What it does keep — the connection and its settings — lives as long as the output does.
+- **Time**: `readbackTimeoutMs` bounds the read-back, `timeBetweenRetriesMs` the pause between write attempts. No deadline is ever taken from the message.
+- **Errors**: the message the output finally hands back carries no error class, so whether to retry again or dead-letter it is the flow's decision. A lost connection surfaces as the transport error the operation hit, such as `EOF` or `write: broken pipe`.
+
+  What happens next is decided by `autoReconnect`, which is `true` by default: the bridge rebuilds the session underneath and writing continues with nothing logged. **With `autoReconnect: false`, one network interruption is enough to stop every later write to the machine, and it stays that way until the bridge is restarted.** Restart the bridge to recover. To keep it from happening again, remove the setting or set it back to `true`, or turn on **Auto Reconnect** in the bridge's advanced settings.
+- **Limits**: one message is in flight per output; two machines need two outputs. Every write and read-back is its own round trip — there is no batching. Writing an array is not supported.

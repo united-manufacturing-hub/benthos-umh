@@ -36,8 +36,6 @@ jobs:
       - name: Setup Test Environment
         uses: ./.github/actions/setup-test
       - name: Test
-        env:
-          TEST_S7COMM_UNITTEST: true
         run: make test-s7comm
       - name: Upload test report
         if: ${{ !cancelled() }}

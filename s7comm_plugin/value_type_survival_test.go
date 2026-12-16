@@ -12,31 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/robinson/gos7"
 
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 	"github.com/united-manufacturing-hub/benthos-umh/tag_processor_plugin/tagprocessortest"
 )
-
-// fakeS7Client answers AGReadMulti with fixed PLC bytes. ReadBatch passes
-// copies of the items whose Data slices share memory with the parsed
-// addresses, so copy() makes the bytes visible to the converter.
-type fakeS7Client struct {
-	gos7.Client
-	plcBytes []byte
-}
-
-func (c *fakeS7Client) AGReadMulti(dataItems []gos7.S7DataItem, _ int) error {
-	copy(dataItems[0].Data, c.plcBytes)
-	return nil
-}
 
 // s7String prepends the S7 STRING header: maximum length, then actual length.
 func s7String(value string) []byte {
@@ -46,12 +31,8 @@ func s7String(value string) []byte {
 var _ = Describe("S7 value type through tag_processor", func() {
 	DescribeTable("keeps the type and value of the PLC value",
 		func(address string, plcBytes []byte, plcValue any) {
-			parsedAddresses, err := s7comm_plugin.ParseAddresses([]string{address})
-			Expect(err).NotTo(HaveOccurred())
-			input := &s7comm_plugin.S7CommInput{
-				Client:  &fakeS7Client{plcBytes: plcBytes},
-				Batches: [][]s7comm_plugin.S7DataItemWithAddressAndConverter{parsedAddresses},
-			}
+			reader := &fakeReader{reads: [][]plcReply{{{data: plcBytes}}}}
+			input := readingInput(reader, address)
 
 			batch, _, err := input.ReadBatch(context.Background())
 			Expect(err).NotTo(HaveOccurred())

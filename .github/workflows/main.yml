@@ -17,12 +17,38 @@ name: main
 
 on:
   push:
+    # Staging only: this is the staging image and must not widen.
     branches: [staging]
+  # No branches filter, so a stacked pull request can reach this workflow at
+  # all. The `build-docker` job then runs only for a pull request carrying the
+  # `build-image` label: see the `if` on that job for why.
   pull_request:
-    branches: [staging]
+    types: [opened, synchronize, reopened, labeled]
+  # No workflow_dispatch: it has no pull request to comment on, and would tag
+  # the image with the dispatched branch's name (main, master, ...), an image
+  # the staging-only push filter never produces.
+
+# A new push to a pull request cancels its older run. Each push to staging gets
+# a group of its own, so every staging commit gets its image.
+# Re-running an older run of a pull request joins the same group and cancels
+# the newest one, so re-run the newest run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-docker:
+    # Depot gives a project one BuildKit builder per architecture, 16 CPUs and
+    # 32 GB shared by every concurrent build, so the builds of a stack land on
+    # one machine and starve each other: five at once took 44 minutes instead
+    # of two, ten at once sat in `RUN go build` until the 60-minute timeout.
+    # Nothing needs an image per pull request. The image is only a courier for
+    # the binary: umh-core pulls it, `docker cp`s /benthos out and throws the
+    # image away (umh-core/Makefile, BENTHOS_UMH_VERSION), and `ci.yml`'s
+    # smoke-test-binary already compiles every pull request on its own runner.
+    # So the image is built on demand: label a pull request `build-image` to
+    # pin umh-core to its sha- tag.
+    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image') }}
     permissions:
       packages: write
       contents: read
@@ -44,7 +70,7 @@ jobs:
   comment-pr:
     name: Comment PR with Image Tag
     needs: build-docker
-    if: github.event_name == 'pull_request'
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write

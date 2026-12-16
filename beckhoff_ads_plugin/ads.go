@@ -16,7 +16,6 @@ package beckhoff_ads_plugin
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -24,6 +23,8 @@ import (
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
 )
 
 // PlcSymbol holds the configuration and resolved PLC metadata for a single symbol to read.
@@ -61,7 +62,7 @@ type AdsCommInput struct {
 	HeartbeatRecovery          string
 
 	client           Client
-	Log              *service.Logger
+	Log              *errclass.Logger
 	Symbols          []PlcSymbol
 	symbolByName     map[string]*PlcSymbol // configured symbol name → *PlcSymbol, populated in initSymbolIndex (Connect)
 	NotificationChan chan *Update
@@ -110,8 +111,22 @@ func transmissionModeValue(s string) int {
 	}
 }
 
-// NewAdsCommInput creates a new ADS input plugin from parsed Benthos configuration.
+// NewAdsCommInput creates a new ADS input plugin from parsed Benthos
+// configuration. A failure is returned with its error_kind and error_owner in
+// the text, because Benthos logs it without fields. A configuration error
+// without a more specific Kind gets kindInvalidConfig.
 func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+	in, err := newAdsCommInput(conf, mgr)
+	if err != nil {
+		if classifier.Classify(err) == ads.Unclassified() {
+			err = kindInvalidConfig.Errorf("%w", err)
+		}
+		return nil, classifier.EnrichForLog(err)
+	}
+	return in, nil
+}
+
+func newAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
 	targetAddress, err := conf.FieldString("targetAddress")
 	if err != nil {
 		return nil, err
@@ -129,7 +144,7 @@ func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (servic
 	// Empty is legal: go-ads then asks the PLC for its own NetID on connect.
 	if targetAMS != "" {
 		if err = validateAMSNetID(targetAMS); err != nil {
-			return nil, fmt.Errorf("targetAMS: %w", err)
+			return nil, kindInvalidTargetAMS.Errorf("targetAMS: %w", err)
 		}
 	}
 
@@ -148,7 +163,7 @@ func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (servic
 
 	if !isAuto(hostAMS) {
 		if err = validateAMSNetID(hostAMS); err != nil {
-			return nil, fmt.Errorf("hostAMS: %w", err)
+			return nil, kindInvalidHostAMS.Errorf("hostAMS: %w", err)
 		}
 	}
 
@@ -181,7 +196,7 @@ func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (servic
 	}
 
 	if len(unifiedAddress) == 0 {
-		return nil, fmt.Errorf("unifiedAddress is required")
+		return nil, kindSymbolConfig.Errorf("unifiedAddress is required")
 	}
 
 	intervalTime, err := conf.FieldDuration("intervalTime")
@@ -256,9 +271,10 @@ func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (servic
 		hostAMS = hostIP + ".1.1"
 	}
 
-	symbolList, symbolWarnings := CreateSymbolList(unifiedAddress, cycleTime, maxDelay)
-	for _, w := range symbolWarnings {
-		mgr.Logger().Warnf("%s", w)
+	log := errclass.NewLogger(mgr, classifier)
+	symbolList, symbolErrs := CreateSymbolList(unifiedAddress, cycleTime, maxDelay)
+	for _, err := range symbolErrs {
+		log.Warn(fmt.Errorf("symbol configuration: %w", err))
 	}
 
 	m := &AdsCommInput{
@@ -272,7 +288,7 @@ func NewAdsCommInput(conf *service.ParsedConfig, mgr *service.Resources) (servic
 		MaxDelay:       maxDelay,
 		CycleTime:      cycleTime,
 		Symbols:        symbolList,
-		Log:            mgr.Logger(),
+		Log:            log,
 		IntervalTime:   intervalTime,
 		RequestTimeout: requestTimeout,
 
@@ -329,8 +345,8 @@ func (a *AdsCommInput) sessionConfig() SessionConfig {
 
 // onSessionEvent records conditions the library reports but will not repair.
 // Only stores and logs: closing the session here would deadlock its watcher.
-func (a *AdsCommInput) onSessionEvent(ev SessionEvent, reason string) {
-	switch ev {
+func (a *AdsCommInput) onSessionEvent(event SessionEvent, reason string) {
+	switch event {
 	case SessionEventSubscriptionsDead:
 		a.markDegraded(reason, "notification delivery stopped and the library is not re-subscribing (heartbeatRecovery: rebuild)")
 	case SessionEventSymbolReloadGaveUp:
@@ -338,12 +354,11 @@ func (a *AdsCommInput) onSessionEvent(ev SessionEvent, reason string) {
 	case SessionEventOther:
 		// Handled inside the library — a symbol-version reload it is already
 		// driving. Worth a line for correlation, not a restart.
-		a.Log.With("reason", reason).Debug("ADS session reported a condition the library handles itself")
+		a.Log.Debugf("ADS session reported a condition the library handles itself: %s", reason)
 	default:
 		// A SessionEvent added to client.go without a case here. Logged rather
 		// than degraded: an unknown severity is not grounds for a rebuild.
-		a.Log.With("event", int(ev), "reason", reason).
-			Warn("ADS session reported an event this input does not handle; treating it as informational")
+		a.Log.Warn(kindInternalBug.Errorf("ADS session reported event %d (%s), which this input does not handle; treating it as informational", event, reason))
 	}
 }
 
@@ -355,8 +370,7 @@ func (a *AdsCommInput) onSessionEvent(ev SessionEvent, reason string) {
 // the samples in that window. The CompareAndSwap keeps it to one line.
 func (a *AdsCommInput) markDegraded(reason string, detail string) {
 	if a.degradedReason.CompareAndSwap(nil, &reason) {
-		a.Log.With("reason", reason, "detail", detail).
-			Error("ADS session can no longer deliver; rebuilding it on the next read")
+		a.Log.Error(degradedError(reason, detail))
 	}
 }
 
@@ -367,7 +381,7 @@ func (a *AdsCommInput) rebuildIfDegraded() error {
 	if reason == nil {
 		return nil
 	}
-	a.Log.With("reason", *reason).Info("Closing the ADS session for a rebuild")
+	a.Log.Infof("Closing the ADS session for a rebuild: %s", *reason)
 	a.closeHandler()
 	return service.ErrNotConnected
 }
@@ -379,8 +393,7 @@ func shuttingDown(ctx context.Context) bool { return ctx.Err() != nil }
 // connectHint names the likely cause: a failed dial, one of go-ads' two drop
 // verdicts, or a session the PLC rejected at the AMS layer.
 func connectHint(err error) string {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	if isDialFailure(err) {
 		return "the PLC did not accept a TCP connection - check targetAddress, that the PLC is powered and reachable, and that no firewall blocks the ADS port"
 	}
 	switch connectDropKind(err) {
@@ -393,26 +406,26 @@ func connectHint(err error) string {
 	return "the PLC accepted the TCP connection then rejected the ADS session - check that targetAMS matches the PLC's own AMS NetID, that username/password are valid for route registration, and that runtimePort addresses a running runtime (851 on TwinCAT 3, 801 on TwinCAT 2)"
 }
 
-// connLogger attaches the connection parameters as structured fields, verbatim;
-// go-ads separately logs what "auto" resolved to.
-func (a *AdsCommInput) connLogger() *service.Logger {
+// connParams names the connection parameters as configured, verbatim; go-ads
+// separately logs what "auto" resolved to.
+func (a *AdsCommInput) connParams() string {
 	hostPort := strconv.Itoa(a.HostPort)
 	if a.HostPort == 0 {
 		hostPort = "random"
 	}
-	return a.Log.With(
-		"targetAddress", net.JoinHostPort(a.TargetIP, strconv.Itoa(a.TargetPort)),
-		"targetAMS", a.TargetAMS,
-		"runtimePort", a.RuntimePort,
-		"hostAMS", a.HostAMS,
-		"hostPort", hostPort,
-		"hostIP", a.HostIP,
-	)
+	return fmt.Sprintf("targetAddress=%s targetAMS=%s runtimePort=%d hostAMS=%s hostPort=%s hostIP=%s",
+		net.JoinHostPort(a.TargetIP, strconv.Itoa(a.TargetPort)), a.TargetAMS, a.RuntimePort, a.HostAMS, hostPort, a.HostIP)
 }
 
 // Connect establishes the ADS session, resolves symbol metadata, and (depending
-// on config) loads the full symbol table and registers notifications.
+// on config) loads the full symbol table and registers notifications. A failure
+// is returned with its error_kind and error_owner in the text, because Benthos
+// core logs it again as "Failed to connect to ads: ..." with no fields.
 func (a *AdsCommInput) Connect(ctx context.Context) error {
+	return classifier.EnrichForLog(a.initConnect(ctx))
+}
+
+func (a *AdsCommInput) initConnect(ctx context.Context) error {
 	if a.client != nil {
 		return nil
 	}
@@ -431,6 +444,11 @@ func (a *AdsCommInput) Connect(ctx context.Context) error {
 	if err = a.finishConnect(ctx); err != nil {
 		a.client.Close()
 		a.client = nil
+		if shuttingDown(ctx) {
+			a.Log.Debugf("Connect aborted during shutdown: %v", err)
+			return err
+		}
+		a.logConnectFailure(err)
 		a.noteConnectFailure(err)
 		return err
 	}
@@ -446,8 +464,7 @@ func (a *AdsCommInput) awaitRetryWindow(ctx context.Context) error {
 	if wait <= 0 {
 		return nil
 	}
-	a.connLogger().With("wait", wait.Round(time.Second).String(), "failures", a.connectFailures).
-		Info("Waiting before the next connect attempt")
+	a.Log.Infof("Waiting %s before the next connect attempt after %d failures", wait.Round(time.Second), a.connectFailures)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -467,8 +484,7 @@ func (a *AdsCommInput) noteConnectFailure(err error) {
 		first, ceiling = routeFaultRetryFirst, routeFaultRetryMax
 		if a.routeFaults >= routeSkipAfter && a.skipRouteUntil.Before(time.Now()) {
 			a.skipRouteUntil = time.Now().Add(routeSkipWindow)
-			a.connLogger().With("routeFaults", a.routeFaults, "for", routeSkipWindow.String()).
-				Warn("Not asking the PLC to register a route on the next attempts; set hostIP to the address the PLC sees (behind a NATing VPN gateway that is the gateway's own LAN address)")
+			a.Log.Warn(kindRouteFault.Errorf("not asking the PLC to register a route for the next %s, after %d route faults; set hostIP to the address the PLC sees (behind a NATing VPN gateway that is the gateway's own LAN address)", routeSkipWindow, a.routeFaults))
 		}
 	} else {
 		a.routeFaults = 0
@@ -497,44 +513,46 @@ func backoffFor(first time.Duration, ceiling time.Duration, n int) time.Duration
 // finishConnect drives connect → symbol resolution → (optional) symbol table
 // load → (optional) notification setup; split out so Connect can clean up a.client on failure.
 func (a *AdsCommInput) finishConnect(ctx context.Context) error {
-	a.connLogger().Info("Connecting to PLC")
+	// A symbol that fails again in the new session is warned about again.
+	a.warnedBatchFailures = nil
+	a.Log.Infof("Connecting to PLC (%s)", a.connParams())
 	if err := a.client.Connect(ctx); err != nil {
-		return a.logConnectFailure(ctx, "Connecting to PLC failed", err)
+		return fmt.Errorf("connecting to PLC (%s): %w", a.connParams(), err)
 	}
 	a.Log.Info("Connected to PLC")
 	// Before the index: resolving a user-defined type to its primitive needs the
 	// datatype table, and an unresolved BaseType is never retried afterwards.
 	if a.LoadSymbols {
 		if err := a.loadSymbolTable(ctx); err != nil {
-			return a.logConnectFailure(ctx, "Loading the symbol and datatype table failed", err)
+			return fmt.Errorf("loading the symbol and datatype table: %w", err)
 		}
 	}
 	a.initSymbolIndex(ctx)
 	if a.ReadType == "notification" {
 		if err := a.setupNotifications(ctx); err != nil {
-			return a.logConnectFailure(ctx, "Registering notifications failed", err)
+			return err
 		}
 	}
 	return nil
 }
 
-// logConnectFailure logs a failed connect step and returns err unchanged. A
-// dropped transport heals on the next Connect; a rejected session does not.
-func (a *AdsCommInput) logConnectFailure(ctx context.Context, what string, err error) error {
+// logConnectFailure logs a failed connect. Connect returns the error with the
+// same error_kind, so this line and the line Benthos logs for it agree. A
+// dropped transport recovers on the next Connect, so it is a warning. A
+// rejected session does not recover, so it is an error.
+func (a *AdsCommInput) logConnectFailure(err error) {
 	switch {
-	case shuttingDown(ctx):
-		a.Log.Debugf("%s during shutdown: %v", what, err)
 	case isRouteFault(err):
-		// Before isTransportGone: activation wraps the probe's ErrTransportClosed,
-		// so a route the PLC will not serve would otherwise read as a blip.
-		a.connLogger().With("hint", routeFaultHint).Errorf("%s: %v", what, err)
+		// Before isTransportGone: route activation wraps the probe's
+		// ErrTransportClosed, so a route the PLC will not serve would otherwise
+		// be logged as a short drop.
+		a.Log.Error(fmt.Errorf("%w; hint: %s", err, routeFaultHint))
 	case isTransportGone(err):
 		// No hint: connectHint's fallback diagnoses a rejected session.
-		a.connLogger().Warnf("%s because the PLC dropped the connection; the next connect attempt retries: %v", what, err)
+		a.Log.Warn(fmt.Errorf("%w; the PLC dropped the connection, the next connect attempt retries", err))
 	default:
-		a.connLogger().With("hint", connectHint(err)).Errorf("%s: %v", what, err)
+		a.Log.Error(fmt.Errorf("%w; hint: %s", err, connectHint(err)))
 	}
-	return err
 }
 
 // ReadBatch dispatches to the notification or pull read path per ReadType.
@@ -553,12 +571,12 @@ func (a *AdsCommInput) Close(_ context.Context) error {
 	if a.client == nil {
 		return nil
 	}
-	a.connLogger().With("readType", a.ReadType, "symbols", len(a.Symbols)).Debug("Closing connection to PLC")
+	a.Log.Debugf("Closing connection to PLC (%s, readType=%s, %d symbols)", a.connParams(), a.ReadType, len(a.Symbols))
 
 	err := a.client.Close()
 	a.client = nil
 	if err != nil {
-		a.connLogger().Errorf("Closing connection to PLC failed: %v", err)
+		a.Log.Error(kindCloseFailed.Errorf("closing connection to PLC (%s) failed: %w", a.connParams(), err))
 		return err
 	}
 	a.Log.Debug("Closed connection to PLC")

@@ -325,11 +325,18 @@ func (g *OPCUAInput) BrowseAndSubscribeIfNeeded(ctx context.Context) error {
 
 	g.NodeList = nodeList
 
+	// A bridge still on the legacy topic calculation is degraded before we
+	// drop it: if any discovered tag hits the bug, tell it once, here on the
+	// finished node list, that the compatibility flag exists.
+	g.warnTagPathCompatibility(nodeList)
+
 	// If subscription is enabled, start subscribing to the nodes
 	if g.SubscribeEnabled {
 		g.Log.Infof("Subscription is enabled, therefore start subscribing to the selected notes...")
 
-		g.Subscription, err = g.Client.Subscribe(ctx, &opcua.SubscriptionParameters{
+		// Keep the result local until Subscribe succeeds: the nil *opcua.Subscription
+		// returned with an error would make g.Subscription != nil.
+		sub, err := g.Client.Subscribe(ctx, &opcua.SubscriptionParameters{
 			Interval: opcua.DefaultSubscriptionInterval,
 		}, g.SubNotifyChan)
 		if err != nil {
@@ -337,6 +344,7 @@ func (g *OPCUAInput) BrowseAndSubscribeIfNeeded(ctx context.Context) error {
 			_ = g.Close(ctx) // ensure that if something fails here, the connection is always safely closed
 			return err
 		}
+		g.Subscription = sub
 
 		monitoredNodes, err := g.MonitorBatched(ctx, nodeList)
 		if err != nil {
@@ -546,7 +554,7 @@ func (g *OPCUAInput) MonitorBatched(ctx context.Context, nodes []NodeDef) (int, 
 		monitoredRequests := make([]*ua.MonitoredItemCreateRequest, 0, len(batch))
 
 		numFilteredNodes := 0
-		for pos, nodeDef := range batch {
+		for _, nodeDef := range batch {
 			var filter *ua.ExtensionObject
 
 			// Only apply deadband filter if:
@@ -576,7 +584,7 @@ func (g *OPCUAInput) MonitorBatched(ctx context.Context, nodes []NodeDef) (int, 
 				},
 				MonitoringMode: ua.MonitoringModeReporting,
 				RequestedParameters: &ua.MonitoringParameters{
-					ClientHandle:     uint32(batchRange.Start + pos),
+					ClientHandle:     g.handles.allocate(nodeDef),
 					DiscardOldest:    true,
 					Filter:           filter,
 					QueueSize:        g.QueueSize,
@@ -603,7 +611,18 @@ func (g *OPCUAInput) MonitorBatched(ctx context.Context, nodes []NodeDef) (int, 
 			return totalMonitored, errors.New("received nil response from Monitor")
 		}
 
-		for i, result := range response.Results {
+		// The server decides how many results it sends, and nothing between
+		// the wire and here checks that against what we asked for. A longer
+		// response would index batch out of range below and panic the input,
+		// so trust only as many results as we have items for.
+		results := response.Results
+		if len(results) > len(batch) {
+			g.Log.Warnf("Server returned %d monitored item results for %d requested items; ignoring the extra ones.",
+				len(results), len(batch))
+			results = results[:len(batch)]
+		}
+
+		for i, result := range results {
 			if !errors.Is(result.StatusCode, ua.StatusOK) {
 				failedNode := batch[i].NodeID.String()
 
@@ -672,7 +691,8 @@ func (g *OPCUAInput) MonitorBatched(ctx context.Context, nodes []NodeDef) (int, 
 			g.Log.Infof("DataChangeFilter trial succeeded. Server supports filter - capability confirmed and cached for this connection.")
 		}
 
-		monitoredNodes := len(response.Results)
+		// Count what we asked for, not what the server claims to have created.
+		monitoredNodes := len(results)
 		totalMonitored += monitoredNodes
 		g.Log.Infof("Successfully monitored %d nodes in current batch", monitoredNodes)
 		if g.DeadbandType != "none" {
@@ -686,8 +706,8 @@ func (g *OPCUAInput) MonitorBatched(ctx context.Context, nodes []NodeDef) (int, 
 	return totalMonitored, nil
 }
 
-// UpdateNodePaths updates the node paths to use the nodeID instead of the browseName
-// if the browseName is not unique
+// UpdateNodePaths replaces the last segment of every path that more than one
+// node has with the sanitized NodeID of each of those nodes.
 func UpdateNodePaths(nodes []NodeDef) {
 	// Track which paths have been seen and how many times
 	pathCount := make(map[string][]int)
@@ -700,19 +720,73 @@ func UpdateNodePaths(nodes []NodeDef) {
 	// Update paths that have duplicates
 	for path, indices := range pathCount {
 		if len(indices) > 1 {
+			parentPath, _ := splitLast(path)
 			// This path appears multiple times, update all of them
 			for _, idx := range indices {
-				nodePathSplit := strings.Split(path, ".")
-				parentPath := ""
-				if len(nodePathSplit) > 1 {
-					parentPath = strings.Join(nodePathSplit[:len(nodePathSplit)-1], ".")
-				}
-				// Use join() to avoid leading dots for single-segment paths
-				nodePath := join(parentPath, sanitize(nodes[idx].NodeID.String()))
-				nodes[idx].Path = nodePath
+				nodes[idx].Path = join(parentPath, sanitize(nodes[idx].NodeID.String()))
 			}
 		}
 	}
+}
+
+// nodesAffectedByTagPathBug returns the nodes from nodes whose topic parts
+// differ between the legacy and the corrected tag-path calculation: the nodes
+// the compatibility flag correct_tag_path would move to a new topic
+// (ENG-7953).
+//
+// Deciding which nodes the bug affects is its own job, separate from browsing
+// (which produces the node list) and from building a message (which uses one
+// mode), so it lives in its own function.
+func nodesAffectedByTagPathBug(nodes []NodeDef) []NodeDef {
+	var affected []NodeDef
+	for _, n := range nodes {
+		if legacyTagTopicPartsOf(n) != correctedTagTopicPartsOf(n) {
+			affected = append(affected, n)
+		}
+	}
+	return affected
+}
+
+// warnTagPathCompatibility warns a bridge that is still on the legacy
+// tag-path calculation when tags in its finished node list would publish to
+// a different topic under the corrected one. It names the compatibility flag
+// correct_tag_path so the operator can opt in, and it says what opting in
+// does: the affected tags move to a new topic and their history stays behind
+// on the old one.
+//
+// It logs once per connect, never per node (a large address space has tens
+// of thousands of tags), and nothing at all when the flag is enabled or no
+// node is affected.
+func (g *OPCUAInput) warnTagPathCompatibility(nodes []NodeDef) {
+	if g.CorrectTagPath {
+		return
+	}
+	affected := nodesAffectedByTagPathBug(nodes)
+	if len(affected) == 0 {
+		return
+	}
+
+	const maxExamples = 3
+	examples := make([]string, 0, min(maxExamples, len(affected)))
+	for _, n := range affected {
+		if len(examples) == maxExamples {
+			break
+		}
+		examples = append(examples, fmt.Sprintf("%s -> %s",
+			legacyTagTopicPartsOf(n).topic(), correctedTagTopicPartsOf(n).topic()))
+	}
+
+	// Name the count in real words: "1 tag(s) publish" reads as the
+	// machine shrugging at whoever is woken by it at night.
+	count := fmt.Sprintf("%d tags publish", len(affected))
+	if len(affected) == 1 {
+		count = "1 tag publishes"
+	}
+
+	// Some of the affected tags publish to the wrong topic, others (a tag
+	// inside a folder of the same name) do not publish at all.
+	g.Log.Warnf("%s to the wrong topic or not at all because their name also appears earlier in their browse path, for example: %s. Set compatibility.correct_tag_path: true on the OPC UA input to publish them under their correct topic. This moves those tags to a new topic and leaves their history behind on the old one, so dashboards and queries reading the old topic must be updated. Switching the flag back returns the tags to the old topic.",
+		count, strings.Join(examples, ", "))
 }
 
 // buildNodeListFromCache enumerates the visited map
