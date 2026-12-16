@@ -114,14 +114,7 @@ func extractPluginSpec(name string, pluginType string, config *service.ConfigVie
 			spec.RootType = getString(configObj, "type")
 			spec.RootKind = kind
 			if children, ok := configObj["children"].([]interface{}); ok {
-				spec.RootChildren = make([]FieldSpec, 0, len(children))
-				for _, field := range extractFieldsArray(children) {
-					// Nameless children have no property to live under; the
-					// top-level field extraction skips them too.
-					if field.Name != "" {
-						spec.RootChildren = append(spec.RootChildren, field)
-					}
-				}
+				spec.RootChildren = extractFieldsArray(children)
 			}
 		} else {
 			spec.Config, spec.FieldOrder = extractFields(configObj)
@@ -157,10 +150,6 @@ func extractFields(configObj map[string]interface{}) (map[string]FieldSpec, []st
 	}
 
 	for _, field := range extractFieldsArray(children) {
-		// Skip fields with empty names to avoid map key collision
-		if field.Name == "" {
-			continue
-		}
 		fields[field.Name] = field
 		order = append(order, field.Name)
 	}
@@ -168,13 +157,14 @@ func extractFields(configObj map[string]interface{}) (map[string]FieldSpec, []st
 	return fields, order
 }
 
-// extractFieldsArray converts an array of field definitions to FieldSpec slice
+// extractFieldsArray converts an array of field definitions to FieldSpec slice.
+// It skips a field without a name: it has no property to live under.
 func extractFieldsArray(childFields []interface{}) []FieldSpec {
 	fields := make([]FieldSpec, 0, len(childFields))
 
 	for _, child := range childFields {
 		fieldMap, ok := child.(map[string]interface{})
-		if !ok {
+		if !ok || getString(fieldMap, "name") == "" {
 			continue
 		}
 

@@ -443,6 +443,20 @@ var _ = Describe("extractFieldsArray", func() {
 		})
 	})
 
+	Context("when a child field has no name", func() {
+		It("should skip it", func() {
+			childFields := []interface{}{
+				map[string]interface{}{"type": "string", "kind": "scalar"},
+				map[string]interface{}{"name": "check", "type": "string", "kind": "scalar"},
+			}
+
+			result := extractFieldsArray(childFields)
+
+			Expect(result).To(HaveLen(1))
+			Expect(result[0].Name).To(Equal("check"))
+		})
+	})
+
 	Context("when given an array of field definitions", func() {
 		It("should convert to FieldSpec slice", func() {
 			childFields := []interface{}{
