@@ -151,6 +151,13 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     would see msg.setpoint === 1.5 fail on a message that arrived as
 //     JSON. A json.Number that no Go parser reads as a finite number, such
 //     as 1e999, crosses as its own text rather than as a broken number.
+//   - An integer is a number while a JavaScript number holds it exactly,
+//     inside ±(2^53−1). One beyond it crosses as a *big.Int, which the
+//     script sees as a BigInt and compares as v === 9007199254740993n; a
+//     JavaScript number would round it without an error. A message carries
+//     no type, so its size decides, for a json.Number (jsonNumber) and a Go
+//     integer alike. A binding's value follows the binding's rule instead
+//     (ReadResponse.Value, bindingValue).
 //   - Every map whose keys are strings or integers becomes a plain object,
 //     integer keys in their decimal form; every slice and array becomes a
 //     plain array, a nil one an empty array. That holds for typed
@@ -194,6 +201,15 @@ func jsValue(v any) (any, error) {
 	return c.copy(v, 0)
 }
 
+// bindingValue is jsValue for a value a binding returned. A binding gives a
+// 64-bit integer type as a *big.Int (ReadResponse.Value), so a Go integer
+// beyond ±(2^53−1) is a binding that broke that rule, and it is refused
+// rather than converted.
+func bindingValue(v any) (any, error) {
+	c := copier{left: maxMessageValues, ints: refuseWide}
+	return c.copy(v, 0)
+}
+
 // copyExport copies a value the script exported, such as the data it gave
 // success, by jsValue's rules, refusals included. Besides what jsValue
 // refused on the way in, a Go value here is one goja exports of its own,
@@ -203,8 +219,12 @@ func jsValue(v any) (any, error) {
 // carries in its value property. Result.Data holds plain data only. The
 // binding error itself is still the run's error on the Go side, for
 // errors.Is and errors.As.
+//
+// An integer the script exported is already what the script held, a
+// JavaScript number or a BigInt, so it leaves with the Go type goja gave it.
 func copyExport(v any) (any, error) {
-	return jsValue(v)
+	c := copier{left: maxMessageValues, ints: keepInts}
+	return c.copy(v, 0)
 }
 
 // maxMessageDepth is how deeply jsValue nests containers before it refuses
@@ -219,9 +239,30 @@ const maxMessageDepth = 1000
 // engine held.
 const maxMessageValues = 1_000_000
 
-// A copier is one jsValue or copyExport copy, and what it may still spend.
+// maxSafeInteger is the largest integer a JavaScript number holds exactly,
+// 2^53−1 (Number.MAX_SAFE_INTEGER).
+const maxSafeInteger = 1<<53 - 1
+
+// maxIntegerDigits bounds the digits jsonNumber reads exactly: 39 holds any
+// 128-bit integer, beyond what a machine's integer type holds. Parsing an
+// integer costs time quadratic in its digits, so a message carrying a
+// million-digit number would hold the engine for seconds.
+const maxIntegerDigits = 39
+
+// An intRule is what a copy does with a Go integer beyond ±(2^53−1).
+type intRule uint8
+
+const (
+	widenWide  intRule = iota // a *big.Int, the script's BigInt (jsValue)
+	refuseWide                // an error: the binding broke its rule (bindingValue)
+	keepInts                  // as it is: the script's own value (copyExport)
+)
+
+// A copier is one jsValue, bindingValue or copyExport copy, and what it may
+// still spend.
 type copier struct {
 	left int // maps, slices and elements the copy may still visit
+	ints intRule
 }
 
 // charge spends n of the copy's budget. A container is charged for itself
@@ -272,8 +313,10 @@ func (c *copier) copy(v any, depth int) (any, error) {
 			"the value is nested more than %d levels deep, or contains itself", maxMessageDepth)
 	}
 	switch t := v.(type) {
-	case nil, string, bool, int, int64, float64, time.Time:
+	case nil, string, bool, float64, time.Time:
 		return v, nil
+	case int, int64, uint, uint64:
+		return c.integer(v)
 	case *big.Int:
 		// goja would bind a nil *big.Int as 0n, a number the caller never
 		// sent.
@@ -282,13 +325,7 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		}
 		return v, nil
 	case json.Number:
-		if i, err := t.Int64(); err == nil {
-			return i, nil
-		}
-		if f, err := t.Float64(); err == nil {
-			return f, nil
-		}
-		return t.String(), nil
+		return jsonNumber(t), nil
 	case map[string]any:
 		if err := c.charge(1 + len(t)); err != nil {
 			return nil, err
@@ -350,20 +387,82 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		return out, nil
 	default:
 		if plain, ok := plainTypes[rv.Kind()]; ok {
-			return rv.Convert(plain).Interface(), nil
+			// A named integer type is held to the same range as its plain one.
+			return c.integer(rv.Convert(plain).Interface())
 		}
 		// A struct, a pointer, a channel, a func, a complex number.
 		return goValue(v)
 	}
 }
 
+// integer applies the copy's intRule to an int, int64, uint or uint64
+// beyond ±(2^53−1). Any other value crosses as it is.
+func (c *copier) integer(v any) (any, error) {
+	if c.ints == keepInts {
+		return v, nil
+	}
+	var wide *big.Int
+	switch t := v.(type) {
+	case int:
+		if int64(t) >= -maxSafeInteger && int64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = big.NewInt(int64(t))
+	case int64:
+		if t >= -maxSafeInteger && t <= maxSafeInteger {
+			return v, nil
+		}
+		wide = big.NewInt(t)
+	case uint:
+		if uint64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(uint64(t))
+	case uint64:
+		if t <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(t)
+	default:
+		return v, nil
+	}
+	if c.ints == refuseWide {
+		return nil, fmt.Errorf(
+			"the binding returned the integer %s as a Go %T, which a JavaScript number cannot hold exactly: "+
+				"a binding returns a 64-bit integer type as a *big.Int", wide, v)
+	}
+	return wide, nil
+}
+
+// jsonNumber converts a json.Number by its size: an integer written in
+// plain digits inside ±(2^53−1) is an int64, a larger one of up to
+// maxIntegerDigits digits a *big.Int, which also holds an integer beyond
+// int64 such as ULInt's maximum, and anything else a float64. An integer
+// written with a fraction or an exponent, such as 1.0 or 1e20, is a float64
+// like any other. One no Go parser reads as a finite number, such as 1e999,
+// stays its own text.
+func jsonNumber(n json.Number) any {
+	if i, err := n.Int64(); err == nil && i >= -maxSafeInteger && i <= maxSafeInteger {
+		return i
+	}
+	if len(n) <= maxIntegerDigits+1 { // +1 for a sign
+		if wide, ok := new(big.Int).SetString(n.String(), 10); ok {
+			return wide
+		}
+	}
+	if f, err := n.Float64(); err == nil {
+		return f
+	}
+	return n.String()
+}
+
 // scriptValue hands a value the binding returned to the script, through
-// jsValue, so a read crosses the boundary by the same rules a message does:
-// a json.Number is a number, a typed container is a plain copy, and the
+// bindingValue, so a read crosses the boundary by the same rules a message
+// does: a json.Number is a number, a typed container is a plain copy, and the
 // script never writes into the binding's own map or backing array. A value
-// jsValue refuses is thrown as a TypeError, which the script can catch.
+// bindingValue refuses is thrown as a TypeError, which the script can catch.
 func scriptValue(vm *goja.Runtime, v any) goja.Value {
-	converted, err := jsValue(v)
+	converted, err := bindingValue(v)
 	if err != nil {
 		panic(vm.NewTypeError("%s", err.Error()))
 	}
