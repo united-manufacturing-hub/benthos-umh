@@ -903,9 +903,9 @@ func (e *Engine[UnifiedAddress]) readWithin(
 		return nil, false, err
 	}
 	// A wait whose end has already passed is over without a read: a read
-	// sent now could not count. A timeout that small is refused before the
-	// wait starts (waitTimeout), so what reaches here is a wait whose end
-	// passed between its start and this read.
+	// sent now could not count. A timeout that converts to nothing is
+	// refused before the wait starts (waitTimeout), so what reaches here
+	// is a wait whose end passed between its start and this read.
 	if !pollNow().Before(bound) {
 		return nil, true, nil
 	}

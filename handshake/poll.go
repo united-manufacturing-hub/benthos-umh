@@ -95,9 +95,9 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 }
 
 // waitTimeout converts a wait's timeout, refusing one that is not a number
-// of milliseconds greater than 0 inside MaxInterval. A timeout of 0 would
-// end the wait before its first read, so it is a wrong script, not a wait
-// that ran out.
+// of milliseconds that converts to at least a nanosecond, inside MaxInterval.
+// A timeout that converts to nothing ends the wait before its first read,
+// so it is a wrong script, not a wait that ran out.
 func waitTimeout(ms float64) (time.Duration, error) {
 	// A computed timeout gone wrong (0/0, a missing field times 1000), not a
 	// long one, so it gets its own message before the bound below.
@@ -107,8 +107,11 @@ func waitTimeout(ms float64) (time.Duration, error) {
 	if ms < 0 {
 		return 0, fmt.Errorf("was given a negative timeout of %v ms", ms)
 	}
-	if ms == 0 {
-		return 0, errors.New("was given a timeout of 0: it must be greater than 0")
+	// A timeout that converts to no nanoseconds, 0 or a fraction below
+	// one, ends the wait before its first read: the wait would time out
+	// without ever looking at the machine.
+	if millis(ms) <= 0 {
+		return 0, fmt.Errorf("was given a timeout of %v ms: it must be at least 1ns", ms)
 	}
 	// A wait_until watches a machine confirm one instruction, so a timeout
 	// over MaxInterval is a unit mistake far more often than an intention,

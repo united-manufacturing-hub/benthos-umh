@@ -219,18 +219,20 @@ func TestWaitUntil_TimeoutIsTransient(t *testing.T) {
 	}
 }
 
-// A wait_until whose timeout is missing, undefined, null or 0 can never
-// read: a missing one reads as 0, and a 0ms wait's end has passed before
-// its first read. Each is refused before the machine is read, like a
-// negative or NaN timeout: a wrong script, Persistent, not a transient
-// timeout the message would be retried on. The predicate already holds, so
-// only the refusal stands between the call and a delivered run.
+// A wait_until whose timeout is missing, undefined, null, 0 or a fraction
+// below a nanosecond can never read: a missing one reads as 0, and a
+// timeout that converts to no duration ends the wait before its first
+// read. Each is refused before the machine is read, like a negative or
+// NaN timeout: a wrong script, Persistent, not a transient timeout the
+// message would be retried on. The predicate already holds, so only the
+// refusal stands between the call and a delivered run.
 func TestWaitUntil_RefusesATimeoutTheWaitCanNeverReadWith(t *testing.T) {
 	for _, tc := range []struct{ name, timeout, errSays string }{
 		{"missing", ``, "needs a timeout"},
 		{"undefined", `, undefined`, "needs a timeout"},
 		{"null", `, null`, "needs a timeout"},
-		{"zero", `, 0`, "must be greater than 0"},
+		{"zero", `, 0`, "must be at least 1ns"},
+		{"below a nanosecond", `, 9e-7`, "must be at least 1ns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &fakeBinding{values: map[string]any{"Loaded": true}}
