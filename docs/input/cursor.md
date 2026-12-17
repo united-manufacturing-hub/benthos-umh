@@ -47,7 +47,7 @@ input:
           format: json_array
 ```
 
-A row is sent once its line ends with a newline, so a row that is still being written waits for the next poll. When the file becomes shorter than the cursor, for example after a fresh export, the input reads it again from the top. The mapping reads the whole file on every poll, which suits files of a few MB.
+A row is sent once its line ends with a newline, so a row that is still being written waits for the next poll. When the file becomes shorter than the cursor, for example after a fresh export, the input reads it again from the top. The mapping reads the whole file on every poll, which suits files of a few MB. The file must only be appended to; editing or deleting a row can resend the whole file or stop the flow, see [Known limitations](#limitations-of-a-csv-file-with-a-byte-offset-cursor).
 
 ## Fields
 
@@ -96,3 +96,55 @@ The input saves the cursor as JSON in `/data/cursors/`, the folder umh-core keep
 - **To read again from an earlier point,** stop the flow, edit or delete its file, and start the flow. A file edited under a running flow is overwritten at the next accepted batch.
 
 Set `cursor_path` only to keep the cursor somewhere else, such as outside umh-core. The file must be on a volume that survives restarts.
+
+## Known limitations
+
+The `cursor` input reads a source by asking it for the rows past the cursor. It sees a row only when the row is new and sorts after the cursor. Changes to rows it already sent are invisible to it. When you need updates and deletes, read the source's change log with a change data capture (CDC) tool instead.
+
+### Limitations of every source
+
+These limits come from reading the source with a query. They apply to files, SQL tables and REST endpoints alike.
+
+| Case | What happens |
+|---|---|
+| A row that was already sent is updated | Nothing is sent. The consumer keeps the old values. |
+| A row is deleted | Nothing is sent. No message tells the consumer that the row is gone. |
+| A row is inserted and deleted between two polls | The row is never sent. |
+| A row appears with a cursor value below the saved cursor: a late commit, a backfill, a device sending buffered data, a writer with a wrong clock | The row is never sent. |
+| A row changes several times between two polls | The states between the two polls are lost. At most the state at the second poll is sent. |
+| The cursor is a last-modified timestamp, such as `updated_at` | An updated row is sent again in its latest state, if every writer keeps the column current. Deletes are still not sent. |
+| The cursor file is lost: the volume is recreated or the flow moves to another instance without it | The flow starts from `initial` and sends the whole source again. |
+| The flow stops on a fault: the source is unreachable, a row cannot be parsed, the output rejects a row | The cursor stays on that row, and no later row is sent until the fault is fixed. |
+| A whole page is sent again after a crash | At most one batch arrives twice. Give every row a stable key, see [How a poll works](#how-a-poll-works). |
+
+### Limitations of a CSV file with a byte-offset cursor
+
+The [CSV example](#example-orders-appended-to-a-csv-file) works only for a file that is appended to and never edited. Any other change moves the bytes under the saved offset.
+
+| Case | What happens |
+|---|---|
+| A row above the offset is edited and the file keeps its length | Nothing is sent. |
+| A row above the offset is deleted, or the file is rewritten shorter than the offset | The input reads the file again from the top and sends every row again. Edited rows arrive with their new values, mixed with every unchanged row. |
+| A row above the offset is deleted while new rows are appended, or the file is replaced by one at least as long | The offset now points into the middle of a row. Either every poll fails with `wrong number of fields` and no later row is sent, or one row is sent with its first field cut. The flow stays stuck until the file or the cursor file is fixed by hand. |
+| The file is rewritten in place while a poll reads it | The poll can see a shorter file and send every row again. Have the export write a temporary file and rename it. |
+| One malformed row, such as a stray quote or a missing field | Every poll fails, and no later row is sent. |
+| The file is missing or its share is unreachable | The file counts as empty. No rows are sent and no error is logged. |
+| The first read of a large file | All rows arrive as one batch. |
+| A file larger than a few MB | The whole file is read on every poll, which costs memory and time. |
+| A byte order mark at the start of the file | The first column arrives as `null`. |
+| An encoding other than UTF-8, such as Windows-1252 | Characters outside ASCII arrive unreadable. The export has to write UTF-8. |
+| Quoted fields that span several lines | Safe only when the whole row is written before the next poll. |
+| One new file per export in a folder | Not supported: the mapping reads one fixed path. |
+
+### Limitations of a SQL table
+
+A query returns only the rows it can match, so the cursor column decides what is captured.
+
+| Case | What happens |
+|---|---|
+| Several writers and an id-only cursor | A row that commits after a row with a higher id was read is never sent. Use the timestamp plus a key with a settle time, see [Rules for `read` and `advance`](#rules-for-read-and-advance). |
+| The table is truncated or swapped, or the id counter is reset | New rows sort below the cursor. The query returns nothing, and nothing reports it. |
+| Timestamps stored in local time | In the hour that repeats when clocks go back in autumn, new rows sort behind the cursor and are never sent. Use an id or a UTC column. |
+| A cursor value changes on its way back to the query, such as a timestamp cut to milliseconds or an id above 2^53 read as a float | The same rows are sent again on every poll, or rows are skipped. |
+| `NULL` in the cursor column, random UUID keys, or no ordered column | Those rows are never sent: `>` never matches `NULL`, and without an ordered column there is no cursor. |
+| No index on the cursor column | Every poll scans the whole table. |
