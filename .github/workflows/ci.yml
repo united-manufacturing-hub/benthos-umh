@@ -167,9 +167,21 @@ jobs:
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
-    if: github.event_name != 'merge_group'
+    # The merge queue scan is the one that blocks a merge. A pull request that
+    # changes dependencies, the only source of new licenses, also scans early so
+    # its author learns of a license problem before review.
+    if: |
+      github.event_name == 'merge_group' ||
+      needs.detect-changes.outputs.all == 'true' ||
+      needs.detect-changes.outputs.gomod == 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # A merge queue run checks out a gh-readonly-queue/staging/pr-N-<sha>
+      # branch, which FOSSA would record as a new branch per queue entry. Its
+      # commit is the one that lands on staging. An empty value lets FOSSA
+      # detect the branch.
+      FOSSA_BRANCH: ${{ github.event_name == 'merge_group' && 'staging' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -180,11 +192,13 @@ jobs:
         with:
           api-key: ${{ secrets.FOSSA_API_KEY }}
           project: benthos-umh
+          branch: ${{ env.FOSSA_BRANCH }}
       - name: FOSSA Test
         uses: fossas/fossa-action@29693cc50323968e039056be419b32989fc5880c # v2
         with:
           api-key: ${{ secrets.FOSSA_API_KEY }}
           project: benthos-umh
+          branch: ${{ env.FOSSA_BRANCH }}
           run-tests: true
 
   license-eye:
