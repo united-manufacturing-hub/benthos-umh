@@ -536,3 +536,83 @@ func TestRunHandshake_AClosedEngineIsNotConnected(t *testing.T) {
 		t.Errorf("a closed engine must not touch the machine, it saw %v", fake.ops)
 	}
 }
+
+// A REAL reads as its own shortest decimal: a float32 0.1 reaches the script
+// as 0.1, not as the widened 0.10000000149011612, so a value the node holds
+// compares equal to the number that wrote it.
+func TestRunHandshake_AREALReadsAsItsShortestDecimal(t *testing.T) {
+	fake := &fakeMachine{
+		readFn:  readValue(ua.StatusOK, mustVariant(ua.NewVariant(float32(0.1)))),
+		writeFn: writeStatus(ua.StatusOK),
+	}
+	output := newHandshakeOutput(t, fake, `
+		const TEMP = { nodeId: "ns=2;s=Temp" };
+		const v = opcua.read(TEMP);
+		if (v !== 0.1) { return opcua.error_persistent("a REAL 0.1 read as " + v); }
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	if err := output.runHandshake(context.Background(), structuredMessage(map[string]any{})); err != nil {
+		t.Fatalf("a REAL 0.1 must read as 0.1: %v", err)
+	}
+}
+
+// An Int64 crosses as a BigInt, exactly as the node holds it, also beyond
+// 2^53, where a JavaScript number would round: a script compares it as
+// v === 9007199254740993n.
+func TestRunHandshake_AnInt64ReadsAsABigInt(t *testing.T) {
+	fake := &fakeMachine{
+		readFn:  readValue(ua.StatusOK, mustVariant(ua.NewVariant(int64(9007199254740993)))),
+		writeFn: writeStatus(ua.StatusOK),
+	}
+	output := newHandshakeOutput(t, fake, `
+		const ID = { nodeId: "ns=2;s=OrderId" };
+		const v = opcua.read(ID);
+		if (v !== 9007199254740993n) { return opcua.error_persistent("the id read as " + v); }
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	if err := output.runHandshake(context.Background(), structuredMessage(map[string]any{})); err != nil {
+		t.Fatalf("an Int64 must read as a BigInt of the value the node holds: %v", err)
+	}
+}
+
+// A BigInt writes to an Int64 exactly, beyond 2^53; a JavaScript number of
+// 2^53 is refused, because the write cannot tell it from a larger number
+// that was rounded down to it.
+func TestRunHandshake_ABigIntWritesToAnInt64Exactly(t *testing.T) {
+	var written *ua.Variant
+	fake := okMachine()
+	fake.writeFn = func(_ context.Context, req *ua.WriteRequest) (*ua.WriteResponse, error) {
+		written = req.NodesToWrite[0].Value.Value
+		return &ua.WriteResponse{Results: []ua.StatusCode{ua.StatusOK}}, nil
+	}
+	output := newHandshakeOutput(t, fake, `
+		opcua.write({ nodeId: "ns=2;s=Value", dataType: "Int64" }, 9007199254740993n);
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = output.Close(context.Background()) }()
+
+	if err := output.runHandshake(context.Background(), structuredMessage(map[string]any{})); err != nil {
+		t.Fatalf("a BigInt must write to an Int64 exactly: %v", err)
+	}
+	if written == nil {
+		t.Fatal("the write carried no value")
+	}
+	if got, ok := written.Value().(int64); !ok || got != 9007199254740993 {
+		t.Errorf("the script wrote %v (%T), want int64(9007199254740993)", written.Value(), written.Value())
+	}
+
+	number := newHandshakeOutput(t, fake, `
+		opcua.write({ nodeId: "ns=2;s=Value", dataType: "Int64" }, 9007199254740992);
+		return opcua.success({});
+	`, "", "")
+	defer func() { _ = number.Close(context.Background()) }()
+	err := number.runHandshake(context.Background(), structuredMessage(map[string]any{}))
+	assertOutcome(t, err, "persistent")
+	if err != nil && !strings.Contains(err.Error(), "cannot be written exactly") {
+		t.Errorf("the refusal must say the number lost its digits: %v", err)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strings"
 	"testing"
@@ -426,6 +427,16 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"int64 MaxInt8 to SByte", "SByte", int64(127), int8(127)},
 		{"int64 MinInt32 to Int32", "Int32", int64(math.MinInt32), int32(math.MinInt32)},
 		{"int64 MaxUint32 to UInt32", "UInt32", int64(math.MaxUint32), uint32(math.MaxUint32)},
+		// A BigInt crosses as a *big.Int, exact beyond 2^53, so the 64-bit
+		// integer types take it without the number's bound.
+		{"*big.Int to Int64", "Int64", big.NewInt(9007199254740993), int64(9007199254740993)},
+		{"*big.Int to UInt64", "UInt64", new(big.Int).SetUint64(9007199254740993), uint64(9007199254740993)},
+		{"*big.Int MaxInt64 to Int64", "Int64", big.NewInt(math.MaxInt64), int64(math.MaxInt64)},
+		{"*big.Int MaxUint64 to UInt64", "UInt64", new(big.Int).SetUint64(math.MaxUint64), uint64(math.MaxUint64)},
+		// A floating-point type takes a *big.Int with no range refusal: a
+		// float rounds anyway.
+		{"*big.Int to Float", "Float", big.NewInt(42), float32(42)},
+		{"*big.Int to Double", "Double", big.NewInt(9007199254740993), float64(9007199254740993)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -442,10 +453,11 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 	// From 2^53 on, a float64 cannot say which integer the message carried:
 	// MinInt64 and MinInt64+1 are the same float64, as are 2^53 and 2^53+1.
 	// Converting either would write a number nobody asked for, so both are
-	// refused. A script that needs these carries them as a string. goja
-	// turns a whole float64 up to 2^53 back into an int64, so 2^53+1 rounded
-	// to 2^53 also arrives as int64(2^53), and the int64 bound is the
-	// float64 one. No exact int64 beyond 2^53 comes out of a script.
+	// refused. A script that needs one of these writes it as a BigInt, which
+	// crosses as a *big.Int and is taken as it is. goja turns a whole
+	// float64 up to 2^53 back into an int64, so 2^53+1 rounded to 2^53 also
+	// arrives as int64(2^53), and the int64 bound is the float64 one. No
+	// exact int64 beyond 2^53 comes out of a script's numbers.
 	inexact := []struct {
 		name     string
 		dataType string
@@ -504,6 +516,12 @@ func TestConvert_ConvertsTheDocumentedTypes(t *testing.T) {
 		{"float64 above 2^53 to UInt64", "UInt64", 1e19},
 		{"float64 above 2^53 to UInt64, the Int64 twin", "UInt64", 9007199254740994.0},
 		{"float64 negative to UInt64", "UInt64", -42.0},
+		// A *big.Int is exact, so it is refused only when it does not fit the
+		// type. One too large for a Float lands on an infinity, which the
+		// finite check refuses.
+		{"*big.Int above Int64 to Int64", "Int64", new(big.Int).SetUint64(math.MaxUint64)},
+		{"*big.Int negative to UInt64", "UInt64", big.NewInt(-1)},
+		{"*big.Int beyond every float to Float", "Float", new(big.Int).Exp(big.NewInt(10), big.NewInt(400), nil)},
 	}
 	for _, tc := range outOfRange {
 		t.Run(tc.name, func(t *testing.T) {
@@ -618,7 +636,11 @@ func TestBinding_Read(t *testing.T) {
 			{"bool", mustVariant(ua.NewVariant(true)), true},
 			{"int8", mustVariant(ua.NewVariant(int8(-1))), int64(-1)},
 			{"uint16", mustVariant(ua.NewVariant(uint16(2))), int64(2)},
-			{"float32", mustVariant(ua.NewVariant(float32(1.5))), 1.5},
+			// A REAL is a float32, not a widened float64: the engine gives
+			// the script the float64 with the float32's shortest decimal, so
+			// a REAL 0.1 reads as 0.1.
+			{"float32", mustVariant(ua.NewVariant(float32(1.5))), float32(1.5)},
+			{"a REAL 0.1", mustVariant(ua.NewVariant(float32(0.1))), float32(0.1)},
 			{"string", mustVariant(ua.NewVariant("x")), "x"},
 			{"DateTime", mustVariant(ua.NewVariant(time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC))), "2024-03-15T12:00:00Z"},
 			{"array", mustVariant(ua.NewVariant([]int32{1, 2})), []int64{1, 2}},
@@ -929,8 +951,11 @@ func TestCall_ConvertsInputsToTheTypesTheMethodDeclares(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the call must invoke the method with its declared types: %v", err)
 		}
-		if len(resp.Outputs) != 1 || resp.Outputs[0] != float64(5.5) {
-			t.Errorf("outputs: got %#v", resp.Outputs)
+		// A method's Float output crosses as a float32, like a REAL a read
+		// returns: the engine gives the script the float64 with the float32's
+		// shortest decimal.
+		if len(resp.Outputs) != 1 || resp.Outputs[0] != any(float32(5.5)) {
+			t.Errorf("outputs: got %#v, want [float32(5.5)]", resp.Outputs)
 		}
 	})
 
@@ -1491,27 +1516,22 @@ func TestConvertValue_RefusesNonFiniteFloats(t *testing.T) {
 	}
 }
 
-// A read integer beyond 2^53 would reach the script as a float that also
-// stands for its neighbours, so a comparison could match a value the node
-// does not hold. It is refused; 2^53 itself is exact and passes.
-func TestVariantToValue_RefusesIntegersTheScriptCannotHoldExactly(t *testing.T) {
-	refused := []any{int64(1<<53 + 1), int64(-(1 << 53) - 1), uint64(1<<53 + 1), []int64{1, 1<<53 + 1}, []uint64{1<<53 + 1}}
-	for _, v := range refused {
-		variant, err := ua.NewVariant(v)
-		if err != nil {
-			t.Fatalf("NewVariant(%v): %v", v, err)
-		}
-		if _, err := variantToValue(variant); !errors.Is(err, handshake.ErrPersistent) {
-			t.Errorf("%T %v: want a persistent refusal, got %v", v, v, err)
-		}
-	}
+// A 64-bit integer type crosses as a *big.Int for every value, so the
+// script compares it as v === 5n and a node's JavaScript type does not
+// change with its value: the engine would refuse a Go integer beyond ±2^53,
+// and a smaller one would read as a number.
+func TestVariantToValue_ReturnsInt64AsABigInt(t *testing.T) {
 	for _, tc := range []struct {
 		value any
-		want  int64
+		want  *big.Int
 	}{
-		{int64(1 << 53), 1 << 53},
-		{int64(-(1 << 53)), -(1 << 53)},
-		{uint64(1 << 53), 1 << 53},
+		{int64(5), big.NewInt(5)},
+		{int64(-(1 << 53)), big.NewInt(-(1 << 53))},
+		// Beyond 2^53 a JavaScript number would round; a BigInt is exact.
+		{int64(1<<53 + 1), big.NewInt(1<<53 + 1)},
+		{int64(math.MaxInt64), big.NewInt(math.MaxInt64)},
+		{uint64(1<<53 + 1), new(big.Int).SetUint64(1<<53 + 1)},
+		{uint64(math.MaxUint64), new(big.Int).SetUint64(math.MaxUint64)},
 	} {
 		variant, err := ua.NewVariant(tc.value)
 		if err != nil {
@@ -1519,11 +1539,25 @@ func TestVariantToValue_RefusesIntegersTheScriptCannotHoldExactly(t *testing.T) 
 		}
 		got, err := variantToValue(variant)
 		if err != nil {
-			t.Errorf("%T %v: an exact integer must pass, got %v", tc.value, tc.value, err)
-			continue
+			t.Fatalf("%T %v: %v", tc.value, tc.value, err)
 		}
-		if got != any(tc.want) {
-			t.Errorf("%T %v: got %T(%v), want int64(%d)", tc.value, tc.value, got, got, tc.want)
+		if got.(*big.Int).Cmp(tc.want) != 0 {
+			t.Errorf("%T %v: got %v, want %v", tc.value, tc.value, got, tc.want)
+		}
+	}
+	// An array tag of a 64-bit integer type is an array of BigInts.
+	for _, v := range []any{[]int64{1, 1<<53 + 1}, []uint64{1, 1<<53 + 1}} {
+		variant, err := ua.NewVariant(v)
+		if err != nil {
+			t.Fatalf("NewVariant(%v): %v", v, err)
+		}
+		got, err := variantToValue(variant)
+		if err != nil {
+			t.Fatalf("%T %v: %v", v, v, err)
+		}
+		arr, ok := got.([]*big.Int)
+		if !ok || len(arr) != 2 || arr[1].Cmp(big.NewInt(1<<53+1)) != 0 {
+			t.Errorf("%T %v: got %#v, want an array of BigInts", v, v, got)
 		}
 	}
 }

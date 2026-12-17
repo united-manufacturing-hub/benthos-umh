@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -1121,10 +1122,9 @@ func wholeFloat(v float64) error {
 // refuseAmbiguousInt is refuseAmbiguousInteger for an int64. goja keeps a
 // number as an int64 only up to 2^53 and turns a whole float64 back into
 // one, so an int64 of 2^53 is what a script holds after 2^53+1 was rounded
-// to it, and is as ambiguous as the float64. No exact int64 beyond 2^53
-// reaches the binding through a script: a message's larger integer becomes
-// a float64 on its way into the script, and a BigInt exports as *big.Int,
-// which no type takes.
+// to it, and is as ambiguous as the float64. A BigInt is exact: it reaches
+// the binding as a *big.Int, which the integer and floating types take as
+// they are (int64Value, uint64Value, float64Value).
 func refuseAmbiguousInt(v int64) error {
 	if v >= maxExactInt || v <= -maxExactInt {
 		return persistentErr("value %d cannot be written exactly: a JavaScript number this large has lost its integer digits", v)
@@ -1132,7 +1132,10 @@ func refuseAmbiguousInt(v int64) error {
 	return nil
 }
 
-// int64Value reads a value as an int64, refusing what is not one. wholeFloat
+// int64Value reads a value as an int64, refusing what is not one. A
+// JavaScript number is refused from 2^53 on, wholeFloat and
+// refuseAmbiguousInt, because it may already be rounded; a BigInt is exact,
+// so a *big.Int is taken as it is and must merely fit the type. wholeFloat
 // refuses a float64 from 2^53 on, so the float-to-int conversion never sees
 // one outside the int64 range, which Go leaves implementation-defined (arm64
 // saturates, amd64 lands on MinInt64).
@@ -1148,15 +1151,22 @@ func int64Value(value any) (int64, error) {
 			return 0, err
 		}
 		return int64(v), nil
+	case *big.Int:
+		// A BigInt is what the script wrote for a value beyond a number's
+		// exact range, so it crosses as it is, without the number's bound.
+		if !v.IsInt64() {
+			return 0, outOfRangeErr(value)
+		}
+		return v.Int64(), nil
 	default:
 		return 0, typeErr(value, "an integer")
 	}
 }
 
 // uint64Value reads a value as a uint64, refusing what is not one: a
-// negative value, or one from 2^53 on, as int64Value does. Above 2^53 no
-// script value is exact, so the range between MaxInt64 and MaxUint64 a
-// UInt64 tag holds is refused too.
+// negative value, or a JavaScript number from 2^53 on, as int64Value does.
+// A *big.Int is exact, so it may reach the range between MaxInt64 and
+// MaxUint64 a UInt64 tag holds, which no number reaches exactly.
 func uint64Value(value any) (uint64, error) {
 	switch v := value.(type) {
 	case int64:
@@ -1175,6 +1185,11 @@ func uint64Value(value any) (uint64, error) {
 			return 0, outOfRangeErr(value)
 		}
 		return uint64(v), nil
+	case *big.Int:
+		if !v.IsUint64() {
+			return 0, outOfRangeErr(value)
+		}
+		return v.Uint64(), nil
 	default:
 		return 0, typeErr(value, "an integer")
 	}
@@ -1182,7 +1197,10 @@ func uint64Value(value any) (uint64, error) {
 
 // float64Value reads a value as a finite float64. NaN and Infinity come from
 // a script's arithmetic, such as a division by a missing field. No machine
-// setpoint means them, so they are refused rather than written.
+// setpoint means them, so they are refused rather than written. A *big.Int
+// converts through big.Float, with no range refusal: a floating-point type
+// rounds anyway, and a value too large to convert lands on an infinity,
+// which the finite check refuses.
 func float64Value(value any) (float64, error) {
 	var f float64
 	switch v := value.(type) {
@@ -1190,6 +1208,8 @@ func float64Value(value any) (float64, error) {
 		return float64(v), nil
 	case float64:
 		f = v
+	case *big.Int:
+		f, _ = new(big.Float).SetInt(v).Float64()
 	default:
 		return 0, typeErr(value, "a number")
 	}
@@ -1327,9 +1347,9 @@ func variantForValue(value any) (*ua.Variant, error) {
 }
 
 // variantToValue maps what the server holds into the Go types a script
-// value imports as: bool, int64, float64, string, or a slice of those for an
-// array tag. A value that maps to none of them, such as a ByteString, is
-// persistent.
+// value imports as: bool, int64, float32, float64, string, *big.Int for a
+// 64-bit integer type, or a slice of those for an array tag. A value that
+// maps to none of them, such as a ByteString, is persistent.
 func variantToValue(variant *ua.Variant) (any, error) {
 	if variant == nil {
 		return nil, nil
@@ -1341,32 +1361,22 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	}
 	switch v := variant.Value().(type) {
 	case int64:
-		i, err := exactInt(v)
-		if err != nil {
-			return nil, err
-		}
-		return i, nil
+		// A 64-bit integer type is a *big.Int for every value, so the
+		// script compares it as v === 5n and a node's JavaScript type
+		// does not change with its value (ReadResponse.Value).
+		return big.NewInt(v), nil
 	case uint64:
-		i, err := exactUint(v)
-		if err != nil {
-			return nil, err
-		}
-		return i, nil
+		return new(big.Int).SetUint64(v), nil
 	case []int64:
-		for _, e := range v {
-			if _, err := exactInt(e); err != nil {
-				return nil, err
-			}
-		}
-		return v, nil
-	case []uint64:
-		out := make([]int64, len(v))
+		out := make([]*big.Int, len(v))
 		for i, e := range v {
-			n, err := exactUint(e)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = n
+			out[i] = big.NewInt(e)
+		}
+		return out, nil
+	case []uint64:
+		out := make([]*big.Int, len(v))
+		for i, e := range v {
+			out[i] = new(big.Int).SetUint64(e)
 		}
 		return out, nil
 	case []uint8:
@@ -1390,14 +1400,15 @@ func variantToValue(variant *ua.Variant) (any, error) {
 	case []ua.StatusCode:
 		return widen(v), nil
 	case []float32:
-		out := make([]float64, len(v))
+		// A REAL stays a float32; the engine hands the script the float64
+		// with the float32's shortest decimal, so a REAL 0.1 reads as 0.1
+		// (ReadResponse.Value).
 		for i, e := range v {
-			out[i] = float64(e)
-			if err := finiteRead(out[i]); err != nil {
+			if err := finiteRead(float64(e)); err != nil {
 				return nil, fmt.Errorf("element %d: %w", i, err)
 			}
 		}
-		return out, nil
+		return v, nil
 	case []float64:
 		for i, e := range v {
 			if err := finiteRead(e); err != nil {
@@ -1450,11 +1461,13 @@ func scalarToValue(v any) (any, error) {
 	case ua.StatusCode:
 		return int64(v), nil
 	case float32:
-		f := float64(v)
-		if err := finiteRead(f); err != nil {
+		// A REAL is a float32, not a widened float64: the engine gives the
+		// script 0.1 for a REAL 0.1, which a widened 0.10000000149011612
+		// could no longer be told apart from an LREAL (ReadResponse.Value).
+		if err := finiteRead(float64(v)); err != nil {
 			return nil, err
 		}
-		return f, nil
+		return v, nil
 	case ua.XMLElement:
 		return string(v), nil
 	case time.Time:
@@ -1488,30 +1501,4 @@ func widen[S ~[]E, E int8 | int16 | int32 | uint8 | uint16 | uint32 | ua.StatusC
 		out[i] = int64(e)
 	}
 	return out
-}
-
-// exactInt passes a read integer the script holds exactly and refuses one it
-// cannot. Unlike refuseAmbiguousInteger and refuseAmbiguousInt, which refuse
-// ±2^53 on a write, the bound here lets ±2^53 through: a read integer is
-// exact, and the number 2^53 the script then holds names only it. A write
-// cannot tell a script's 2^53 from a rounded 2^53+1, so the asymmetry is on
-// purpose.
-func exactInt(v int64) (int64, error) {
-	if v > maxExactInt || v < -maxExactInt {
-		return 0, inexactReadErr(v)
-	}
-	return v, nil
-}
-
-// exactUint is exactInt for a uint64.
-func exactUint(v uint64) (int64, error) {
-	if v > maxExactInt {
-		return 0, inexactReadErr(v)
-	}
-	return int64(v), nil
-}
-
-// inexactReadErr refuses a read integer beyond what the script holds exactly.
-func inexactReadErr(v any) error {
-	return persistentErr("value %d is beyond 2^53, which a script cannot hold exactly", v)
 }
