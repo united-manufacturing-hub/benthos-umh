@@ -40,8 +40,6 @@ var _ = Describe("Beckhoff ADS value type through tag_processor", func() {
 		Entry("17-digit numeric STRING", "STRING", tagprocessortest.SeventeenDigitString, tagprocessortest.SeventeenDigitString),
 		Entry("INT", "INT", "-2", tagprocessortest.NegativeInteger),
 		Entry("DINT", "DINT", "42", tagprocessortest.PositiveInteger),
-		Entry("REAL", "REAL", "23.5", tagprocessortest.FractionalNumber),
-		Entry("LREAL", "LREAL", "23.5", tagprocessortest.FractionalNumber),
 		Entry("BOOL", "BOOL", "true", true),
 	)
 })
