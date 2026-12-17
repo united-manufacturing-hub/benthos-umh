@@ -454,6 +454,75 @@ func TestWriteAndCallMethod_ALiveValueInACleanupBlockIsEvidenceTheBoundaryRecord
 	}
 }
 
+// The address crosses to the binding as plain data only, like the value: an
+// extra field that holds a live function or Promise is a TypeError the script
+// can catch, thrown before the address is parsed or the machine asked, so the
+// binding records nothing.
+func TestWriteAndRead_ALiveValueInTheAddressIsATypeErrorBeforeTheBinding(t *testing.T) {
+	for _, tc := range []struct{ name, extra string }{
+		{"a function", `{f: function () {}}`},
+		{"a Promise", `{p: new Promise(() => {})}`},
+	} {
+		for _, call := range []struct{ name, op string }{
+			{"write", `opcua.write({nodeId: "Set", extra: %s}, 1)`},
+			{"read", `opcua.read({nodeId: "Set", extra: %s})`},
+		} {
+			t.Run(tc.name+" "+call.name, func(t *testing.T) {
+				b := &fakeBinding{values: map[string]any{}}
+				engine := newTestEngine(t, b, func(c *Config) {
+					c.Script = fmt.Sprintf(`
+						try {
+							%s;
+							return opcua.error_transient("the address was not refused");
+						} catch (e) {
+							return opcua.success({typeError: e instanceof TypeError, text: String(e)});
+						}
+					`, fmt.Sprintf(call.op, tc.extra))
+				})
+
+				res := engine.Run(t.Context(), map[string]any{})
+				if res.Outcome != Delivered {
+					t.Fatalf("outcome %v, err %v: the refusal must be catchable", res.Outcome, res.Err)
+				}
+				d, ok := res.Data.(map[string]any)
+				if !ok || d["typeError"] != true {
+					t.Fatalf("the refusal must be a TypeError, got %v", d["text"])
+				}
+				if !strings.Contains(fmt.Sprint(d["text"]), "cannot cross") {
+					t.Fatalf("the refusal must say the value cannot cross, got %v", d["text"])
+				}
+				if ops := b.snapshot(); len(ops) != 0 {
+					t.Fatalf("the machine was asked for something (ops: %v)", ops)
+				}
+				if len(b.parses) != 0 {
+					t.Fatalf("the binding parsed an address (parses: %v)", b.parses)
+				}
+			})
+		}
+	}
+}
+
+// An address with extra plain fields is still an address: the copy copies
+// the whole object, and the binding parses it with every field the script
+// gave.
+func TestWrite_AnAddressWithExtraPlainFieldsStillParses(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			opcua.write({nodeId: "Set", extra: {n: 1, s: "x", list: [2, 3]}}, 1);
+			return opcua.success({});
+		`
+	})
+
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v: the write must reach the machine", res.Outcome, res.Err)
+	}
+	if ops := b.snapshot(); !slices.Equal(ops, []string{"write Set=1"}) {
+		t.Fatalf("the machine was sent %v", ops)
+	}
+}
+
 // The plain data the script passes still reaches the binding unchanged: a
 // string, a bool, a number, a BigInt, an object and an array cross in write
 // and in call_method's inputs as the plain Go types of the copy. The copy

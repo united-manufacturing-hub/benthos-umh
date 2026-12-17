@@ -30,9 +30,12 @@ type Binding[UnifiedAddress any] interface {
 	Namespace() string
 
 	// ParseAddress checks the shape of an address a script passed and returns it in this
-	// binding's own form. The engine parses once per read, write, call_method and
-	// wait_until, so it must be cheap and deterministic: no I/O, no lock another
-	// goroutine can hold, and the same raw address always gives the same result.
+	// binding's own form. raw is plain data, a copy of the address object the script
+	// passed, as Write receives its value: never a live JavaScript object, and a value
+	// in it that cannot cross is a TypeError before the binding is asked. The engine
+	// parses once per read, write, call_method and wait_until, so it must be cheap and
+	// deterministic: no I/O, no lock another goroutine can hold, and the same raw
+	// address always gives the same result.
 	ParseAddress(raw map[string]any) (UnifiedAddress, error)
 
 	// Read, Write and Call return promptly once ctx is done, and do not send

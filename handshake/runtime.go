@@ -725,12 +725,36 @@ func panicAsError(x any) error {
 }
 
 // argObject converts argument i of a call into the address object a script
-// passes whole. The entry converts its own arguments rather than leaving it
-// to goja's reflective wrapper, which raises its TypeError before the
-// entry's body runs, where the entry cannot record it. The message keeps
-// the wording of goja's reflective conversion. A missing or null argument
-// converts to a nil address, so ParseAddress owns that refusal.
+// passes whole, a copy (copyExport) of plain data only: Export alone would
+// hand the binding the map the script built, which holds a live *goja.Promise
+// it could still settle or a function it could still call in an extra field.
+// The entry converts its own arguments rather than leaving it to goja's
+// reflective wrapper, which raises its TypeError before the entry's body
+// runs, where the entry cannot record it. The message keeps the wording of
+// goja's reflective conversion. A missing or null argument converts to a
+// nil address, so ParseAddress owns that refusal.
 func argObject(call goja.FunctionCall, i int) (map[string]any, error) {
+	v := call.Argument(i)
+	if v == goja.Undefined() || v == goja.Null() {
+		return nil, nil
+	}
+	m, ok := v.Export().(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf(
+			"could not convert function call parameter %d: could not convert %v to map[string]interface {}", i, v)
+	}
+	copied, err := copyExport(m)
+	if err != nil {
+		return nil, err
+	}
+	return copied.(map[string]any), nil
+}
+
+// argOptions converts wait_until's options object, which the engine reads
+// itself rather than handing to the binding: onTimeout may be a function,
+// whose JavaScript kind the refusal names (describeOption), so the object
+// crosses uncopied, by argObject's wording and nil rule.
+func argOptions(call goja.FunctionCall, i int) (map[string]any, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
 		return nil, nil
@@ -818,7 +842,7 @@ func argWait(call goja.FunctionCall, vm *goja.Runtime) (waitArgs, error) {
 		}
 		a.timeoutMs = &ms
 	}
-	if a.opts, err = argObject(call, 3); err != nil {
+	if a.opts, err = argOptions(call, 3); err != nil {
 		return a, err
 	}
 	if v, ok := a.opts["pollMs"]; ok && v != nil {
