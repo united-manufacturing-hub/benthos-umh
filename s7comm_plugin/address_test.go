@@ -75,7 +75,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a colon with nothing after it", "DB5.DBW2:", "nothing after the colon"),
 		Entry("a counter, left out until its BCD coding is verified", "C5", "use the old format C.W5"),
 		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer is read as a Word or with type=S5Time"),
-		Entry("lowercase area and size letters, which neither format accepts", "db1.dbw0", "areas and size letters in capitals"),
+		Entry("lowercase letters in the old format, which takes capitals only", "db1.w0", "nor an address in the old format"),
 		Entry("a percent sign on a merker", "%MW12", "remove the %"),
 		Entry("an unknown type", "DB5.DBW2:type=Foo", `unknown type "Foo"`),
 		Entry("a type that is not supported, with the type to use instead", "DB5.DBW2:type=UInt", "use Word"),
@@ -89,13 +89,18 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a length on a type without one", "DB5.DBW2:type=Int[2]", "takes no length"),
 		Entry("a bit without a bit number", "DB5.DBX0", "needs a bit number"),
 		Entry("a bit number above 7", "DB5.DBX0.8", "bit 0 to 7"),
-		Entry("a bit number on a word", "DB5.DBW0.1", "only a bit address"),
+		Entry("a bit number on a word, with a data block bit address that parses", "DB5.DBW0.1", "such as DB5.DBX0.1"),
+		Entry("a bit number on a merker word, with a merker bit address that parses", "MW0.1", "such as M12.5"),
+		Entry("a WString longer than 16382", "DB5.DBB2:type=WString[16383]", "1 to 16382"),
+		Entry("a WString of length 0", "DB5.DBB2:type=WString[0]", "1 to 16382"),
+		Entry("a String length too large for an int", "DB5.DBB2:type=String[99999999999999999999]", "1 to 254"),
+		Entry("a timer number too large for an int", "T99999999999999999999", "invalid offset"),
 		Entry("a type on a bit that is not Bool", "DB5.DBX0.1:type=Int", "Int is 2 bytes, use DBW"),
 		Entry("a merker without size letter and without bit", "M10", "needs a bit number"),
 		Entry("an unknown option", "DB5.DBW2:scale=2", `unknown option "scale"`),
 		Entry("an option without a value", "DB5.DBW2:type", `option "type" needs a value`),
 		Entry("the same option twice", "DB5.DBW2:type=Int:type=Word", `option "type" is given twice`),
-		Entry("an option on an address in the old format", "DB5.W2:type=Int", `"DB5.W2" is not a Siemens address`),
+		Entry("an option on an address in the old format, with its unified address", "DB5.W2:type=Int", `"DB5.W2" is an address in the old format and cannot take options; its unified address is "DB5.DBW2"`),
 		Entry("an option on an address no format reads", "MX0.1:type=Bool", `"MX0.1" is not a Siemens address`),
 		Entry("a block number too large for an int", "DB99999999999999999999.DBW0", "invalid DB number"),
 		Entry("an offset too large for an int", "DB5.DBW99999999999999999999", "invalid offset"),
@@ -139,6 +144,14 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("LDT, nanoseconds since 1970, as written on the office PLC", "DB1.DBB0:type=LDT", "18f03327ab268f40", "2026-12-11T12:34:56.789000000"),
 		Entry("DTL, as written on the office PLC", "DB1.DBB0:type=DTL", "07ea0c0b050c22382f072f40", "2026-12-11T12:34:56.789000000"),
 		Entry("a merker word as Int", "MW0:type=Int", "8000", int16(-32768)),
+		// Bytes that are no valid value are decoded as they are, not refused,
+		// as DT does: hours past 23 stay, BCD nibbles above 9 count as numbers,
+		// and the calendar carries a month past 12 into the next year.
+		Entry("TOD past 23:59, kept rather than refused", "DB1.DBD0:type=TOD", "ffffffff", "1193:02:47.295"),
+		Entry("LTOD at or above 2^63, kept positive", "DB1.DBB0:type=LTOD", "ffffffffffffffff", "5124095:34:33.709551615"),
+		Entry("S5Time whose digits are no valid BCD", "DB1.DBW0:type=S5Time", "ffff", int64(16650000)),
+		Entry("DTL with month 13, carried into January", "DB1.DBB0:type=DTL", "07ea0d0b050c22382f072f40", "2027-01-11T12:34:56.789000000"),
+		Entry("DTL of zeros, before year 1", "DB1.DBB0:type=DTL", "000000000000000000000000", "-0001-11-30T00:00:00.000000000"),
 	)
 
 	DescribeTable("an address in the old format gets a notice with its unified address",
@@ -182,12 +195,66 @@ var _ = Describe("Siemens addresses", func() {
 		Expect(notice).NotTo(ContainSubstring("use "))
 	})
 
-	It("reads the same bytes as two types, but not the same address twice", func() {
-		_, err := parseAddresses([]string{"DB1.DBW0", "DB1.DBW0:type=Int"})
-		Expect(err).NotTo(HaveOccurred())
+	It("refuses one location read as two types, which would send two values under one s7_address", func() {
+		_, err := parseAddresses([]string{"DB1.DBW0", "MW2", "DB1.DBW0:type=Int"})
 
-		_, err = parseAddresses([]string{"DB1.DBW0:type=Int", "DB1.DBW0:type=int"})
+		Expect(err).To(MatchError(`addresses "DB1.DBW0" and "DB1.DBW0:type=Int" read DB1.DBW0 as Word and as Int, and both would send s7_address "DB1.DBW0": keep one of them`))
+	})
+
+	It("refuses the same address twice, in any case", func() {
+		_, err := parseAddresses([]string{"DB1.DBW0:type=Int", "db1.dbw0:TYPE=int"})
+
 		Expect(err).To(MatchError(`duplicate address "DB1.DBW0:type=Int"`))
+	})
+
+	It("reads the same bytes in the old and the unified format, which send two s7_address values", func() {
+		_, err := parseAddresses([]string{"DB1.W0", "DB1.DBW0"})
+
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	DescribeTable("an address that parses",
+		func(address string) {
+			_, err := parseAddresses([]string{address})
+			Expect(err).NotTo(HaveOccurred())
+		},
+		Entry("a String of its maximum length", "DB5.DBB2:type=String[254]"),
+		Entry("a WString of its maximum length", "DB5.DBB2:type=WString[16382]"),
+		Entry("Char", "DB5.DBB2:type=Char"),
+		Entry("a timer as Word", "T3:type=Word"),
+		Entry("lowercase area and size letters", "db5.dbw2"),
+		Entry("a lowercase merker with a lowercase option", "mw12:TYPE=int"),
+	)
+
+	DescribeTable("a unified address gives the location in capitals, its type, and whether type= was given",
+		func(address, location, typeName string, typeGiven bool, characters int) {
+			parsed, err := parseAddress(address)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(parsed.location).To(Equal(location))
+			Expect(parsed.typ.name).To(Equal(typeName))
+			Expect(parsed.typeGiven).To(Equal(typeGiven))
+			Expect(parsed.characters).To(Equal(characters))
+		},
+		Entry("a merker word without type=", "MW12", "MW12", "Word", false, 0),
+		Entry("a merker word with type=Word", "MW12:type=Word", "MW12", "Word", true, 0),
+		Entry("lowercase, with type=", "db5.dbd4:type=real", "DB5.DBD4", "Real", true, 0),
+		Entry("a String with its characters", "DB5.DBB20:type=String[20]", "DB5.DBB20", "String", true, 20),
+		Entry("a timer without type=", "T3", "T3", "Word", false, 0),
+		Entry("a timer as S5Time", "t3:type=S5Time", "T3", "S5Time", true, 0),
+	)
+
+	It("knows every type: it parses, and its value decodes", func() {
+		for key, typ := range dataTypes {
+			address := map[sizeLetter]string{sizeBit: "DB1.DBX0.0", sizeByte: "DB1.DBB0", sizeWord: "DB1.DBW0", sizeDouble: "DB1.DBD0"}[typ.letter] + ":type=" + key
+			if typ.maxLength > 0 {
+				address += "[4]"
+			}
+			parsed, err := parseAddresses([]string{address})
+			Expect(err).NotTo(HaveOccurred(), "type %s", key)
+			Expect(parsed[0].kind).To(Equal(typ.name), "type %s", key)
+			Expect(func() { parsed[0].decode(parsed[0].item.Data) }).NotTo(Panic(), "type %s", key)
+		}
 	})
 
 	It("reads old and Siemens addresses in one input, with the address without its options in s7_address", func() {
@@ -210,6 +277,29 @@ var _ = Describe("Siemens addresses", func() {
 		}
 		Expect(gotPayloads).To(Equal([]string{"258", "12:34:56.789", "13493"}))
 		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB3.DBD66", "DB3.DBW36"}))
+		Expect(gotUnified).To(Equal(addresses))
+	})
+
+	It("sends the location of a lowercase address in capitals, and the entry as written", func() {
+		recorder := &readRecorder{values: [][]byte{mustHex("0102"), mustHex("0304")}}
+		addresses := []string{"DB1.W0", "db1.dbw0:type=int"}
+		input := newCharacterizedInput(addresses, recorder)
+
+		messages, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+
+		var gotPayloads, gotAddresses, gotUnified []string
+		for _, message := range messages {
+			payload, err := message.AsBytes()
+			Expect(err).NotTo(HaveOccurred())
+			address, _ := message.MetaGet("s7_address")
+			unified, _ := message.MetaGet("s7_unified_address")
+			gotPayloads = append(gotPayloads, string(payload))
+			gotAddresses = append(gotAddresses, address)
+			gotUnified = append(gotUnified, unified)
+		}
+		Expect(gotPayloads).To(Equal([]string{"258", "772"}))
+		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB1.DBW0"}))
 		Expect(gotUnified).To(Equal(addresses))
 	})
 })

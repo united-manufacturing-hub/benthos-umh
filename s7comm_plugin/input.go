@@ -48,12 +48,14 @@ type input struct {
 
 // readItem is one address to read: the string the user wrote, the item it
 // parses to and the decoder of its type. kind names the type, so that the same
-// bytes may be read as two types but not twice as one.
+// bytes may be read as two types but not twice as one. location is the
+// address without its options, sent as s7_address.
 type readItem struct {
-	address string
-	decode  decoderFunc
-	kind    string
-	item    dataItem
+	address  string
+	location string
+	decode   decoderFunc
+	kind     string
+	item     dataItem
 }
 
 // parseAddresses parses the addresses of the config in order into the items
@@ -80,31 +82,49 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if a.kind == b.kind && a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
+			// DB1.DBW0 and DB1.DBW0:type=Int send the same s7_address with
+			// two values, so one tag would get both. DB1.W0 and DB1.DBW0
+			// have two locations, so they stay two tags.
+			if i < j && a.location == b.location && a.kind != b.kind {
+				return nil, fmt.Errorf("addresses %q and %q read %s as %s and as %s, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.kind, b.kind, a.location)
+			}
 		}
 	}
 
 	return parsedAddresses, nil
 }
 
+// sameRead reports whether two items read the same bytes: the same area, block,
+// offset, bit, type code, amount and buffer size.
+func (i dataItem) sameRead(other dataItem) bool {
+	return i.AreaCode == other.AreaCode &&
+		i.TypeCode == other.TypeCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		i.Bit == other.Bit &&
+		i.Amount == other.Amount &&
+		len(i.Data) == len(other.Data)
+}
+
 // parseReadItem parses one unified address or one address in the old format.
 func parseReadItem(address string) (readItem, error) {
 	if isUnifiedAddress(address) {
-		item, decode, kind, err := parseAddress(address)
+		parsed, err := parseAddress(address)
 		if err != nil {
 			return readItem{}, err
 		}
-		return readItem{address: address, decode: decode, kind: kind, item: item}, nil
+		return readItem{address: address, location: parsed.location, decode: parsed.typ.decode, kind: parsed.typ.name, item: parsed.item}, nil
 	}
 
 	if !deprecatedRegexAddr.MatchString(address) {
-		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12 with areas and size letters in capitals, nor an address in the old format")
+		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12, nor an address in the old format, such as DB5.W2 in capitals")
 	}
 	item, token, err := parseDeprecatedAddress(address)
 	if err != nil {
 		return readItem{}, err
 	}
 
-	return readItem{address: address, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
+	return readItem{address: address, location: address, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
 }
 
 // compatibilityFlags is the set of compatibility flags the s7comm input
@@ -349,8 +369,7 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 			msg := service.NewMessage(dataAsBytes)
 			// As ads_unified_address and ads_symbol_name_original: the whole
 			// entry, and the address without its options, which fits a topic.
-			location, _, _ := strings.Cut(item.address, ":")
-			msg.MetaSet("s7_address", location)
+			msg.MetaSet("s7_address", item.location)
 			msg.MetaSet("s7_unified_address", item.address)
 
 			// Append the new message to the msgs slice

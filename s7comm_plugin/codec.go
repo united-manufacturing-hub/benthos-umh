@@ -119,17 +119,17 @@ func decodeDate(buf []byte) any {
 
 // decodeTimeOfDay decodes a TOD, the milliseconds since midnight.
 func decodeTimeOfDay(buf []byte) any {
-	return formatTimeOfDay(time.Duration(binary.BigEndian.Uint32(buf))*time.Millisecond, 3)
+	return formatTimeOfDay(uint64(binary.BigEndian.Uint32(buf))*uint64(time.Millisecond), 3)
 }
 
 // decodeLongTimeOfDay decodes an LTOD, the nanoseconds since midnight.
 func decodeLongTimeOfDay(buf []byte) any {
-	return formatTimeOfDay(time.Duration(binary.BigEndian.Uint64(buf)), 9)
+	return formatTimeOfDay(binary.BigEndian.Uint64(buf), 9)
 }
 
 // decodeDateAndTime decodes a DT to the millisecond.
 func decodeDateAndTime(buf []byte) any {
-	return dateTimeAt(buf).Format("2006-01-02T15:04:05.000")
+	return dateTimeAt(buf).Format(millisecondLayout)
 }
 
 // decodeLongDateAndTime decodes an LDT, the nanoseconds since 1970-01-01.
@@ -145,18 +145,28 @@ func decodeDTL(buf []byte) any {
 	return time.Date(year, time.Month(buf[2]), int(buf[3]), int(buf[5]), int(buf[6]), int(buf[7]), nanoseconds, time.UTC).Format(nanosecondLayout)
 }
 
-// nanosecondLayout formats a point in time to the nanosecond, without a time zone.
-const nanosecondLayout = "2006-01-02T15:04:05.000000000"
+// millisecondLayout and nanosecondLayout format a point in time to the
+// millisecond and to the nanosecond, without a time zone.
+const (
+	millisecondLayout = "2006-01-02T15:04:05.000"
+	nanosecondLayout  = "2006-01-02T15:04:05.000000000"
+)
 
 // formatTimeOfDay formats a time since midnight as hh:mm:ss with 3 or 9
 // fraction digits. Hours past 23 are kept, not wrapped.
-func formatTimeOfDay(sinceMidnight time.Duration, digits int) string {
-	hours := sinceMidnight / time.Hour
-	minutes := sinceMidnight % time.Hour / time.Minute
-	seconds := sinceMidnight % time.Minute / time.Second
-	fraction := sinceMidnight % time.Second
+func formatTimeOfDay(nanoseconds uint64, digits int) string {
+	// uint64, not time.Duration: an LTOD at or above 2^63 would turn negative.
+	const (
+		second = uint64(time.Second)
+		minute = uint64(time.Minute)
+		hour   = uint64(time.Hour)
+	)
+	hours := nanoseconds / hour
+	minutes := nanoseconds % hour / minute
+	seconds := nanoseconds % minute / second
+	fraction := nanoseconds % second
 	if digits == 3 {
-		return fmt.Sprintf("%02d:%02d:%02d.%03d", hours, minutes, seconds, fraction/time.Millisecond)
+		return fmt.Sprintf("%02d:%02d:%02d.%03d", hours, minutes, seconds, fraction/uint64(time.Millisecond))
 	}
 
 	return fmt.Sprintf("%02d:%02d:%02d.%09d", hours, minutes, seconds, fraction)

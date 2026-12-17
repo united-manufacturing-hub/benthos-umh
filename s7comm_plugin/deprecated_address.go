@@ -58,18 +58,12 @@ func deprecatedAddressNotice(address string) string {
 	if isUnifiedAddress(address) || !deprecatedRegexAddr.MatchString(address) {
 		return ""
 	}
-	groups := make(map[string]string)
-	for i, name := range deprecatedRegexAddr.SubexpNames()[1:] {
-		groups[name] = deprecatedRegexAddr.FindStringSubmatch(address)[1:][i]
-	}
+	groups := deprecatedGroups(address)
 	area := deprecatedAreaToken(groups[groupArea])
 
 	notice := fmt.Sprintf("address %q uses the old format", address)
-	// A suggestion the unified parser refuses, such as String[300], is left out.
-	if suggestion, ok := unifiedAddressOf(area, groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra]); ok {
-		if _, _, _, err := parseAddress(suggestion); err == nil {
-			notice += fmt.Sprintf(": use %q instead", suggestion)
-		}
+	if suggestion, ok := unifiedAddressOfDeprecated(address); ok {
+		notice += fmt.Sprintf(": use %q instead", suggestion)
 	}
 	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
 		notice += ". The block number is ignored for " + string(area)
@@ -79,6 +73,33 @@ func deprecatedAddressNotice(address string) string {
 	}
 
 	return notice
+}
+
+// deprecatedGroups returns the named groups of an address in the old format.
+func deprecatedGroups(address string) map[string]string {
+	groups := make(map[string]string)
+	for i, name := range deprecatedRegexAddr.SubexpNames()[1:] {
+		groups[name] = deprecatedRegexAddr.FindStringSubmatch(address)[1:][i]
+	}
+	return groups
+}
+
+// unifiedAddressOfDeprecated returns the unified address that reads what an
+// address in the old format reads. A suggestion the unified parser refuses,
+// such as String[300], is left out.
+func unifiedAddressOfDeprecated(address string) (string, bool) {
+	if !deprecatedRegexAddr.MatchString(address) {
+		return "", false
+	}
+	groups := deprecatedGroups(address)
+	suggestion, ok := unifiedAddressOf(deprecatedAreaToken(groups[groupArea]), groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra])
+	if !ok {
+		return "", false
+	}
+	if _, err := parseAddress(suggestion); err != nil {
+		return "", false
+	}
+	return suggestion, true
 }
 
 // siemensForms are the size letter and type= of each deprecated type token.
@@ -318,16 +339,4 @@ func counterTimerTransport(r readItem) (int, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// sameRead reports whether two items read the same bytes: the same area, block,
-// offset, bit, type code, amount and buffer size.
-func (i dataItem) sameRead(other dataItem) bool {
-	return i.AreaCode == other.AreaCode &&
-		i.TypeCode == other.TypeCode &&
-		i.DBNumber == other.DBNumber &&
-		i.ByteOffset == other.ByteOffset &&
-		i.Bit == other.Bit &&
-		i.Amount == other.Amount &&
-		len(i.Data) == len(other.Data)
 }

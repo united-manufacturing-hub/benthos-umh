@@ -109,41 +109,64 @@ var defaultDataTypes = map[sizeLetter]string{
 }
 
 // isUnifiedAddress reports whether address is a unified address rather than
-// one in the old format. A colon or % counts, so that their errors name this format.
+// one in the old format. A colon or % counts, so that their errors name this
+// format. Case does not count: db5.dbw2 is DB5.DBW2.
 func isUnifiedAddress(address string) bool {
 	if strings.ContainsAny(address, ":%") {
 		return true
 	}
 
+	address = strings.ToUpper(address)
 	return dataBlockRegexp.MatchString(address) ||
 		memoryRegexp.MatchString(address) ||
 		counterRegexp.MatchString(address)
 }
 
-// parseAddress parses a unified address into the item
-// to read, the decoder of its type and the type's name.
-func parseAddress(address string) (dataItem, decoderFunc, string, error) {
+// unifiedAddress is a parsed unified address.
+type unifiedAddress struct {
+	item dataItem
+	// location is the Siemens address without its options, in capitals.
+	location string
+	// typ is the type that type= names, or the size letter's default.
+	typ dataType
+	// typeGiven reports whether the address has type=, which a write
+	// requires and a read does not.
+	typeGiven bool
+	// characters is the length of a String or WString, 0 for other types.
+	characters int
+}
+
+// parseAddress parses a unified address. Case does not count in the location,
+// the option name or the type name.
+func parseAddress(address string) (unifiedAddress, error) {
 	if strings.Contains(address, "%") {
-		return dataItem{}, nil, "", errors.New("remove the %: TIA Portal shows it, the address does not take it (DB5.DBW2, not %DB5.DBW2)")
+		return unifiedAddress{}, errors.New("remove the %: TIA Portal shows it, the address does not take it (DB5.DBW2, not %DB5.DBW2)")
 	}
 
 	location, rawOptions, hasOptions := strings.Cut(address, ":")
 	if hasOptions && rawOptions == "" {
-		return dataItem{}, nil, "", errors.New("nothing after the colon: remove it, or add an option such as type=Int")
+		return unifiedAddress{}, errors.New("nothing after the colon: remove it, or add an option such as type=Int")
 	}
 	options, err := parseOptions(rawOptions)
 	if err != nil {
-		return dataItem{}, nil, "", err
+		return unifiedAddress{}, err
 	}
+	location = strings.ToUpper(location)
+	rawType, typeGiven := options[optionType]
 
 	if match := counterRegexp.FindStringSubmatch(location); match != nil {
 		// A PLC likely sends a counter BCD-coded (Sharp7 decodes it so), which
 		// is not verified on a PLC with counters, so a unified address leaves
-		// counters out for now.
+		// counters out for now. ENG-9166 verifies the coding and adds them:
+		// https://linear.app/united-manufacturing-hub/issue/ENG-9166
 		if areaToken(match[1]) == areaCounter {
-			return dataItem{}, nil, "", fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s, which sends the counter's raw word", match[2])
+			return unifiedAddress{}, fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s, which sends the counter's raw word", match[2])
 		}
-		return timerItem(match[2], options)
+		item, typ, timerErr := timerItem(match[2], rawType)
+		if timerErr != nil {
+			return unifiedAddress{}, timerErr
+		}
+		return unifiedAddress{item: item, location: location, typ: typ, typeGiven: typeGiven}, nil
 	}
 
 	var (
@@ -157,15 +180,12 @@ func parseAddress(address string) (dataItem, decoderFunc, string, error) {
 		area, letter, rawOffset, rawBit = areaDataBlock, sizeLetter(match[2]), match[3], match[4]
 		dbNumber, err = strconv.Atoi(match[1])
 		if err != nil {
-			return dataItem{}, nil, "", fmt.Errorf("invalid DB number: %w", err)
+			return unifiedAddress{}, fmt.Errorf("invalid DB number: %w", err)
 		}
 	default:
 		memory := memoryRegexp.FindStringSubmatch(location)
 		if memory == nil {
-			if rawOptions != "" {
-				return dataItem{}, nil, "", fmt.Errorf("%q is not a Siemens address, such as DB5.DBW2 or MW12, so it cannot take options such as type=", location)
-			}
-			return dataItem{}, nil, "", errors.New("invalid address")
+			return unifiedAddress{}, notSiemensAddressError(location)
 		}
 		area, letter, rawOffset, rawBit = areaToken(memory[1]), sizeLetter(memory[2]), memory[3], memory[4]
 		if letter == "" {
@@ -175,37 +195,64 @@ func parseAddress(address string) (dataItem, decoderFunc, string, error) {
 
 	offset, err := strconv.Atoi(rawOffset)
 	if err != nil {
-		return dataItem{}, nil, "", fmt.Errorf("invalid offset: %w", err)
+		return unifiedAddress{}, fmt.Errorf("invalid offset: %w", err)
 	}
 
-	typ, characters, err := resolveDataType(options[optionType], letter, area)
+	typ, characters, err := resolveDataType(rawType, letter, area)
 	if err != nil {
-		return dataItem{}, nil, "", err
+		return unifiedAddress{}, err
 	}
 
-	item := dataItem{
-		AreaCode:   areaCodes[area],
-		DBNumber:   dbNumber,
-		ByteOffset: offset,
+	parsed := unifiedAddress{
+		item: dataItem{
+			AreaCode:   areaCodes[area],
+			DBNumber:   dbNumber,
+			ByteOffset: offset,
+		},
+		location:   location,
+		typ:        typ,
+		typeGiven:  typeGiven,
+		characters: characters,
 	}
 	if letter == sizeBit {
 		bit, err := parseBit(rawBit)
 		if err != nil {
-			return dataItem{}, nil, "", err
+			return unifiedAddress{}, err
 		}
-		item.TypeCode, item.Bit, item.Amount, item.Data = typeCodeBit, bit, 1, make([]byte, 1)
+		parsed.item.TypeCode, parsed.item.Bit, parsed.item.Amount, parsed.item.Data = typeCodeBit, bit, 1, make([]byte, 1)
 
-		return item, typ.decode, typ.name, nil
+		return parsed, nil
 	}
 	if rawBit != "" {
-		return dataItem{}, nil, "", fmt.Errorf("only a bit address takes a bit number, such as %sX0.1", string(area))
+		return unifiedAddress{}, fmt.Errorf("only a bit address takes a bit number, such as %s", bitAddressExample(area))
 	}
 
 	// Read as bytes: the S7-1200 refuses some transport sizes, such as DT's.
 	length := typ.bytesFor(characters)
-	item.TypeCode, item.Amount, item.Data = typeCodeByte, length, make([]byte, length)
+	parsed.item.TypeCode, parsed.item.Amount, parsed.item.Data = typeCodeByte, length, make([]byte, length)
 
-	return item, typ.decode, typ.name, nil
+	return parsed, nil
+}
+
+// notSiemensAddressError is the error for a location that is no Siemens
+// address. An address in the old format cannot take options, so its error
+// names the unified address to use.
+func notSiemensAddressError(location string) error {
+	if deprecatedRegexAddr.MatchString(location) {
+		if suggestion, ok := unifiedAddressOfDeprecated(location); ok {
+			return fmt.Errorf("%q is an address in the old format and cannot take options; its unified address is %q", location, suggestion)
+		}
+		return fmt.Errorf("%q is an address in the old format and cannot take options", location)
+	}
+	return fmt.Errorf("%q is not a Siemens address, such as DB5.DBW2 or MW12, so it cannot take options such as type=", location)
+}
+
+// bitAddressExample is a bit address in area, such as DB5.DBX0.1 or M12.5.
+func bitAddressExample(area areaToken) string {
+	if area == areaDataBlock {
+		return "DB5.DBX0.1"
+	}
+	return string(area) + "12.5"
 }
 
 // resolveDataType returns the type that rawType names, or the default of
@@ -314,20 +361,18 @@ func parseBit(raw string) (int, error) {
 // needs the timer transport: gos7 multiplies any other start by 8.
 //
 // See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
-func timerItem(rawNumber string, options map[string]string) (dataItem, decoderFunc, string, error) {
-	decode, name := decoderFunc(decodeWord), "Word"
-	if typeName, given := options[optionType]; given {
-		switch {
-		case strings.EqualFold(typeName, "Word"):
-		case strings.EqualFold(typeName, "S5Time"):
-			decode, name = decodeS5Time, "S5Time"
-		default:
-			return dataItem{}, nil, "", errors.New("a timer is read as a Word or with type=S5Time")
-		}
+func timerItem(rawNumber string, rawType string) (dataItem, dataType, error) {
+	typ := dataTypes["word"]
+	switch {
+	case rawType == "", strings.EqualFold(rawType, "Word"):
+	case strings.EqualFold(rawType, "S5Time"):
+		typ = dataTypes["s5time"]
+	default:
+		return dataItem{}, dataType{}, errors.New("a timer is read as a Word or with type=S5Time")
 	}
 	number, err := strconv.Atoi(rawNumber)
 	if err != nil {
-		return dataItem{}, nil, "", fmt.Errorf("invalid offset: %w", err)
+		return dataItem{}, dataType{}, fmt.Errorf("invalid offset: %w", err)
 	}
 
 	item := dataItem{
@@ -338,5 +383,5 @@ func timerItem(rawNumber string, options map[string]string) (dataItem, decoderFu
 		Data:       make([]byte, 2),
 	}
 
-	return item, decode, name, nil
+	return item, typ, nil
 }
