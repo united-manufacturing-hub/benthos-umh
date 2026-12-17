@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package compat
+package compatibility
 
 import (
 	"fmt"
@@ -44,7 +44,7 @@ func (f *Flags) Field() *service.ConfigField {
 // field, built from the declared flags.
 func (f *Flags) fieldDescription() string {
 	var b strings.Builder
-	b.WriteString("Compatibility flags let you opt in to this plugin's new behavior before it becomes the default. Every flag defaults to false, meaning the plugin keeps its previous behavior until you explicitly set it to true here. Keys are case-sensitive, and a key that differs from a flag only in case is rejected. Other keys this plugin does not recognize are ignored, so retired keys from an older configuration keep this config valid. The YAML merge key (\"<<\") is not supported: write the flags out explicitly.")
+	b.WriteString("Compatibility flags let you opt in to this plugin's new behavior before it becomes the default. Every flag defaults to false, meaning the plugin keeps its previous behavior until you explicitly set it to true here. Keys are case-sensitive, and a key that differs from a flag only in case is rejected. Other keys this plugin does not recognize are ignored, so retired keys from an older configuration keep this config valid, and the plugin logs a warning naming them. The YAML merge key (\"<<\") is not supported: write the flags out explicitly.")
 	switch len(f.names) {
 	case 0:
 		b.WriteString(" This plugin currently has no compatibility flags.")
