@@ -386,11 +386,12 @@ var builtinGlobals = sync.OnceValue(func() map[string]bool {
 	return names
 })
 
-// ErrNotStarted marks a run that was refused because its context was already
-// done when Run was called: the machine was never asked for anything, and
-// neither the script nor a cleanup ran. The Result's error wraps the
-// context's own error beside this sentinel, so a caller can tell a
-// cancellation from a deadline.
+// ErrNotStarted marks a run that was refused because its context was done
+// before its script started, on entry to Run or after waiting for another
+// run: the machine was never asked for anything, and neither the script
+// nor a cleanup ran. The Result's error wraps the context's own error
+// beside this sentinel, so a caller can tell a cancellation from a
+// deadline.
 var ErrNotStarted = errors.New("the run never started")
 
 // Run executes the handshake once for one message, where msg is the message as the
@@ -398,8 +399,9 @@ var ErrNotStarted = errors.New("the run never started")
 // a machine takes one transaction at a time. Canceling ctx ends the run as a deadline
 // does; OnError still runs, unless the script had already reached success: a run the
 // machine confirmed is Delivered and runs OnSuccess instead, however its context
-// ended afterwards. A run whose context is already done never starts: it returns
-// Transient with ErrNotStarted, and neither the script nor a cleanup runs.
+// ended afterwards. A run whose context ends before its script starts — including
+// while it waits for another run — never starts: it returns Transient with
+// ErrNotStarted, and neither the script nor a cleanup runs.
 func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Result {
 	// A run whose context is already done never touches the machine: the
 	// script cannot send under a dead context, but onError would still
@@ -411,6 +413,12 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Waiting for the lock ignores the context, so a run queued behind
+	// another one can arrive here with its context done. It is refused
+	// the same way, before the script or a cleanup runs.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return failed(Transient, fmt.Errorf("%w: %w", ErrNotStarted, ctxErr))
+	}
 
 	// The script's own deadline, which a canceled caller ends the same way.
 	// It stops a runaway, not paces a machine.

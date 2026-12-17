@@ -21,6 +21,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -502,6 +503,99 @@ func TestRun_RefusesARunWhoseContextIsAlreadyDone(t *testing.T) {
 		defer cancel()
 		refused(t, ctx, context.DeadlineExceeded)
 	})
+}
+
+// errCounted counts a context's Err calls, so a test can tell when a run
+// has read its context and moved on to the lock.
+type errCounted struct {
+	context.Context
+	mu   sync.Mutex
+	errs int
+}
+
+func (c *errCounted) Err() error {
+	c.mu.Lock()
+	c.errs++
+	c.mu.Unlock()
+	return c.Context.Err()
+}
+
+func (c *errCounted) errCalls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.errs
+}
+
+// A run whose context ends while it waits for another run is refused like
+// one that arrived with a dead context: its script never started, so onError
+// would write, on its own live clock, to a machine the run never asked, and
+// the message is safe to attempt again.
+func TestRun_RefusesARunWhoseContextEndsWhileItWaitsForAnotherRun(t *testing.T) {
+	insideRead := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseA := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseA() // a failing test must not leave Close waiting for A
+
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.read({nodeId: "Held"}); return opcua.success({});`
+		c.OnError = `opcua.write({nodeId: "ErrorMarker"}, true);`
+	})
+	// A holds the engine inside one read, until the test releases it.
+	b.blockRead = func(context.Context) (ReadResponse, error) {
+		close(insideRead)
+		<-release
+		return ReadResponse{Value: true}, nil
+	}
+
+	runA := make(chan Result, 1)
+	go func() { runA <- engine.Run(t.Context(), map[string]any{}) }()
+	<-insideRead
+
+	// B queues behind A with a live context. Run reads the context once,
+	// before it waits for the lock; waiting for that read proves B is
+	// queued behind A when its context ends, not racing the goroutine
+	// that started it.
+	ctxB, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	counted := &errCounted{Context: ctxB}
+	runB := make(chan Result, 1)
+	go func() { runB <- engine.Run(counted, map[string]any{}) }()
+	gaveUp := time.After(5 * time.Second)
+	for counted.errCalls() == 0 {
+		select {
+		case <-gaveUp:
+			t.Fatal("run B never read its context, so it never queued for the lock")
+		default:
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	cancel()
+	releaseA()
+
+	resA := <-runA
+	if resA.Outcome != Delivered {
+		t.Fatalf("run A: outcome %v, err %v", resA.Outcome, resA.Err)
+	}
+	resB := <-runB
+	if resB.Outcome != Transient {
+		t.Fatalf("run B: outcome %v, err %v", resB.Outcome, resB.Err)
+	}
+	if !errors.Is(resB.Err, ErrNotStarted) {
+		t.Fatalf("run B's Err does not name the refusal: %v", resB.Err)
+	}
+	if !errors.Is(resB.Err, context.Canceled) {
+		t.Fatalf("run B's Err does not name the cancellation: %v", resB.Err)
+	}
+	if resB.CleanupErr != nil {
+		t.Fatalf("a refused run runs no cleanup: %v", resB.CleanupErr)
+	}
+	// Only A's read reached the machine: B's script never started, and
+	// onError wrote no marker for it.
+	if ops := b.snapshot(); !reflect.DeepEqual(ops, []string{"read Held"}) {
+		t.Fatalf("run B touched the machine: %v", ops)
+	}
 }
 
 // The deadline is configuration, so repeating cannot fix it. A binding
