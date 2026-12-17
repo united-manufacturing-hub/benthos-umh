@@ -869,6 +869,91 @@ func TestRun_ABindingPanicIsAPersistentFaultNotACrash(t *testing.T) {
 	}
 }
 
+// A binding call that blocks until its context is done and then panics, as
+// a driver with a bug in its cancel path does, must not have its panic
+// erased by the clock that stopped the run: the panic, its operation and
+// its stack reach Result.Err beside the context's own error, so errors.As
+// finds the bug and errors.Is the stop, the outcome stays Persistent, and
+// onError still hands the machine back.
+func TestRun_ReportsABindingPanicUnderADeadContextBesideTheContextError(t *testing.T) {
+	// The machine blocks until its context is done and then blows up, as
+	// a driver with a bug in its cancel path does. entered closes when
+	// the read is in flight, so a test can stop the caller mid-read.
+	newMachine := func(entered chan struct{}) *fakeBinding {
+		b := &fakeBinding{values: map[string]any{"Ready": true}}
+		b.blockRead = func(ctx context.Context) (ReadResponse, error) {
+			// A binding honors its context; the panic on the way out is
+			// the driver's, not the clock's.
+			close(entered)
+			<-ctx.Done()
+			panic("the driver's cancel path dereferenced a nil subscription")
+		}
+		return b
+	}
+	check := func(t *testing.T, res Result, ctxErr error) {
+		t.Helper()
+		if res.Outcome != Persistent {
+			t.Fatalf("outcome %v, want Persistent: the panic is not a delivery and not a retry (err %v)",
+				res.Outcome, res.Err)
+		}
+		if res.Data != nil {
+			t.Fatalf("a run the clock stopped carries no data, got %v", res.Data)
+		}
+		var bp *BindingPanicError
+		if !errors.As(res.Err, &bp) {
+			t.Fatalf("Err must carry the binding's panic, got %v", res.Err)
+		}
+		if bp.Op != "read" {
+			t.Errorf("the binding panicked during %q, want %q", bp.Op, "read")
+		}
+		if !strings.Contains(string(bp.Stack), "(*fakeBinding).Read") {
+			t.Errorf("the panic's stack must name the binding's Read, got:\n%s", bp.Stack)
+		}
+		if !errors.Is(res.Err, ctxErr) {
+			t.Errorf("Err does not name the context's own error: %v", res.Err)
+		}
+	}
+
+	t.Run("the script's deadline", func(t *testing.T) {
+		b := newMachine(make(chan struct{}))
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = 100 * time.Millisecond
+			c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+			c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+		})
+
+		res := engine.Run(t.Context(), map[string]any{})
+
+		check(t, res, context.DeadlineExceeded)
+		if n := b.count("write Reset=false"); n != 1 {
+			t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+		}
+	})
+
+	t.Run("the caller's cancel", func(t *testing.T) {
+		entered := make(chan struct{})
+		b := newMachine(entered)
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = time.Minute // the caller stops this run, not the deadline
+			c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+			c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan Result, 1)
+		go func() { done <- engine.Run(ctx, map[string]any{}) }()
+
+		<-entered // the machine was asked, so the cancel lands mid-read
+		cancel()
+		res := <-done
+
+		check(t, res, context.Canceled)
+		if n := b.count("write Reset=false"); n != 1 {
+			t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+		}
+	})
+}
+
 // A config with no script deadline at all is reachable from one omitted YAML
 // field, like the unbudgeted cleanup: a zero MaxScriptRuntime makes every
 // run expire its context before the script starts, so Validate refuses it

@@ -64,11 +64,25 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		// that is the clock's own is recorded (fail), so a fault the
 		// script caught, or one the binding returned on its own, never
 		// appears here.
+		//
+		// A panic the run was carrying when the clock read its stop, such
+		// as a binding call that blocked until the context died and then
+		// blew up, is folded in beside the clock's own error: its stack is
+		// the diagnosis a log needs, and errors.Is still finds the stop. A
+		// panic outranks the recorded operation, because it names a bug
+		// rather than an operation the clock merely cut off.
 		what := "script stopped before it ended"
 		if rs.end != endNone {
 			what += " after an ending it did not stop for"
 		}
-		if rs.opErr != nil {
+		var bp *BindingPanicError
+		var sp *ScriptPanicError
+		switch {
+		case errors.As(runErr, &bp):
+			return failed(Persistent, fmt.Errorf("%s (%w): %w", what, bp, ctx.Err()))
+		case errors.As(runErr, &sp):
+			return failed(Persistent, fmt.Errorf("%s (%w): %w", what, sp, ctx.Err()))
+		case rs.opErr != nil:
 			return failed(Persistent, fmt.Errorf(
 				"%s (%s failed: %w): %w", what, rs.opWhere, rs.opErr, ctx.Err()))
 		}
