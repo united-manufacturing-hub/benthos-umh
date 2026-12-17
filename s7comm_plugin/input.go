@@ -51,11 +51,12 @@ type input struct {
 // bytes may be read as two types but not twice as one. location is the
 // address without its options, sent as s7_address.
 type readItem struct {
-	address  string
-	location string
-	decode   decoderFunc
-	kind     string
-	item     dataItem
+	address   string
+	location  string
+	oldFormat bool
+	decode    decoderFunc
+	kind      string
+	item      dataItem
 }
 
 // parseAddresses parses the addresses of the config in order into the items
@@ -94,6 +95,57 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 	return parsedAddresses, nil
 }
 
+// replacedAddress is an address in the old format that a unified address
+// replaces.
+type replacedAddress struct {
+	old, unified string
+}
+
+// dropReplacedOldAddresses drops every address in the old format that reads
+// the same bytes as a unified address, whatever their types: the unified
+// address is the one to keep, so DB1.W0 next to DB1.DBW0 reads once.
+// Counters and timers are kept: without correct_counter_timer_reads, T.W3
+// reads timer 24, not the timer T3 reads.
+func dropReplacedOldAddresses(items []readItem) ([]readItem, []replacedAddress) {
+	kept := make([]readItem, 0, len(items))
+	var replaced []replacedAddress
+	for _, old := range items {
+		unified, found := replacingAddress(old, items)
+		if !found {
+			kept = append(kept, old)
+			continue
+		}
+		replaced = append(replaced, replacedAddress{old: old.address, unified: unified})
+	}
+	return kept, replaced
+}
+
+// replacingAddress returns the unified address that reads the same bytes as
+// old, if old is in the old format and there is one.
+func replacingAddress(old readItem, items []readItem) (string, bool) {
+	if !old.oldFormat || old.item.AreaCode == areaCodeCounter || old.item.AreaCode == areaCodeTimer {
+		return "", false
+	}
+	for _, other := range items {
+		if !other.oldFormat && old.item.sameBytes(other.item) {
+			return other.address, true
+		}
+	}
+	return "", false
+}
+
+// sameBytes reports whether two items cover the same bytes or bit, whatever
+// transport reads them: the same area, block, start, bit and length.
+func (i dataItem) sameBytes(other dataItem) bool {
+	isBit, otherIsBit := i.TypeCode == typeCodeBit, other.TypeCode == typeCodeBit
+	return i.AreaCode == other.AreaCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		isBit == otherIsBit &&
+		i.Bit == other.Bit &&
+		len(i.Data) == len(other.Data)
+}
+
 // sameRead reports whether two items read the same bytes: the same area, block,
 // offset, bit, type code, amount and buffer size.
 func (i dataItem) sameRead(other dataItem) bool {
@@ -124,7 +176,7 @@ func parseReadItem(address string) (readItem, error) {
 		return readItem{}, err
 	}
 
-	return readItem{address: address, location: address, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
+	return readItem{address: address, location: address, oldFormat: true, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
 }
 
 // compatibilityFlags is the set of compatibility flags the s7comm input
@@ -232,6 +284,10 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 	parsedAddresses, err := parseAddresses(addresses)
 	if err != nil {
 		return nil, err
+	}
+	parsedAddresses, replaced := dropReplacedOldAddresses(parsedAddresses)
+	for _, r := range replaced {
+		mgr.Logger().Warnf("Address %q is not read: the unified address %q reads the same bytes and replaces it. Remove %q from the addresses.", r.old, r.unified, r.old)
 	}
 
 	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())

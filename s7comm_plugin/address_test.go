@@ -15,10 +15,14 @@
 package s7comm_plugin
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
 var _ = Describe("Siemens addresses", func() {
@@ -207,11 +211,31 @@ var _ = Describe("Siemens addresses", func() {
 		Expect(err).To(MatchError(`duplicate address "DB1.DBW0:type=Int"`))
 	})
 
-	It("reads the same bytes in the old and the unified format, which send two s7_address values", func() {
-		_, err := parseAddresses([]string{"DB1.W0", "DB1.DBW0"})
+	DescribeTable("an address in the old format that a unified address replaces is dropped",
+		func(addresses []string, wantKept []string, wantReplaced []replacedAddress) {
+			parsed, err := parseAddresses(addresses)
+			Expect(err).NotTo(HaveOccurred())
 
-		Expect(err).NotTo(HaveOccurred())
-	})
+			kept, replaced := dropReplacedOldAddresses(parsed)
+
+			var gotKept []string
+			for _, r := range kept {
+				gotKept = append(gotKept, r.address)
+			}
+			Expect(gotKept).To(Equal(wantKept))
+			Expect(replaced).To(Equal(wantReplaced))
+		},
+		Entry("the same word", []string{"DB1.W0", "DB1.DBW0"}, []string{"DB1.DBW0"}, []replacedAddress{{old: "DB1.W0", unified: "DB1.DBW0"}}),
+		Entry("the same bytes as another type", []string{"DB1.I0", "DB1.DBW0"}, []string{"DB1.DBW0"}, []replacedAddress{{old: "DB1.I0", unified: "DB1.DBW0"}}),
+		Entry("the same byte, after the unified address", []string{"DB1.DBB0", "DB1.B0"}, []string{"DB1.DBB0"}, []replacedAddress{{old: "DB1.B0", unified: "DB1.DBB0"}}),
+		Entry("the same bit", []string{"MK.X0.1", "M0.1"}, []string{"M0.1"}, []replacedAddress{{old: "MK.X0.1", unified: "M0.1"}}),
+		Entry("the same string", []string{"DB1.S0.10", "DB1.DBB0:type=String[10]"}, []string{"DB1.DBB0:type=String[10]"}, []replacedAddress{{old: "DB1.S0.10", unified: "DB1.DBB0:type=String[10]"}}),
+		Entry("a byte that only overlaps a double word, kept", []string{"DB1.DW0", "DB1.DBB0"}, []string{"DB1.DW0", "DB1.DBB0"}, nil),
+		Entry("another bit of the same byte, kept", []string{"MK.X0.2", "M0.1"}, []string{"MK.X0.2", "M0.1"}, nil),
+		Entry("another block, kept", []string{"DB2.W0", "DB1.DBW0"}, []string{"DB2.W0", "DB1.DBW0"}, nil),
+		Entry("a timer, kept, since T.W3 reads timer 24 without the flag", []string{"T.W3", "T3"}, []string{"T.W3", "T3"}, nil),
+		Entry("two old addresses alone, kept", []string{"DB1.W0", "DB1.I0"}, []string{"DB1.W0", "DB1.I0"}, nil),
+	)
 
 	DescribeTable("an address that parses",
 		func(address string) {
@@ -301,5 +325,25 @@ var _ = Describe("Siemens addresses", func() {
 		Expect(gotPayloads).To(Equal([]string{"258", "772"}))
 		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB1.DBW0"}))
 		Expect(gotUnified).To(Equal(addresses))
+	})
+})
+
+var _ = Describe("an input with an old address that a unified address replaces", func() {
+	It("reads the unified address only and warns once, naming both", func() {
+		var logs bytes.Buffer
+		logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		conf, err := configSpec.ParseYAML("tcpDevice: plc.local\naddresses: [DB1.W0, DB1.DBW0, MW2]\n", nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		in, err := newInput(conf, service.MockResources(service.MockResourcesOptUseLogger(logger)))
+		Expect(err).NotTo(HaveOccurred())
+
+		var addresses []string
+		for _, r := range in.addresses {
+			addresses = append(addresses, r.address)
+		}
+		Expect(addresses).To(Equal([]string{"DB1.DBW0", "MW2"}))
+		Expect(strings.Count(logs.String(), "level=WARN")).To(Equal(1))
+		Expect(logs.String()).To(ContainSubstring(`Address \"DB1.W0\" is not read: the unified address \"DB1.DBW0\" reads the same bytes`))
 	})
 })
