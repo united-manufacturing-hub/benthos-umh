@@ -105,12 +105,6 @@ func waitTimeout(ms float64) (time.Duration, error) {
 	if ms < 0 {
 		return 0, fmt.Errorf("was given a negative timeout of %v ms", ms)
 	}
-	// A timeout that converts to no nanoseconds, 0 or a fraction below
-	// one, ends the wait before its first read: the wait would time out
-	// without ever looking at the machine.
-	if millis(ms) <= 0 {
-		return 0, fmt.Errorf("was given a timeout of %v ms: it must be at least 1ns", ms)
-	}
 	// A wait_until watches a machine confirm one instruction, so a timeout
 	// over MaxInterval is a unit mistake far more often than an intention,
 	// and taking it at face value holds a message on a machine for an hour
@@ -127,7 +121,14 @@ func waitTimeout(ms float64) (time.Duration, error) {
 			"was given a timeout of %.0f ms, longer than the %v a handshake is allowed: check the units -- this is milliseconds",
 			ms, MaxInterval)
 	}
-	return millis(ms), nil
+	// A timeout that converts to no nanoseconds, 0 or a fraction below one,
+	// ends the wait before its first read: the wait would time out without
+	// ever looking at the machine. It converts only here, below the bound.
+	d := millis(ms)
+	if d <= 0 {
+		return 0, fmt.Errorf("was given a timeout of %v ms: it must be at least 1ns", ms)
+	}
+	return d, nil
 }
 
 // pollInterval converts a call's pollMs option, the pause between two
