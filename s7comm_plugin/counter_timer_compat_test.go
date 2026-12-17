@@ -105,6 +105,16 @@ var _ = Describe("correct_counter_timer_reads compatibility flag", func() {
 
 		Expect(logs).NotTo(ContainSubstring("level=WARN"))
 	})
+
+	It("warns about a counter or timer read as another type, which the flag does not correct, with the flag on or off", func() {
+		for _, block := range []string{"", "compatibility:\n  correct_counter_timer_reads: true\n"} {
+			transports, logs := parseInput("[C.DW5, T.DI3, C.B0, C.W5]", block)
+
+			Expect(transports["C.DW5"]).To(Equal(typeCodeDWord))
+			Expect(logs).To(ContainSubstring("does not change that: C.DW5 reads counter 40, T.DI3 reads timer 24."))
+			Expect(logs).NotTo(ContainSubstring("C.B0 reads"))
+		}
+	})
 })
 
 var _ = Describe("compatibility field in the published s7comm schema", func() {
