@@ -523,10 +523,12 @@ func TestWrite_AnAddressWithExtraPlainFieldsStillParses(t *testing.T) {
 	}
 }
 
-// The plain data the script passes still reaches the binding unchanged: a
-// string, a bool, a number, a BigInt, an object and an array cross in write
-// and in call_method's inputs as the plain Go types of the copy. The copy
-// copies; it does not convert. bigint_test.go pins a 64-bit integer's
+// The plain data the script passes still reaches the binding: a string, a
+// bool, a number, a BigInt, an object and an array cross in write and in
+// call_method's inputs as the plain Go types of the copy, and a value goja
+// exports as plain data keeps its export shape -- a Symbol its description
+// string, a Map its [key, value] pairs, a RegExp an empty map, an invalid
+// Date nil -- as Write's doc lists. bigint_test.go pins a 64-bit integer's
 // exactness.
 func TestWriteAndCallMethod_PlainDataStillReachesTheBinding(t *testing.T) {
 	caller := &fakeCaller{fakeBinding: fakeBinding{}, outputs: []any{}}
@@ -539,7 +541,11 @@ func TestWriteAndCallMethod_PlainDataStillReachesTheBinding(t *testing.T) {
 			opcua.write({nodeId: "Big"}, 9007199254740993n);
 			opcua.write({nodeId: "Obj"}, {a: 1, list: [2, "x"]});
 			opcua.write({nodeId: "Arr"}, [1, "two", {k: 3.5}]);
-			opcua.call_method({nodeId: "Method"}, ["text", true, 7, 1.5, 9007199254740993n, {a: 1, list: [2, "x"]}, [1, "two", {k: 3.5}]]);
+			opcua.write({nodeId: "Sym"}, Symbol("desc"));
+			opcua.write({nodeId: "Map"}, new Map([["a", 1], [2, "b"]]));
+			opcua.write({nodeId: "Rx"}, /ab+c/g);
+			opcua.write({nodeId: "BadDate"}, new Date("no"));
+			opcua.call_method({nodeId: "Method"}, ["text", true, 7, 1.5, 9007199254740993n, {a: 1, list: [2, "x"]}, [1, "two", {k: 3.5}], Symbol("desc"), new Map([["a", 1], [2, "b"]]), /ab+c/g, new Date("no")]);
 			return opcua.success({});
 		`
 	})
@@ -557,7 +563,11 @@ func TestWriteAndCallMethod_PlainDataStillReachesTheBinding(t *testing.T) {
 		"write Big=9007199254740993",
 		"write Obj=map[a:1 list:[2 x]]",
 		"write Arr=[1 two map[k:3.5]]",
-		"call Method([text true 7 1.5 9007199254740993 map[a:1 list:[2 x]] [1 two map[k:3.5]]])",
+		"write Sym=desc",
+		"write Map=[[a 1] [2 b]]",
+		"write Rx=map[]",
+		"write BadDate=<nil>",
+		"call Method([text true 7 1.5 9007199254740993 map[a:1 list:[2 x]] [1 two map[k:3.5]] desc [[a 1] [2 b]] map[] <nil>])",
 	}
 	if !slices.Equal(ops, want) {
 		t.Fatalf("the machine was sent %v, want %v", ops, want)
@@ -566,10 +576,14 @@ func TestWriteAndCallMethod_PlainDataStillReachesTheBinding(t *testing.T) {
 	caller.mu.Lock()
 	in := caller.lastCall
 	caller.mu.Unlock()
+	mapPairs := []any{[]any{"a", int64(1)}, []any{int64(2), "b"}}
 	wantInputs := []any{
 		"text", true, int64(7), float64(1.5), bigInt(t, twoTo53Plus1),
 		map[string]any{"a": int64(1), "list": []any{int64(2), "x"}},
 		[]any{int64(1), "two", map[string]any{"k": float64(3.5)}},
+		"desc", mapPairs,
+		map[string]any{},
+		nil,
 	}
 	if !reflect.DeepEqual(in, wantInputs) {
 		t.Fatalf("the method was given %#v, want %#v", in, wantInputs)

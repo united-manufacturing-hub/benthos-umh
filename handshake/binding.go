@@ -61,16 +61,22 @@ type Binding[UnifiedAddress any] interface {
 	// live JavaScript object: nil, a bool, a string, an int64 or a float64 (a
 	// JavaScript number), a *big.Int (a BigInt), a time.Time (a Date), a
 	// map[string]any (a plain object) or a []any (an array), nested as deeply as
-	// the script built it; a typed array is a []any of its own plain scalars. A
-	// value that is none of those -- a function, a Promise, a Proxy, an
-	// ArrayBuffer -- or that is too large, too deep or self-containing to copy, is
-	// refused as a TypeError before the machine is asked.
+	// the script built it. A value goja exports as plain data keeps its exported
+	// shape: a Symbol is its description string, a Map a []any of [key, value]
+	// pairs, a Set a []any of its values, a RegExp, an Error, a WeakMap, a WeakSet,
+	// a DataView or a boxed String an empty map, an invalid Date nil, and a typed
+	// array a []any of its elements in the array's element Go type (uint8, float32,
+	// the raw uint16 bits of a Float16Array, the int64 of a BigInt64Array). A
+	// binding that needs a scalar refuses a map or a slice. A function, a Promise,
+	// a Proxy, an ArrayBuffer, a value that contains itself or one whose copy is
+	// too large or too deep is refused as a TypeError before the machine is asked.
 	//
 	// A JavaScript number beyond ±(2^53−1) may already be rounded. A binding
 	// writing to a 64-bit integer type therefore refuses a float64 beyond that
-	// range as ErrPersistent, and takes a *big.Int. The engine cannot refuse it:
-	// only the binding knows the target type, and the same float64 is a valid
-	// LREAL.
+	// range as ErrPersistent, and takes a *big.Int -- or an int64, which a
+	// BigInt64Array element arrives as and which is exact beyond that range. The
+	// engine cannot refuse it: only the binding knows the target type, and the
+	// same float64 is a valid LREAL.
 	Write(ctx context.Context, address UnifiedAddress, value any) error
 
 	// Describe renders an address for an error message, in the binding's own notation.
@@ -82,9 +88,10 @@ type Binding[UnifiedAddress any] interface {
 // without methods implements nothing rather than a method that always refuses.
 type Caller[UnifiedAddress any] interface {
 	// Call invokes the method at address with inputs, and returns nil only when
-	// the machine ran it. Each input is a value as Write receives: a copy of the
-	// plain data the script passed. inputs is nil when the script passed none,
-	// and a refused input is a TypeError before the machine is asked.
+	// the machine ran it. Each input is a value as Write receives: a copy of
+	// what the script passed, in goja's export shapes. inputs is nil when the
+	// script passed none, and a refused input is a TypeError before the machine
+	// is asked.
 	Call(ctx context.Context, address UnifiedAddress, inputs []any) (CallResponse, error)
 }
 
