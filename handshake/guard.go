@@ -44,9 +44,9 @@ func (e *BindingPanicError) Error() string {
 	return fmt.Sprintf("the binding panicked during %s: %v", e.Op, e.Value)
 }
 
-// A ScriptPanicError reports a panic that unwound out of the script's run
-// from Go code the script reached, which is a bug on the engine's side of
-// the seam rather than a fault the script can be blamed for. Stack is the Go
+// A ScriptPanicError reports a Go panic, outside the binding, that unwound
+// out of the script's run. A script's own mistakes are JavaScript errors,
+// not panics, so this is a bug in the engine's Go code. Stack is the Go
 // stack the panic was raised on; see BindingPanicError for how to log it.
 type ScriptPanicError struct {
 	// Value is the value the panic carried.
@@ -56,7 +56,7 @@ type ScriptPanicError struct {
 }
 
 func (e *ScriptPanicError) Error() string {
-	return fmt.Sprintf("the script panicked: %v", e.Value)
+	return fmt.Sprintf("the engine panicked while running the script: %v", e.Value)
 }
 
 // A bindingPanic is a panic that escaped one call into the binding, with the

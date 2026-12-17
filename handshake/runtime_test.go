@@ -535,7 +535,7 @@ func TestCallMethod_ACallUnderAnEndedTransactionIsRefused(t *testing.T) {
 
 // A panic from Go code the script called -- here a global bound straight
 // into the runtime, in the engine the plumbing a native entry runs -- is
-// recovered as the script's fault, with the stack for the log, and the
+// recovered as an engine bug, with the stack for the log, and the
 // watcher that interrupts the VM on ctx must still stop. Under a ctx that
 // is never done, as an unbudgeted cleanup's is, a skipped stop leaks one
 // goroutine per run.
@@ -553,8 +553,8 @@ func TestRuntime_APanicFromScriptSideGoCodeDoesNotLeakTheWatcher(t *testing.T) {
 		if !errors.As(runErr, &sp) {
 			t.Fatalf("the panic must come back as the script's, got %v", runErr)
 		}
-		if !strings.HasPrefix(sp.Error(), "the script panicked: script-side Go code blew up") {
-			t.Fatalf("Err must say the script panicked, got %q", sp.Error())
+		if !strings.HasPrefix(sp.Error(), "the engine panicked while running the script: script-side Go code blew up") {
+			t.Fatalf("Err must say the engine panicked while running the script, got %q", sp.Error())
 		}
 		if !strings.Contains(string(sp.Stack), "TestRuntime_APanicFromScriptSideGoCodeDoesNotLeakTheWatcher") {
 			t.Fatalf("the stack must show where the panic was raised, got:\n%s", sp.Stack)
