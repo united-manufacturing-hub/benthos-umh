@@ -212,6 +212,14 @@ func TestConfig_ValidateRefusesAnUnbudgetedCleanup(t *testing.T) {
 			t.Fatalf("an empty cleanup block needs no deadline: %v", err)
 		}
 	})
+	t.Run("the same block with a budget is accepted", func(t *testing.T) {
+		// The positive control: the budget, not the block, is what the
+		// refusal was about, so New takes the config at deploy.
+		// validConfig budgets MaxOnErrorRuntime.
+		newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.OnError = `opcua.write({nodeId: "Apply"}, false);`
+		})
+	})
 }
 
 // A configuration whose literal waits do not clear the script deadline

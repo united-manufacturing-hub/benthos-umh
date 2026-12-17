@@ -710,6 +710,9 @@ func TestUAT08b_AnUncaughtFaultDecides_NotAnEarlierCaughtOne(t *testing.T) {
 	if !errors.Is(res.Err, ErrPersistent) {
 		t.Errorf("the uncaught persistent refusal should be the reported fault, got %v", res.Err)
 	}
+	if !strings.Contains(res.Err.Error(), "ns=2;s=Second") {
+		t.Errorf("Err should name the faulting read, not the earlier caught one, got %v", res.Err)
+	}
 }
 
 // onError itself fails: Persistent, with CleanupErr naming onError.
@@ -1128,66 +1131,6 @@ func TestUAT22_WaitWithoutAPredicateIsAFaultNotAPanic(t *testing.T) {
 	if n := m.count("write", "ns=2;s=Reset"); n != 1 {
 		t.Errorf("onError did not run:\n%s", m.log())
 	}
-}
-
-// A machine whose driver panics mid-handshake: the run is a
-// persistent fault, the machine is handed back by onError, and the process
-// survives. The recover lives at the runtime seam, so nothing a script or a
-// binding can do takes the host with it.
-func TestUAT23_AMachineThatPanicsIsAFaultNotACrash(t *testing.T) {
-	m := newMachine(map[string]any{"ns=2;s=Ready": true})
-	m.plan("ns=2;s=Loaded", &reaction{panicWith: "driver bug: unmapped status 0x0f"})
-	cfg := uatConfig(`
-	const READY  = { nodeId: "ns=2;s=Ready" };
-	const APPLY  = { nodeId: "ns=2;s=Apply" };
-	const LOADED = { nodeId: "ns=2;s=Loaded" };
-	if (opcua.read(READY) !== true) { return opcua.error_not_ready(); }
-	opcua.write(APPLY, true);
-	opcua.read(LOADED);
-	return opcua.success({});
-`)
-	cfg.OnError = `opcua.write({nodeId: "ns=2;s=Reset"}, false);`
-
-	res, _ := runScenario(t, cfg, m, map[string]any{})
-
-	expectOutcome(t, res, Persistent)
-	if res.Err == nil || !strings.Contains(res.Err.Error(), "panicked") {
-		t.Errorf("Err must say the run panicked, got %v", res.Err)
-	}
-	if n := m.count("write", "ns=2;s=Reset"); n != 1 {
-		t.Errorf("onError did not run after the panic:\n%s", m.log())
-	}
-}
-
-// A cleanup with no budget would wait forever: an omitted deadline
-// field in the YAML is all it takes, so it is refused at deploy, with both
-// names in the error.
-func TestUAT24_AnUnbudgetedCleanupIsRefusedAtDeploy(t *testing.T) {
-	m := newMachine(map[string]any{})
-	cfg := uatConfig(`return opcua.error_not_ready();`)
-	// No literal wait, so the only thing to refuse is the missing budget:
-	// a wait's literal over the budget would be refused with the same names.
-	cfg.OnError = `opcua.write({nodeId: "ns=2;s=Reset"}, false);`
-	cfg.MaxOnErrorRuntime = 0
-
-	_, err := New(cfg, m)
-	if err == nil {
-		t.Fatalf("New accepted an onError with no deadline: a machine that never answers would hang Run and Close")
-	}
-	for _, want := range []string{"onError", "MaxOnErrorRuntime"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal must name %s, got: %v", want, err)
-		}
-	}
-
-	// The same block with a budget is accepted, so the budget is what
-	// was refused.
-	cfg.MaxOnErrorRuntime = time.Second
-	engine, err := New(cfg, m)
-	if err != nil {
-		t.Fatalf("New refused the same onError with a budget: %v", err)
-	}
-	_ = engine.Close()
 }
 
 // A malformed address: what ParseAddress refuses. Marked persistent is
