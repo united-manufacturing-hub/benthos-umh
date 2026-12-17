@@ -50,8 +50,10 @@ const (
 // opcua.wait_until, opcua["wait_until"], or an optional call of either
 // -- matched by name alone, so a script's own wait_until method counts
 // too. A timeout counts when it is a number literal, with or without a
-// unary plus; anything else is computed, a person's to check. The sum
-// saturates at maxLiteralWait rather than wrapping.
+// unary plus; anything else is computed, a person's to check. A call
+// without a literal timeout counts as nothing here; a missing timeout
+// is refused when the wait runs (newWait). The sum saturates at
+// maxLiteralWait rather than wrapping.
 func literalWaitTotal(tree *ast.Program) time.Duration {
 	total := time.Duration(0)
 	for _, call := range waitCalls(tree) {

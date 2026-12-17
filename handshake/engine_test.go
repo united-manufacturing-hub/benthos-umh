@@ -966,6 +966,32 @@ func TestLiteralWaitScanner_AnEmptyTimeoutIsNotALiteralWait(t *testing.T) {
 	}
 }
 
+// A wait_until with no timeout at all is not a literal wait either, so
+// Validate accepts the script and leaves the refusal to the wait that
+// runs: Persistent, "needs a timeout", without reading the machine.
+func TestLiteralWaitScanner_AMissingTimeoutIsLeftToRunTime(t *testing.T) {
+	cfg := validConfig()
+	cfg.MaxScriptRuntime = 500 * time.Millisecond
+	cfg.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true); return opcua.success({});`
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate refused a script whose wait_until has no timeout: %v", err)
+	}
+
+	b := &fakeBinding{values: map[string]any{"Loaded": true}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.MaxScriptRuntime = 500 * time.Millisecond
+		c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true); return opcua.success({});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Persistent || res.Err == nil ||
+		!strings.Contains(res.Err.Error(), "timeout") || !strings.Contains(res.Err.Error(), "needs a timeout") {
+		t.Fatalf("outcome %v, err %v: want the missing timeout refused at run time", res.Outcome, res.Err)
+	}
+	if n := b.count("read Loaded"); n != 0 {
+		t.Fatalf("the refused wait read the machine %d time(s)", n)
+	}
+}
+
 // A wait in a var declaration is reached twice in goja's tree, once in the
 // function body and once in its declaration list, and counts once.
 func TestLiteralWaitScanner_AWaitInAVarDeclarationCountsOnce(t *testing.T) {
