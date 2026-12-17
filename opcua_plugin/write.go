@@ -694,12 +694,14 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 		return fmt.Errorf("handshake interrupted because the output is stopping: %w", result.Err)
 	}
 	if result.Outcome != handshake.Delivered {
+		logPanicStack(o.Log, result.Err)
 		return &handshake.OutcomeError{Outcome: result.Outcome, Err: result.Err, CleanupErr: result.CleanupErr}
 	}
 	// The machine has the write request and acted on it. A cleanup that did
 	// not finish does not change that; the flow is told, not asked to run the
 	// message again.
 	if result.CleanupErr != nil {
+		logPanicStack(o.Log, result.CleanupErr)
 		o.Log.Warnf("handshake delivered, but onSuccess did not finish: %v", result.CleanupErr)
 	}
 	// The script's result is the message's answer. A delivered run hands it
@@ -717,6 +719,24 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	}
 	_ = resp.AddSyncResponse()
 	return nil
+}
+
+// logPanicStack logs the Go stack a panic left in a run's error, a bug in
+// this bridge's own code rather than a script fault. The run's error is one
+// line, for a customer's log; the stack is for whoever debugs the bug, so it
+// goes to the log at error level the moment the run reports it.
+func logPanicStack(log *service.Logger, err error) {
+	if log == nil {
+		return
+	}
+	var bindingPanic *handshake.BindingPanicError
+	var scriptPanic *handshake.ScriptPanicError
+	switch {
+	case errors.As(err, &bindingPanic):
+		log.Errorf("%v\n%s", bindingPanic, bindingPanic.Stack)
+	case errors.As(err, &scriptPanic):
+		log.Errorf("%v\n%s", scriptPanic, scriptPanic.Stack)
+	}
 }
 
 // convertToVariant converts a value to an OPC UA variant with a specified type
