@@ -344,6 +344,9 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 	if overlaps := overlappingAddresses(parsedAddresses); len(overlaps) > 0 {
 		mgr.Logger().Warnf("These addresses read some of the same memory, and each publishes its own value: %s. Remove one of each pair unless you need both tags.", strings.Join(overlaps, "; "))
 	}
+	if reads := uncorrectedCounterTimerReads(parsedAddresses); len(reads) > 0 {
+		mgr.Logger().Warnf("These addresses read a different counter or timer than they name, and compatibility.correct_counter_timer_reads does not change that: %s. Read a counter or timer as W or I, for example C.W5.", strings.Join(reads, ", "))
+	}
 
 	m := &input{
 		conn:             connection,
