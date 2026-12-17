@@ -172,11 +172,8 @@ func (e *Engine[UnifiedAddress]) pollUntil(rs *runState, w waitCall[UnifiedAddre
 
 	// Each read is bounded by the wait's own end, not the run's deadline,
 	// so a read that starts near the end and overruns ends the wait as a
-	// transient timeout rather than letting the run's deadline stop the
-	// script, which would be persistent. The bound is exact; skipping a
-	// read because the previous one was slow would end a wait early on a
-	// machine whose first read after a connect is slow and whose second
-	// read is ready.
+	// transient timeout rather than as a persistent deadline stop. The
+	// bound is exact.
 	waitEnds := start.Add(timeout)
 	// The last read that answered without a reading, so a wait that runs out
 	// names what the machine kept saying instead of only how long it took.

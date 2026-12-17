@@ -26,28 +26,14 @@ import (
 // Whether the machine got the data is decided here; the cleanup that runs
 // afterwards can only make a failure persistent.
 //
-// The order of the cases is the precedence, and its exception is the
-// endings that declare a fact about the machine: a success, the
-// machine's own confirmation, and a transient ending, the script's
-// declaration that the machine is ready to be asked again. Such a
-// declaration outranks the context when the ending's own throw stopped
-// the script, because a fact about the machine outranks a fact about
-// our own process once the machine fact exists. A deadline that lands
-// in the same instant behaves the same way: the ending's throw, not
-// the clock, is what stopped the script. The throw must be what
-// stopped it (errors.Is(runErr, errEnded)): a script that merely caught
-// the ending carried on, and the clock that stopped that run still
-// decides. A wait timeout declares nothing about the machine: it is a
-// fact about the clock, not the machine, so the context case decides
-// it. The context decides every run without a declared fact: a run
-// whose own clock ran out is never a delivery, however it ended on
-// the way -- the ending functions abort by throwing, a throw is
-// catchable, and an ending decides the outcome only when the script
-// stopped for it. Below that, an explicit ending outranks a binding
-// fault, because a script that reached an ending caught whatever
-// failed and chose how to finish. A fault decides the outcome on its
-// own only when the script did not catch it, that is, when the run's
-// error carries it.
+// The case order is the precedence. success, error_not_ready and
+// error_transient declare a fact about the machine, so they outrank a
+// dead context, but only when the ending's own throw stopped the script
+// (errors.Is(runErr, errEnded)): a script that caught the ending carried
+// on, and the context decides. A wait timeout declares nothing about the
+// machine, so the context decides it. Below the context, an ending
+// outranks a fault, and a fault decides the outcome only when the script
+// did not catch it, that is, when the run's error carries it.
 func classify(ctx context.Context, rs *runState, runErr error) Result {
 	switch {
 	case rs.end == endSuccess && (errors.Is(runErr, errEnded) || ctx.Err() == nil):

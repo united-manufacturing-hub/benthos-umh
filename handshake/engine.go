@@ -67,18 +67,12 @@ func (rs *runState) finish(end ending, detail any) bool {
 }
 
 // fail returns the *fault a failed binding operation throws into the
-// script. Result.Err wraps the binding's error, so a caller can inspect it
-// with errors.Is and errors.As; which fault decides the outcome is
-// classify's question.
-//
-// The operation is also recorded, to name it in the message of a run its
-// deadline stopped, but only when the binding's error is the run's clock
-// running out: that is the operation the deadline cut off. Any other fault
-// is either in the run's error, if the script did not catch it, or caught,
-// and a caught fault must not explain a stop it had no part in, nor make
-// errors.Is find the binding's error in a deadline's Result.Err. Checking
-// the clock alone is not enough: it can run out after the binding returned
-// a fault of its own and before fail runs, such as during Describe.
+// script. Result.Err wraps the binding's error, so a caller can inspect
+// it with errors.Is and errors.As. The operation is also recorded, to
+// name it in the message of a run its deadline stopped, but only when the
+// binding's error is the run's clock running out: the clock can run out
+// after the binding returned a fault of its own, so the error, not the
+// clock alone, identifies the operation the deadline cut off.
 func (rs *runState) fail(where string, err error) error {
 	if ctxErr := rs.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		rs.opErr = err
@@ -118,21 +112,12 @@ func (rs *runState) failMutating(where string, err error) {
 // cleanupEvidence records a failure that surfaced at one of a cleanup
 // block's dispatch entries (see namespace) as evidence that the block did
 // not hand the machine back. In the script, where rs.cleanup is false, it
-// does nothing: the script's outcome is classified from its own endings and
-// faults.
-//
-// errEnded is not evidence: it is the engine declining to touch the machine
-// after the run has ended, not the machine refusing. The read entry calls
-// cleanupEvidence only for a read the block's budget cut off: a read cannot
-// change the machine, so a cleanup may probe, catch the refusal and carry
-// on, but a block that ran out of time did not do what came after. A read
-// inside a
-// wait_until is evidence, because its error surfaces at the wait's entry:
-// the wait was abandoned, so the work the block meant to do after it never
-// ran.
-//
-// The failure is named by the fault the operation recorded for this error,
-// such as "write ns=2;s=Reset", or else by op, the entry the block called.
+// does nothing: the script's outcome is classified from its own endings
+// and faults. errEnded is not evidence: it is the engine declining to
+// touch the machine after the run has ended, not the machine refusing.
+// The failure is named by the fault the operation recorded for this
+// error, such as "write ns=2;s=Reset", or else by op, the entry the block
+// called.
 func (rs *runState) cleanupEvidence(op string, err error) {
 	if err == nil || !rs.cleanup || errors.Is(err, errEnded) {
 		return
@@ -233,8 +218,7 @@ func (c Config) Validate() error {
 	return err
 }
 
-// compileBlocks validates the configuration and returns its compiled blocks, so
-// New compiles each block once rather than once to validate and again to run.
+// compileBlocks validates the configuration and returns its compiled blocks.
 func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 	if err := c.checkBudgets(); err != nil {
 		return nil, err
@@ -312,7 +296,7 @@ func (c Config) checkBudgets() error {
 		// bridge that looks healthy and delivers nothing.
 		if block.budget > MaxInterval {
 			return fmt.Errorf(
-				"%s is %v, longer than the %v a handshake is allowed: a budget this long is a unit mistake far more often than an intention, and a message would sit on the machine that long before anyone learned it failed",
+				"%s is %v, longer than the %v a handshake is allowed",
 				block.budgetName, block.budget, MaxInterval)
 		}
 	}
