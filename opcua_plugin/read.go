@@ -70,7 +70,7 @@ var OPCUAConfigSpec = OPCUAConnectionConfigSpec.
 		Optional().
 		Advanced().
 		Examples(0.0, 100.0, 1000.0)).
-	Field(compatibility.Field())
+	Field(compatibilityFlags.Field())
 
 func ParseNodeIDs(incomingNodes []string) []*ua.NodeID {
 	// Parse all nodeIDs to validate them.
@@ -97,7 +97,7 @@ func newOPCUAInput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAIn
 	}
 
 	// Compatibility flags: read them here, where a logger is available.
-	compatFlags, err := compatibility.Parse(conf, mgr.Logger())
+	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +151,7 @@ func newOPCUAInput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAIn
 		NodeIDs:                      parsedNodeIDs,
 		SubscribeEnabled:             subscribeEnabled,
 		UseHeartbeat:                 useHeartbeat,
-		CorrectTagPath:               compatFlags.Enabled(correctTagPath),
+		CorrectTagPath:               flags.Enabled(correctTagPath),
 		LastHeartbeatMessageReceived: atomic.Uint32{},
 		LastMessageReceived:          atomic.Uint32{},
 		HeartbeatManualSubscribed:    false,

@@ -15,10 +15,14 @@
 package s7comm_plugin
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/redpanda-data/benthos/v4/public/service"
 )
 
 var _ = Describe("Siemens addresses", func() {
@@ -75,7 +79,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a colon with nothing after it", "DB5.DBW2:", "nothing after the colon"),
 		Entry("a counter, left out until its BCD coding is verified", "C5", "use the old format C.W5"),
 		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer is read as a Word or with type=S5Time"),
-		Entry("lowercase area and size letters, which neither format accepts", "db1.dbw0", "areas and size letters in capitals"),
+		Entry("lowercase letters in the old format, which takes capitals only", "db1.w0", "nor an address in the old format"),
 		Entry("a percent sign on a merker", "%MW12", "remove the %"),
 		Entry("an unknown type", "DB5.DBW2:type=Foo", `unknown type "Foo"`),
 		Entry("a type that is not supported, with the type to use instead", "DB5.DBW2:type=UInt", "use Word"),
@@ -89,13 +93,18 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("a length on a type without one", "DB5.DBW2:type=Int[2]", "takes no length"),
 		Entry("a bit without a bit number", "DB5.DBX0", "needs a bit number"),
 		Entry("a bit number above 7", "DB5.DBX0.8", "bit 0 to 7"),
-		Entry("a bit number on a word", "DB5.DBW0.1", "only a bit address"),
+		Entry("a bit number on a word, with a data block bit address that parses", "DB5.DBW0.1", "such as DB5.DBX0.1"),
+		Entry("a bit number on a merker word, with a merker bit address that parses", "MW0.1", "such as M12.5"),
+		Entry("a WString longer than 16382", "DB5.DBB2:type=WString[16383]", "1 to 16382"),
+		Entry("a WString of length 0", "DB5.DBB2:type=WString[0]", "1 to 16382"),
+		Entry("a String length too large for an int", "DB5.DBB2:type=String[99999999999999999999]", "1 to 254"),
+		Entry("a timer number too large for an int", "T99999999999999999999", "invalid offset"),
 		Entry("a type on a bit that is not Bool", "DB5.DBX0.1:type=Int", "Int is 2 bytes, use DBW"),
 		Entry("a merker without size letter and without bit", "M10", "needs a bit number"),
 		Entry("an unknown option", "DB5.DBW2:scale=2", `unknown option "scale"`),
 		Entry("an option without a value", "DB5.DBW2:type", `option "type" needs a value`),
 		Entry("the same option twice", "DB5.DBW2:type=Int:type=Word", `option "type" is given twice`),
-		Entry("an option on an address in the old format", "DB5.W2:type=Int", `"DB5.W2" is not a Siemens address`),
+		Entry("an option on an address in the old format, with its unified address", "DB5.W2:type=Int", `"DB5.W2" is an address in the old format and cannot take options; its unified address is "DB5.DBW2"`),
 		Entry("an option on an address no format reads", "MX0.1:type=Bool", `"MX0.1" is not a Siemens address`),
 		Entry("a block number too large for an int", "DB99999999999999999999.DBW0", "invalid DB number"),
 		Entry("an offset too large for an int", "DB5.DBW99999999999999999999", "invalid offset"),
@@ -139,6 +148,14 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("LDT, nanoseconds since 1970, as written on the office PLC", "DB1.DBB0:type=LDT", "18f03327ab268f40", "2026-12-11T12:34:56.789000000"),
 		Entry("DTL, as written on the office PLC", "DB1.DBB0:type=DTL", "07ea0c0b050c22382f072f40", "2026-12-11T12:34:56.789000000"),
 		Entry("a merker word as Int", "MW0:type=Int", "8000", int16(-32768)),
+		// Bytes that are no valid value are decoded as they are, not refused,
+		// as DT does: hours past 23 stay, BCD nibbles above 9 count as numbers,
+		// and the calendar carries a month past 12 into the next year.
+		Entry("TOD past 23:59, kept rather than refused", "DB1.DBD0:type=TOD", "ffffffff", "1193:02:47.295"),
+		Entry("LTOD at or above 2^63, kept positive", "DB1.DBB0:type=LTOD", "ffffffffffffffff", "5124095:34:33.709551615"),
+		Entry("S5Time whose digits are no valid BCD", "DB1.DBW0:type=S5Time", "ffff", int64(16650000)),
+		Entry("DTL with month 13, carried into January", "DB1.DBB0:type=DTL", "07ea0d0b050c22382f072f40", "2027-01-11T12:34:56.789000000"),
+		Entry("DTL of zeros, before year 1", "DB1.DBB0:type=DTL", "000000000000000000000000", "-0001-11-30T00:00:00.000000000"),
 	)
 
 	DescribeTable("an address in the old format gets a notice with its unified address",
@@ -182,12 +199,119 @@ var _ = Describe("Siemens addresses", func() {
 		Expect(notice).NotTo(ContainSubstring("use "))
 	})
 
-	It("reads the same bytes as two types, but not the same address twice", func() {
-		_, err := parseAddresses([]string{"DB1.DBW0", "DB1.DBW0:type=Int"})
-		Expect(err).NotTo(HaveOccurred())
+	It("refuses one location read as two types, which would send two values under one s7_address", func() {
+		_, err := parseAddresses([]string{"DB1.DBW0", "MW2", "DB1.DBW0:type=Int"})
 
-		_, err = parseAddresses([]string{"DB1.DBW0:type=Int", "DB1.DBW0:type=int"})
+		Expect(err).To(MatchError(`addresses "DB1.DBW0" and "DB1.DBW0:type=Int" read DB1.DBW0 as Word and as Int, and both would send s7_address "DB1.DBW0": keep one of them`))
+	})
+
+	It("refuses the same address twice, in any case", func() {
+		_, err := parseAddresses([]string{"DB1.DBW0:type=Int", "db1.dbw0:TYPE=int"})
+
 		Expect(err).To(MatchError(`duplicate address "DB1.DBW0:type=Int"`))
+	})
+
+	DescribeTable("an address in the old format that a unified address replaces is dropped",
+		func(addresses []string, wantKept []string, wantReplaced []replacedAddress) {
+			parsed, err := parseAddresses(addresses)
+			Expect(err).NotTo(HaveOccurred())
+
+			kept, replaced := dropReplacedOldAddresses(parsed)
+
+			var gotKept []string
+			for _, r := range kept {
+				gotKept = append(gotKept, r.address)
+			}
+			Expect(gotKept).To(Equal(wantKept))
+			Expect(replaced).To(Equal(wantReplaced))
+		},
+		Entry("the same word", []string{"DB1.W0", "DB1.DBW0"}, []string{"DB1.DBW0"}, []replacedAddress{{old: "DB1.W0", unified: "DB1.DBW0"}}),
+		Entry("the same bytes as another type", []string{"DB1.I0", "DB1.DBW0"}, []string{"DB1.DBW0"}, []replacedAddress{{old: "DB1.I0", unified: "DB1.DBW0"}}),
+		Entry("the same byte, after the unified address", []string{"DB1.DBB0", "DB1.B0"}, []string{"DB1.DBB0"}, []replacedAddress{{old: "DB1.B0", unified: "DB1.DBB0"}}),
+		Entry("the same bit", []string{"MK.X0.1", "M0.1"}, []string{"M0.1"}, []replacedAddress{{old: "MK.X0.1", unified: "M0.1"}}),
+		Entry("the same string", []string{"DB1.S0.10", "DB1.DBB0:type=String[10]"}, []string{"DB1.DBB0:type=String[10]"}, []replacedAddress{{old: "DB1.S0.10", unified: "DB1.DBB0:type=String[10]"}}),
+		Entry("a byte that only overlaps a double word, kept", []string{"DB1.DW0", "DB1.DBB0"}, []string{"DB1.DW0", "DB1.DBB0"}, nil),
+		Entry("another bit of the same byte, kept", []string{"MK.X0.2", "M0.1"}, []string{"MK.X0.2", "M0.1"}, nil),
+		Entry("another block, kept", []string{"DB2.W0", "DB1.DBW0"}, []string{"DB2.W0", "DB1.DBW0"}, nil),
+		Entry("a timer, kept, since T.W3 reads timer 24 without the flag", []string{"T.W3", "T3"}, []string{"T.W3", "T3"}, nil),
+		Entry("two old addresses alone, kept", []string{"DB1.W0", "DB1.I0"}, []string{"DB1.W0", "DB1.I0"}, nil),
+	)
+
+	DescribeTable("addresses that read some of the same memory are named in pairs",
+		func(addresses []string, correctCounterTimers bool, want []string) {
+			parsed, err := parseAddresses(addresses)
+			Expect(err).NotTo(HaveOccurred())
+			if correctCounterTimers {
+				useCounterTimerTransport(parsed)
+			}
+
+			Expect(overlappingAddresses(parsed)).To(Equal(want))
+		},
+		Entry("a byte inside a double word", []string{"DB1.DW0", "DB1.DBB0"}, false, []string{`"DB1.DW0" and "DB1.DBB0" overlap`}),
+		Entry("the last byte of a double word", []string{"DB1.DBD0", "DB1.DBB3"}, false, []string{`"DB1.DBD0" and "DB1.DBB3" overlap`}),
+		Entry("two words that share a byte", []string{"MW0", "MW1"}, false, []string{`"MW0" and "MW1" overlap`}),
+		Entry("a bit inside a byte", []string{"DB1.DBB0", "DB1.DBX0.7"}, false, []string{`"DB1.DBB0" and "DB1.DBX0.7" overlap`}),
+		Entry("two old addresses on the same bytes", []string{"DB1.W0", "DB1.I0"}, false, []string{`"DB1.W0" and "DB1.I0" read the same memory`}),
+		Entry("the same bit, old and unified", []string{"MK.X0.1", "M0.1"}, false, []string{`"MK.X0.1" and "M0.1" read the same memory`}),
+		Entry("a string and a byte inside it", []string{"DB1.DBB0:type=String[10]", "DB1.DBB11"}, false, []string{`"DB1.DBB0:type=String[10]" and "DB1.DBB11" overlap`}),
+		Entry("each pair once", []string{"DB1.DBD0", "DB1.DBW0", "DB1.DBB1"}, false, []string{
+			`"DB1.DBD0" and "DB1.DBW0" overlap`,
+			`"DB1.DBD0" and "DB1.DBB1" overlap`,
+			`"DB1.DBW0" and "DB1.DBB1" overlap`,
+		}),
+		Entry("T.W3 reads timer 24 without the flag", []string{"T.W3", "T24"}, false, []string{`"T.W3" and "T24" read the same memory`}),
+		Entry("T.W3 reads timer 3 with the flag", []string{"T.W3", "T3"}, true, []string{`"T.W3" and "T3" read the same memory`}),
+		Entry("one counter as a Word and as an Int", []string{"C.W5", "C.I5"}, false, []string{`"C.W5" and "C.I5" read the same memory`}),
+		Entry("adjacent words", []string{"MW0", "MW2"}, false, nil),
+		Entry("the string's last byte and the next one", []string{"DB1.DBB0:type=String[10]", "DB1.DBB12"}, false, nil),
+		Entry("two bits of one byte", []string{"M0.1", "M0.2"}, false, nil),
+		Entry("the same offset in two blocks", []string{"DB1.DBW0", "DB2.DBW0"}, false, nil),
+		Entry("the same offset in two areas", []string{"MW0", "IW0"}, false, nil),
+		Entry("T.W3 and timer 3 without the flag", []string{"T.W3", "T3"}, false, nil),
+	)
+
+	DescribeTable("an address that parses",
+		func(address string) {
+			_, err := parseAddresses([]string{address})
+			Expect(err).NotTo(HaveOccurred())
+		},
+		Entry("a String of its maximum length", "DB5.DBB2:type=String[254]"),
+		Entry("a WString of its maximum length", "DB5.DBB2:type=WString[16382]"),
+		Entry("Char", "DB5.DBB2:type=Char"),
+		Entry("a timer as Word", "T3:type=Word"),
+		Entry("lowercase area and size letters", "db5.dbw2"),
+		Entry("a lowercase merker with a lowercase option", "mw12:TYPE=int"),
+	)
+
+	DescribeTable("a unified address gives the location in capitals, its type, and whether type= was given",
+		func(address, location, typeName string, typeGiven bool, characters int) {
+			parsed, err := parseAddress(address)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(parsed.location).To(Equal(location))
+			Expect(parsed.typ.name).To(Equal(typeName))
+			Expect(parsed.typeGiven).To(Equal(typeGiven))
+			Expect(parsed.characters).To(Equal(characters))
+		},
+		Entry("a merker word without type=", "MW12", "MW12", "Word", false, 0),
+		Entry("a merker word with type=Word", "MW12:type=Word", "MW12", "Word", true, 0),
+		Entry("lowercase, with type=", "db5.dbd4:type=real", "DB5.DBD4", "Real", true, 0),
+		Entry("a String with its characters", "DB5.DBB20:type=String[20]", "DB5.DBB20", "String", true, 20),
+		Entry("a timer without type=", "T3", "T3", "Word", false, 0),
+		Entry("a timer as S5Time", "t3:type=S5Time", "T3", "S5Time", true, 0),
+	)
+
+	It("knows every type: it parses, and its value decodes", func() {
+		for key, typ := range dataTypes {
+			address := map[sizeLetter]string{sizeBit: "DB1.DBX0.0", sizeByte: "DB1.DBB0", sizeWord: "DB1.DBW0", sizeDouble: "DB1.DBD0"}[typ.letter] + ":type=" + key
+			if typ.maxLength > 0 {
+				address += "[4]"
+			}
+			parsed, err := parseAddresses([]string{address})
+			Expect(err).NotTo(HaveOccurred(), "type %s", key)
+			Expect(parsed[0].kind).To(Equal(typ.name), "type %s", key)
+			Expect(func() { parsed[0].decode(parsed[0].item.Data) }).NotTo(Panic(), "type %s", key)
+		}
 	})
 
 	It("reads old and Siemens addresses in one input, with the address without its options in s7_address", func() {
@@ -211,5 +335,62 @@ var _ = Describe("Siemens addresses", func() {
 		Expect(gotPayloads).To(Equal([]string{"258", "12:34:56.789", "13493"}))
 		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB3.DBD66", "DB3.DBW36"}))
 		Expect(gotUnified).To(Equal(addresses))
+	})
+
+	It("sends the location of a lowercase address in capitals, and the entry as written", func() {
+		recorder := &readRecorder{values: [][]byte{mustHex("0102"), mustHex("0304")}}
+		addresses := []string{"DB1.W0", "db1.dbw0:type=int"}
+		input := newCharacterizedInput(addresses, recorder)
+
+		messages, _, err := input.ReadBatch(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+
+		var gotPayloads, gotAddresses, gotUnified []string
+		for _, message := range messages {
+			payload, err := message.AsBytes()
+			Expect(err).NotTo(HaveOccurred())
+			address, _ := message.MetaGet("s7_address")
+			unified, _ := message.MetaGet("s7_unified_address")
+			gotPayloads = append(gotPayloads, string(payload))
+			gotAddresses = append(gotAddresses, address)
+			gotUnified = append(gotUnified, unified)
+		}
+		Expect(gotPayloads).To(Equal([]string{"258", "772"}))
+		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB1.DBW0"}))
+		Expect(gotUnified).To(Equal(addresses))
+	})
+})
+
+var _ = Describe("an input with an old address that a unified address replaces", func() {
+	It("reads the unified address only and warns once, naming both", func() {
+		var logs bytes.Buffer
+		logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		conf, err := configSpec.ParseYAML("tcpDevice: plc.local\naddresses: [DB1.W0, DB1.DBW0, MW2]\n", nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		in, err := newInput(conf, service.MockResources(service.MockResourcesOptUseLogger(logger)))
+		Expect(err).NotTo(HaveOccurred())
+
+		var addresses []string
+		for _, r := range in.addresses {
+			addresses = append(addresses, r.address)
+		}
+		Expect(addresses).To(Equal([]string{"DB1.DBW0", "MW2"}))
+		Expect(strings.Count(logs.String(), "level=WARN")).To(Equal(1))
+		Expect(logs.String()).To(ContainSubstring(`Address \"DB1.W0\" is not read: the unified address \"DB1.DBW0\" reads the same bytes`))
+	})
+
+	It("reads overlapping addresses and warns once, naming each pair", func() {
+		var logs bytes.Buffer
+		logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		conf, err := configSpec.ParseYAML("tcpDevice: plc.local\naddresses: [DB1.DW0, DB1.DBB0, MW2]\n", nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		in, err := newInput(conf, service.MockResources(service.MockResourcesOptUseLogger(logger)))
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(in.addresses).To(HaveLen(3))
+		Expect(strings.Count(logs.String(), "level=WARN")).To(Equal(1))
+		Expect(logs.String()).To(ContainSubstring(`These addresses read some of the same memory, and each publishes its own value: \"DB1.DW0\" and \"DB1.DBB0\" overlap.`))
 	})
 })

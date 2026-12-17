@@ -49,7 +49,10 @@ CONNECT_VENDOR := .connect-patched
 CONNECT_COMMIT_VAR := main.connectPatchedCommit
 CONNECT_PATCHED_PKGS := $(CONNECT_PKG)/internal/impl/kafka/... \
 	$(CONNECT_PKG)/public/components/kafka/redpandaforward
-PATCHED_GOFLAGS := -modfile=go.patched.mod -tags=connect_patched
+# The modfile path must be absolute: the ginkgo CLI compiles each suite in a
+# child process whose working directory is the package, where a relative
+# -modfile would not resolve.
+PATCHED_GOFLAGS := -modfile=$(CURDIR)/go.patched.mod -tags=connect_patched
 
 .PHONY: all
 all: clean build
@@ -120,6 +123,16 @@ unpatch-connect:
 	@rm -rf go.patched.* .connect-patched .connect-patched.tmp.* .connect-patched.lock && \
 	echo "removed go.patched.*, .connect-patched, its lock and temporary directories; the committed go.mod was never touched"
 
+# The reliable-delivery specs need the patched build. They run under -race
+# like the other Ginkgo targets: they are the most concurrent specs in the
+# package (ack callbacks, commit ticks, rebalance). Like test-faultopcua they
+# run in one process: each spec binds its own broker ports, and concurrent
+# processes can be handed the same one. GINKGO_SERIAL_FLAGS also writes
+# their JUnit report for the PR test reporter.
+.PHONY: test-uns-patched
+test-uns-patched: patch-connect
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" $(GINKGO_CMD) $(GINKGO_SERIAL_FLAGS) --race --label-filter='reliable_delivery' ./uns_plugin/...
+
 .PHONY: lint
 lint: $(LINT)
 	$(LINT) run
@@ -141,25 +154,27 @@ license-fix:
 license-check:
 	@$(LICENSE_EYE) header check
 
+# -e: uns_plugin imports the patched-only redpandaforward package under the connect_patched build tag, which tidy cannot resolve from the committed go.mod.
 .PHONY: setup-test-deps
 setup-test-deps:
 	@go get -t ./...
-	@go mod tidy
+	@go mod tidy -e
 
 .PHONY: update-benthos
 update-benthos:
 	@go get github.com/redpanda-data/connect/public/bundle/free/v4@latest && \
   go get github.com/redpanda-data/connect/v4@latest && \
   go get github.com/redpanda-data/benthos/v4@latest && \
-  go mod tidy
+  go mod tidy -e
 
 .PHONY: test
 test: setup-test-deps
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./...
+	@# reliable-delivery specs need the patched build; test-uns-patched runs them.
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./...
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
-	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/... ./cmd/tools/generate_plugins/...
 
 # faulteip's tests use plain testing, which Ginkgo cannot report, so
 # gotestsum runs them and writes their JUnit report; every other eip package,
@@ -196,13 +211,14 @@ test-faultopcua:
 test-integration-opc:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
 
+# reliable-delivery specs need the patched build; test-uns-patched runs them.
 .PHONY: test-uns
 test-uns:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-uns-redpanda
 test-uns-redpanda:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-historian
 test-historian:
@@ -267,10 +283,9 @@ test-bundle:
 # third_party/tiktoken-go is its own module, so ./... from the root skips its
 # tests. The check after them fails if github.com/dlclark/regexp2 v1
 # (CVE-2026-77299) is linked into the binary again, for example because the
-# replace in go.mod stopped applying. The tests download the vocabulary files
-# from OpenAI into TIKTOKEN_CACHE_DIR, which CI caches between runs.
+# replace in go.mod stopped applying. The vocabulary files are embedded, so the
+# tests need no network access.
 .PHONY: test-tiktoken
-test-tiktoken: export TIKTOKEN_CACHE_DIR ?= $(HOME)/.cache/tiktoken
 test-tiktoken: $(GOTESTSUM)
 	@cd third_party/tiktoken-go && $(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(CURDIR)/$(JUNIT_REPORT)) -- -race ./...
 	@deps=$$(go list -deps ./cmd/benthos) || exit 1; \
@@ -291,9 +306,9 @@ test-downsampler:
 test-pkg-umh-topic:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/umh/topic/...
 
-.PHONY: test-pkg-compat
-test-pkg-compat:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compat/...
+.PHONY: test-pkg-compatibility
+test-pkg-compatibility:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compatibility/...
 
 .PHONY: bench-pkg-umh-topic
 bench-pkg-umh-topic:

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
 // The s7comm input: its config spec, the address list and the read loop.
@@ -46,12 +48,15 @@ type input struct {
 
 // readItem is one address to read: the string the user wrote, the item it
 // parses to and the decoder of its type. kind names the type, so that the same
-// bytes may be read as two types but not twice as one.
+// bytes may be read as two types but not twice as one. location is the
+// address without its options, sent as s7_address.
 type readItem struct {
-	address string
-	decode  decoderFunc
-	kind    string
-	item    dataItem
+	address   string
+	location  string
+	oldFormat bool
+	decode    decoderFunc
+	kind      string
+	item      dataItem
 }
 
 // parseAddresses parses the addresses of the config in order into the items
@@ -78,32 +83,155 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if a.kind == b.kind && a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
+			// DB1.DBW0 and DB1.DBW0:type=Int send the same s7_address with
+			// two values, so one tag would get both. DB1.W0 and DB1.DBW0
+			// have two locations, so they stay two tags.
+			if i < j && a.location == b.location && a.kind != b.kind {
+				return nil, fmt.Errorf("addresses %q and %q read %s as %s and as %s, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.kind, b.kind, a.location)
+			}
 		}
 	}
 
 	return parsedAddresses, nil
 }
 
+// replacedAddress is an address in the old format that a unified address
+// replaces.
+type replacedAddress struct {
+	old, unified string
+}
+
+// dropReplacedOldAddresses drops every address in the old format that reads
+// the same bytes as a unified address, whatever their types: the unified
+// address is the one to keep, so DB1.W0 next to DB1.DBW0 reads once.
+// Counters and timers are kept: without correct_counter_timer_reads, T.W3
+// reads timer 24, not the timer T3 reads.
+func dropReplacedOldAddresses(items []readItem) ([]readItem, []replacedAddress) {
+	kept := make([]readItem, 0, len(items))
+	var replaced []replacedAddress
+	for _, old := range items {
+		unified, found := replacingAddress(old, items)
+		if !found {
+			kept = append(kept, old)
+			continue
+		}
+		replaced = append(replaced, replacedAddress{old: old.address, unified: unified})
+	}
+	return kept, replaced
+}
+
+// replacingAddress returns the unified address that reads the same bytes as
+// old, if old is in the old format and there is one.
+func replacingAddress(old readItem, items []readItem) (string, bool) {
+	if !old.oldFormat || old.item.AreaCode == areaCodeCounter || old.item.AreaCode == areaCodeTimer {
+		return "", false
+	}
+	for _, other := range items {
+		if !other.oldFormat && old.item.sameBytes(other.item) {
+			return other.address, true
+		}
+	}
+	return "", false
+}
+
+// overlappingAddresses describes every pair of addresses that read some of the
+// same memory, such as `"DB1.DW0" and "DB1.DBB0" overlap`. Both are still read
+// and each publishes its own value.
+func overlappingAddresses(items []readItem) []string {
+	var overlaps []string
+	for i, a := range items {
+		for _, b := range items[i+1:] {
+			aStart, aEnd := a.item.span()
+			bStart, bEnd := b.item.span()
+			if a.item.AreaCode != b.item.AreaCode || a.item.DBNumber != b.item.DBNumber || aStart >= bEnd || bStart >= aEnd {
+				continue
+			}
+			relation := "overlap"
+			if aStart == bStart && aEnd == bEnd {
+				relation = "read the same memory"
+			}
+			overlaps = append(overlaps, fmt.Sprintf("%q and %q %s", a.address, b.address, relation))
+		}
+	}
+	return overlaps
+}
+
+// span returns the memory an item reads as a half-open range: in bits for
+// the byte areas, in elements for counters and timers. A counter or timer read
+// with the Word transport starts at eight times its number, as gos7 sends it.
+func (i dataItem) span() (int, int) {
+	switch {
+	case i.AreaCode == areaCodeCounter || i.AreaCode == areaCodeTimer:
+		start := i.ByteOffset
+		if i.TypeCode != typeCodeCounter && i.TypeCode != typeCodeTimer {
+			start *= 8
+		}
+		return start, start + max(len(i.Data)/2, 1)
+	case i.TypeCode == typeCodeBit:
+		start := i.ByteOffset*8 + i.Bit
+		return start, start + 1
+	default:
+		start := i.ByteOffset * 8
+		return start, start + len(i.Data)*8
+	}
+}
+
+// sameBytes reports whether two items cover the same bytes or bit, whatever
+// transport reads them: the same area, block, start, bit and length.
+func (i dataItem) sameBytes(other dataItem) bool {
+	isBit, otherIsBit := i.TypeCode == typeCodeBit, other.TypeCode == typeCodeBit
+	return i.AreaCode == other.AreaCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		isBit == otherIsBit &&
+		i.Bit == other.Bit &&
+		len(i.Data) == len(other.Data)
+}
+
+// sameRead reports whether two items read the same bytes: the same area, block,
+// offset, bit, type code, amount and buffer size.
+func (i dataItem) sameRead(other dataItem) bool {
+	return i.AreaCode == other.AreaCode &&
+		i.TypeCode == other.TypeCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		i.Bit == other.Bit &&
+		i.Amount == other.Amount &&
+		len(i.Data) == len(other.Data)
+}
+
 // parseReadItem parses one unified address or one address in the old format.
 func parseReadItem(address string) (readItem, error) {
 	if isUnifiedAddress(address) {
-		item, decode, kind, err := parseAddress(address)
+		parsed, err := parseAddress(address)
 		if err != nil {
 			return readItem{}, err
 		}
-		return readItem{address: address, decode: decode, kind: kind, item: item}, nil
+		return readItem{address: address, location: parsed.location, decode: parsed.typ.decode, kind: parsed.typ.name, item: parsed.item}, nil
 	}
 
 	if !deprecatedRegexAddr.MatchString(address) {
-		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12 with areas and size letters in capitals, nor an address in the old format")
+		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12, nor an address in the old format, such as DB5.W2 in capitals")
 	}
 	item, token, err := parseDeprecatedAddress(address)
 	if err != nil {
 		return readItem{}, err
 	}
 
-	return readItem{address: address, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
+	return readItem{address: address, location: address, oldFormat: true, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
 }
+
+// compatibilityFlags is the set of compatibility flags the s7comm input
+// recognizes inside its `compatibility` config block.
+var compatibilityFlags = compatibility.New()
+
+// correctCounterTimerReads is the compatibility flag
+// correct_counter_timer_reads: read a counter or timer address such as C.W5
+// with the counter or timer transport, so it reads counter 5 rather than
+// counter 40. Off by default, because switching it on changes the value of
+// every counter or timer address with a number other than 0 (ENG-9022).
+var correctCounterTimerReads = compatibilityFlags.Declare("correct_counter_timer_reads",
+	"Read the counter or timer you addressed instead of a different one.")
 
 // configSpec defines the configuration options available for the input plugin.
 // It outlines the required information to establish a connection with the PLC and the data to be read.
@@ -152,10 +280,11 @@ var configSpec = service.NewConfigSpec().
 			"Types: Bool, Byte, Char, Word, Int, S5Time, Date, DWord, DInt, Real, TOD, LReal, LTOD, DT, LDT, DTL, String[n], WString[n]. "+
 			"A type longer than 4 bytes uses B with its start byte, for example DB5.DBB12:type=LReal. "+
 			"The old format (DB1.DW20, MK.W0, PE.X0.1) is still read.").
-		Examples([]string{"DB5.DBD4:type=Real"}, []string{"DB5.DBX0.1"}, []string{"MW12:type=Int", "M10.1"}, []string{"DB5.DBB20:type=String[20]", "DB3.DBB160:type=DTL"}, []string{"DB1.DW20"}))
+		Examples([]string{"DB5.DBD4:type=Real"}, []string{"DB5.DBX0.1"}, []string{"MW12:type=Int", "M10.1"}, []string{"DB5.DBB20:type=String[20]", "DB3.DBB160:type=DTL"}, []string{"DB1.DW20"})).
+	Field(compatibilityFlags.Field())
 
 // newInput parses the config into an input. It does not connect; Connect does.
-func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error) {
 	connection, err := parseConnectionConfig(conf)
 	if err != nil {
 		return nil, err
@@ -198,6 +327,23 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 	if err != nil {
 		return nil, err
 	}
+	parsedAddresses, replaced := dropReplacedOldAddresses(parsedAddresses)
+	for _, r := range replaced {
+		mgr.Logger().Warnf("Address %q is not read: the unified address %q reads the same bytes and replaces it. Remove %q from the addresses.", r.old, r.unified, r.old)
+	}
+
+	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
+	if err != nil {
+		return nil, err
+	}
+	if flags.Enabled(correctCounterTimerReads) {
+		useCounterTimerTransport(parsedAddresses)
+	} else if reads := multipliedCounterTimerReads(parsedAddresses); len(reads) > 0 {
+		mgr.Logger().Warnf("These addresses read a different counter or timer than they name: %s. Set compatibility.correct_counter_timer_reads to true to read the one each address names.", strings.Join(reads, ", "))
+	}
+	if overlaps := overlappingAddresses(parsedAddresses); len(overlaps) > 0 {
+		mgr.Logger().Warnf("These addresses read some of the same memory, and each publishes its own value: %s. Remove one of each pair unless you need both tags.", strings.Join(overlaps, "; "))
+	}
 
 	m := &input{
 		conn:             connection,
@@ -208,7 +354,7 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 		newClient:        newGos7Client,
 	}
 
-	return service.AutoRetryNacksBatched(m), nil
+	return m, nil
 }
 
 //------------------------------------------------------------------------------
@@ -217,7 +363,11 @@ func init() {
 	err := service.RegisterBatchInput(
 		"s7comm", configSpec,
 		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
-			return newInput(conf, mgr)
+			in, err := newInput(conf, mgr)
+			if err != nil {
+				return nil, err
+			}
+			return service.AutoRetryNacksBatched(in), nil
 		})
 	if err != nil {
 		panic(err)
@@ -320,8 +470,7 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 			msg := service.NewMessage(dataAsBytes)
 			// As ads_unified_address and ads_symbol_name_original: the whole
 			// entry, and the address without its options, which fits a topic.
-			location, _, _ := strings.Cut(item.address, ":")
-			msg.MetaSet("s7_address", location)
+			msg.MetaSet("s7_address", item.location)
 			msg.MetaSet("s7_unified_address", item.address)
 
 			// Append the new message to the msgs slice

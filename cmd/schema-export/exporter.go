@@ -105,9 +105,22 @@ func extractPluginSpec(name string, pluginType string, config *service.ConfigVie
 	// Extract fields recursively from config object
 	configObj, ok := rawSpec["config"].(map[string]any)
 	if ok {
-		spec.Config, spec.FieldOrder = extractFields(configObj)
-		if len(spec.Config) == 0 {
-			spec.RootType, spec.RootKind = inlineRootType(configObj)
+		// A config is one anonymous field. Its kind decides what its children
+		// are: a scalar holds the plugin's named fields, but a container kind
+		// (array, 2darray, map) holds the shape of one item or one value. For
+		// example the switch processor is a list of case objects, so its
+		// children describe one case, not the plugin's fields.
+		if kind := getString(configObj, "kind"); kind != "" && kind != "scalar" {
+			spec.RootType = getString(configObj, "type")
+			spec.RootKind = kind
+			if children, ok := configObj["children"].([]interface{}); ok {
+				spec.RootChildren = extractFieldsArray(children)
+			}
+		} else {
+			spec.Config, spec.FieldOrder = extractFields(configObj)
+			if len(spec.Config) == 0 {
+				spec.RootType, spec.RootKind = inlineRootType(configObj)
+			}
 		}
 	}
 
@@ -136,9 +149,22 @@ func extractFields(configObj map[string]interface{}) (map[string]FieldSpec, []st
 		return fields, order
 	}
 
-	for _, child := range children {
+	for _, field := range extractFieldsArray(children) {
+		fields[field.Name] = field
+		order = append(order, field.Name)
+	}
+
+	return fields, order
+}
+
+// extractFieldsArray converts an array of field definitions to FieldSpec slice.
+// It skips a field without a name: it has no property to live under.
+func extractFieldsArray(childFields []interface{}) []FieldSpec {
+	fields := make([]FieldSpec, 0, len(childFields))
+
+	for _, child := range childFields {
 		fieldMap, ok := child.(map[string]interface{})
-		if !ok {
+		if !ok || getString(fieldMap, "name") == "" {
 			continue
 		}
 
@@ -151,11 +177,6 @@ func extractFields(configObj map[string]interface{}) (map[string]FieldSpec, []st
 			Advanced:    getBool(fieldMap, "is_advanced"),
 			Deprecated:  getBool(fieldMap, "is_deprecated"),
 			Secret:      getBool(fieldMap, "is_secret"),
-		}
-
-		// Skip fields with empty names to avoid map key collision
-		if field.Name == "" {
-			continue
 		}
 
 		// Handle default value
@@ -181,63 +202,6 @@ func extractFields(configObj map[string]interface{}) (map[string]FieldSpec, []st
 		// Recursively handle children (nested objects/arrays)
 		if childFields, ok := fieldMap["children"].([]interface{}); ok && len(childFields) > 0 {
 			field.Children = extractFieldsArray(childFields)
-		}
-
-		if field.Required && len(field.Children) > 0 && !hasRequiredChildren(field.Children) {
-			field.Required = false
-		}
-
-		fields[field.Name] = field
-		order = append(order, field.Name)
-	}
-
-	return fields, order
-}
-
-// extractFieldsArray converts an array of field definitions to FieldSpec slice
-func extractFieldsArray(childFields []interface{}) []FieldSpec {
-	fields := make([]FieldSpec, 0, len(childFields))
-
-	for _, child := range childFields {
-		fieldMap, ok := child.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		field := FieldSpec{
-			Name:        getString(fieldMap, "name"),
-			Type:        getString(fieldMap, "type"),
-			Kind:        getString(fieldMap, "kind"),
-			Description: getString(fieldMap, "description"),
-			Required:    !getBool(fieldMap, "is_optional") && !hasDefault(fieldMap),
-			Advanced:    getBool(fieldMap, "is_advanced"),
-			Deprecated:  getBool(fieldMap, "is_deprecated"),
-			Secret:      getBool(fieldMap, "is_secret"),
-		}
-
-		// Handle default value
-		if defaultVal, ok := fieldMap["default"]; ok {
-			field.Default = defaultVal
-		}
-
-		// Handle examples
-		if examples, ok := fieldMap["examples"].([]interface{}); ok {
-			field.Examples = examples
-		}
-
-		// Handle options
-		if options, ok := fieldMap["options"].([]interface{}); ok {
-			field.Options = make([]string, len(options))
-			for i, opt := range options {
-				if optStr, ok := opt.(string); ok {
-					field.Options[i] = optStr
-				}
-			}
-		}
-
-		// Recursively handle nested children
-		if childFieldsNested, ok := fieldMap["children"].([]interface{}); ok && len(childFieldsNested) > 0 {
-			field.Children = extractFieldsArray(childFieldsNested)
 		}
 
 		if field.Required && len(field.Children) > 0 && !hasRequiredChildren(field.Children) {

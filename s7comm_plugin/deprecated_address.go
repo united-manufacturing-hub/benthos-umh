@@ -58,18 +58,12 @@ func deprecatedAddressNotice(address string) string {
 	if isUnifiedAddress(address) || !deprecatedRegexAddr.MatchString(address) {
 		return ""
 	}
-	groups := make(map[string]string)
-	for i, name := range deprecatedRegexAddr.SubexpNames()[1:] {
-		groups[name] = deprecatedRegexAddr.FindStringSubmatch(address)[1:][i]
-	}
+	groups := deprecatedGroups(address)
 	area := deprecatedAreaToken(groups[groupArea])
 
 	notice := fmt.Sprintf("address %q uses the old format", address)
-	// A suggestion the unified parser refuses, such as String[300], is left out.
-	if suggestion, ok := unifiedAddressOf(area, groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra]); ok {
-		if _, _, _, err := parseAddress(suggestion); err == nil {
-			notice += fmt.Sprintf(": use %q instead", suggestion)
-		}
+	if suggestion, ok := unifiedAddressOfDeprecated(address); ok {
+		notice += fmt.Sprintf(": use %q instead", suggestion)
 	}
 	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
 		notice += ". The block number is ignored for " + string(area)
@@ -79,6 +73,33 @@ func deprecatedAddressNotice(address string) string {
 	}
 
 	return notice
+}
+
+// deprecatedGroups returns the named groups of an address in the old format.
+func deprecatedGroups(address string) map[string]string {
+	groups := make(map[string]string)
+	for i, name := range deprecatedRegexAddr.SubexpNames()[1:] {
+		groups[name] = deprecatedRegexAddr.FindStringSubmatch(address)[1:][i]
+	}
+	return groups
+}
+
+// unifiedAddressOfDeprecated returns the unified address that reads what an
+// address in the old format reads. A suggestion the unified parser refuses,
+// such as String[300], is left out.
+func unifiedAddressOfDeprecated(address string) (string, bool) {
+	if !deprecatedRegexAddr.MatchString(address) {
+		return "", false
+	}
+	groups := deprecatedGroups(address)
+	suggestion, ok := unifiedAddressOf(deprecatedAreaToken(groups[groupArea]), groups[groupNumber], deprecatedTypeToken(groups[groupType]), groups[groupStart], groups[groupExtra])
+	if !ok {
+		return "", false
+	}
+	if _, err := parseAddress(suggestion); err != nil {
+		return "", false
+	}
+	return suggestion, true
 }
 
 // siemensForms are the size letter and type= of each deprecated type token.
@@ -177,17 +198,6 @@ func parseDeprecatedAddress(address string) (dataItem, deprecatedTypeToken, erro
 	if !found {
 		return dataItem{}, "", errors.New("unknown data type")
 	}
-	// A counter or timer is 16 bits; as in counterItem, it needs its own
-	// transport or gos7 reads the counter at 8 times the number.
-	if token == deprecatedTypeWord || token == deprecatedTypeInt {
-		switch area {
-		case deprecatedAreaCounter:
-			typeCode = typeCodeCounter
-		case deprecatedAreaTimer:
-			typeCode = typeCodeTimer
-		default:
-		}
-	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
 	var (
 		dbNumber int
@@ -280,14 +290,53 @@ func parseDeprecatedAddress(address string) (dataItem, deprecatedTypeToken, erro
 	return item, token, nil
 }
 
-// sameRead reports whether two items read the same bytes: the same area, block,
-// offset, bit, type code, amount and buffer size.
-func (i dataItem) sameRead(other dataItem) bool {
-	return i.AreaCode == other.AreaCode &&
-		i.TypeCode == other.TypeCode &&
-		i.DBNumber == other.DBNumber &&
-		i.ByteOffset == other.ByteOffset &&
-		i.Bit == other.Bit &&
-		i.Amount == other.Amount &&
-		len(i.Data) == len(other.Data)
+// useCounterTimerTransport gives every counter and timer in the old format
+// read as a Word or an Int the counter or timer transport, so it reads the
+// counter or timer its address names. With the Word or Int transport, gos7
+// multiplies the start by 8: C.W5 reads counter 40. The input calls it only
+// with the compatibility flag correct_counter_timer_reads (ENG-9022). A
+// unified timer address such as T3 has the timer transport already.
+//
+// See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
+func useCounterTimerTransport(items []readItem) {
+	for i := range items {
+		if transport, ok := counterTimerTransport(items[i]); ok {
+			items[i].item.TypeCode = transport
+		}
+	}
+}
+
+// multipliedCounterTimerReads describes the addresses that read a different
+// counter or timer than they name without correct_counter_timer_reads, such as
+// "C.W5 reads counter 40". Number 0 reads the right one either way.
+func multipliedCounterTimerReads(items []readItem) []string {
+	var reads []string
+	for _, r := range items {
+		transport, ok := counterTimerTransport(r)
+		if !ok || r.item.TypeCode == transport || r.item.ByteOffset == 0 {
+			continue
+		}
+		name := "counter"
+		if transport == typeCodeTimer {
+			name = "timer"
+		}
+		reads = append(reads, fmt.Sprintf("%s reads %s %d", r.address, name, r.item.ByteOffset*8))
+	}
+	return reads
+}
+
+// counterTimerTransport returns the counter or timer transport for an item in
+// the old format that reads a counter or a timer as a Word or an Int.
+func counterTimerTransport(r readItem) (int, bool) {
+	if r.kind != string(deprecatedTypeWord) && r.kind != string(deprecatedTypeInt) {
+		return 0, false
+	}
+	switch r.item.AreaCode {
+	case areaCodeCounter:
+		return typeCodeCounter, true
+	case areaCodeTimer:
+		return typeCodeTimer, true
+	default:
+		return 0, false
+	}
 }
