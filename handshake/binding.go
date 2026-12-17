@@ -65,18 +65,22 @@ type Binding[UnifiedAddress any] interface {
 	// shape: a Symbol is its description string, a Map a []any of [key, value]
 	// pairs, a Set a []any of its values, a RegExp, an Error, a WeakMap, a WeakSet,
 	// a DataView or a boxed String an empty map, an invalid Date nil, and a typed
-	// array a []any of its elements in the array's element Go type (uint8, float32,
-	// the raw uint16 bits of a Float16Array, the int64 of a BigInt64Array). A
+	// array a []any of its elements in the array's element Go type (uint8, the raw
+	// uint16 bits of a Float16Array, the int64 of a BigInt64Array), except that a
+	// Float32Array element is a float64 with the float32's shortest decimal. A
 	// binding that needs a scalar refuses a map or a slice. A function, a Promise,
 	// a Proxy, an ArrayBuffer, a value that contains itself or one whose copy is
 	// too large or too deep is refused as a TypeError before the machine is asked.
 	//
-	// A JavaScript number beyond ±(2^53−1) may already be rounded. A binding
-	// writing to a 64-bit integer type therefore refuses a float64 beyond that
-	// range as ErrPersistent, and takes a *big.Int -- or an int64, which a
-	// BigInt64Array element arrives as and which is exact beyond that range. The
-	// engine cannot refuse it: only the binding knows the target type, and the
-	// same float64 is a valid LREAL.
+	// A JavaScript number beyond ±(2^53−1) may already be rounded, and goja
+	// exports a whole number as an int64: a message's 9007199254740993.0 arrives
+	// as int64(9007199254740992). A binding writing to a 64-bit integer type
+	// therefore refuses an int64 or a float64 beyond that range as ErrPersistent,
+	// and takes a *big.Int, which the script writes as a BigInt. A binding
+	// writing to a floating-point type (REAL, LREAL) takes a float64, an int64 (a
+	// whole number) or a *big.Int (a message integer beyond that range written in
+	// plain digits), and applies no range refusal: a float is rounded anyway. The
+	// engine cannot refuse either: only the binding knows the target type.
 	Write(ctx context.Context, address UnifiedAddress, value any) error
 
 	// Describe renders an address for an error message, in the binding's own notation.
@@ -98,16 +102,19 @@ type Caller[UnifiedAddress any] interface {
 // A ReadResponse is what one machine answered to one read. It is a struct, not a
 // bare value, so a binding with more to say has somewhere to put it.
 type ReadResponse struct {
-	// Value is what the machine holds, in Go's own types: bool, int64, float64,
-	// string, *big.Int, or a slice of those for an array tag. A binding that cannot
+	// Value is what the machine holds, in Go's own types: bool, int64, float32,
+	// float64, string, *big.Int, or a slice of those for an array tag. A binding that cannot
 	// produce one of those reports a persistent fault instead.
 	//
 	// A 64-bit integer type (LINT, ULINT, LWORD, Int64, UInt64) is a *big.Int for
 	// every value, so a script compares it as v === 5n and a tag's JavaScript type
 	// does not change with its value. An integer type of up to 32 bits is an int64,
 	// which a JavaScript number holds exactly. The engine refuses an int64 or uint64
-	// beyond ±(2^53−1), because the script would see it rounded. A floating-point
-	// type is a float64. A REAL widens to it, so 0.1 arrives as 0.10000000149011612.
+	// beyond ±(2^53−1), because the script would see it rounded. A REAL is a
+	// float32 and an LREAL a float64. The binding does not widen a REAL itself:
+	// the engine gives the script the float64 with the float32's shortest decimal,
+	// so a REAL 0.1 reads as 0.1, which a widened 0.10000000149011612 could no
+	// longer be told apart from as an LREAL.
 	Value any
 }
 
