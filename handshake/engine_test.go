@@ -554,9 +554,9 @@ func TestRun_RefusesARunWhoseContextEndsWhileItWaitsForAnotherRun(t *testing.T) 
 	<-insideRead
 
 	// B queues behind A with a live context. Run reads the context once,
-	// before it waits for the lock; waiting for that read proves B is
-	// queued behind A when its context ends, not racing the goroutine
-	// that started it.
+	// before it waits for the lock; waiting for that read proves B passed
+	// that check with a live context. A holds the lock until after the
+	// cancel, so B can only reach the lock once its context has ended.
 	ctxB, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	counted := &errCounted{Context: ctxB}
