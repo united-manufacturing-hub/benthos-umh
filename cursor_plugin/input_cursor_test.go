@@ -464,6 +464,40 @@ read:
 				Expect(pathFor(strings.Replace(base, "initial: '0'", "initial: '100'", 1))).NotTo(Equal(p))
 			})
 
+			It("keeps the file name when only the layout of the configuration changes (ENG-9557)", func() {
+				const quickStart = `
+initial: '0'
+advance: root = this.id
+read:
+  - sql_raw:
+      driver: sqlite
+      dsn: file:/nonexistent/erp.db
+      query: SELECT id FROM orders WHERE id > $1 ORDER BY id LIMIT 1000
+      args_mapping: root = [ @cursor ]
+  - unarchive:
+      format: json_array
+`
+				p := pathFor(quickStart)
+
+				By("adding a line above read, as umh-core does when interval is added")
+				Expect(pathFor(strings.Replace(quickStart, "advance: root = this.id\n", "advance: root = this.id\ninterval: 30s\n", 1))).To(Equal(p))
+				By("adding a comment inside read")
+				Expect(pathFor(strings.Replace(quickStart, "  - unarchive:\n", "  # one message per row\n  - unarchive:\n", 1))).To(Equal(p))
+				By("writing the keys of sql_raw in another order")
+				Expect(pathFor(strings.Replace(quickStart,
+					"      driver: sqlite\n      dsn: file:/nonexistent/erp.db\n",
+					"      dsn: file:/nonexistent/erp.db\n      driver: sqlite\n", 1))).To(Equal(p))
+				By("writing a processor in flow style")
+				Expect(pathFor(strings.Replace(quickStart, "  - unarchive:\n      format: json_array\n", "  - unarchive: {format: json_array}\n", 1))).To(Equal(p))
+				By("indenting read differently")
+				Expect(pathFor(strings.ReplaceAll(quickStart, "\n  ", "\n    "))).To(Equal(p))
+				By("writing initial as the same JSON with other spacing")
+				Expect(pathFor(strings.Replace(quickStart, "initial: '0'", "initial: ' 0 '", 1))).To(Equal(p))
+
+				By("still using a new file when the query changes")
+				Expect(pathFor(strings.Replace(quickStart, "LIMIT 1000", "LIMIT 500", 1))).NotTo(Equal(p))
+			})
+
 			It("delivers and saves the cursor in the default file", func() {
 				Expect(os.WriteFile(csvPath, []byte(csvHeader+"1001,Acme,5,2026-01-15 10:00:00\n"), 0o644)).To(Succeed())
 				input := strings.Replace(csvInput(csvPath, cursorPath), "  cursor_path: "+cursorPath+"\n", "", 1)

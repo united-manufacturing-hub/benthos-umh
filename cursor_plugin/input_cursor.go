@@ -31,6 +31,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"gopkg.in/yaml.v3"
 
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass"
 )
@@ -381,15 +382,28 @@ func defaultCursorPath(conf *service.ParsedConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// FieldAny returns the processors as raw YAML nodes, which carry the
+	// line, column, comments and quoting style of the configuration. Hash
+	// their values only, so that a line added above read, a comment or another
+	// key order keeps the file.
+	if read, err = plainYAML(read); err != nil {
+		return "", fmt.Errorf("hashing the configuration for the cursor file name: %w", err)
+	}
 	advance, err := conf.FieldString(fieldAdvance)
 	if err != nil {
 		return "", err
 	}
-	initial, err := conf.FieldString(fieldInitial)
+	initialJSON, err := conf.FieldString(fieldInitial)
 	if err != nil {
 		return "", err
 	}
-	// json.Marshal sorts map keys, so the same configuration always gives
+	// Hash the parsed value of initial, so that the same JSON written with
+	// other spacing keeps the file.
+	initial, err := decodeCursor([]byte(initialJSON))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", fieldInitial, err)
+	}
+	// json.Marshal sorts map keys at every level, so equal values always give
 	// the same hash.
 	data, err := json.Marshal(map[string]any{fieldRead: read, fieldAdvance: advance, fieldInitial: initial})
 	if err != nil {
@@ -397,6 +411,40 @@ func defaultCursorPath(conf *service.ParsedConfig) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return filepath.Join(defaultCursorDir, "cursor-"+hex.EncodeToString(sum[:8])+".json"), nil
+}
+
+// plainYAML replaces every YAML node in v by the plain values it holds.
+func plainYAML(v any) (any, error) {
+	switch t := v.(type) {
+	case *yaml.Node:
+		var out any
+		if err := t.Decode(&out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case []any:
+		res := make([]any, len(t))
+		for i, e := range t {
+			p, err := plainYAML(e)
+			if err != nil {
+				return nil, err
+			}
+			res[i] = p
+		}
+		return res, nil
+	case map[string]any:
+		res := make(map[string]any, len(t))
+		for k, e := range t {
+			p, err := plainYAML(e)
+			if err != nil {
+				return nil, err
+			}
+			res[k] = p
+		}
+		return res, nil
+	default:
+		return v, nil
+	}
 }
 
 // writeCursor writes the cursor to a temp file next to path and renames it
