@@ -178,7 +178,8 @@ func (f *releaseCtxFake) BrowseNext(ctx context.Context, req *ua.BrowseNextReque
 func TestVariantToValue_RefusesNonFiniteNumbers(t *testing.T) {
 	for _, v := range []any{
 		math.Inf(1), math.NaN(), float32(math.Inf(-1)),
-		[]float64{1, math.NaN()}, []float32{1, float32(math.Inf(1))},
+		[]float64{1, math.NaN()},
+		[]float32{1, float32(math.Inf(1))},
 	} {
 		_, err := variantToValue(mustVariant(ua.NewVariant(v)))
 		if !errors.Is(err, handshake.ErrPersistent) {
@@ -240,7 +241,7 @@ func TestRequestErr_KeepsTheWrappedError(t *testing.T) {
 		t.Errorf("got %v, want the wrapped error, persistent", err)
 	}
 	transient := fmt.Errorf("opcua: request 8: %w", ua.StatusBadTimeout)
-	if err := requestErr(transient); errors.Is(err, handshake.ErrPersistent) || err != transient {
+	if err := requestErr(transient); errors.Is(err, handshake.ErrPersistent) || !errors.Is(err, transient) {
 		t.Errorf("got %v, want the same transient error", err)
 	}
 }

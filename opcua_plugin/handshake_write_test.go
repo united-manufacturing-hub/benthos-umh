@@ -45,7 +45,7 @@ import (
 // cleanup, before the server, for the reason runFaultHandshake gives: the
 // cleanup registered last runs first, and the server has to close before the
 // client so a held service loop cannot stall the client's CloseSession.
-func newWriteTestOutput(t *testing.T, srv *faultopcua.Server, script, onSuccess string) *OPCUAOutput {
+func newWriteTestOutput(t *testing.T, srv *faultopcua.Server, script string, onSuccess string) *OPCUAOutput {
 	t.Helper()
 	return newWriteTestOutputWithin(t, srv, script, onSuccess, 5*time.Second)
 }
@@ -53,7 +53,7 @@ func newWriteTestOutput(t *testing.T, srv *faultopcua.Server, script, onSuccess 
 // newWriteTestOutputWithin is newWriteTestOutput with the script's own
 // runtime budget, for a scenario that has to end on that budget rather than
 // on the machine.
-func newWriteTestOutputWithin(t *testing.T, srv *faultopcua.Server, script, onSuccess string, maxScriptRuntime time.Duration) *OPCUAOutput {
+func newWriteTestOutputWithin(t *testing.T, srv *faultopcua.Server, script string, onSuccess string, maxScriptRuntime time.Duration) *OPCUAOutput {
 	t.Helper()
 	yaml := `
 endpoint: "` + srv.Endpoint() + `"

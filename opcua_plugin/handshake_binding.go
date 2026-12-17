@@ -794,7 +794,7 @@ func readStatusMessage(a address, code ua.StatusCode) error {
 	case recurringStatuses[code]:
 		return persistentErr("the server returned status %s. A Bad status carries no value.", name)
 	default:
-		return fmt.Errorf("the server returned status %s. A Bad status carries no value.", name)
+		return fmt.Errorf("the server returned status %s. A Bad status carries no value", name)
 	}
 }
 
@@ -1092,7 +1092,7 @@ func dateTimeValue(value any) (any, error) {
 	return parseDateTime(s)
 }
 
-// maxExactInt is 2^53. From 2^53 on, the gap between neighbouring float64
+// maxExactInt is 2^53. From 2^53 on, the gap between neighboring float64
 // values is 2 or more, so a float64 of that magnitude can stand for more than
 // one integer, and a JavaScript number is a float64.
 const maxExactInt = 1 << 53

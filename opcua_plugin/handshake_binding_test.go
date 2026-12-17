@@ -79,7 +79,7 @@ func newTestBinding(fake *fakeMachine) *binding {
 
 // mustAddress parses an address the way a script's is parsed, and panics on
 // one the test wrote wrong.
-func mustAddress(nodeID, dataType, objectID string) address {
+func mustAddress(nodeID string, dataType string, objectID string) address {
 	raw := map[string]any{"nodeId": nodeID}
 	if dataType != "" {
 		raw["dataType"] = dataType
