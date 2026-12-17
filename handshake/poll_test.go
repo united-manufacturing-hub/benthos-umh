@@ -877,3 +877,32 @@ func TestWaitUntil_NeverCallsThePredicateOnAFailedRead(t *testing.T) {
 		t.Errorf("the predicate ran %v times, want 1: the two reads with no reading in them must never reach it (data %v)", n, res.Data)
 	}
 }
+
+// wait_until parses its address once and re-reads the parsed address on
+// every poll, so a wait of several polls costs one ParseAddress.
+func TestWaitUntil_ParsesItsAddressOncePerWait(t *testing.T) {
+	b := &fakeBinding{
+		values:    map[string]any{"Ready": false},
+		flipAfter: map[string]int{"Ready": 3},
+		reads:     map[string]int{},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			opcua.wait_until({nodeId: "Ready"}, v => v === true, 5000, {pollMs: 1});
+			return opcua.success({});
+		`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+	if n := b.count("read Ready"); n != 4 {
+		t.Fatalf("the wait read %d times, want 4", n)
+	}
+	b.mu.Lock()
+	parses := b.parses["Ready"]
+	b.mu.Unlock()
+	if parses != 1 {
+		t.Fatalf("a wait of 4 polls parsed its address %d times, want once", parses)
+	}
+}

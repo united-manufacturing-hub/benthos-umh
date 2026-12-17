@@ -445,26 +445,14 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			}
 			return scriptValue(vm, v)
 		},
-		"write": func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("write", &own)
-			raw, convErr := argObject(call, 0)
-			if convErr != nil {
-				rs.cleanupEvidence("write", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
-			}
-			err := e.writeOp(rs, raw, call.Argument(1).Export())
-			rs.cleanupEvidence("write", err)
+		"write": rs.entry("write", func(call goja.FunctionCall, _ *goja.Runtime) (goja.Value, error) {
+			raw, err := argObject(call, 0)
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, &argError{err}
 			}
-			return goja.Undefined()
-		},
-		"wait_until": func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("wait_until", &own)
+			return goja.Undefined(), e.writeOp(rs, raw, call.Argument(1).Export())
+		}),
+		"wait_until": rs.entry("wait_until", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
 			raw, convErr := argObject(call, 0)
 			var pred func(any) bool
 			if convErr == nil {
@@ -479,46 +467,40 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 				opts, convErr = argObject(call, 3)
 			}
 			if convErr != nil {
-				rs.cleanupEvidence("wait_until", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
+				return nil, &argError{convErr}
 			}
-			var pollMs *float64
+			args := waitArgs{raw: raw, pred: pred, timeoutMs: timeoutMs, opts: opts}
 			if v, ok := opts["pollMs"]; ok && v != nil {
 				ms := optNumber(vm, v)
-				pollMs = &ms
+				args.pollMs = &ms
 			}
-			v, err := e.waitUntil(rs, raw, pred, timeoutMs, pollMs, opts)
-			rs.cleanupEvidence("wait_until", err)
+			w, err := e.newWait(rs, args)
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, err
 			}
-			return scriptValue(vm, v)
-		},
+			v, err := e.pollUntil(rs, w)
+			if err != nil {
+				return nil, err
+			}
+			return scriptValue(vm, v), nil
+		}),
 	}
 	if caller, ok := e.bind.(Caller[UnifiedAddress]); ok {
-		ns["call_method"] = func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("call_method", &own)
+		ns["call_method"] = rs.entry("call_method", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
 			raw, convErr := argObject(call, 0)
 			var inputs []any
 			if convErr == nil {
 				inputs, convErr = argInputs(call, 1)
 			}
 			if convErr != nil {
-				rs.cleanupEvidence("call_method", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
+				return nil, &argError{convErr}
 			}
 			v, err := e.callOp(rs, caller, raw, inputs)
-			rs.cleanupEvidence("call_method", err)
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, err
 			}
-			return scriptValue(vm, v)
-		}
+			return scriptValue(vm, v), nil
+		})
 	}
 	if endings {
 		ns["success"] = func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
@@ -562,6 +544,37 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 	return ns
 }
 
+// entry wraps op as a dispatch entry (see namespace). run converts the
+// arguments, returning a conversion failure as an *argError so it is thrown
+// as a TypeError, and then runs the operation.
+func (rs *runState) entry(
+	op string, run func(goja.FunctionCall, *goja.Runtime) (goja.Value, error),
+) func(goja.FunctionCall, *goja.Runtime) goja.Value {
+	return func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+		own := false
+		defer rs.recoverEvidence(op, &own)
+		v, err := run(call, vm)
+		var conv *argError
+		if errors.As(err, &conv) {
+			rs.cleanupEvidence(op, conv.err)
+			own = true
+			panic(vm.NewTypeError("%s", conv.err.Error()))
+		}
+		rs.cleanupEvidence(op, err)
+		if err != nil {
+			own = true
+			panic(vm.NewGoError(err))
+		}
+		return v
+	}
+}
+
+// An argError is an argument that failed its conversion before the
+// operation ran (entry).
+type argError struct{ err error }
+
+func (e *argError) Error() string { return e.err.Error() }
+
 // recoverEvidence records a panic that unwinds through a dispatch entry as
 // the cleanup's evidence, then re-raises the same value, so control flow
 // does not change (see namespace). A callback the script passed into an
@@ -571,8 +584,8 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 // untouched.
 //
 // own marks the throws the entry raised itself, whose evidence the entry
-// already recorded, so a failure is recorded exactly once. Each entry
-// defers recoverEvidence directly, because recover only sees a panic when
+// already recorded, so a failure is recorded exactly once. entry defers
+// recoverEvidence directly, because recover only sees a panic when
 // the deferred function calls it itself.
 func (rs *runState) recoverEvidence(op string, own *bool) {
 	x := recover()
@@ -695,19 +708,25 @@ func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 	}, nil
 }
 
+// live is checked before every request to the binding. After the run has
+// ended it refuses with errEnded: the ending functions abort the script by
+// throwing errEnded, and a throw is catchable, so the operations refuse
+// too. Once the run's clock has run out it refuses with the context's
+// error.
+func (rs *runState) live() error {
+	if rs.end != endNone {
+		return errEnded
+	}
+	return rs.ctx.Err()
+}
+
 // address is the first step of every operation that reaches the binding.
-// After the run has ended it refuses with errEnded: the ending functions
-// abort the script by throwing errEnded, and a throw is catchable, so the
-// operations refuse too. Once the run's clock has run out it refuses with
-// the context's error. Otherwise it parses the script's address, and
-// records a refused parse like any operation's fault, so what a binding
-// marks is what Run reports.
+// It refuses when the run is no longer live, and otherwise parses the
+// script's address, and records a refused parse like any operation's
+// fault, so what a binding marks is what Run reports.
 func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (UnifiedAddress, error) {
 	var none UnifiedAddress
-	if rs.end != endNone {
-		return none, errEnded
-	}
-	if err := rs.ctx.Err(); err != nil {
+	if err := rs.live(); err != nil {
 		return none, err
 	}
 	addr, err := e.bind.ParseAddress(raw)
@@ -717,26 +736,22 @@ func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (Unif
 	return addr, nil
 }
 
-// readWithin is readOp bounded by the caller's own deadline rather than the
-// run's. It reports whether the read was cut off by that bound while the run
+// readWithin is one read of a wait, of the address the wait parsed once
+// (newWait), bounded by the wait's own end rather than the run's deadline.
+// It reports whether the read was cut off by that bound while the run
 // still had time, which is a wait running out rather than a machine fault --
 // and so is NOT recorded as one. A reply that arrives at or after the bound
 // is cut off too, even with a value: a binding that does not stop at its
 // context must not let a late answer confirm the wait.
 func (e *Engine[UnifiedAddress]) readWithin(
-	rs *runState, raw map[string]any, bound time.Time,
+	rs *runState, addr UnifiedAddress, bound time.Time,
 ) (value any, cutOff bool, err error) { //nolint:nonamedreturns // three results, and the middle one is the question
-	addr, err := e.address(rs, raw)
-	if err != nil {
+	// A run that ended since the last poll reports its own end.
+	if err = rs.live(); err != nil {
 		return nil, false, err
 	}
-	// Parsing takes time too. A run that ended meanwhile reports its own
-	// end, as address does, and a wait whose end has passed, such as one
-	// with a timeout of 0, is over without a read: a read sent now could
-	// not count.
-	if rs.ctx.Err() != nil {
-		return nil, false, rs.ctx.Err()
-	}
+	// A wait whose end has passed, such as one with a timeout of 0, is over
+	// without a read: a read sent now could not count.
 	if !pollNow().Before(bound) {
 		return nil, true, nil
 	}

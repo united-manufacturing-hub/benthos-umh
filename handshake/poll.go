@@ -24,14 +24,131 @@ import (
 	"github.com/dop251/goja"
 )
 
-// waitUntil re-reads one address until the predicate holds or the wait's
-// timeout runs out. pollMs is the call's pollMs option, converted like the
-// timeout (optNumber), or nil when the call does not set one. The timeout is clamped to the time remaining before the
-// block's deadline, so the deadline never fires mid-transaction, which would
-// make the run persistent. A wait that runs out ends the run transient,
-// unless the call passed { onTimeout: "persistent" }. Inside a cleanup
-// block, which has no ending, a failed wait is recorded as the cleanup's
-// failure instead (cleanupEvidence).
+// waitArgs are a wait_until call's arguments, as its dispatch entry
+// converted them (namespace).
+type waitArgs struct {
+	raw       map[string]any
+	pred      func(any) bool
+	timeoutMs float64
+	pollMs    *float64 // the pollMs option, converted like the timeout (optNumber); nil when unset
+	opts      map[string]any
+}
+
+// A waitCall is one wait_until call that passed its checks: the address,
+// parsed once for the whole wait, and the intervals, as Durations inside
+// MaxInterval.
+type waitCall[UnifiedAddress any] struct {
+	addr       UnifiedAddress
+	describe   string // addr in the binding's notation, for every message
+	pred       func(any) bool
+	timeout    time.Duration
+	poll       time.Duration
+	persistent bool // a wait that runs out ends the run persistent (onTimeout)
+}
+
+// newWait checks a wait_until call before the machine is read and parses its
+// address. A refused argument is a wrong script, persistent: repeating it
+// will not change the argument.
+func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[UnifiedAddress], error) {
+	var w waitCall[UnifiedAddress]
+	// Persistent, so the fault propagates as an exception rather than being
+	// recorded as a binding fault.
+	if a.pred == nil {
+		return w, fmt.Errorf(
+			"wait_until needs a predicate as its second argument, such as v => v === true")
+	}
+	// A wait after the run has ended is refused like every other operation:
+	// a wait that timed out is itself an ending, so a script that catches
+	// it cannot start another one under the ended transaction.
+	addr, err := e.address(rs, a.raw)
+	if err != nil {
+		return w, err
+	}
+	describe := e.bind.Describe(addr)
+	timeout, err := waitTimeout(a.timeoutMs)
+	if err != nil {
+		return w, fmt.Errorf("wait_until on %s %w", describe, err)
+	}
+	poll := e.cfg.PollInterval
+	if a.pollMs != nil {
+		if poll, err = pollInterval(*a.pollMs); err != nil {
+			return w, fmt.Errorf("wait_until on %s %w", describe, err)
+		}
+	}
+	persistent, err := waitOptions(a.opts)
+	if err != nil {
+		return w, fmt.Errorf("wait_until on %s %w", describe, err)
+	}
+	return waitCall[UnifiedAddress]{
+		addr: addr, describe: describe, pred: a.pred,
+		timeout: timeout, poll: poll, persistent: persistent,
+	}, nil
+}
+
+// waitTimeout converts a wait's timeout, refusing one that is not a number
+// of milliseconds inside MaxInterval.
+func waitTimeout(ms float64) (time.Duration, error) {
+	// A computed timeout gone wrong (0/0, a missing field times 1000), not a
+	// long one, so it gets its own message before the bound below.
+	if math.IsNaN(ms) {
+		return 0, errors.New("was given a timeout that is not a number (NaN)")
+	}
+	if ms < 0 {
+		return 0, fmt.Errorf("was given a negative timeout of %v ms", ms)
+	}
+	// A wait_until watches a machine confirm one instruction, so a timeout
+	// over MaxInterval is a unit mistake far more often than an intention,
+	// and taking it at face value holds a message on a machine for an hour
+	// while the bridge reports healthy.
+	//
+	// Compared as milliseconds and not as a Duration. Converting first lets
+	// a wildly large number overflow int64 nanoseconds, and the product then
+	// wraps past this very check -- and which way it wraps is per
+	// architecture (arm64 saturates to max where amd64 turns max into min),
+	// so the comparison has to happen before the conversion. Written as a
+	// negated <= so that it also refuses a NaN.
+	if !(ms <= maxIntervalMillis) {
+		return 0, fmt.Errorf(
+			"was given a timeout of %.0f ms, longer than the %v a handshake is allowed: check the units -- this is milliseconds",
+			ms, MaxInterval)
+	}
+	return millis(ms), nil
+}
+
+// pollInterval converts a call's pollMs option, the pause between two
+// reads, refusing one that is not a positive number of milliseconds inside
+// MaxInterval. A refused pollMs is not read as the default: the script asked
+// for an interval, and silently polling at another one hides the mistake,
+// such as a computed interval gone wrong or a typo.
+func pollInterval(ms float64) (time.Duration, error) {
+	if math.IsNaN(ms) {
+		return 0, errors.New("was given a pollMs that is not a number (NaN)")
+	}
+	if ms <= 0 {
+		return 0, fmt.Errorf("was given a pollMs of %v: it must be a positive number of milliseconds", ms)
+	}
+	// Bounded before the conversion, as waitTimeout's timeout is.
+	// time.Duration(1e13) * time.Millisecond wraps negative, and a negative
+	// pause is none, so the wait would read the machine at wire speed until
+	// its timeout, which may be up to an hour. The outcome would stay right,
+	// because the deadline clamp holds; the damage is to the PLC and its
+	// network.
+	if !(ms <= maxIntervalMillis) {
+		return 0, fmt.Errorf(
+			"was given a pollMs of %.0f, longer than the %v a handshake is allowed: check the units -- this is milliseconds",
+			ms, MaxInterval)
+	}
+	// Below 1ms the conversion truncates to no pause at all.
+	return max(millis(ms), minPollInterval), nil
+}
+
+// pollUntil reads w's address until the predicate holds or the wait runs
+// out. The timeout is clamped to the time remaining before the block's
+// deadline, so the deadline never fires mid-transaction, which would make
+// the run persistent. A wait that runs out ends the run transient, unless
+// the call passed { onTimeout: "persistent" }. Inside a cleanup block,
+// which has no ending, a failed wait is recorded as the cleanup's failure
+// instead (cleanupEvidence).
 //
 // The wait's end is one instant, and a read counts only if it starts and
 // returns before it. A read that returns in time is evaluated, even when the
@@ -39,91 +156,8 @@ import (
 // end is the wait running out, whatever its value, because the machine did
 // not confirm within the time the wait had (readWithin). No read starts at
 // or after the end: its context would already be done.
-func (e *Engine[UnifiedAddress]) waitUntil(
-	rs *runState, raw map[string]any, pred func(any) bool,
-	timeoutMs float64, pollMs *float64, opts map[string]any,
-) (any, error) {
-	// A wait without its predicate is a wrong script. It is persistent,
-	// so the fault propagates as an exception rather than being recorded
-	// as a binding fault.
-	if pred == nil {
-		return nil, fmt.Errorf(
-			"wait_until needs a predicate as its second argument, such as v => v === true")
-	}
-	// A wait after the run has ended is refused like every other operation:
-	// a wait that timed out is itself an ending, so a script that catches
-	// it cannot start another one under the ended transaction.
-	addr, err := e.address(rs, raw)
-	if err != nil {
-		return nil, err
-	}
-	describe := e.bind.Describe(addr)
-
-	// A wait_until watches a machine confirm one instruction, so a timeout
-	// over MaxInterval is a unit mistake far more often than an intention,
-	// and taking it at face value holds a message on a machine for an hour
-	// while the bridge reports healthy. A wrong script is persistent:
-	// repeating it will not make the number smaller.
-	//
-	// Compared as milliseconds and not as a Duration. Converting first lets
-	// a wildly large number overflow int64 nanoseconds, and the product then
-	// wraps past this very check -- and which way it wraps is per
-	// architecture (arm64 saturates to max where amd64 turns max into min),
-	// so the comparison has to happen before the conversion. The check is
-	// written as a negated <= so that it also refuses a NaN, but a NaN is
-	// refused first with its own message: it is a computed timeout gone
-	// wrong (0/0, a missing field times 1000), not a long one.
-	if math.IsNaN(timeoutMs) {
-		return nil, fmt.Errorf("wait_until on %s was given a timeout that is not a number (NaN)", describe)
-	}
-	if timeoutMs < 0 {
-		return nil, fmt.Errorf("wait_until on %s was given a negative timeout of %v ms", describe, timeoutMs)
-	}
-	if !(timeoutMs <= maxIntervalMillis) {
-		return nil, fmt.Errorf(
-			"wait_until on %s was given a timeout of %.0f ms, longer than the %v a handshake is allowed: check the units -- this is milliseconds",
-			describe, timeoutMs, MaxInterval)
-	}
-
-	poll := e.cfg.PollInterval
-	if poll <= 0 {
-		poll = 100 * time.Millisecond // the documented default
-	}
-	poll = max(poll, time.Millisecond) // a sub-millisecond interval is no pause at all
-	if pollMs != nil {
-		ms := *pollMs
-		// A pollMs that is not a positive number is a wrong script, such as
-		// a computed interval gone wrong or a typo, refused like an unknown
-		// option rather than read as the default: the script asked for an
-		// interval, and silently polling at another one hides the mistake.
-		if math.IsNaN(ms) {
-			return nil, fmt.Errorf("wait_until on %s was given a pollMs that is not a number (NaN)", describe)
-		}
-		if ms <= 0 {
-			return nil, fmt.Errorf(
-				"wait_until on %s was given a pollMs of %v: it must be a positive number of milliseconds", describe, ms)
-		}
-		// Bounded before the conversion, for the same reason the timeout
-		// above is. time.Duration(1e13) * time.Millisecond wraps negative,
-		// and a negative poll interval means no pause between reads, so the
-		// wait would read the machine at wire speed until its timeout, which
-		// may be up to an hour. The outcome would stay right, because the
-		// deadline clamp holds; the damage is to the PLC and its network.
-		if !(ms <= maxIntervalMillis) {
-			return nil, fmt.Errorf(
-				"wait_until on %s was given a pollMs of %.0f, longer than the %v a handshake is allowed: check the units -- this is milliseconds",
-				describe, ms, MaxInterval)
-		}
-		// Below 1ms the conversion truncates to no pause at all, which reads
-		// the machine at wire speed; 1ms is the floor.
-		poll = max(millis(ms), time.Millisecond)
-	}
-	persistent, err := waitOptions(opts)
-	if err != nil {
-		return nil, fmt.Errorf("wait_until on %s %w", describe, err)
-	}
-
-	timeout := millis(timeoutMs)
+func (e *Engine[UnifiedAddress]) pollUntil(rs *runState, w waitCall[UnifiedAddress]) (any, error) {
+	timeout := w.timeout
 	// One clock reading for both the clamp and the wait's end, so the wait
 	// cannot end after the deadline because the scheduler paused between
 	// two readings.
@@ -147,15 +181,18 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 	// The last read that answered without a reading, so a wait that runs out
 	// names what the machine kept saying instead of only how long it took.
 	var lastNoReading error
+	ranOut := func(elapsed time.Duration, cause error) error {
+		return e.waitRanOut(rs, w.describe, elapsed, w.persistent, cause)
+	}
 	for {
-		value, cutOff, err := e.readWithin(rs, raw, waitEnds)
+		value, cutOff, err := e.readWithin(rs, w.addr, waitEnds)
 		if cutOff {
 			// The machine did not answer within the time the wait had.
-			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent, lastNoReading)
+			return nil, ranOut(pollNow().Sub(start), lastNoReading)
 		}
 		switch {
 		case err == nil:
-			if pred(value) {
+			if w.pred(value) {
 				return value, nil
 			}
 		case errors.Is(err, ErrPersistent):
@@ -175,28 +212,24 @@ func (e *Engine[UnifiedAddress]) waitUntil(
 			// onTimeout the script asked for still decides the run, and the
 			// message names the fault rather than reading as a plain
 			// timeout.
-			return nil, e.waitRanOut(rs, describe, pollNow().Sub(start), persistent, err)
+			return nil, ranOut(pollNow().Sub(start), err)
 		}
 		elapsed := pollNow().Sub(start)
 		if elapsed >= timeout {
-			return nil, e.waitRanOut(rs, describe, elapsed, persistent, lastNoReading)
-		}
-		next := poll
-		if left := timeout - elapsed; left < next {
-			next = left
+			return nil, ranOut(elapsed, lastNoReading)
 		}
 		select {
 		case <-rs.ctx.Done():
 			// A cancellation ends the run as a deadline does; the run is
 			// classed from the context, not from here.
 			return nil, rs.ctx.Err()
-		case <-pollAfter(next):
+		case <-pollAfter(min(w.poll, timeout-elapsed)):
 		}
 		// The last pause is cut to the wait's end, so after it the wait has
 		// run out. A read started now would run on a context that is
 		// already done.
 		if elapsed := pollNow().Sub(start); elapsed >= timeout {
-			return nil, e.waitRanOut(rs, describe, elapsed, persistent, lastNoReading)
+			return nil, ranOut(elapsed, lastNoReading)
 		}
 	}
 }

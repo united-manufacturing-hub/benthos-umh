@@ -210,8 +210,8 @@ type Config struct {
 	MaxOnSuccessRuntime time.Duration
 	MaxOnErrorRuntime   time.Duration
 
-	// PollInterval is how often wait_until re-reads when a call does not say. A script
-	// overrides it per call with the pollMs option.
+	// PollInterval is how often wait_until re-reads when a call does not say: 100ms when
+	// zero, and never below 1ms. A script overrides it per call with the pollMs option.
 	PollInterval time.Duration
 }
 
@@ -236,55 +236,8 @@ func (c Config) Validate() error {
 // compileBlocks validates the configuration and returns its compiled blocks, so
 // New compiles each block once rather than once to validate and again to run.
 func (c Config) compileBlocks() (map[string]*goja.Program, error) {
-	if c.MaxScriptRuntime <= 0 {
-		return nil, fmt.Errorf("MaxScriptRuntime must be positive, is %v", c.MaxScriptRuntime)
-	}
-	// An empty script compiles, but it cannot end, so every run would fail
-	// with the missing-ending error. A cleanup block may be empty; the
-	// script may not.
-	if strings.TrimSpace(c.Script) == "" {
-		return nil, errors.New("script is empty: it must end by calling success, error_not_ready, error_transient or error_persistent")
-	}
-	// A handshake is one machine's acknowledgement of one instruction,
-	// measured in seconds, so a budget over MaxInterval is a unit mistake,
-	// such as a value carried from somewhere that meant something else.
-	// Accepting it would let a message sit on a machine for an hour before
-	// anyone learns it failed. Config time is where refusing it is cheap:
-	// once the pipeline runs, the symptom is a bridge that looks healthy and
-	// delivers nothing.
-	for _, budget := range []struct {
-		name  string
-		value time.Duration
-	}{
-		{"MaxScriptRuntime", c.MaxScriptRuntime},
-		{"MaxOnSuccessRuntime", c.MaxOnSuccessRuntime},
-		{"MaxOnErrorRuntime", c.MaxOnErrorRuntime},
-	} {
-		if budget.value > MaxInterval {
-			return nil, fmt.Errorf(
-				"%s is %v, longer than the %v a handshake is allowed: a budget this long is a unit mistake far more often than an intention, and a message would sit on the machine that long before anyone learned it failed",
-				budget.name, budget.value, MaxInterval)
-		}
-	}
-	// A cleanup budget of zero or less means unbounded, so a non-empty
-	// block without a budget would hang Run and Close on a machine that
-	// never answers, and an omitted YAML field is enough to get there.
-	// Either block may be empty; a non-empty one must be budgeted, and the
-	// refusal names both.
-	for _, block := range []struct {
-		name, budgetName, source string
-		budget                   time.Duration
-	}{
-		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
-		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
-	} {
-		if strings.TrimSpace(block.source) == "" {
-			continue
-		}
-		if block.budget <= 0 {
-			return nil, fmt.Errorf("%s is not empty, so %s must be positive, is %v",
-				block.name, block.budgetName, block.budget)
-		}
+	if err := c.checkBudgets(); err != nil {
+		return nil, err
 	}
 	// Each block is parsed once: the AST is compiled to the program the
 	// engine runs, and read for the literal waits below.
@@ -296,14 +249,7 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 	// comment or a string is not a wait, and none hides behind a template
 	// or regex literal.
 	blocks := make(map[string]*goja.Program, 3)
-	for _, block := range []struct {
-		name, budgetName, source string
-		budget                   time.Duration
-	}{
-		{"script", "MaxScriptRuntime", c.Script, c.MaxScriptRuntime},
-		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
-		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
-	} {
+	for _, block := range c.blocks() {
 		program, tree, err := compile(block.name, block.source)
 		if err != nil {
 			return nil, err
@@ -312,9 +258,9 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 		if err := checkWaitOptions(tree); err != nil {
 			return nil, fmt.Errorf("%s: a wait_until %w", block.name, err)
 		}
-		// An empty cleanup block may go without a budget, as above; it has
-		// no waits, and a budget it never uses cannot be exceeded.
-		if strings.TrimSpace(block.source) == "" && block.budget <= 0 {
+		// An empty cleanup block may go without a budget (checkBudgets); it
+		// has no waits, and a budget it never uses cannot be exceeded.
+		if block.empty() && block.budget <= 0 {
 			continue
 		}
 		waits := literalWaitTotal(tree)
@@ -325,6 +271,63 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 		}
 	}
 	return blocks, nil
+}
+
+// A configBlock is one of the configuration's three scripts and its budget.
+type configBlock struct {
+	name, budgetName, source string
+	budget                   time.Duration
+}
+
+func (b configBlock) empty() bool { return strings.TrimSpace(b.source) == "" }
+
+// blocks lists the script, then the two cleanup blocks.
+func (c Config) blocks() []configBlock {
+	return []configBlock{
+		{"script", "MaxScriptRuntime", c.Script, c.MaxScriptRuntime},
+		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
+		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
+	}
+}
+
+// checkBudgets refuses a configuration whose blocks and budgets do not fit
+// together, before anything is compiled.
+func (c Config) checkBudgets() error {
+	if c.MaxScriptRuntime <= 0 {
+		return fmt.Errorf("MaxScriptRuntime must be positive, is %v", c.MaxScriptRuntime)
+	}
+	for i, block := range c.blocks() {
+		// An empty script compiles, but it cannot end, so every run would
+		// fail with the missing-ending error. A cleanup block may be empty;
+		// the script may not.
+		if i == 0 && block.empty() {
+			return errors.New("script is empty: it must end by calling success, error_not_ready, error_transient or error_persistent")
+		}
+		// A handshake is one machine's acknowledgement of one instruction,
+		// measured in seconds, so a budget over MaxInterval is a unit
+		// mistake, such as a value carried from somewhere that meant
+		// something else. Accepting it would let a message sit on a machine
+		// for an hour before anyone learns it failed. Config time is where
+		// refusing it is cheap: once the pipeline runs, the symptom is a
+		// bridge that looks healthy and delivers nothing.
+		if block.budget > MaxInterval {
+			return fmt.Errorf(
+				"%s is %v, longer than the %v a handshake is allowed: a budget this long is a unit mistake far more often than an intention, and a message would sit on the machine that long before anyone learned it failed",
+				block.budgetName, block.budget, MaxInterval)
+		}
+	}
+	// A cleanup budget of zero or less means unbounded, so a non-empty
+	// block without a budget would hang Run and Close on a machine that
+	// never answers, and an omitted YAML field is enough to get there.
+	// Either block may be empty; a non-empty one must be budgeted, and the
+	// refusal names both.
+	for _, block := range c.blocks()[1:] {
+		if !block.empty() && block.budget <= 0 {
+			return fmt.Errorf("%s is not empty, so %s must be positive, is %v",
+				block.name, block.budgetName, block.budget)
+		}
+	}
+	return nil
 }
 
 // An Engine runs one configured handshake against one machine, once per message.
@@ -366,8 +369,22 @@ func New[UnifiedAddress any](
 	if builtinGlobals()[ns] {
 		return nil, fmt.Errorf("binding namespace %q is reserved: it is a JavaScript global the script may use", ns)
 	}
+	// wait_until pauses this long when a call sets no pollMs: the documented
+	// default when the config sets none, and never below minPollInterval.
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = defaultPollInterval
+	}
+	cfg.PollInterval = max(cfg.PollInterval, minPollInterval)
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil
 }
+
+// defaultPollInterval is how often wait_until re-reads when neither the call
+// nor the config says (Config.PollInterval).
+const defaultPollInterval = 100 * time.Millisecond
+
+// minPollInterval is the shortest pause between two reads of a wait. A
+// shorter one reads the machine at wire speed.
+const minPollInterval = time.Millisecond
 
 // reservedGlobals are the names Run binds besides the binding's namespace.
 var reservedGlobals = map[string]bool{"msg": true}
