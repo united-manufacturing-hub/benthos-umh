@@ -62,25 +62,29 @@ var _ = Describe("Ethernet/IP value type through tag_processor", func() {
 		Entry("REAL array with NaN", gologix.CIPTypeREAL, []float32{float32(math.NaN()), tagprocessortest.FractionalNumber}),
 	)
 
-	It("keeps the type and value of a numeric STRING attribute", func() {
-		item := &eip_plugin.CIPReadItem{
-			IsAttribute:  true,
-			CIPClass:     1,
-			CIPInstance:  1,
-			CIPAttribute: 1,
-			ConverterFunc: func(*gologix.CIPItem) (any, error) {
-				return tagprocessortest.NumericString, nil
-			},
-		}
-		input := &eip_plugin.EIPInput{
-			Items: []*eip_plugin.CIPReadItem{item},
-			CIP:   &MockCIPReader{Attrs: map[[3]uint16]*gologix.CIPItem{{1, 1, 1}: {}}},
-		}
+	DescribeTable("keeps the type and value of the attribute",
+		func(attributeValue any) {
+			item := &eip_plugin.CIPReadItem{
+				IsAttribute:  true,
+				CIPClass:     1,
+				CIPInstance:  1,
+				CIPAttribute: 1,
+				ConverterFunc: func(*gologix.CIPItem) (any, error) {
+					return attributeValue, nil
+				},
+			}
+			input := &eip_plugin.EIPInput{
+				Items: []*eip_plugin.CIPReadItem{item},
+				CIP:   &MockCIPReader{Attrs: map[[3]uint16]*gologix.CIPItem{{1, 1, 1}: {}}},
+			}
 
-		batch, _, err := input.ReadBatch(context.Background())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(batch).To(HaveLen(1))
+			batch, _, err := input.ReadBatch(context.Background())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(batch).To(HaveLen(1))
 
-		tagprocessortest.ExpectTagProcessorKeepsValue(tagprocessortest.NumericString, batch[0])
-	})
+			tagprocessortest.ExpectTagProcessorKeepsValue(attributeValue, batch[0])
+		},
+		Entry("numeric STRING attribute", tagprocessortest.NumericString),
+		Entry("INT attribute", int16(tagprocessortest.NegativeInteger)),
+	)
 })
