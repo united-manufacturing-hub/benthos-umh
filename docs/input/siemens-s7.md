@@ -6,7 +6,7 @@ This page describes the configuration, the address format and what each message 
 
 An S7-1200 or S7-1500 gives out data only after two changes in TIA Portal:
 
-1. Turn off "Optimized block access" for each data block you read. The input reads by absolute address, and an optimized block has none.
+1. Turn off "Optimized block access" for each data block you read, then compile and download the block. The input reads by absolute address, and an optimized block has none. After compiling, the "Offset" column of the block shows the byte offset of each variable; use it in the address.
 2. In the "Protection" section of the CPU properties, select "Permit access with PUT/GET".
 
 ## Configuration
@@ -36,7 +36,7 @@ The input takes the following fields. Only `tcpDevice` and `addresses` are requi
 |-------|------|---------|-------------|
 | `tcpDevice` | string | required | IP address or hostname of the PLC, optionally with a port, for example `192.168.0.1:102`. Without a port, the input connects to port 102. |
 | `rack` | integer | `0` | Rack of the CPU. |
-| `slot` | integer | `1` | Slot of the CPU in the rack. |
+| `slot` | integer | `1` | Slot of the CPU in the rack. An S7-1200 or S7-1500 is usually in slot 1, an S7-300 in slot 2. |
 | `timeBetweenReads` | duration | `1s` | Time between two reads, with a unit: `ns`, `us`, `ms`, `s`, `m` or `h`, for example `500ms`, `1s` or `2m`. The input refuses to start on a bare number such as `1000`. Zero or a negative value logs a warning, and the input uses `1s`. Low values can overload the PLC. |
 | `timeout` | integer, seconds | `10` | Timeout for connecting and for each read request. Keep it longer than `timeBetweenReads`: the connection closes after `timeout` seconds without a request, and the input then delivers no data. `0` turns off both the timeout and that idle close; a PLC that stops answering then holds the read forever. |
 | `disableCPUInfo` | boolean | `false` | Set to `true` to skip reading the CPU information. Use it when the log shows `Failed to get CPU information`. |
@@ -53,7 +53,7 @@ Each entry in `addresses` is a unified address: a Siemens address, then options 
 <Siemens address> = <area><size><offset>[.<bit>]
 ```
 
-The `.<bit>` part is required for a bit and not allowed otherwise: `DB5.DBX5` alone is refused.
+The `.<bit>` part is required for a bit and not allowed otherwise: `DB5.DBX5` alone is refused. A bit outside a data block has no size letter (`I0.3`), and a timer is `T<n>`, see [Memory areas](#memory-areas).
 
 Examples: `DB5.DBD4:type=Real`, `DB5.DBX0.1`, `MW12:type=Int`, `I0.1`.
 
@@ -79,15 +79,15 @@ The area names the part of the PLC memory that an address reads.
 | `I` | Input | Process image of the inputs (sensors, switches) | `IW0`, `I0.1` |
 | `Q` | Output | Process image of the outputs (actuators, relays) | `QW0`, `Q0.1` |
 | `M` | Bit memory (Merker) | Internal flags and words | `MW10`, `M0.0` |
-| `T<n>` | Timer, S7-300 and S7-400 only | Timer `n`, read as a Word, or in milliseconds with `type=S5Time`. An S7-1200 or S7-1500 has no such timers and refuses the address. | `T3`, `T3:type=S5Time` |
+| `T<n>` | Timer, S7-300 and S7-400 only | Timer `n`, read as a Word, or in milliseconds with `type=S5Time`. An S7-1200 or S7-1500 has no such timers: the PLC refuses the address on every read, and then the input sends no value for any of its addresses. On these CPUs, read an IEC timer from its data block instead, for example its elapsed time as `DInt`. | `T3`, `T3:type=S5Time` |
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
-Counters have no unified address yet: `C5` is refused. Read a counter with the [old format](#the-old-address-format), `C.W5`, and set `compatibility.correct_counter_timer_reads` as [Counters and timers in the old format](#counters-and-timers-in-the-old-format) describes. The input sends the counter's raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters. Counters, like timers, exist on S7-300 and S7-400 only.
+Counters have no unified address yet: `C5` is refused. Read a counter with the [old format](#the-old-address-format), `C.W5`, and set `compatibility.correct_counter_timer_reads` as [Counters and timers in the old format](#counters-and-timers-in-the-old-format) describes. The input sends the counter's raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters. Counters, like timers, exist on S7-300 and S7-400 only; on an S7-1200 or S7-1500 a counter address stops every value of the read, as for timers.
 
 ### Data types
 
-Name a type with `type=`. It must fit the size letter. A type longer than 4 bytes uses `B` and its start byte: `DB5.DBB12:type=LReal` reads 8 bytes from byte 12. This use of `B` is an extension of the Siemens syntax.
+Name a type with `type=`. It must fit the size letter. A type longer than 4 bytes uses `B` and its start byte, the offset TIA Portal shows for the variable; for a `String` or `WString` that is its header, not its first character: `DB5.DBB12:type=LReal` reads 8 bytes from byte 12. This use of `B` is an extension of the Siemens syntax.
 
 | Type | Size | Size letter | Value in the message | Example address |
 |------|------|-------------|----------------------|-----------------|
@@ -118,8 +118,8 @@ Each address is checked against the others when the input starts:
 
 * The same address twice, in any case, stops the input with `duplicate address`.
 * One Siemens address with two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, stops the input. Both would send the same `s7_address`, so one tag would get two values. Keep one of them.
-* An address in the old format that reads the same bytes as a unified address, such as `DB1.W0` next to `DB1.DBW0`, is not read. The input logs a warning that names both. Counters and timers are not compared this way.
-* Addresses that read some of the same memory, such as `DB1.DBD0` and `DB1.DBB1`, or `DB1.DBB0` and `DB1.DBX0.7`, are all read. The input logs one warning that names each pair.
+* An address in the old format that reads exactly the same bytes as a unified address, such as `DB1.W0` next to `DB1.DBW0`, is not read. The input logs a warning that names both. Counters and timers are not compared this way.
+* Addresses that read some of the same memory, in either format, such as `DB1.DBD0` and `DB1.DBB1`, or `DB1.DBB0` and `DB1.DBX0.7`, are all read. The input logs one warning that names each pair.
 
 The input does not decode SInt, USInt, UInt, UDInt, LInt, ULInt, LWord, Time, LTime and WChar. Read them as the type of the same size, for example `DInt` for `Time` (milliseconds), `Word` for `UInt` or two `DWord` addresses for `LInt`. The error message names the type to use.
 
@@ -141,7 +141,7 @@ msg.payload = new Date(msg.payload + "Z").getTime();
 return msg;
 ```
 
-This works for the types with a date. A `TOD` or `LTOD` value has no date, and the snippet turns it into `NaN`.
+This works for the types with a date; for `LDT` and `DTL` JavaScript keeps the first three of the nine fraction digits. A `TOD` or `LTOD` value has no date, and the snippet turns it into `NaN`: split it on `:` to get milliseconds since midnight instead.
 
 Do not call `new Date(msg.payload)` without `Z` or an offset. JavaScript then reads the text in the time zone of the benthos-umh process, which differs between hosts. A `Date` such as `2026-12-11` is read as midnight UTC.
 
@@ -194,12 +194,12 @@ DB<number>.<type><offset>[.<extra>]
 | `MK.X0.0`, `MK.W10` | `M0.0`, `MW10` |
 | `PE.X0.0`, `PE.W0` | `I0.0`, `IW0` |
 | `PA.X0.0`, `PA.W0` | `Q0.0`, `QW0` |
-| `T.W0` | `T0` |
-| `C.W0` | none yet, keep `C.W0` |
+| `T.W0` | `T0`, S7-300 and S7-400 only |
+| `C.W0` | none yet, keep `C.W0`; S7-300 and S7-400 only |
 
 Moving an address from the old format to a unified address changes these things downstream:
 
-* `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it.
+* `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it. With `s7_address` as tag name, the tag moves to a new topic, and its history continues under the new name.
 * `DT` changes its value. The old `DB1.DT0` sends Unix nanoseconds as a number. `DB1.DBB0:type=DT` sends text such as `2026-12-11T12:34:56.789`. Unix nanoseconds are too large for a 64-bit floating-point number, so `nodered_js` and the tag processor lose their last digits and may print the number as `1.765468496789e+18`.
 
 #### Counters and timers in the old format
