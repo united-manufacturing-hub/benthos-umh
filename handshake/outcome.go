@@ -56,7 +56,7 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		// delivery stands either way, carrying the data the
 		// acknowledgement path forwards.
 		return Result{Outcome: Delivered, Data: rs.data}
-	case rs.end == endNotReady && errors.Is(runErr, errEnded):
+	case (rs.end == endNotReady || rs.end == endTransient) && errors.Is(runErr, errEnded):
 		// The declaration is a fact about the machine, the cancelled
 		// context a fact about our own process, and the machine's fact
 		// outranks ours once the ending's own throw stopped the
@@ -66,11 +66,7 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 		// cleanup that follows still demotes the run when it does not
 		// finish, so the Transient the caller sees still means the
 		// machine was handed back.
-		return failed(Transient, detailErr("machine not ready", rs.detail))
-	case rs.end == endTransient && errors.Is(runErr, errEnded):
-		// The same rescue, for the fault the script reported: the
-		// declaration stands however our own process's clock ended.
-		return failed(Transient, detailErr("script reported a transient fault", rs.detail))
+		return declared(rs)
 	case ctx.Err() != nil:
 		// The run's own clock ran out, so the script never finished. A
 		// script that catches an ending carries on until the clock stops
@@ -91,12 +87,8 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 				"%s (%s failed: %w): %w", what, rs.opWhere, rs.opErr, ctx.Err()))
 		}
 		return failed(Persistent, fmt.Errorf("%s: %w", what, ctx.Err()))
-	case rs.end == endNotReady:
-		return failed(Transient, detailErr("machine not ready", rs.detail))
-	case rs.end == endTransient:
-		return failed(Transient, detailErr("script reported a transient fault", rs.detail))
-	case rs.end == endPersistent:
-		return failed(Persistent, detailErr("script reported a persistent fault", rs.detail))
+	case rs.end == endNotReady, rs.end == endTransient, rs.end == endPersistent:
+		return declared(rs)
 	case rs.end == endWaitTimeout:
 		what := rs.waitErr
 		if what == nil {
@@ -129,6 +121,19 @@ func classify(ctx context.Context, rs *runState, runErr error) Result {
 	default:
 		return failed(Persistent, errors.New(
 			"script ended without calling success, error_not_ready, error_transient or error_persistent"))
+	}
+}
+
+// declared is the outcome of a run the script ended with error_not_ready,
+// error_transient or error_persistent.
+func declared(rs *runState) Result {
+	switch rs.end {
+	case endNotReady:
+		return failed(Transient, detailErr("machine not ready", rs.detail))
+	case endTransient:
+		return failed(Transient, detailErr("script reported a transient fault", rs.detail))
+	default:
+		return failed(Persistent, detailErr("script reported a persistent fault", rs.detail))
 	}
 }
 

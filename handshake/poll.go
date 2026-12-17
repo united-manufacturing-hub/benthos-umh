@@ -25,13 +25,13 @@ import (
 )
 
 // waitArgs are a wait_until call's arguments, as its dispatch entry
-// converted them (namespace).
+// converted them (argWait).
 type waitArgs struct {
 	raw       map[string]any
 	pred      func(any) bool
 	timeoutMs float64
-	pollMs    *float64 // the pollMs option, converted like the timeout (optNumber); nil when unset
-	opts      map[string]any
+	pollMs    *float64       // the pollMs option, converted like the timeout (optNumber); nil when unset
+	opts      map[string]any // whole, for waitOptions to check its keys and read onTimeout
 }
 
 // A waitCall is one wait_until call that passed its checks: the address,

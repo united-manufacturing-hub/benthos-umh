@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -327,31 +329,9 @@ func (c *copier) copy(v any, depth int) (any, error) {
 	case json.Number:
 		return jsonNumber(t), nil
 	case map[string]any:
-		if err := c.charge(1 + len(t)); err != nil {
-			return nil, err
-		}
-		out := make(map[string]any, len(t))
-		for k, e := range t {
-			conv, err := c.copy(e, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[k] = conv
-		}
-		return out, nil
+		return c.copyMap(len(t), maps.All(t), depth)
 	case []any:
-		if err := c.charge(1 + len(t)); err != nil {
-			return nil, err
-		}
-		out := make([]any, len(t))
-		for i, e := range t {
-			conv, err := c.copy(e, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = conv
-		}
-		return out, nil
+		return c.copySlice(len(t), func(i int) any { return t[i] }, depth)
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
@@ -360,31 +340,16 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		if key == nil {
 			return goValue(v)
 		}
-		if err := c.charge(1 + rv.Len()); err != nil {
-			return nil, err
-		}
-		out := make(map[string]any, rv.Len())
-		for it := rv.MapRange(); it.Next(); {
-			conv, err := c.copy(it.Value().Interface(), depth+1)
-			if err != nil {
-				return nil, err
+		entries := func(yield func(string, any) bool) {
+			for it := rv.MapRange(); it.Next(); {
+				if !yield(key(it.Key()), it.Value().Interface()) {
+					return
+				}
 			}
-			out[key(it.Key())] = conv
 		}
-		return out, nil
+		return c.copyMap(rv.Len(), entries, depth)
 	case reflect.Slice, reflect.Array:
-		if err := c.charge(1 + rv.Len()); err != nil {
-			return nil, err
-		}
-		out := make([]any, rv.Len())
-		for i := range out {
-			conv, err := c.copy(rv.Index(i).Interface(), depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = conv
-		}
-		return out, nil
+		return c.copySlice(rv.Len(), func(i int) any { return rv.Index(i).Interface() }, depth)
 	default:
 		if plain, ok := plainTypes[rv.Kind()]; ok {
 			// A named integer type is held to the same range as its plain one.
@@ -393,6 +358,41 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		// A struct, a pointer, a channel, a func, a complex number.
 		return goValue(v)
 	}
+}
+
+// copyMap copies a map of n entries into a plain object, each value by
+// copy's rules. A container is charged for itself and its entries before
+// it is allocated or walked.
+func (c *copier) copyMap(n int, entries iter.Seq2[string, any], depth int) (any, error) {
+	if err := c.charge(1 + n); err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, n)
+	for k, e := range entries {
+		conv, err := c.copy(e, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = conv
+	}
+	return out, nil
+}
+
+// copySlice copies a slice or array of n elements, element i read by at,
+// into a plain array, charged like copyMap.
+func (c *copier) copySlice(n int, at func(int) any, depth int) (any, error) {
+	if err := c.charge(1 + n); err != nil {
+		return nil, err
+	}
+	out := make([]any, n)
+	for i := range out {
+		conv, err := c.copy(at(i), depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = conv
+	}
+	return out, nil
 }
 
 // integer applies the copy's intRule to an int, int64, uint or uint64
@@ -552,26 +552,9 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			return goja.Undefined(), e.writeOp(rs, raw, call.Argument(1).Export())
 		}),
 		"wait_until": rs.entry("wait_until", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
-			raw, convErr := argObject(call, 0)
-			var pred func(any) bool
-			if convErr == nil {
-				pred, convErr = argPredicate(vm, call.Argument(1))
-			}
-			var timeoutMs float64
-			if convErr == nil {
-				timeoutMs, convErr = argNumber(call, 2)
-			}
-			var opts map[string]any
-			if convErr == nil {
-				opts, convErr = argObject(call, 3)
-			}
-			if convErr != nil {
-				return nil, &argError{convErr}
-			}
-			args := waitArgs{raw: raw, pred: pred, timeoutMs: timeoutMs, opts: opts}
-			if v, ok := opts["pollMs"]; ok && v != nil {
-				ms := optNumber(vm, v)
-				args.pollMs = &ms
+			args, err := argWait(call, vm)
+			if err != nil {
+				return nil, &argError{err}
 			}
 			w, err := e.newWait(rs, args)
 			if err != nil {
@@ -777,6 +760,31 @@ func optNumber(vm *goja.Runtime, v any) float64 {
 		return n
 	}
 	return vm.ToValue(v).ToFloat()
+}
+
+// argWait converts wait_until's four arguments; see argObject for why the
+// entry owns the conversion. The first argument that fails its conversion
+// is the error.
+func argWait(call goja.FunctionCall, vm *goja.Runtime) (waitArgs, error) {
+	var a waitArgs
+	var err error
+	if a.raw, err = argObject(call, 0); err != nil {
+		return a, err
+	}
+	if a.pred, err = argPredicate(vm, call.Argument(1)); err != nil {
+		return a, err
+	}
+	if a.timeoutMs, err = argNumber(call, 2); err != nil {
+		return a, err
+	}
+	if a.opts, err = argObject(call, 3); err != nil {
+		return a, err
+	}
+	if v, ok := a.opts["pollMs"]; ok && v != nil {
+		ms := optNumber(vm, v)
+		a.pollMs = &ms
+	}
+	return a, nil
 }
 
 // argPredicate converts wait_until's second argument into the Go callback
