@@ -45,6 +45,10 @@ const (
 	fieldTimeout    = "timeout"
 	fieldCursorPath = "cursor_path"
 
+	// minInterval is the shortest interval accepted: a shorter one would query
+	// a source without new rows almost without a pause.
+	minInterval = 100 * time.Millisecond
+
 	// cursorMetaKey is the metadata key that carries the saved cursor into read.
 	cursorMetaKey = "cursor"
 )
@@ -84,7 +88,7 @@ A poll that returns no rows does not change the cursor. The input then waits `+"
 			Default("null").
 			Examples("0", `"2026-01-01T00:00:00Z"`, `{"ts": "2026-01-01T00:00:00Z", "id": 0}`),
 		service.NewDurationField(fieldInterval).
-			Description("How long to wait after a poll that returned no rows or failed.").
+			Description("How long to wait after a poll that returned no rows or failed. At least `100ms`.").
 			Default("5s").
 			Examples("5s"),
 		service.NewDurationField(fieldTimeout).
@@ -137,6 +141,9 @@ func newCursorInput(conf *service.ParsedConfig, mgr *service.Resources) (*cursor
 	if err != nil {
 		return nil, err
 	}
+	if len(read) == 0 {
+		return nil, fmt.Errorf("%s must list at least one processor", fieldRead)
+	}
 	advance, err := conf.FieldBloblang(fieldAdvance)
 	if err != nil {
 		return nil, err
@@ -152,6 +159,9 @@ func newCursorInput(conf *service.ParsedConfig, mgr *service.Resources) (*cursor
 	interval, err := conf.FieldDuration(fieldInterval)
 	if err != nil {
 		return nil, err
+	}
+	if interval < minInterval {
+		return nil, fmt.Errorf("%s must be at least %s, so that a source without new rows is not queried without a pause", fieldInterval, minInterval)
 	}
 	timeout, err := conf.FieldDuration(fieldTimeout)
 	if err != nil {

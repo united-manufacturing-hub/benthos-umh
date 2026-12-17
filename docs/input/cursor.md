@@ -53,10 +53,10 @@ A row is sent once its line ends with a newline, so a row that is still being wr
 
 | Field | Meaning | Default |
 |---|---|---|
-| `read` | Processors that fetch the rows past `@cursor`, such as `sql_raw`, `http` or `mapping`. Each message they return is one row. | required |
+| `read` | Processors that fetch the rows past `@cursor`, such as `sql_raw`, `http` or `mapping`. Each message they return is one row. At least one processor. | required |
 | `advance` | Bloblang that maps the last row of a batch to the next cursor, such as `root = this.id`. | required |
 | `initial` | The cursor before the first poll, as JSON. Used only while the cursor file does not exist. | `null` |
-| `interval` | How long to wait after a poll that returned no rows or failed. | `5s` |
+| `interval` | How long to wait after a poll that returned no rows or failed. At least `100ms`. | `5s` |
 | `timeout` | The longest `read` may run before the poll counts as failed. | `1m` |
 | `cursor_path` | The file the cursor is saved in, as JSON. Leave it empty; see [The cursor file](#the-cursor-file). | empty: a file under `/data/cursors/` |
 

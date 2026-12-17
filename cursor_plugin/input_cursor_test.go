@@ -42,7 +42,7 @@ func csvInput(csvPath string, cursorPath string) string {
 cursor:
   cursor_path: %s
   initial: '0'
-  interval: 20ms
+  interval: 100ms
   advance: root = @next_offset
   read:
     - mapping: |
@@ -293,7 +293,7 @@ var _ = Describe("cursor input", func() {
 cursor:
   cursor_path: %s
   initial: '0'
-  interval: 20ms
+  interval: 100ms
   advance: root = this.id
   read:
     - sql_raw:
@@ -411,6 +411,44 @@ cursor:
 			Consistently(func() []any { return out.field("order_id") }).WithTimeout(300 * time.Millisecond).
 				Should(Equal([]any{"1001", "1002"}))
 			rs.stop()
+		})
+	})
+
+	Describe("configuration", func() {
+		build := func(yaml string) error {
+			conf, err := ConfigSpec.ParseYAML(yaml, service.GlobalEnvironment())
+			if err != nil {
+				return err
+			}
+			_, err = newCursorInput(conf, service.MockResources())
+			return err
+		}
+		const valid = `
+cursor_path: /tmp/unused.json
+initial: '0'
+advance: root = this.id
+interval: 1s
+read:
+  - mapping: root = deleted()
+`
+
+		It("accepts a valid configuration", func() {
+			Expect(build(valid)).To(Succeed())
+		})
+
+		It("rejects an interval below 100ms (ENG-9559)", func() {
+			for _, interval := range []string{"0s", "-5s", "1ns", "99ms"} {
+				err := build(strings.Replace(valid, "interval: 1s", "interval: "+interval, 1))
+				Expect(err).To(MatchError(ContainSubstring("interval")), interval)
+			}
+			Expect(build(strings.Replace(valid, "interval: 1s", "interval: 100ms", 1))).To(Succeed())
+		})
+
+		It("rejects a missing or empty read (ENG-9559)", func() {
+			Expect(build(strings.Replace(valid, "read:\n  - mapping: root = deleted()\n", "", 1))).
+				To(MatchError(ContainSubstring("read")))
+			Expect(build(strings.Replace(valid, "read:\n  - mapping: root = deleted()\n", "read: []\n", 1))).
+				To(MatchError(ContainSubstring("read")))
 		})
 	})
 
