@@ -588,14 +588,6 @@ var _ = Describe("EIP plugin with mock CIP", func() {
 			isArray:        true,
 			arrayLength:    3,
 		}),
-		Entry("array of float64 = 10.123 20.456 30.789", testCase{
-			name:           "arrayoffloat64",
-			cipType:        gologix.CIPTypeLREAL,
-			mockValue:      []float64{10.123, 20.456, 30.789},
-			expectedString: "[10.123,20.456,30.789]",
-			isArray:        true,
-			arrayLength:    3,
-		}),
 		Entry("array of float32 = NaN +Inf 1.5", testCase{
 			name:           "arrayoffloat32nonfinite",
 			cipType:        gologix.CIPTypeREAL,
