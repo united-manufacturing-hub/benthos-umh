@@ -190,7 +190,10 @@ type Config struct {
 	OnError   string
 
 	// The three deadlines. MaxScriptRuntime must comfortably exceed the waits the script
-	// performs: it stops a runaway, not paces a machine.
+	// performs: it stops a runaway, not paces a machine. Validate refuses a block whose
+	// literal wait_until timeouts add up to more than its budget; the sum adds branches
+	// and counts a wait in a loop once, so it is an estimate, and at run time each wait
+	// is clamped to the time its block's budget has left.
 	MaxScriptRuntime    time.Duration
 	MaxOnSuccessRuntime time.Duration
 	MaxOnErrorRuntime   time.Duration
@@ -250,7 +253,7 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 		waits := literalWaitTotal(tree)
 		if waits > block.budget {
 			return nil, fmt.Errorf(
-				"%s's literal waits total %v, which exceeds %s %v",
+				"%s's literal wait_until timeouts add up to %v, more than %s %v; the check adds every literal timeout in the code, whether or not each one runs",
 				block.name, waits, block.budgetName, block.budget)
 		}
 	}

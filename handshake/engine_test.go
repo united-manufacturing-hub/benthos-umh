@@ -773,6 +773,60 @@ func TestLiteralWaitScanner_AWaitInAVarDeclarationCountsOnce(t *testing.T) {
 	}
 }
 
+// The sum ignores control flow, and both of its limits are pinned here:
+// branches that cannot all run are added, so a script whose worst case
+// fits can be refused, and a wait in a loop counts once, so a script whose
+// worst case does not fit can pass.
+func TestLiteralWaitScanner_TheSumIgnoresControlFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr string // "" when the check accepts
+	}{
+		{
+			name: "branches are added",
+			script: `
+				if (msg.ok) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 4000);
+				} else {
+					opcua.wait_until({nodeId: "B"}, v => v === true, 4000);
+				}
+				return opcua.success({});
+			`,
+			wantErr: "literal wait_until timeouts add up to 8s, more than MaxScriptRuntime 5s",
+		},
+		{
+			name: "a wait in a loop counts once",
+			script: `
+				for (let i = 0; i < 3; i++) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 2000);
+				}
+				return opcua.success({});
+			`,
+			wantErr: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.MaxScriptRuntime = 5 * time.Second
+			cfg.Script = tc.script
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate refused a script whose literal waits fit its budget: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate accepted a script whose literal waits do not fit its budget")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("the refusal does not say the check added every literal timeout: %v", err)
+			}
+		})
+	}
+}
+
 // The counting rules. Each case is a script the check could get wrong in
 // one direction or the other: refusing a deploy it should accept, or
 // passing a real wait it should count.

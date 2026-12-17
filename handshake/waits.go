@@ -36,21 +36,22 @@ const (
 	maxLiteralMillis = float64(maxLiteralWait / time.Millisecond)
 )
 
-// literalWaitTotal sums the literal timeouts of a block's wait_until calls,
-// read from the parsed block. A call counts when its callee is named
-// wait_until, as opcua.wait_until, opcua["wait_until"], an optional call of
-// either, or bare; Validate does not know the binding's namespace. The match
-// is by name alone, on purpose: a script's own object with a wait_until
-// method counts too, so its literal timeout can make Validate refuse a
-// script whose waits would fit. That errs on the safe side, and a script
-// that needs such a method can rename it. A timeout counts when it is a
-// number literal, with or without a unary plus. Anything else is computed,
-// so it is a person's to check, and counts as nothing rather than refusing
-// what it cannot read.
+// literalWaitTotal returns the sum of the literal timeouts of every
+// wait_until call site in the tree, read from the parsed block and
+// ignoring control flow. compileBlocks compares it with a block's budget
+// as an early, friendly error; the run-time clamp (clampWait) is what
+// holds a run inside the budget. The sum errs in both directions: waits
+// in branches that cannot all run are added, so a script whose worst
+// case fits can be refused, and a wait in a loop, a helper called more
+// than once, or a computed timeout counts once or as nothing, so a
+// script that does not fit can pass.
 //
-// The sum saturates at maxLiteralWait rather than wrapping: a literal too
-// big for a Duration is over every budget, which is the answer the check
-// wants.
+// A call counts when its callee is named wait_until -- bare,
+// opcua.wait_until, opcua["wait_until"], or an optional call of either
+// -- matched by name alone, so a script's own wait_until method counts
+// too. A timeout counts when it is a number literal, with or without a
+// unary plus; anything else is computed, a person's to check. The sum
+// saturates at maxLiteralWait rather than wrapping.
 func literalWaitTotal(tree *ast.Program) time.Duration {
 	total := time.Duration(0)
 	for _, call := range waitCalls(tree) {
