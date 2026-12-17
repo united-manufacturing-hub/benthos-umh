@@ -9,7 +9,6 @@ Use it for sources that do not push changes. Streaming inputs such as `uns`, OPC
 ```yaml
 input:
   cursor:
-    cursor_path: /data/cursors/orders-sql.json
     initial: '0'
     advance: root = this.id
     read:
@@ -31,7 +30,6 @@ The cursor is the byte offset of the first line that was not sent yet.
 ```yaml
 input:
   cursor:
-    cursor_path: /data/cursors/orders.json
     initial: '0'
     advance: root = @next_offset
     read:
@@ -57,10 +55,10 @@ A row is sent once its line ends with a newline, so a row that is still being wr
 |---|---|---|
 | `read` | Processors that fetch the rows past `@cursor`, such as `sql_raw`, `http` or `mapping`. Each message they return is one row. | required |
 | `advance` | Bloblang that maps the last row of a batch to the next cursor, such as `root = this.id`. | required |
-| `initial` | The cursor before the first poll, as JSON. Used only while `cursor_path` does not exist. | `null` |
+| `initial` | The cursor before the first poll, as JSON. Used only while the cursor file does not exist. | `null` |
 | `interval` | How long to wait after a poll that returned no rows or failed. | `5s` |
 | `timeout` | The longest `read` may run before the poll counts as failed. | `1m` |
-| `cursor_path` | The file the cursor is saved in, as JSON. | required |
+| `cursor_path` | The file the cursor is saved in, as JSON. Leave it empty; see [The cursor file](#the-cursor-file). | empty: a file under `/data/cursors/` |
 
 ## How a poll works
 
@@ -68,7 +66,7 @@ A row is sent once its line ends with a newline, so a row that is still being wr
 2. It runs `read` on one empty message that carries the saved cursor in `@cursor`.
 3. If `read` returns no rows, the input waits `interval` and polls again. The cursor does not change.
 4. It runs `advance` on the last row and sends all rows as one batch.
-5. When the output accepts the batch, the input writes the new cursor to `cursor_path`. When the output rejects it, the same batch is sent again until the output accepts it; `read` does not run again in the meantime, and the cursor stays.
+5. When the output accepts the batch, the input writes the new cursor to the cursor file. When the output rejects it, the same batch is sent again until the output accepts it; `read` does not run again in the meantime, and the cursor stays.
 
 Delivery is at least once. A clean restart sends nothing again. If the flow stops or crashes after the output received a batch but before the cursor was saved, that one batch is sent again after the restart. Rows are never skipped. Give every row a key that stays the same when it is sent twice, so that a consumer can drop the repeat.
 
@@ -88,10 +86,13 @@ Do not use a `buffer` or an output wrapped in `drop_on` in a cursor flow: both a
 
 ## The cursor file
 
-The cursor lives in the JSON file that `cursor_path` names. Put it on a volume that survives restarts, such as `/data/cursors/` in UMH Core.
+The input saves the cursor as JSON in `/data/cursors/`, the folder umh-core keeps across restarts. The file is named after a hash of `read`, `advance` and `initial`, such as `cursor-3f9a0c1b2d4e5f60.json`, and the flow's log names it at start.
 
-- **Two flows must not share a file.** A copied flow keeps the same `cursor_path`; give the copy its own.
-- **A deleted flow leaves its file.** A new flow with the same `cursor_path` continues from it.
+- **Renaming a flow** keeps its cursor.
+- **Changing `read`, `advance` or `initial`** starts a new file, so the flow reads from `initial` again instead of applying an old cursor to a new query. Changing `interval`, `timeout` or the `pipeline` keeps the cursor.
+- **Two flows with the same `read`, `advance` and `initial` share one file.** Change one of them, or give one its own `cursor_path`.
+- **Deleting a flow leaves its file.** A new flow with the same `read`, `advance` and `initial` continues from it.
 - **Moving a flow** to another instance without the file starts it from `initial`, which sends the whole source again. Copy the file along to prevent that.
-- **To read again from an earlier point,** stop the flow, edit or delete the file, and start the flow. A file edited under a running flow is overwritten at the next accepted batch.
-- **After changing the table, query or cursor column,** give the flow a new `cursor_path` or delete the file. The input applies the old cursor to the new query.
+- **To read again from an earlier point,** stop the flow, edit or delete its file, and start the flow. A file edited under a running flow is overwritten at the next accepted batch.
+
+Set `cursor_path` only to keep the cursor somewhere else, such as outside umh-core. The file must be on a volume that survives restarts.

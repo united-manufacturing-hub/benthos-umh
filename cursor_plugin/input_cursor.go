@@ -19,6 +19,8 @@ package cursor_plugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,8 +91,10 @@ A poll that returns no rows does not change the cursor. The input then waits `+"
 			Examples("1m").
 			Advanced(),
 		service.NewStringField(fieldCursorPath).
-			Description("The file the cursor is saved in, as JSON. It must be on a volume that survives restarts, and no two flows may share it.").
-			Examples("/data/cursors/orders.json"),
+			Description("The file the cursor is saved in, as JSON. Leave it empty to save the cursor under `/data/cursors/`, in a file named after a hash of `read`, `advance` and `initial`: a flow keeps its cursor when it is renamed, and starts again from `initial` when one of those three changes. Set it only to keep the cursor somewhere else; it must be on a volume that survives restarts, and no two flows may share it.").
+			Default("").
+			Examples("/data/cursors/orders.json").
+			Advanced(),
 	)
 
 func init() {
@@ -159,7 +163,9 @@ func newCursorInput(conf *service.ParsedConfig, mgr *service.Resources) (*cursor
 		return nil, err
 	}
 	if cursorPath == "" {
-		return nil, fmt.Errorf("%s must not be empty", fieldCursorPath)
+		if cursorPath, err = defaultCursorPath(conf); err != nil {
+			return nil, err
+		}
 	}
 
 	return &cursorInput{
@@ -359,6 +365,38 @@ func (c *cursorInput) Close(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// defaultCursorDir is where the cursor is saved when cursor_path is empty.
+// It is /data/cursors because /data is the volume umh-core keeps across
+// restarts. A variable so that tests can point it elsewhere.
+var defaultCursorDir = "/data/cursors"
+
+// defaultCursorPath names the cursor file after a hash of read, advance and
+// initial: the fields that decide what the cursor means. A renamed flow keeps
+// its file; a flow whose query or cursor changes gets a new one and starts
+// from initial, instead of applying an old cursor to a new query.
+func defaultCursorPath(conf *service.ParsedConfig) (string, error) {
+	read, err := conf.FieldAny(fieldRead)
+	if err != nil {
+		return "", err
+	}
+	advance, err := conf.FieldString(fieldAdvance)
+	if err != nil {
+		return "", err
+	}
+	initial, err := conf.FieldString(fieldInitial)
+	if err != nil {
+		return "", err
+	}
+	// json.Marshal sorts map keys, so the same configuration always gives
+	// the same hash.
+	data, err := json.Marshal(map[string]any{fieldRead: read, fieldAdvance: advance, fieldInitial: initial})
+	if err != nil {
+		return "", fmt.Errorf("hashing the configuration for the cursor file name: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return filepath.Join(defaultCursorDir, "cursor-"+hex.EncodeToString(sum[:8])+".json"), nil
 }
 
 // writeCursor writes the cursor to a temp file next to path and renames it

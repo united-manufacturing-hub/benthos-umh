@@ -427,6 +427,61 @@ cursor:
 			Expect(v).To(Equal(int64(9007199254740993)))
 		})
 
+		Describe("without cursor_path", func() {
+			BeforeEach(func() {
+				old := defaultCursorDir
+				defaultCursorDir = filepath.Join(dir, "default")
+				DeferCleanup(func() { defaultCursorDir = old })
+			})
+
+			pathFor := func(yaml string) string {
+				GinkgoHelper()
+				conf, err := ConfigSpec.ParseYAML(yaml, service.GlobalEnvironment())
+				Expect(err).NotTo(HaveOccurred())
+				in, err := newCursorInput(conf, service.MockResources())
+				Expect(err).NotTo(HaveOccurred())
+				return in.cursorPath
+			}
+			base := `
+advance: root = this.id
+initial: '0'
+interval: 5s
+read:
+  - mapping: root = deleted()
+`
+
+			It("saves the cursor under the default folder, in a file named after read, advance and initial", func() {
+				p := pathFor(base)
+				Expect(filepath.Dir(p)).To(Equal(defaultCursorDir))
+				Expect(filepath.Base(p)).To(MatchRegexp(`^cursor-[0-9a-f]{16}\.json$`))
+
+				By("keeping the file when only interval changes")
+				Expect(pathFor(strings.Replace(base, "interval: 5s", "interval: 1s", 1))).To(Equal(p))
+
+				By("using a new file when read, advance or initial changes")
+				Expect(pathFor(strings.Replace(base, "root = deleted()", "root = []", 1))).NotTo(Equal(p))
+				Expect(pathFor(strings.Replace(base, "root = this.id", "root = this.ts", 1))).NotTo(Equal(p))
+				Expect(pathFor(strings.Replace(base, "initial: '0'", "initial: '100'", 1))).NotTo(Equal(p))
+			})
+
+			It("delivers and saves the cursor in the default file", func() {
+				Expect(os.WriteFile(csvPath, []byte(csvHeader+"1001,Acme,5,2026-01-15 10:00:00\n"), 0o644)).To(Succeed())
+				input := strings.Replace(csvInput(csvPath, cursorPath), "  cursor_path: "+cursorPath+"\n", "", 1)
+				Expect(input).NotTo(ContainSubstring("cursor_path"))
+
+				out := &collector{}
+				rs := startStream(input, nil, out.consume)
+				Eventually(func() []any { return out.field("order_id") }).WithTimeout(5 * time.Second).
+					Should(Equal([]any{"1001"}))
+				Eventually(func() []string {
+					files, _ := filepath.Glob(filepath.Join(defaultCursorDir, "cursor-*.json"))
+					return files
+				}).WithTimeout(5 * time.Second).Should(HaveLen(1))
+				rs.stop()
+				Expect(readCursorFile(cursorPath)).To(BeEmpty())
+			})
+		})
+
 		It("leaves no temp file behind", func() {
 			Expect(writeCursor(cursorPath, int64(1))).To(Succeed())
 			entries, err := os.ReadDir(filepath.Dir(cursorPath))
