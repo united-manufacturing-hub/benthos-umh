@@ -738,7 +738,9 @@ func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 
 // argNumber converts a call's numeric argument; see argObject for why the
 // entry owns the conversion. A JS number exports as int64 or float64,
-// whichever it fits, and both convert. A missing or null argument is 0.
+// whichever it fits, and both convert. A missing or null argument is 0, so
+// a caller that must refuse one, as wait_until refuses a missing timeout,
+// tells it apart before calling.
 func argNumber(call goja.FunctionCall, i int) (float64, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -770,7 +772,9 @@ func optNumber(vm *goja.Runtime, v any) float64 {
 
 // argWait converts wait_until's four arguments; see argObject for why the
 // entry owns the conversion. The first argument that fails its conversion
-// is the error.
+// is the error. The timeout is required: a call that gives none, or gives
+// undefined or null, leaves it nil for newWait to refuse, because
+// argNumber would read it as 0, a timeout no wait can read with.
 func argWait(call goja.FunctionCall, vm *goja.Runtime) (waitArgs, error) {
 	var a waitArgs
 	var err error
@@ -780,8 +784,12 @@ func argWait(call goja.FunctionCall, vm *goja.Runtime) (waitArgs, error) {
 	if a.pred, err = argPredicate(vm, call.Argument(1)); err != nil {
 		return a, err
 	}
-	if a.timeoutMs, err = argNumber(call, 2); err != nil {
-		return a, err
+	if v := call.Argument(2); v != goja.Undefined() && v != goja.Null() {
+		var ms float64
+		if ms, err = argNumber(call, 2); err != nil {
+			return a, err
+		}
+		a.timeoutMs = &ms
 	}
 	if a.opts, err = argObject(call, 3); err != nil {
 		return a, err
@@ -863,8 +871,10 @@ func (e *Engine[UnifiedAddress]) readWithin(
 	if err = rs.live(); err != nil {
 		return nil, false, err
 	}
-	// A wait whose end has passed, such as one with a timeout of 0, is over
-	// without a read: a read sent now could not count.
+	// A wait whose end has already passed is over without a read: a read
+	// sent now could not count. A timeout that small is refused before the
+	// wait starts (waitTimeout), so what reaches here is a wait whose end
+	// passed between its start and this read.
 	if !pollNow().Before(bound) {
 		return nil, true, nil
 	}

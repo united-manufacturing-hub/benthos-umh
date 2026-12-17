@@ -219,6 +219,37 @@ func TestWaitUntil_TimeoutIsTransient(t *testing.T) {
 	}
 }
 
+// A wait_until whose timeout is missing, undefined, null or 0 can never
+// read: a missing one reads as 0, and a 0ms wait's end has passed before
+// its first read. Each is refused before the machine is read, like a
+// negative or NaN timeout: a wrong script, Persistent, not a transient
+// timeout the message would be retried on. The predicate already holds, so
+// only the refusal stands between the call and a delivered run.
+func TestWaitUntil_RefusesATimeoutTheWaitCanNeverReadWith(t *testing.T) {
+	for _, tc := range []struct{ name, timeout, errSays string }{
+		{"missing", ``, "needs a timeout"},
+		{"undefined", `, undefined`, "needs a timeout"},
+		{"null", `, null`, "needs a timeout"},
+		{"zero", `, 0`, "must be greater than 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBinding{values: map[string]any{"Loaded": true}}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true` +
+					tc.timeout + `); return opcua.success({});`
+			})
+			res := engine.Run(t.Context(), map[string]any{})
+			if res.Outcome != Persistent || res.Err == nil ||
+				!strings.Contains(res.Err.Error(), "timeout") || !strings.Contains(res.Err.Error(), tc.errSays) {
+				t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+			}
+			if n := b.count("read Loaded"); n != 0 {
+				t.Fatalf("a refused wait read the machine %d time(s)", n)
+			}
+		})
+	}
+}
+
 // onTimeout persistent overrides it: only the script's author knows the flag is never coming.
 func TestWaitUntil_OnTimeoutPersistentOverridesIt(t *testing.T) {
 	b := &fakeBinding{values: map[string]any{"Loaded": false}}
@@ -688,17 +719,33 @@ func (d *dispatchCounter) Read(ctx context.Context, addr string) (ReadResponse, 
 	return d.fakeBinding.Read(ctx, addr)
 }
 
-// A wait whose end has already passed when its read would be sent, such as
-// one with a timeout of 0, times out without dispatching the read: a read
-// sent then could not count.
+// A wait whose end has already passed when its read would be sent times out
+// without dispatching the read: a read sent then could not count. A timeout
+// small enough to end the wait at once is refused as a wrong script
+// (TestWaitUntil_RefusesATimeoutTheWaitCanNeverReadWith), so the wait's
+// clock is faked: every reading after the wait's start is past its end.
 func TestWaitUntil_AWaitThatHasEndedSendsNoRead(t *testing.T) {
 	d := &dispatchCounter{fakeBinding: &fakeBinding{values: map[string]any{"Loaded": true}}}
 	engine := newTestEngine(t, d, func(c *Config) {
 		c.Script = `
-			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 0);
+			opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100);
 			return opcua.success({});
 		`
 	})
+	base := time.Now()
+	var mu sync.Mutex
+	started := false
+	pollNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if !started {
+			started = true
+			return base // the wait's start (pollUntil)
+		}
+		return base.Add(time.Hour) // every later reading, past the wait's end
+	}
+	t.Cleanup(func() { pollNow = time.Now })
+
 	res := engine.Run(t.Context(), map[string]any{})
 	if res.Outcome != Transient || res.Err == nil || !strings.Contains(res.Err.Error(), "wait_until timed out") {
 		t.Fatalf("outcome %v, err %v: want the wait timed out", res.Outcome, res.Err)

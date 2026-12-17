@@ -29,7 +29,7 @@ import (
 type waitArgs struct {
 	raw       map[string]any
 	pred      func(any) bool
-	timeoutMs float64
+	timeoutMs *float64       // the timeout, as argNumber converted it; nil when the call gave none
 	pollMs    *float64       // the pollMs option, converted like the timeout (optNumber); nil when unset
 	opts      map[string]any // whole, for waitOptions to check its keys and read onTimeout
 }
@@ -47,8 +47,9 @@ type waitCall[UnifiedAddress any] struct {
 }
 
 // newWait checks a wait_until call before the machine is read and parses its
-// address. A refused argument is a wrong script, persistent: repeating it
-// will not change the argument.
+// address. The call must give a predicate and a timeout in milliseconds. A
+// refused argument is a wrong script, persistent: repeating it will not
+// change the argument.
 func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[UnifiedAddress], error) {
 	var w waitCall[UnifiedAddress]
 	// Persistent, so the fault propagates as an exception rather than being
@@ -56,6 +57,14 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 	if a.pred == nil {
 		return w, fmt.Errorf(
 			"wait_until needs a predicate as its second argument, such as v => v === true")
+	}
+	// A timeout the call did not give would read as 0, and a wait of 0ms
+	// cannot read: its end has passed before its first read, so the wait
+	// would time out without ever looking at the machine. Refused here as
+	// the wrong script it is, like a missing predicate.
+	if a.timeoutMs == nil {
+		return w, fmt.Errorf(
+			"wait_until needs a timeout in milliseconds as its third argument, such as 5000")
 	}
 	// A wait after the run has ended is refused like every other operation:
 	// a wait that timed out is itself an ending, so a script that catches
@@ -65,7 +74,7 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 		return w, err
 	}
 	describe := e.bind.Describe(addr)
-	timeout, err := waitTimeout(a.timeoutMs)
+	timeout, err := waitTimeout(*a.timeoutMs)
 	if err != nil {
 		return w, fmt.Errorf("wait_until on %s %w", describe, err)
 	}
@@ -86,7 +95,9 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 }
 
 // waitTimeout converts a wait's timeout, refusing one that is not a number
-// of milliseconds inside MaxInterval.
+// of milliseconds greater than 0 inside MaxInterval. A timeout of 0 would
+// end the wait before its first read, so it is a wrong script, not a wait
+// that ran out.
 func waitTimeout(ms float64) (time.Duration, error) {
 	// A computed timeout gone wrong (0/0, a missing field times 1000), not a
 	// long one, so it gets its own message before the bound below.
@@ -95,6 +106,9 @@ func waitTimeout(ms float64) (time.Duration, error) {
 	}
 	if ms < 0 {
 		return 0, fmt.Errorf("was given a negative timeout of %v ms", ms)
+	}
+	if ms == 0 {
+		return 0, errors.New("was given a timeout of 0: it must be greater than 0")
 	}
 	// A wait_until watches a machine confirm one instruction, so a timeout
 	// over MaxInterval is a unit mistake far more often than an intention,
