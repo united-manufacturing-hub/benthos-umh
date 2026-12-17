@@ -414,6 +414,62 @@ cursor:
 		})
 	})
 
+	Describe("advance", func() {
+		pollWith := func(row string, advance string) (any, error) {
+			GinkgoHelper()
+			in := newTestInput(fmt.Sprintf(`
+cursor_path: %s
+initial: '""'
+advance: %q
+read:
+  - mapping: 'root = %s'
+`, cursorPath, advance, row))
+			DeferCleanup(in.Close, context.Background())
+			_, next, err := in.poll(context.Background(), in.cursor)
+			return next, err
+		}
+
+		It("keeps a string as the same string (ENG-9556)", func() {
+			for _, v := range []string{
+				"2026-01-15T10:00:00Z",
+				"2026-01-15 10:00:00",
+				"ORD-0001",
+				"3f2b8c1e-0000-4000-8000-000000000001",
+				"0x00000000000007D1",
+				"12345678901234567890",
+				"00123",
+				"true",
+				"null",
+			} {
+				next, err := pollWith(fmt.Sprintf(`{"v": %q}`, v), "root = this.v")
+				Expect(err).NotTo(HaveOccurred(), v)
+				Expect(next).To(Equal(v), v)
+
+				Expect(writeCursor(cursorPath, next)).To(Succeed())
+				data, err := os.ReadFile(cursorPath)
+				Expect(err).NotTo(HaveOccurred())
+				back, err := decodeCursor(data)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(back).To(Equal(v), v)
+			}
+		})
+
+		It("keeps numbers, objects and arrays", func() {
+			next, err := pollWith(`{"id": 9007199254740993}`, "root = this.id")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(next).To(Equal(int64(9007199254740993)))
+
+			next, err = pollWith(`{"ts": "2026-01-15T10:00:00Z", "id": 7}`, `root = {"ts": this.ts, "id": this.id}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(next).To(Equal(map[string]any{"ts": "2026-01-15T10:00:00Z", "id": int64(7)}))
+		})
+
+		It("fails the poll for bytes that are not text", func() {
+			_, err := pollWith(`{"v": "ff00"}`, `root = this.v.decode("hex")`)
+			Expect(err).To(MatchError(ContainSubstring("not text")))
+		})
+	})
+
 	Describe("the saved cursor", func() {
 		It("keeps integers above 2^53 and objects unchanged across a write and a read", func() {
 			for _, raw := range []string{`9007199254740993`, `{"id":9007199254740993,"ts":"2026-01-15T10:00:00.123456Z"}`, `"abc"`} {

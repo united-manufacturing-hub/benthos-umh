@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -272,9 +273,23 @@ func (c *cursorInput) poll(ctx context.Context, cursor any) (service.MessageBatc
 	if res == nil {
 		return nil, nil, errors.New("advance: deleted the message")
 	}
-	value, err := res.AsStructured()
-	if err != nil {
-		return nil, nil, fmt.Errorf("advance: %w", err)
+	var value any
+	if res.HasStructured() {
+		if value, err = res.AsStructured(); err != nil {
+			return nil, nil, fmt.Errorf("advance: %w", err)
+		}
+	} else {
+		// A mapping that returns a string stores it as raw bytes. Keep it as
+		// that string: parsing it as JSON would fail for a timestamp or a key
+		// and round a long number.
+		raw, bErr := res.AsBytes()
+		if bErr != nil {
+			return nil, nil, fmt.Errorf("advance: %w", bErr)
+		}
+		if !utf8.Valid(raw) {
+			return nil, nil, errors.New("advance: returned bytes that are not text; encode them, for example with .encode(\"hex\")")
+		}
+		value = string(raw)
 	}
 	if value == nil {
 		return nil, nil, errors.New("advance: returned null")
