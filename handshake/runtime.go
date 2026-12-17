@@ -74,8 +74,8 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	// cleanup still runs, because Run reads the error like any other. The
 	// guards around the calls into the binding (guard.go) mark which side
 	// panicked: a *bindingPanic is a UMH bug in the binding, any other
-	// panic a fault on the script's side. Both carry the stack, so the log
-	// says which side failed and where.
+	// panic one in the engine (ScriptPanicError). Both carry the stack, so
+	// the log says which side failed and where.
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -572,9 +572,7 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			// The value crosses to the binding as plain data only, a
 			// copy (copyExport) whose refusal becomes a TypeError like
 			// any other bad argument, before the machine is asked:
-			// Export alone would hand the binding a live VM handle, such
-			// as a Promise the script could still settle or a Proxy
-			// whose traps it could still call.
+			// Export alone would hand the binding a live VM handle.
 			value, err := copyExport(call.Argument(1).Export())
 			if err != nil {
 				return nil, &argError{err}
@@ -938,7 +936,7 @@ func (e *Engine[UnifiedAddress]) readWithin(
 }
 
 // describe renders an address for an error message, in the binding's own
-// notation, guarded like every other call into the binding: a Describe that
+// notation, guarded like every call into the binding during a run: a Describe that
 // panics is as much a UMH bug as a Read that does.
 func (e *Engine[UnifiedAddress]) describe(addr UnifiedAddress) string {
 	return guardBindingValue("describe", func() string { return e.bind.Describe(addr) })

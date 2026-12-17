@@ -70,8 +70,8 @@ type bindingPanic struct {
 	stack []byte
 }
 
-// Error is one line, like BindingPanicError's: a cleanup's evidence names the
-// bug rather than pouring a stack into the message.
+// Error is one line, like BindingPanicError's, because recoverEvidence
+// records the panic as cleanup evidence as it is (panicAsError).
 func (p *bindingPanic) Error() string {
 	return fmt.Sprintf("the binding panicked during %s: %v", p.op, p.value)
 }

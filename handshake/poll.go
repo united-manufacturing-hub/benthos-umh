@@ -58,10 +58,8 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 		return w, fmt.Errorf(
 			"wait_until needs a predicate as its second argument, such as v => v === true")
 	}
-	// A timeout the call did not give would read as 0, and a wait of 0ms
-	// cannot read: its end has passed before its first read, so the wait
-	// would time out without ever looking at the machine. Refused here as
-	// the wrong script it is, like a missing predicate.
+	// A missing timeout would read as 0, which cannot read the machine
+	// (waitTimeout), so it is a wrong script, like a missing predicate.
 	if a.timeoutMs == nil {
 		return w, fmt.Errorf(
 			"wait_until needs a timeout in milliseconds as its third argument, such as 5000")
@@ -190,7 +188,8 @@ func (e *Engine[UnifiedAddress]) pollUntil(rs *runState, w waitCall[UnifiedAddre
 	// Each read is bounded by the wait's own end, not the run's deadline,
 	// so a read that starts near the end and overruns ends the wait as a
 	// transient timeout rather than as a persistent deadline stop. The
-	// bound is exact.
+	// bound is exact: a read that can start before the end is never
+	// skipped, even when the previous read was slow.
 	waitEnds := start.Add(timeout)
 	// The last read that answered without a reading, so a wait that runs out
 	// names what the machine kept saying instead of only how long it took.

@@ -38,9 +38,8 @@ const (
 
 // literalWaitTotal returns the sum of the literal timeouts of every
 // wait_until call site in the tree, read from the parsed block and
-// ignoring control flow. compileBlocks compares it with a block's budget
-// as an early, friendly error; the run-time clamp (clampWait) is what
-// holds a run inside the budget. The sum errs in both directions: waits
+// ignoring control flow; compileBlocks compares it with a block's budget.
+// The sum errs in both directions: waits
 // in branches that cannot all run are added, so a script whose worst
 // case fits can be refused, and a wait in a loop, a helper called more
 // than once, or a computed timeout counts once or as nothing, so a
