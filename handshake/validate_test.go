@@ -135,7 +135,7 @@ func TestConfig_ValidateCountsAFractionalLiteralWaitInFull(t *testing.T) {
 	cfg := validConfig()
 	cfg.MaxScriptRuntime = time.Millisecond
 	cfg.Script = `opcua.wait_until({nodeId: "A"}, v => v, 1.5); return opcua.success({});`
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "literal wait_until timeouts") {
 		t.Fatalf("a 1.5ms literal wait fit a 1ms budget: %v", err)
 	}
 

@@ -40,7 +40,7 @@ func TestValidate_ALiteralThatFitsInt64MillisecondsCannotHideARealWait(t *testin
 	if err == nil {
 		t.Fatal("a five-second literal wait was accepted under a one-second budget, because the wait beside it wrapped the total negative")
 	}
-	if !strings.Contains(err.Error(), "exceeds") {
+	if !strings.Contains(err.Error(), "literal wait_until timeouts") {
 		t.Errorf("refused for the wrong reason: %v", err)
 	}
 }

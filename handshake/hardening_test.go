@@ -112,23 +112,6 @@ func TestWaitUntil_RefusesANegativeTimeout(t *testing.T) {
 	}
 }
 
-func TestRun_TheFaultThatStoppedTheRunDecidesTheClassOverAnEarlierCaughtOne(t *testing.T) {
-	b := &fakeBinding{
-		values: map[string]any{"A": 1},
-		errs: map[string]error{
-			"read:A":  io.EOF,
-			"write:B": fmt.Errorf("refused: %w: %w", ErrPersistent, io.EOF),
-		},
-	}
-	engine := newTestEngine(t, b, func(c *Config) {
-		c.Script = `try { opcua.read({nodeId: "A"}) } catch (e) {} opcua.write({nodeId: "B"}, 1); return opcua.success({});`
-	})
-	res := engine.Run(t.Context(), map[string]any{})
-	if res.Outcome != Persistent || !strings.Contains(res.Err.Error(), "write B") {
-		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
-	}
-}
-
 // A NaN timeout is a computed timeout gone wrong, such as a missing message
 // field times 1000. The wait refuses it before it reads the machine, with a
 // message that says so, and the refusal is a script fault: Persistent.

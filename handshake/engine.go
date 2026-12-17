@@ -68,18 +68,12 @@ func (rs *runState) finish(end ending, detail any) bool {
 }
 
 // fail returns the *fault a failed binding operation throws into the
-// script. Result.Err wraps the binding's error, so a caller can inspect it
-// with errors.Is and errors.As; which fault decides the outcome is
-// classify's question.
-//
-// The operation is also recorded, to name it in the message of a run its
-// deadline stopped, but only when the binding's error is the run's clock
-// running out: that is the operation the deadline cut off. Any other fault
-// is either in the run's error, if the script did not catch it, or caught,
-// and a caught fault must not explain a stop it had no part in, nor make
-// errors.Is find the binding's error in a deadline's Result.Err. Checking
-// the clock alone is not enough: it can run out after the binding returned
-// a fault of its own and before fail runs, such as during Describe.
+// script. Result.Err wraps the binding's error, so a caller can inspect
+// it with errors.Is and errors.As. The operation is also recorded, to
+// name it in the message of a run its deadline stopped, but only when the
+// binding's error is the run's clock running out: the clock can run out
+// after the binding returned a fault of its own, so the error, not the
+// clock alone, identifies the operation the deadline cut off.
 func (rs *runState) fail(where string, err error) error {
 	if ctxErr := rs.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		rs.opErr = err
@@ -119,21 +113,12 @@ func (rs *runState) failMutating(where string, err error) {
 // cleanupEvidence records a failure that surfaced at one of a cleanup
 // block's dispatch entries (see namespace) as evidence that the block did
 // not hand the machine back. In the script, where rs.cleanup is false, it
-// does nothing: the script's outcome is classified from its own endings and
-// faults.
-//
-// errEnded is not evidence: it is the engine declining to touch the machine
-// after the run has ended, not the machine refusing. The read entry calls
-// cleanupEvidence only for a read the block's budget cut off: a read cannot
-// change the machine, so a cleanup may probe, catch the refusal and carry
-// on, but a block that ran out of time did not do what came after. A read
-// inside a
-// wait_until is evidence, because its error surfaces at the wait's entry:
-// the wait was abandoned, so the work the block meant to do after it never
-// ran.
-//
-// The failure is named by the fault the operation recorded for this error,
-// such as "write ns=2;s=Reset", or else by op, the entry the block called.
+// does nothing: the script's outcome is classified from its own endings
+// and faults. errEnded is not evidence: it is the engine declining to
+// touch the machine after the run has ended, not the machine refusing.
+// The failure is named by the fault the operation recorded for this
+// error, such as "write ns=2;s=Reset", or else by op, the entry the block
+// called.
 func (rs *runState) cleanupEvidence(op string, err error) {
 	if err == nil || !rs.cleanup || errors.Is(err, errEnded) {
 		return
@@ -206,13 +191,17 @@ type Config struct {
 	OnError   string
 
 	// The three deadlines. MaxScriptRuntime must comfortably exceed the waits the script
-	// performs: it stops a runaway, not paces a machine.
+	// performs: it stops a runaway, not paces a machine. Validate refuses a block whose
+	// literal wait_until timeouts add up to more than its budget; the sum adds branches,
+	// counts a wait in a loop once, and counts a computed timeout as nothing, so it is
+	// an estimate, and at run time each wait is clamped to the time its block's budget
+	// has left.
 	MaxScriptRuntime    time.Duration
 	MaxOnSuccessRuntime time.Duration
 	MaxOnErrorRuntime   time.Duration
 
-	// PollInterval is how often wait_until re-reads when a call does not say. A script
-	// overrides it per call with the pollMs option.
+	// PollInterval is how often wait_until re-reads when a call does not say: 100ms when
+	// zero, and never below 1ms. A script overrides it per call with the pollMs option.
 	PollInterval time.Duration
 }
 
@@ -234,58 +223,10 @@ func (c Config) Validate() error {
 	return err
 }
 
-// compileBlocks validates the configuration and returns its compiled blocks, so
-// New compiles each block once rather than once to validate and again to run.
+// compileBlocks validates the configuration and returns its compiled blocks.
 func (c Config) compileBlocks() (map[string]*goja.Program, error) {
-	if c.MaxScriptRuntime <= 0 {
-		return nil, fmt.Errorf("MaxScriptRuntime must be positive, is %v", c.MaxScriptRuntime)
-	}
-	// An empty script compiles, but it cannot end, so every run would fail
-	// with the missing-ending error. A cleanup block may be empty; the
-	// script may not.
-	if strings.TrimSpace(c.Script) == "" {
-		return nil, errors.New("script is empty: it must end by calling success, error_not_ready, error_transient or error_persistent")
-	}
-	// A handshake is one machine's acknowledgement of one instruction,
-	// measured in seconds, so a budget over MaxInterval is a unit mistake,
-	// such as a value carried from somewhere that meant something else.
-	// Accepting it would let a message sit on a machine for an hour before
-	// anyone learns it failed. Config time is where refusing it is cheap:
-	// once the pipeline runs, the symptom is a bridge that looks healthy and
-	// delivers nothing.
-	for _, budget := range []struct {
-		name  string
-		value time.Duration
-	}{
-		{"MaxScriptRuntime", c.MaxScriptRuntime},
-		{"MaxOnSuccessRuntime", c.MaxOnSuccessRuntime},
-		{"MaxOnErrorRuntime", c.MaxOnErrorRuntime},
-	} {
-		if budget.value > MaxInterval {
-			return nil, fmt.Errorf(
-				"%s is %v, longer than the %v a handshake is allowed: a budget this long is a unit mistake far more often than an intention, and a message would sit on the machine that long before anyone learned it failed",
-				budget.name, budget.value, MaxInterval)
-		}
-	}
-	// A cleanup budget of zero or less means unbounded, so a non-empty
-	// block without a budget would hang Run and Close on a machine that
-	// never answers, and an omitted YAML field is enough to get there.
-	// Either block may be empty; a non-empty one must be budgeted, and the
-	// refusal names both.
-	for _, block := range []struct {
-		name, budgetName, source string
-		budget                   time.Duration
-	}{
-		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
-		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
-	} {
-		if strings.TrimSpace(block.source) == "" {
-			continue
-		}
-		if block.budget <= 0 {
-			return nil, fmt.Errorf("%s is not empty, so %s must be positive, is %v",
-				block.name, block.budgetName, block.budget)
-		}
+	if err := c.checkBudgets(); err != nil {
+		return nil, err
 	}
 	// Each block is parsed once: the AST is compiled to the program the
 	// engine runs, and read for the literal waits below.
@@ -297,14 +238,7 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 	// comment or a string is not a wait, and none hides behind a template
 	// or regex literal.
 	blocks := make(map[string]*goja.Program, 3)
-	for _, block := range []struct {
-		name, budgetName, source string
-		budget                   time.Duration
-	}{
-		{"script", "MaxScriptRuntime", c.Script, c.MaxScriptRuntime},
-		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
-		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
-	} {
+	for _, block := range c.blocks() {
 		program, tree, err := compile(block.name, block.source)
 		if err != nil {
 			return nil, err
@@ -313,19 +247,76 @@ func (c Config) compileBlocks() (map[string]*goja.Program, error) {
 		if err := checkWaitOptions(tree); err != nil {
 			return nil, fmt.Errorf("%s: a wait_until %w", block.name, err)
 		}
-		// An empty cleanup block may go without a budget, as above; it has
-		// no waits, and a budget it never uses cannot be exceeded.
-		if strings.TrimSpace(block.source) == "" && block.budget <= 0 {
+		// An empty cleanup block may go without a budget (checkBudgets); it
+		// has no waits, and a budget it never uses cannot be exceeded.
+		if block.empty() && block.budget <= 0 {
 			continue
 		}
 		waits := literalWaitTotal(tree)
 		if waits > block.budget {
 			return nil, fmt.Errorf(
-				"%s's literal waits total %v, which exceeds %s %v",
+				"%s's literal wait_until timeouts add up to %v, more than %s %v; the check adds every literal timeout in the code, whether or not each one runs",
 				block.name, waits, block.budgetName, block.budget)
 		}
 	}
 	return blocks, nil
+}
+
+// A configBlock is one of the configuration's three scripts and its budget.
+type configBlock struct {
+	name, budgetName, source string
+	budget                   time.Duration
+}
+
+func (b configBlock) empty() bool { return strings.TrimSpace(b.source) == "" }
+
+// blocks lists the script, then the two cleanup blocks.
+func (c Config) blocks() []configBlock {
+	return []configBlock{
+		{"script", "MaxScriptRuntime", c.Script, c.MaxScriptRuntime},
+		{"onSuccess", "MaxOnSuccessRuntime", c.OnSuccess, c.MaxOnSuccessRuntime},
+		{"onError", "MaxOnErrorRuntime", c.OnError, c.MaxOnErrorRuntime},
+	}
+}
+
+// checkBudgets refuses a configuration whose blocks and budgets do not fit
+// together, before anything is compiled.
+func (c Config) checkBudgets() error {
+	if c.MaxScriptRuntime <= 0 {
+		return fmt.Errorf("MaxScriptRuntime must be positive, is %v", c.MaxScriptRuntime)
+	}
+	for i, block := range c.blocks() {
+		// An empty script compiles, but it cannot end, so every run would
+		// fail with the missing-ending error. A cleanup block may be empty;
+		// the script may not.
+		if i == 0 && block.empty() {
+			return errors.New("script is empty: it must end by calling success, error_not_ready, error_transient or error_persistent")
+		}
+		// A handshake is one machine's acknowledgement of one instruction,
+		// measured in seconds, so a budget over MaxInterval is a unit
+		// mistake, such as a value carried from somewhere that meant
+		// something else. Accepting it would let a message sit on a machine
+		// for an hour before anyone learns it failed. Config time is where
+		// refusing it is cheap: once the pipeline runs, the symptom is a
+		// bridge that looks healthy and delivers nothing.
+		if block.budget > MaxInterval {
+			return fmt.Errorf(
+				"%s is %v, longer than the %v a handshake is allowed",
+				block.budgetName, block.budget, MaxInterval)
+		}
+	}
+	// A cleanup budget of zero or less means unbounded, so a non-empty
+	// block without a budget would hang Run and Close on a machine that
+	// never answers, and an omitted YAML field is enough to get there.
+	// Either block may be empty; a non-empty one must be budgeted, and the
+	// refusal names both.
+	for _, block := range c.blocks()[1:] {
+		if !block.empty() && block.budget <= 0 {
+			return fmt.Errorf("%s is not empty, so %s must be positive, is %v",
+				block.name, block.budgetName, block.budget)
+		}
+	}
+	return nil
 }
 
 // An Engine runs one configured handshake against one machine, once per message.
@@ -372,8 +363,18 @@ func New[UnifiedAddress any](
 	if builtinGlobals()[ns] {
 		return nil, fmt.Errorf("binding namespace %q is reserved: it is a JavaScript global the script may use", ns)
 	}
+	// wait_until pauses this long when a call sets no pollMs: the documented
+	// default when the config sets none, and never below minPollInterval.
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = DefaultPollInterval
+	}
+	cfg.PollInterval = max(cfg.PollInterval, minPollInterval)
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil
 }
+
+// minPollInterval is the shortest pause between two reads of a wait. A
+// shorter one reads the machine at wire speed.
+const minPollInterval = time.Millisecond
 
 // reservedGlobals are the names Run binds besides the binding's namespace.
 var reservedGlobals = map[string]bool{"msg": true}
@@ -388,11 +389,12 @@ var builtinGlobals = sync.OnceValue(func() map[string]bool {
 	return names
 })
 
-// ErrNotStarted marks a run that was refused because its context was already
-// done when Run was called: the machine was never asked for anything, and
-// neither the script nor a cleanup ran. The Result's error wraps the
-// context's own error beside this sentinel, so a caller can tell a
-// cancellation from a deadline.
+// ErrNotStarted marks a run that was refused because its context was done
+// before its script started, on entry to Run or after waiting for another
+// run: the machine was never asked for anything, and neither the script
+// nor a cleanup ran. The Result's error wraps the context's own error
+// beside this sentinel, so a caller can tell a cancellation from a
+// deadline.
 var ErrNotStarted = errors.New("the run never started")
 
 // Run executes the handshake once for one message, where msg is the message as the
@@ -400,8 +402,9 @@ var ErrNotStarted = errors.New("the run never started")
 // a machine takes one transaction at a time. Canceling ctx ends the run as a deadline
 // does; OnError still runs, unless the script had already reached success: a run the
 // machine confirmed is Delivered and runs OnSuccess instead, however its context
-// ended afterwards. A run whose context is already done never starts: it returns
-// Transient with ErrNotStarted, and neither the script nor a cleanup runs.
+// ended afterwards. A run whose context ends before its script starts — including
+// while it waits for another run — never starts: it returns Transient with
+// ErrNotStarted, and neither the script nor a cleanup runs.
 //
 // After Close, Run returns a Transient Result whose Err is ErrClosed, without running
 // any block: the machine was not asked, so the message is safe to run again elsewhere.
@@ -418,6 +421,12 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 	defer e.mu.Unlock()
 	if e.closed.Load() {
 		return Result{Outcome: Transient, Err: ErrClosed}
+	}
+	// Waiting for the lock ignores the context, so a run queued behind
+	// another one can arrive here with its context done. It is refused
+	// the same way, before the script or a cleanup runs.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return failed(Transient, fmt.Errorf("%w: %w", ErrNotStarted, ctxErr))
 	}
 
 	// The script's own deadline, which a canceled caller ends the same way.

@@ -135,6 +135,12 @@ addresses:
   - "MK.W10"        # Merker word at offset 10
 ```
 
+### If the PLC refuses an address
+
+If an address points at something the PLC does not give out, the read fails. The likeliest cause is a data block with optimized block access, which the PLC does not give out over PUT/GET. Others are a data block that does not exist and an offset past the end of a block. The log names the address and the PLC's reason, for example `the PLC refused DB99.W0: CPU : Item not available`.
+
+The input then sends no value for any of its addresses, not only for the refused one, and logs the error on every read. A value for the refused address would be made up. Correct or remove that address: check the block number, the offset and the block's access setting against your PLC project.
+
 ### Mapping from TIA Portal
 
 When reading addresses from a TIA Portal project, map them like this:

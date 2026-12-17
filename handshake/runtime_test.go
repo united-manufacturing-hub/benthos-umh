@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +369,227 @@ func TestCallMethod_ANonArrayInputsArgumentIsEvidenceTheBoundaryRecords(t *testi
 	}
 }
 
+// A script can hold live JavaScript objects -- a function, a Promise, a
+// Proxy, an ArrayBuffer -- but none of them is data a binding can take: each
+// holds a live handle into the VM, such as a promise the script can still
+// settle and a proxy whose traps it can still call. write and call_method
+// copy what the script passes like success does (copyExport), so the refusal
+// is a TypeError like any other bad argument, the machine is never asked,
+// and nesting the value inside an object or an array does not hide it.
+func TestWriteAndCallMethod_ALiveJavaScriptObjectIsRefusedBeforeTheMachineIsAsked(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"a function", `function () {}`},
+		{"a Promise", `new Promise(() => {})`},
+		{"a Proxy", `new Proxy({}, {})`},
+		{"an ArrayBuffer", `new ArrayBuffer(8)`},
+	} {
+		for _, call := range []struct{ name, op string }{
+			{"written", `opcua.write({nodeId: "Set"}, %[1]s)`},
+			{"written in an object", `opcua.write({nodeId: "Set"}, {v: %[1]s})`},
+			{"written in an array", `opcua.write({nodeId: "Set"}, [%[1]s])`},
+			{"a call input", `opcua.call_method({nodeId: "Method"}, [%[1]s])`},
+			{"a call input in an object", `opcua.call_method({nodeId: "Method"}, [{v: %[1]s}])`},
+		} {
+			t.Run(tc.name+" "+call.name, func(t *testing.T) {
+				caller := &fakeCaller{fakeBinding: fakeBinding{}, outputs: []any{}}
+				engine := newTestEngine(t, caller, func(c *Config) {
+					c.Script = fmt.Sprintf(`
+						try {
+							%[2]s;
+							return opcua.error_transient("the value was not refused");
+						} catch (e) {
+							return opcua.success({typeError: e instanceof TypeError, text: String(e)});
+						}
+					`, tc.value, fmt.Sprintf(call.op, tc.value))
+				})
+
+				res := engine.Run(t.Context(), map[string]any{})
+				if res.Outcome != Delivered {
+					t.Fatalf("outcome %v, err %v: the refusal must be catchable", res.Outcome, res.Err)
+				}
+				d, ok := res.Data.(map[string]any)
+				if !ok || d["typeError"] != true {
+					t.Fatalf("the refusal must be a TypeError, got %v", d["text"])
+				}
+				if !strings.Contains(fmt.Sprint(d["text"]), "cannot cross") {
+					t.Fatalf("the refusal must say the value cannot cross, got %v", d["text"])
+				}
+				if ops := caller.snapshot(); len(ops) != 0 {
+					t.Fatalf("the machine was asked for something (ops: %v)", ops)
+				}
+			})
+		}
+	}
+}
+
+// In a cleanup block the refusal is the boundary's evidence like any other
+// bad argument: caught or not, the block did not hand the machine back, so
+// the run is persistent and CleanupErr names the operation.
+func TestWriteAndCallMethod_ALiveValueInACleanupBlockIsEvidenceTheBoundaryRecords(t *testing.T) {
+	for _, tc := range []struct{ name, op string }{
+		{"write", `opcua.write({nodeId: "Set"}, function () {});`},
+		{"call_method", `opcua.call_method({nodeId: "Method"}, [new Promise(() => {})]);`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := &fakeCaller{fakeBinding: fakeBinding{}, outputs: []any{}}
+			engine := newTestEngine(t, caller, func(c *Config) {
+				c.Script = `return opcua.error_transient("machine busy");`
+				c.OnError = fmt.Sprintf("try { %s } catch (err) { }", tc.op)
+			})
+
+			res := engine.Run(t.Context(), map[string]any{})
+			if res.Outcome != Persistent {
+				t.Fatalf("outcome %v, err %v: a swallowed refusal still means the machine was not handed back",
+					res.Outcome, res.Err)
+			}
+			if res.CleanupErr == nil ||
+				!strings.Contains(res.CleanupErr.Error(), tc.name) ||
+				!strings.Contains(res.CleanupErr.Error(), "cannot cross") {
+				t.Fatalf("the cleanup failure must name %s and the refusal, got %v", tc.name, res.CleanupErr)
+			}
+			if ops := caller.snapshot(); len(ops) != 0 {
+				t.Fatalf("the machine was asked for something (ops: %v)", ops)
+			}
+		})
+	}
+}
+
+// The address crosses to the binding as plain data only, like the value: an
+// extra field that holds a live function or Promise is a TypeError the script
+// can catch, thrown before the address is parsed or the machine asked, so the
+// binding records nothing.
+func TestWriteAndRead_ALiveValueInTheAddressIsATypeErrorBeforeTheBinding(t *testing.T) {
+	for _, tc := range []struct{ name, extra string }{
+		{"a function", `{f: function () {}}`},
+		{"a Promise", `{p: new Promise(() => {})}`},
+	} {
+		for _, call := range []struct{ name, op string }{
+			{"write", `opcua.write({nodeId: "Set", extra: %s}, 1)`},
+			{"read", `opcua.read({nodeId: "Set", extra: %s})`},
+		} {
+			t.Run(tc.name+" "+call.name, func(t *testing.T) {
+				b := &fakeBinding{values: map[string]any{}}
+				engine := newTestEngine(t, b, func(c *Config) {
+					c.Script = fmt.Sprintf(`
+						try {
+							%s;
+							return opcua.error_transient("the address was not refused");
+						} catch (e) {
+							return opcua.success({typeError: e instanceof TypeError, text: String(e)});
+						}
+					`, fmt.Sprintf(call.op, tc.extra))
+				})
+
+				res := engine.Run(t.Context(), map[string]any{})
+				if res.Outcome != Delivered {
+					t.Fatalf("outcome %v, err %v: the refusal must be catchable", res.Outcome, res.Err)
+				}
+				d, ok := res.Data.(map[string]any)
+				if !ok || d["typeError"] != true {
+					t.Fatalf("the refusal must be a TypeError, got %v", d["text"])
+				}
+				if !strings.Contains(fmt.Sprint(d["text"]), "cannot cross") {
+					t.Fatalf("the refusal must say the value cannot cross, got %v", d["text"])
+				}
+				if ops := b.snapshot(); len(ops) != 0 {
+					t.Fatalf("the machine was asked for something (ops: %v)", ops)
+				}
+				if len(b.parses) != 0 {
+					t.Fatalf("the binding parsed an address (parses: %v)", b.parses)
+				}
+			})
+		}
+	}
+}
+
+// An address with extra plain fields is still an address: the copy copies
+// the whole object, and the binding parses it with every field the script
+// gave.
+func TestWrite_AnAddressWithExtraPlainFieldsStillParses(t *testing.T) {
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			opcua.write({nodeId: "Set", extra: {n: 1, s: "x", list: [2, 3]}}, 1);
+			return opcua.success({});
+		`
+	})
+
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v: the write must reach the machine", res.Outcome, res.Err)
+	}
+	if ops := b.snapshot(); !slices.Equal(ops, []string{"write Set=1"}) {
+		t.Fatalf("the machine was sent %v", ops)
+	}
+}
+
+// The plain data the script passes still reaches the binding: a string, a
+// bool, a number, a BigInt, an object and an array cross in write and in
+// call_method's inputs as the plain Go types of the copy, and a value goja
+// exports as plain data keeps its export shape -- a Symbol its description
+// string, a Map its [key, value] pairs, a RegExp an empty map, an invalid
+// Date nil -- as Write's doc lists. bigint_test.go pins a 64-bit integer's
+// exactness.
+func TestWriteAndCallMethod_PlainDataStillReachesTheBinding(t *testing.T) {
+	caller := &fakeCaller{fakeBinding: fakeBinding{}, outputs: []any{}}
+	engine := newTestEngine(t, caller, func(c *Config) {
+		c.Script = `
+			opcua.write({nodeId: "Str"}, "text");
+			opcua.write({nodeId: "Bool"}, true);
+			opcua.write({nodeId: "Int"}, 7);
+			opcua.write({nodeId: "Float"}, 1.5);
+			opcua.write({nodeId: "Big"}, 9007199254740993n);
+			opcua.write({nodeId: "Obj"}, {a: 1, list: [2, "x"]});
+			opcua.write({nodeId: "Arr"}, [1, "two", {k: 3.5}]);
+			opcua.write({nodeId: "Sym"}, Symbol("desc"));
+			opcua.write({nodeId: "Map"}, new Map([["a", 1], [2, "b"]]));
+			opcua.write({nodeId: "Rx"}, /ab+c/g);
+			opcua.write({nodeId: "BadDate"}, new Date("no"));
+			opcua.call_method({nodeId: "Method"}, ["text", true, 7, 1.5, 9007199254740993n, {a: 1, list: [2, "x"]}, [1, "two", {k: 3.5}], Symbol("desc"), new Map([["a", 1], [2, "b"]]), /ab+c/g, new Date("no")]);
+			return opcua.success({});
+		`
+	})
+
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+	ops := caller.snapshot()
+	want := []string{
+		"write Str=text",
+		"write Bool=true",
+		"write Int=7",
+		"write Float=1.5",
+		"write Big=9007199254740993",
+		"write Obj=map[a:1 list:[2 x]]",
+		"write Arr=[1 two map[k:3.5]]",
+		"write Sym=desc",
+		"write Map=[[a 1] [2 b]]",
+		"write Rx=map[]",
+		"write BadDate=<nil>",
+		"call Method([text true 7 1.5 9007199254740993 map[a:1 list:[2 x]] [1 two map[k:3.5]] desc [[a 1] [2 b]] map[] <nil>])",
+	}
+	if !slices.Equal(ops, want) {
+		t.Fatalf("the machine was sent %v, want %v", ops, want)
+	}
+	// The inputs kept their exact Go types through the copy.
+	caller.mu.Lock()
+	in := caller.lastCall
+	caller.mu.Unlock()
+	mapPairs := []any{[]any{"a", int64(1)}, []any{int64(2), "b"}}
+	wantInputs := []any{
+		"text", true, int64(7), float64(1.5), bigInt(t, twoTo53Plus1),
+		map[string]any{"a": int64(1), "list": []any{int64(2), "x"}},
+		[]any{int64(1), "two", map[string]any{"k": float64(3.5)}},
+		"desc", mapPairs,
+		map[string]any{},
+		nil,
+	}
+	if !reflect.DeepEqual(in, wantInputs) {
+		t.Fatalf("the method was given %#v, want %#v", in, wantInputs)
+	}
+}
+
 // A call_method under a transaction that has already been decided is
 // refused before the machine is asked: the first ending decided the
 // transaction, and nothing may extend it.
@@ -393,21 +616,31 @@ func TestCallMethod_ACallUnderAnEndedTransactionIsRefused(t *testing.T) {
 	}
 }
 
-// A binding that panics unwinds through RunProgram, and the watcher that
-// interrupts the VM on ctx must still stop. Under a ctx that is never done,
-// as an unbudgeted cleanup's is, a skipped stop leaks one goroutine per run.
-func TestRuntime_APanickingBindingDoesNotLeakTheWatcher(t *testing.T) {
+// A panic from Go code the script called -- here a global bound straight
+// into the runtime, in the engine the plumbing a native entry runs -- is
+// recovered as an engine bug, with the stack for the log, and the
+// watcher that interrupts the VM on ctx must still stop. Under a ctx that
+// is never done, as an unbudgeted cleanup's is, a skipped stop leaks one
+// goroutine per run.
+func TestRuntime_APanicFromScriptSideGoCodeDoesNotLeakTheWatcher(t *testing.T) {
 	program, _, err := compile("script", `boom();`)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	globals := map[string]any{"boom": func() { panic("the binding blew up") }}
+	globals := map[string]any{"boom": func() { panic("script-side Go code blew up") }}
 
 	before := runtime.NumGoroutine()
 	for range 20 {
-		if runErr := runProgram(context.Background(), program, globals); runErr == nil ||
-			!strings.Contains(runErr.Error(), "panicked") {
-			t.Fatalf("the panic must come back as an error, got %v", runErr)
+		runErr := runProgram(context.Background(), program, globals)
+		var sp *ScriptPanicError
+		if !errors.As(runErr, &sp) {
+			t.Fatalf("the panic must come back as the script's, got %v", runErr)
+		}
+		if !strings.HasPrefix(sp.Error(), "the engine panicked while running the script: script-side Go code blew up") {
+			t.Fatalf("Err must say the engine panicked while running the script, got %q", sp.Error())
+		}
+		if !strings.Contains(string(sp.Stack), "TestRuntime_APanicFromScriptSideGoCodeDoesNotLeakTheWatcher") {
+			t.Fatalf("the stack must show where the panic was raised, got:\n%s", sp.Stack)
 		}
 	}
 	deadline := time.Now().Add(2 * time.Second)

@@ -25,9 +25,34 @@ GINKGO_SERIAL_FLAGS=$(GINKGO_FLAGS) --procs=1
 
 GOTESTSUM_FLAGS=--format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT)) -- -race -coverprofile=cover.profile
 
-BENTHOS_BIN := tmp/bin/benthos
+# make build writes the binary to BENTHOS_BIN with BENTHOS_VERSION as its
+# version. The Dockerfile and release.yml override both, and set GOOS, GOARCH
+# and CGO_ENABLED in the environment, so every shipped binary is built here.
+# The image's binary reports an empty version: ENG-8896.
+BENTHOS_BIN ?= tmp/bin/benthos
+BENTHOS_VERSION ?= temp
 LOG_LEVEL ?= INFO
 CONFIG ?= ./config/opcua-hex-test.yaml
+
+# The patches in patches/ change the pinned Redpanda Connect module, so a
+# plugin of ours can build Connect's own redpanda input
+# (connect-redpanda-forward.patch) with an opt-in key_pattern field that drops
+# records whose key does not match before a message is built for them
+# (connect-key-filter.patch). The key-filter patch also rewrites push() and
+# pop() of the ordered franz reader, which Connect's redpanda and
+# redpanda_migrator inputs run with the filter off; there it is meant to keep
+# upstream's behaviour.
+# How the patched copy is built and checked: scripts/patch-connect.sh and
+# scripts/verify-patched.sh. Build with GOFLAGS="$(PATCHED_GOFLAGS)".
+CONNECT_PKG := github.com/redpanda-data/connect/v4
+CONNECT_VENDOR := .connect-patched
+CONNECT_COMMIT_VAR := main.connectPatchedCommit
+CONNECT_PATCHED_PKGS := $(CONNECT_PKG)/internal/impl/kafka/... \
+	$(CONNECT_PKG)/public/components/kafka/redpandaforward
+# The modfile path must be absolute: the ginkgo CLI compiles each suite in a
+# child process whose working directory is the package, where a relative
+# -modfile would not resolve.
+PATCHED_GOFLAGS := -modfile=$(CURDIR)/go.patched.mod -tags=connect_patched
 
 .PHONY: all
 all: clean build
@@ -39,19 +64,74 @@ install: install-tools
 clean:
 	rm -rf tmp/bin tmp/benthos-*.zip .tools/*
 
+# GOWORK=off: a go.work above the checkout would make go reject -modfile and
+# resolve the wrong modules for the patched recipes.
 .PHONY: run
-run:
-	go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
+run: patch-connect
+	GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go run cmd/benthos/main.go run --log.level $(LOG_LEVEL) $(CONFIG)
 
 .PHONY: build
-build:
+build: patch-connect
 	@mkdir -p $(dir $(BENTHOS_BIN))
-	@go build \
+	@commit=$$(git -C $(CONNECT_VENDOR) --git-dir=.git --work-tree=. rev-parse HEAD) && \
+	GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go build \
        -ldflags "-s -w \
-       -X github.com/redpanda-data/benthos/v4/internal/cli.Version=temp \
-       -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       -X github.com/redpanda-data/benthos/v4/internal/cli.Version=$(BENTHOS_VERSION) \
+       -X github.com/redpanda-data/benthos/v4/internal/cli.DateBuilt=$$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+       -X $(CONNECT_COMMIT_VAR)=$$commit" \
        -o $(BENTHOS_BIN) \
        cmd/benthos/main.go
+	@CONNECT_COMMIT_VAR=$(CONNECT_COMMIT_VAR) scripts/verify-patched.sh $(BENTHOS_BIN)
+
+.PHONY: verify-patched
+verify-patched:
+	@CONNECT_COMMIT_VAR=$(CONNECT_COMMIT_VAR) scripts/verify-patched.sh $(BENTHOS_BIN)
+
+.PHONY: patch-connect
+patch-connect:
+	@scripts/patch-connect.sh
+
+# The tests the patches carry (TestUMHPatch*).
+.PHONY: test-connect-patches
+test-connect-patches: patch-connect
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -run '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
+
+# The patched packages' own unit tests, so a patch that breaks an upstream test
+# fails too. The integration tests skip themselves without a broker. Separate
+# from test-connect-patches because the kafka package takes minutes.
+.PHONY: test-connect-upstream
+test-connect-upstream: patch-connect
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" go test -count=1 -timeout 15m -skip '^TestUMHPatch' $(CONNECT_PATCHED_PKGS)
+
+.PHONY: test-scripts
+test-scripts:
+	@.github/scripts/resolve-release.test.sh
+	@.github/scripts/bump-umh-core.test.sh
+	@scripts/patch-connect.test.sh
+	@scripts/verify-patched.test.sh
+
+# unpatch-connect refuses while a patch-connect run is active: removing its
+# lock would let a second run prepare the copy while the first still works,
+# and the first run's exit trap would remove a later run's lock. A lock whose
+# owner has died does not block the cleanup.
+.PHONY: unpatch-connect
+unpatch-connect:
+	@if [ -f .connect-patched.lock/pid ] && kill -0 $$(cat .connect-patched.lock/pid) 2>/dev/null; then \
+	  echo "error: a patch-connect run (pid $$(cat .connect-patched.lock/pid)) is active; retry when it finishes" >&2; \
+	  exit 1; \
+	fi
+	@rm -rf go.patched.* .connect-patched .connect-patched.tmp.* .connect-patched.lock && \
+	echo "removed go.patched.*, .connect-patched, its lock and temporary directories; the committed go.mod was never touched"
+
+# The reliable-delivery specs need the patched build. They run under -race
+# like the other Ginkgo targets: they are the most concurrent specs in the
+# package (ack callbacks, commit ticks, rebalance). Like test-faultopcua they
+# run in one process: each spec binds its own broker ports, and concurrent
+# processes can be handed the same one. GINKGO_SERIAL_FLAGS also writes
+# their JUnit report for the PR test reporter.
+.PHONY: test-uns-patched
+test-uns-patched: patch-connect
+	@GOWORK=off GOFLAGS="$(PATCHED_GOFLAGS)" $(GINKGO_CMD) $(GINKGO_SERIAL_FLAGS) --race --label-filter='reliable_delivery' ./uns_plugin/...
 
 .PHONY: lint
 lint: $(LINT)
@@ -74,29 +154,35 @@ license-fix:
 license-check:
 	@$(LICENSE_EYE) header check
 
+# -e: uns_plugin imports the patched-only redpandaforward package under the connect_patched build tag, which tidy cannot resolve from the committed go.mod.
 .PHONY: setup-test-deps
 setup-test-deps:
 	@go get -t ./...
-	@go mod tidy
+	@go mod tidy -e
 
 .PHONY: update-benthos
 update-benthos:
 	@go get github.com/redpanda-data/connect/public/bundle/free/v4@latest && \
   go get github.com/redpanda-data/connect/v4@latest && \
   go get github.com/redpanda-data/benthos/v4@latest && \
-  go mod tidy
+  go mod tidy -e
 
 .PHONY: test
 test: setup-test-deps
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./...
+	@# reliable-delivery specs need the patched build; test-uns-patched runs them.
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./...
 
 .PHONY: test-schema-export
 test-schema-export: $(GOTESTSUM)
-	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/...
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./cmd/schema-export/... ./cmd/tools/generate_plugins/...
 
+# faulteip's tests use plain testing, which Ginkgo cannot report, so
+# gotestsum runs them and writes their JUnit report; every other eip package,
+# unconnected included, is a Ginkgo suite.
 .PHONY: test-eip
-test-eip:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./eip_plugin/...
+test-eip: $(GOTESTSUM)
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race --skip-package=faulteip ./eip_plugin/...
+	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile test-reports/$@-faulteip.xml) -- -race ./eip_plugin/internal/faulteip/...
 
 .PHONY: test-modbus
 test-modbus:
@@ -107,15 +193,10 @@ test-noderedjs:
 	@TEST_NODERED_JS=true \
 		$(GINKGO_CMD) $(GINKGO_FLAGS) ./nodered_js_plugin/...
 
-# The handshake engine decides whether a machine got its instruction, so its
-# tests run with -race: the engine hands a binding to a script and a cleanup
-# block, and a run that outlives its own deadline is the failure mode that
-# matters most. Plain go test through gotestsum, not ginkgo -- this package
-# does not use it. Each run writes its own JUnit report in CI.
+# The handshake engine hands a machine to a script, so its tests run under -race.
 .PHONY: test-handshake
 test-handshake: $(GOTESTSUM)
-	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT)) -- -race -count=1 ./handshake/
-	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT:.xml=-uat.xml)) -- -race -count=1 -tags uat ./handshake/
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./handshake/
 
 .PHONY: test-unit-opc
 test-unit-opc:
@@ -135,13 +216,14 @@ test-faultopcua:
 test-integration-opc:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./opcua_plugin/...
 
+# reliable-delivery specs need the patched build; test-uns-patched runs them.
 .PHONY: test-uns
 test-uns:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda' ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!redpanda && !reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-uns-redpanda
 test-uns-redpanda:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS)  ./uns_plugin/...
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --label-filter='!reliable_delivery' ./uns_plugin/...
 
 .PHONY: test-historian
 test-historian:
@@ -203,6 +285,20 @@ test-ads:
 test-bundle:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./cmd/benthos/bundle/...
 
+# third_party/tiktoken-go is its own module, so ./... from the root skips its
+# tests. The check after them fails if github.com/dlclark/regexp2 v1
+# (CVE-2026-77299) is linked into the binary again, for example because the
+# replace in go.mod stopped applying. The vocabulary files are embedded, so the
+# tests need no network access.
+.PHONY: test-tiktoken
+test-tiktoken: $(GOTESTSUM)
+	@cd third_party/tiktoken-go && $(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(CURDIR)/$(JUNIT_REPORT)) -- -race ./...
+	@deps=$$(go list -deps ./cmd/benthos) || exit 1; \
+	if printf '%s\n' "$$deps" | grep -qx 'github.com/dlclark/regexp2'; then \
+		echo 'github.com/dlclark/regexp2 v1 is linked into cmd/benthos again (CVE-2026-77299); see third_party/tiktoken-go/README.md'; \
+		exit 1; \
+	fi
+
 .PHONY: test-pkg
 test-pkg:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/...
@@ -215,9 +311,9 @@ test-downsampler:
 test-pkg-umh-topic:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/umh/topic/...
 
-.PHONY: test-pkg-compat
-test-pkg-compat:
-	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compat/...
+.PHONY: test-pkg-compatibility
+test-pkg-compatibility:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/compatibility/...
 
 .PHONY: bench-pkg-umh-topic
 bench-pkg-umh-topic:

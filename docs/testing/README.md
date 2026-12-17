@@ -70,7 +70,4 @@ The rack and slotnumbers are just an example. Ensure to pick the matching ones f
 
 ## Target: Unit Tests (S7comm)
 
-Requires:
-```bash
-TEST_S7COMM_UNITTEST=true
-```
+The unit tests need no PLC and no environment variable. `make test-s7comm` runs them; the PLC tests above are skipped without their variables.

@@ -30,7 +30,12 @@ type Binding[UnifiedAddress any] interface {
 	Namespace() string
 
 	// ParseAddress checks the shape of an address a script passed and returns it in this
-	// binding's own form. No I/O: it runs on every call.
+	// binding's own form. raw is plain data, a copy of the address object the script
+	// passed, as Write receives its value: never a live JavaScript object, and a value
+	// in it that cannot cross is a TypeError before the binding is asked. The engine
+	// parses once per read, write, call_method and wait_until, so it must be cheap and
+	// deterministic: no I/O, no lock another goroutine can hold, and the same raw
+	// address always gives the same result.
 	ParseAddress(raw map[string]any) (UnifiedAddress, error)
 
 	// Read, Write and Call return promptly once ctx is done, and do not send
@@ -52,7 +57,26 @@ type Binding[UnifiedAddress any] interface {
 	Read(ctx context.Context, address UnifiedAddress) (ReadResponse, error)
 
 	// Write sends one value to one address, and returns nil only when the machine
-	// accepted it.
+	// accepted it. The value is a copy of the plain data the script passed, never a
+	// live JavaScript object: nil, a bool, a string, an int64 or a float64 (a
+	// JavaScript number), a *big.Int (a BigInt), a time.Time (a Date), a
+	// map[string]any (a plain object) or a []any (an array), nested as deeply as
+	// the script built it. A value goja exports as plain data keeps its exported
+	// shape: a Symbol is its description string, a Map a []any of [key, value]
+	// pairs, a Set a []any of its values, a RegExp, an Error, a WeakMap, a WeakSet,
+	// a DataView or a boxed String an empty map, an invalid Date nil, and a typed
+	// array a []any of its elements in the array's element Go type (uint8, float32,
+	// the raw uint16 bits of a Float16Array, the int64 of a BigInt64Array). A
+	// binding that needs a scalar refuses a map or a slice. A function, a Promise,
+	// a Proxy, an ArrayBuffer, a value that contains itself or one whose copy is
+	// too large or too deep is refused as a TypeError before the machine is asked.
+	//
+	// A JavaScript number beyond ±(2^53−1) may already be rounded. A binding
+	// writing to a 64-bit integer type therefore refuses a float64 beyond that
+	// range as ErrPersistent, and takes a *big.Int -- or an int64, which a
+	// BigInt64Array element arrives as and which is exact beyond that range. The
+	// engine cannot refuse it: only the binding knows the target type, and the
+	// same float64 is a valid LREAL.
 	Write(ctx context.Context, address UnifiedAddress, value any) error
 
 	// Describe renders an address for an error message, in the binding's own notation.
@@ -64,7 +88,10 @@ type Binding[UnifiedAddress any] interface {
 // without methods implements nothing rather than a method that always refuses.
 type Caller[UnifiedAddress any] interface {
 	// Call invokes the method at address with inputs, and returns nil only when
-	// the machine ran it.
+	// the machine ran it. Each input is a value as Write receives: a copy of
+	// what the script passed, in goja's export shapes. inputs is nil when the
+	// script passed none, and a refused input is a TypeError before the machine
+	// is asked.
 	Call(ctx context.Context, address UnifiedAddress, inputs []any) (CallResponse, error)
 }
 
@@ -86,8 +113,15 @@ func InWait(ctx context.Context) bool {
 // bare value, so a binding with more to say has somewhere to put it.
 type ReadResponse struct {
 	// Value is what the machine holds, in Go's own types: bool, int64, float64,
-	// string, or a slice of those for an array tag. A binding that cannot produce one
-	// of those reports a persistent fault instead.
+	// string, *big.Int, or a slice of those for an array tag. A binding that cannot
+	// produce one of those reports a persistent fault instead.
+	//
+	// A 64-bit integer type (LINT, ULINT, LWORD, Int64, UInt64) is a *big.Int for
+	// every value, so a script compares it as v === 5n and a tag's JavaScript type
+	// does not change with its value. An integer type of up to 32 bits is an int64,
+	// which a JavaScript number holds exactly. The engine refuses an int64 or uint64
+	// beyond ±(2^53−1), because the script would see it rounded. A floating-point
+	// type is a float64. A REAL widens to it, so 0.1 arrives as 0.10000000149011612.
 	Value any
 }
 

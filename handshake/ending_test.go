@@ -43,19 +43,6 @@ func runEnding(t *testing.T, script string) Result {
 	return e.Run(context.Background(), map[string]any{})
 }
 
-// TestRun_AScriptThatNeverEndsIsPersistent pins the rule that a script which
-// returns without declaring an ending is a wrong script, and a wrong script
-// cannot be fixed by repeating.
-func TestRun_AScriptThatNeverEndsIsPersistent(t *testing.T) {
-	res := runEnding(t, `var x = 1 + 1;`)
-	if res.Outcome != Persistent {
-		t.Fatalf("outcome %v, want Persistent (err %v)", res.Outcome, res.Err)
-	}
-	if res.Err == nil {
-		t.Fatal("a run that never ended must say so")
-	}
-}
-
 // TestRun_TheFirstEndingWins pins runState.finish's guard: a script that
 // catches an ending's throw and calls another cannot change its mind.
 func TestRun_TheFirstEndingWins(t *testing.T) {

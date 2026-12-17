@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package s7comm_plugin_test
+package s7comm_plugin
 
 import (
 	"context"
@@ -21,34 +21,21 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	"github.com/united-manufacturing-hub/benthos-umh/s7comm_plugin"
 )
 
 var _ = Describe("S7Comm Plugin Unittests", func() {
-	BeforeEach(func() {
-		testActive, ok := os.LookupEnv("TEST_S7COMM_UNITTEST")
-
-		// Check if unit test variable is set
-		if !ok || strings.ToLower(testActive) == "false" {
-			Skip("Skipping test: TEST_S7COMM_UNITTEST env variable is not set or is FALSE")
-			return
-		}
-	})
-
 	Describe("Parsing Addresses", func() {
 		type testCase struct {
-			address            string
-			inputBytesHex      string
-			expectedConversion interface{}
+			address       string
+			inputBytesHex string
+			expectedValue any
 		}
 
-		It("correctly parses addresses and converts input bytes", func() {
+		It("correctly parses addresses and decodes input bytes", func() {
 			tests := []testCase{
 				{"DB2.W0", "0000", uint16(0)},
 				{"DB2.W1", "0001", uint16(1)},
@@ -63,17 +50,17 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				By("Testing address "+tc.address+" with bytes "+tc.inputBytesHex, func() {
 					addresses := []string{tc.address}
 
-					parsedAddresses, err := s7comm_plugin.ParseAddresses(addresses)
+					parsedAddresses, err := parseAddresses(addresses)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(parsedAddresses).To(HaveLen(1))
 
-					converterFunc := parsedAddresses[0].ConverterFunc
+					decode := parsedAddresses[0].decode
 
 					inputBytes, err := hex.DecodeString(tc.inputBytesHex)
 					Expect(err).NotTo(HaveOccurred())
 
-					actualConversionResult := converterFunc(inputBytes)
-					Expect(actualConversionResult).To(Equal(tc.expectedConversion))
+					actualValue := decode(inputBytes)
+					Expect(actualValue).To(Equal(tc.expectedValue))
 				})
 			}
 		})
@@ -85,7 +72,7 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 	}
 
 	DescribeTable("Parsing duplicate Addresses", func(entries S7Addresses) {
-		_, err := s7comm_plugin.ParseAddresses(entries.addresses)
+		_, err := parseAddresses(entries.addresses)
 
 		if entries.expectedErrMsg != nil {
 			Expect(err).To(HaveOccurred())
@@ -96,22 +83,22 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		}
 		Expect(err).NotTo(HaveOccurred())
 	},
-		Entry("same DBNumber but different Item.Start",
+		Entry("same DBNumber but different dataItem.Start",
 			S7Addresses{
 				addresses:      []string{"DB2.W0", "DB2.W2"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same DBNumber but different Item.Bit",
+		Entry("same DBNumber but different dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB2.X0.1"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same Bit but different Item.DBNumber",
+		Entry("same Bit but different dataItem.DBNumber",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB3.X0.0"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same Area but different Item.Bit",
+		Entry("same Area but different dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"PE.X0.0", "PE.X0.1"},
 				expectedErrMsg: nil,
@@ -121,12 +108,12 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 				addresses:      []string{"PE2.X0.0"},
 				expectedErrMsg: nil,
 			}),
-		Entry("same DBNumber and same Item.Area",
+		Entry("same DBNumber and same dataItem.Area",
 			S7Addresses{
 				addresses:      []string{"DB2.W0", "DB2.W2", "DB2.W0"},
 				expectedErrMsg: []string{"duplicate address", "DB2.W0"},
 			}),
-		Entry("same DBNumber and same Item.Bit",
+		Entry("same DBNumber and same dataItem.Bit",
 			S7Addresses{
 				addresses:      []string{"DB2.X0.0", "DB2.W2", "DB2.X0.0"},
 				expectedErrMsg: []string{"duplicate address", "DB2.X0.0"},
@@ -140,18 +127,18 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 
 	Describe("BuildBatches", func() {
 		DescribeTable("splits 30 addresses correctly for different PDU sizes",
-			func(pduSize, expectedBatches, expectedFirst, expectedLast int) {
+			func(pduLength, expectedBatches, expectedFirst, expectedLast int) {
 				// Create 30 WORD addresses
 				addresses := make([]string, 30)
 				for i := range 30 {
 					addresses[i] = fmt.Sprintf("DB1.W%d", i*2)
 				}
 
-				parsed, err := s7comm_plugin.ParseAddresses(addresses)
+				parsed, err := parseAddresses(addresses)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(parsed).To(HaveLen(30))
 
-				batches, err := s7comm_plugin.BuildBatches(parsed, pduSize)
+				batches, err := buildReadBatches(parsed, pduLength)
 				Expect(err).NotTo(HaveOccurred())
 
 				Expect(batches).To(HaveLen(expectedBatches))
@@ -164,10 +151,10 @@ var _ = Describe("S7Comm Plugin Unittests", func() {
 		)
 
 		It("returns error when single item exceeds PDU size", func() {
-			parsed, err := s7comm_plugin.ParseAddresses([]string{"DB1.S0.250"})
+			parsed, err := parseAddresses([]string{"DB1.S0.250"})
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = s7comm_plugin.BuildBatches(parsed, 240)
+			_, err = buildReadBatches(parsed, 240)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("exceeds PDU size"))
 		})
@@ -181,7 +168,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 			rack     int
 			slot     int
 			ctx      context.Context
-			input    *s7comm_plugin.S7CommInput
+			input    *input
 			cancel   context.CancelFunc
 		)
 
@@ -203,17 +190,8 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 
 			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 
-			addresses := []string{"DB2.W0"}
-
-			parsedAddresses, err := s7comm_plugin.ParseAddresses(addresses)
-			Expect(err).NotTo(HaveOccurred())
-
-			input = &s7comm_plugin.S7CommInput{
-				TcpDevice:       endpoint,
-				Rack:            rack,
-				Slot:            slot,
-				ParsedAddresses: parsedAddresses,
-			}
+			input = newTestInput([]string{"DB2.W0"}, 0)
+			input.conn = connectionConfig{tcpDevice: endpoint, rack: rack, slot: slot}
 		})
 
 		AfterEach(func() {
@@ -252,7 +230,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 		// NOTE: as we don't exactly have time response-time by the plcs + they
 		// differ on each device, we only check that the time between the reads work
 		It("waits the configured timeBetweenReads before every read", func() {
-			input.TimeBetweenReads = 500 * time.Millisecond
+			input.timeBetweenReads = 500 * time.Millisecond
 
 			By("Connecting to the remote instance", func() {
 				err := input.Connect(ctx)
@@ -271,7 +249,7 @@ var _ = Describe("S7Comm Test Against Local PLC", Serial, func() {
 					Expect(wasFound).To(BeTrue())
 					Expect(s7Address).To(Equal("DB2.W0"))
 
-					Expect(time.Since(start)).To(BeNumerically(">=", input.TimeBetweenReads))
+					Expect(time.Since(start)).To(BeNumerically(">=", input.timeBetweenReads))
 				}
 			})
 		})

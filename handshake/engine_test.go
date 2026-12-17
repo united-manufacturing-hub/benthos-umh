@@ -21,8 +21,11 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 // validConfig returns a configuration that can run, for tests that adapt it.
@@ -211,6 +214,14 @@ func TestConfig_ValidateRefusesAnUnbudgetedCleanup(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("an empty cleanup block needs no deadline: %v", err)
 		}
+	})
+	t.Run("the same block with a budget is accepted", func(t *testing.T) {
+		// The positive control: the budget, not the block, is what the
+		// refusal was about, so New takes the config at deploy.
+		// validConfig budgets MaxOnErrorRuntime.
+		newTestEngine(t, &fakeBinding{}, func(c *Config) {
+			c.OnError = `opcua.write({nodeId: "Apply"}, false);`
+		})
 	})
 }
 
@@ -496,6 +507,99 @@ func TestRun_RefusesARunWhoseContextIsAlreadyDone(t *testing.T) {
 	})
 }
 
+// errCounted counts a context's Err calls, so a test can tell when a run
+// has read its context and moved on to the lock.
+type errCounted struct {
+	context.Context
+	mu   sync.Mutex
+	errs int
+}
+
+func (c *errCounted) Err() error {
+	c.mu.Lock()
+	c.errs++
+	c.mu.Unlock()
+	return c.Context.Err()
+}
+
+func (c *errCounted) errCalls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.errs
+}
+
+// A run whose context ends while it waits for another run is refused like
+// one that arrived with a dead context: its script never started, so onError
+// would write, on its own live clock, to a machine the run never asked, and
+// the message is safe to attempt again.
+func TestRun_RefusesARunWhoseContextEndsWhileItWaitsForAnotherRun(t *testing.T) {
+	insideRead := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseA := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseA() // a failing test must not leave Close waiting for A
+
+	b := &fakeBinding{values: map[string]any{}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `opcua.read({nodeId: "Held"}); return opcua.success({});`
+		c.OnError = `opcua.write({nodeId: "ErrorMarker"}, true);`
+	})
+	// A holds the engine inside one read, until the test releases it.
+	b.blockRead = func(context.Context) (ReadResponse, error) {
+		close(insideRead)
+		<-release
+		return ReadResponse{Value: true}, nil
+	}
+
+	runA := make(chan Result, 1)
+	go func() { runA <- engine.Run(t.Context(), map[string]any{}) }()
+	<-insideRead
+
+	// B queues behind A with a live context. Run reads the context once,
+	// before it waits for the lock; waiting for that read proves B passed
+	// that check with a live context. A holds the lock until after the
+	// cancel, so B can only reach the lock once its context has ended.
+	ctxB, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	counted := &errCounted{Context: ctxB}
+	runB := make(chan Result, 1)
+	go func() { runB <- engine.Run(counted, map[string]any{}) }()
+	gaveUp := time.After(5 * time.Second)
+	for counted.errCalls() == 0 {
+		select {
+		case <-gaveUp:
+			t.Fatal("run B never read its context, so it never queued for the lock")
+		default:
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	cancel()
+	releaseA()
+
+	resA := <-runA
+	if resA.Outcome != Delivered {
+		t.Fatalf("run A: outcome %v, err %v", resA.Outcome, resA.Err)
+	}
+	resB := <-runB
+	if resB.Outcome != Transient {
+		t.Fatalf("run B: outcome %v, err %v", resB.Outcome, resB.Err)
+	}
+	if !errors.Is(resB.Err, ErrNotStarted) {
+		t.Fatalf("run B's Err does not name the refusal: %v", resB.Err)
+	}
+	if !errors.Is(resB.Err, context.Canceled) {
+		t.Fatalf("run B's Err does not name the cancellation: %v", resB.Err)
+	}
+	if resB.CleanupErr != nil {
+		t.Fatalf("a refused run runs no cleanup: %v", resB.CleanupErr)
+	}
+	// Only A's read reached the machine: B's script never started, and
+	// onError wrote no marker for it.
+	if ops := b.snapshot(); !reflect.DeepEqual(ops, []string{"read Held"}) {
+		t.Fatalf("run B touched the machine: %v", ops)
+	}
+}
+
 // The deadline is configuration, so repeating cannot fix it. A binding
 // that honors its context and returns ctx's own error when the deadline
 // fires mid-operation must not turn that stop into an unmarked, retryable
@@ -631,36 +735,276 @@ func TestRun_TheDeadlineOutranksAnEndingTheScriptNeverStoppedFor(t *testing.T) {
 	}
 }
 
-// No panic from a script or a binding leaves Run: the recovered value is a
-// persistent fault, and the cleanup still runs, because a binding is
-// protocol code that can panic under a machine's bad answer as easily as a
-// script can call something wrongly.
+// panickyBinding is a fake machine whose driver blows up in one method, one
+// time: a UMH bug in protocol code, not a mistake in the script. The hook is
+// consumed by the panic, so the cleanup block still reaches the machine.
+type panickyBinding struct {
+	fakeCaller
+	panics map[string]any // by method name: the call that blows up, and with what
+}
+
+// blow panics with the value hooked for method, once.
+func (p *panickyBinding) blow(method string) {
+	p.mu.Lock()
+	v := p.panics[method]
+	delete(p.panics, method)
+	p.mu.Unlock()
+	if v != nil {
+		panic(v)
+	}
+}
+
+func (p *panickyBinding) ParseAddress(raw map[string]any) (string, error) {
+	p.blow("ParseAddress")
+	return p.fakeCaller.ParseAddress(raw)
+}
+
+func (p *panickyBinding) Read(ctx context.Context, addr string) (ReadResponse, error) {
+	p.blow("Read")
+	return p.fakeCaller.Read(ctx, addr)
+}
+
+func (p *panickyBinding) Write(ctx context.Context, addr string, value any) error {
+	p.blow("Write")
+	return p.fakeCaller.Write(ctx, addr, value)
+}
+
+func (p *panickyBinding) Call(ctx context.Context, addr string, inputs []any) (CallResponse, error) {
+	p.blow("Call")
+	return p.fakeCaller.Call(ctx, addr, inputs)
+}
+
+func (p *panickyBinding) Describe(addr string) string {
+	p.blow("Describe")
+	return p.fakeCaller.Describe(addr)
+}
+
+// No panic from a binding leaves Run, and none of them reads as the script's
+// fault: a binding is protocol code that can blow up under a machine's bad
+// answer, so every call into it is guarded and the run reports a persistent
+// fault that names the binding, the operation and the stack -- a UMH bug a
+// customer's log can tell apart from a script mistake. onError still runs,
+// because Run reads the error like any other.
 func TestRun_ABindingPanicIsAPersistentFaultNotACrash(t *testing.T) {
-	b := &fakeBinding{values: map[string]any{}}
-	engine := newTestEngine(t, b, func(c *Config) {
-		c.OnError = `opcua.write({nodeId: "Apply"}, false);`
-		c.Script = `
-			opcua.write({nodeId: "Setpoint"}, 42);
-			opcua.read({nodeId: "Loaded"});
-			return opcua.success({});
-		`
-	})
-	b.blockRead = func(context.Context) (ReadResponse, error) {
-		panic("machine answered a 0x0f status the driver does not map")
+	for _, test := range []struct {
+		name   string
+		script string
+		panics map[string]any
+		op     string // the operation the error names
+		frame  string // the binding's method the stack names
+	}{
+		{
+			name:   "parse",
+			script: `opcua.read({nodeId: "Loaded"});`,
+			panics: map[string]any{"ParseAddress": "no status code the driver maps"},
+			op:     "parse",
+			frame:  "(*panickyBinding).ParseAddress",
+		},
+		{
+			name:   "read",
+			script: `opcua.write({nodeId: "Setpoint"}, 42); opcua.read({nodeId: "Loaded"});`,
+			panics: map[string]any{"Read": "machine answered a 0x0f status the driver does not map"},
+			op:     "read",
+			frame:  "(*panickyBinding).Read",
+		},
+		{
+			name:   "wait_until read",
+			script: `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100);`,
+			panics: map[string]any{"Read": "machine answered a 0x0f status the driver does not map"},
+			op:     "wait_until read",
+			frame:  "(*panickyBinding).Read",
+		},
+		{
+			name:   "write",
+			script: `opcua.write({nodeId: "Setpoint"}, 42);`,
+			panics: map[string]any{"Write": "driver wrote past its buffer"},
+			op:     "write",
+			frame:  "(*panickyBinding).Write",
+		},
+		{
+			name:   "call",
+			script: `opcua.call_method({nodeId: "Reset"}, []);`,
+			panics: map[string]any{"Call": "driver miscounted the output arguments"},
+			op:     "call",
+			frame:  "(*panickyBinding).Call",
+		},
+		{
+			name:   "describe",
+			script: `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100);`,
+			panics: map[string]any{"Describe": "driver cannot render its own address"},
+			op:     "describe",
+			frame:  "(*panickyBinding).Describe",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &panickyBinding{
+				fakeCaller: fakeCaller{fakeBinding: fakeBinding{values: map[string]any{"Loaded": true}}},
+				panics:     test.panics,
+			}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+				c.Script = test.script
+			})
+
+			res := engine.Run(t.Context(), map[string]any{}) // must not take the process with it
+			if res.Outcome != Persistent {
+				t.Fatalf("outcome %v, want Persistent: a panic is not a delivery and not a retry (err %v)",
+					res.Outcome, res.Err)
+			}
+			var bp *BindingPanicError
+			if !errors.As(res.Err, &bp) {
+				t.Fatalf("Err must be a binding panic, got %v", res.Err)
+			}
+			if bp.Op != test.op {
+				t.Errorf("the binding panicked during %q, want %q", bp.Op, test.op)
+			}
+			if want := "the binding panicked during " + test.op + ": "; !strings.HasPrefix(bp.Error(), want) {
+				t.Errorf("Err must name the binding and its operation, got %q, want prefix %q", bp.Error(), want)
+			}
+			if !strings.Contains(string(bp.Stack), test.frame) {
+				t.Errorf("the stack must name the binding's %s, got:\n%s", test.frame, bp.Stack)
+			}
+			if n := b.count("write Reset=false"); n != 1 {
+				t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+			}
+		})
+	}
+}
+
+// A binding call that blocks until its context is done and then panics, as
+// a driver with a bug in its cancel path does, must not have its panic
+// erased by the clock that stopped the run: the panic, its operation and
+// its stack reach Result.Err beside the context's own error, so errors.As
+// finds the bug and errors.Is the stop, the outcome stays Persistent, and
+// onError still hands the machine back.
+func TestRun_ReportsABindingPanicUnderADeadContextBesideTheContextError(t *testing.T) {
+	// The machine blocks until its context is done and then blows up, as
+	// a driver with a bug in its cancel path does. entered closes when
+	// the read is in flight, so a test can stop the caller mid-read.
+	newMachine := func(entered chan struct{}) *fakeBinding {
+		b := &fakeBinding{values: map[string]any{"Ready": true}}
+		b.blockRead = func(ctx context.Context) (ReadResponse, error) {
+			// A binding honors its context; the panic on the way out is
+			// the driver's, not the clock's.
+			close(entered)
+			<-ctx.Done()
+			panic("the driver's cancel path dereferenced a nil subscription")
+		}
+		return b
+	}
+	check := func(t *testing.T, res Result, ctxErr error) {
+		t.Helper()
+		if res.Outcome != Persistent {
+			t.Fatalf("outcome %v, want Persistent: the panic is not a delivery and not a retry (err %v)",
+				res.Outcome, res.Err)
+		}
+		if res.Data != nil {
+			t.Fatalf("a run the clock stopped carries no data, got %v", res.Data)
+		}
+		var bp *BindingPanicError
+		if !errors.As(res.Err, &bp) {
+			t.Fatalf("Err must carry the binding's panic, got %v", res.Err)
+		}
+		if bp.Op != "read" {
+			t.Errorf("the binding panicked during %q, want %q", bp.Op, "read")
+		}
+		if !strings.Contains(string(bp.Stack), "(*fakeBinding).Read") {
+			t.Errorf("the panic's stack must name the binding's Read, got:\n%s", bp.Stack)
+		}
+		if !errors.Is(res.Err, ctxErr) {
+			t.Errorf("Err does not name the context's own error: %v", res.Err)
+		}
 	}
 
-	res := engine.Run(t.Context(), map[string]any{}) // must not take the process with it
+	t.Run("the script's deadline", func(t *testing.T) {
+		b := newMachine(make(chan struct{}))
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = 100 * time.Millisecond
+			c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+			c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+		})
+
+		res := engine.Run(t.Context(), map[string]any{})
+
+		check(t, res, context.DeadlineExceeded)
+		if n := b.count("write Reset=false"); n != 1 {
+			t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+		}
+	})
+
+	t.Run("the caller's cancel", func(t *testing.T) {
+		entered := make(chan struct{})
+		b := newMachine(entered)
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.MaxScriptRuntime = time.Minute // the caller stops this run, not the deadline
+			c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+			c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan Result, 1)
+		go func() { done <- engine.Run(ctx, map[string]any{}) }()
+
+		<-entered // the machine was asked, so the cancel lands mid-read
+		cancel()
+		res := <-done
+
+		check(t, res, context.Canceled)
+		if n := b.count("write Reset=false"); n != 1 {
+			t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+		}
+	})
+}
+
+// A binding that panics with a goja error type -- an exception it built
+// with a goja runtime of its own, or kept from one it wraps -- must have
+// its bug reported as the binding's panic, not swallowed by a script's
+// try/catch as a JavaScript throw: the catch does not run, and the run is
+// a persistent fault that names the operation and carries the stack.
+func TestRun_ABindingPanicWithAGojaExceptionIsNotAScriptThrow(t *testing.T) {
+	// A *goja.Exception, raised the only way one exists outside goja
+	// itself: thrown by a throwaway VM, then panicked by the binding.
+	otherVM := goja.New()
+	_, thrown := otherVM.RunString("throw new Error('the driver wrote past its buffer')")
+	if thrown == nil {
+		t.Fatal("the throwaway VM did not throw")
+	}
+	b := &panickyBinding{
+		fakeCaller: fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}},
+		panics:     map[string]any{"Write": thrown},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+		c.Script = `
+			try {
+				opcua.write({nodeId: "Setpoint"}, 42);
+			} catch (e) {
+				opcua.write({nodeId: "Swallowed"}, true);
+			}
+			return opcua.success({delivered: true});
+		`
+	})
+
+	res := engine.Run(t.Context(), map[string]any{})
+
 	if res.Outcome != Persistent {
-		t.Fatalf("outcome %v, want Persistent: a panic is not a delivery and not a retry (err %v)",
+		t.Fatalf("outcome %v, want Persistent: a binding panic is not a throw the script caught (err %v)",
 			res.Outcome, res.Err)
 	}
-	if res.Err == nil || !strings.Contains(res.Err.Error(), "panicked") {
-		t.Fatalf("Err must say the run panicked, got %v", res.Err)
+	var bp *BindingPanicError
+	if !errors.As(res.Err, &bp) {
+		t.Fatalf("Err must be a binding panic, got %v", res.Err)
 	}
-	if n := b.count("write Setpoint=42"); n != 1 {
-		t.Fatalf("the write before the panic happened once (ops: %v)", b.snapshot())
+	if bp.Op != "write" {
+		t.Errorf("the binding panicked during %q, want %q", bp.Op, "write")
 	}
-	if n := b.count("write Apply=false"); n != 1 {
+	if !strings.Contains(string(bp.Stack), "(*panickyBinding).Write") {
+		t.Errorf("the panic's stack must name the binding's Write, got:\n%s", bp.Stack)
+	}
+	if n := b.count("write Swallowed=true"); n != 0 {
+		t.Fatalf("the script's catch swallowed the binding's panic (ops: %v)", b.snapshot())
+	}
+	if n := b.count("write Reset=false"); n != 1 {
 		t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
 	}
 }
@@ -762,6 +1106,32 @@ func TestLiteralWaitScanner_AnEmptyTimeoutIsNotALiteralWait(t *testing.T) {
 	}
 }
 
+// A wait_until with no timeout at all is not a literal wait either, so
+// Validate accepts the script and leaves the refusal to the wait that
+// runs: Persistent, "needs a timeout", without reading the machine.
+func TestLiteralWaitScanner_AMissingTimeoutIsLeftToRunTime(t *testing.T) {
+	cfg := validConfig()
+	cfg.MaxScriptRuntime = 500 * time.Millisecond
+	cfg.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true); return opcua.success({});`
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate refused a script whose wait_until has no timeout: %v", err)
+	}
+
+	b := &fakeBinding{values: map[string]any{"Loaded": true}}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.MaxScriptRuntime = 500 * time.Millisecond
+		c.Script = `opcua.wait_until({nodeId: "Loaded"}, v => v === true); return opcua.success({});`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Persistent || res.Err == nil ||
+		!strings.Contains(res.Err.Error(), "timeout") || !strings.Contains(res.Err.Error(), "needs a timeout") {
+		t.Fatalf("outcome %v, err %v: want the missing timeout refused at run time", res.Outcome, res.Err)
+	}
+	if n := b.count("read Loaded"); n != 0 {
+		t.Fatalf("the refused wait read the machine %d time(s)", n)
+	}
+}
+
 // A wait in a var declaration is reached twice in goja's tree, once in the
 // function body and once in its declaration list, and counts once.
 func TestLiteralWaitScanner_AWaitInAVarDeclarationCountsOnce(t *testing.T) {
@@ -770,6 +1140,86 @@ func TestLiteralWaitScanner_AWaitInAVarDeclarationCountsOnce(t *testing.T) {
 	cfg.Script = "var v = opcua.wait_until(A, x => x, 1000); return opcua.success({v: v});"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("a 1s wait under a 1.5s budget was refused: %v", err)
+	}
+}
+
+// The sum ignores control flow, and both of its limits are pinned here:
+// branches that cannot all run are added, so a script whose worst case
+// fits can be refused, and a wait in a loop counts once, so a script whose
+// worst case does not fit can pass. A cleanup block's waits are summed
+// the same way, against that block's own budget.
+func TestLiteralWaitScanner_TheSumIgnoresControlFlow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		set     func(*Config, string) // where the script and its budget go
+		script  string
+		wantErr string // "" when the check accepts
+	}{
+		{
+			name: "branches are added",
+			set: func(c *Config, script string) {
+				c.MaxScriptRuntime = 5 * time.Second
+				c.Script = script
+			},
+			script: `
+				if (msg.ok) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 4000);
+				} else {
+					opcua.wait_until({nodeId: "B"}, v => v === true, 4000);
+				}
+				return opcua.success({});
+			`,
+			wantErr: "literal wait_until timeouts add up to 8s, more than MaxScriptRuntime 5s; " +
+				"the check adds every literal timeout in the code, whether or not each one runs",
+		},
+		{
+			name: "a wait in a loop counts once",
+			set: func(c *Config, script string) {
+				c.MaxScriptRuntime = 5 * time.Second
+				c.Script = script
+			},
+			script: `
+				for (let i = 0; i < 3; i++) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 2000);
+				}
+				return opcua.success({});
+			`,
+			wantErr: "",
+		},
+		{
+			name: "a cleanup block's branches are added",
+			set: func(c *Config, script string) {
+				c.MaxOnErrorRuntime = 5 * time.Second
+				c.OnError = script
+			},
+			script: `
+				if (msg.ok) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 4000);
+				} else {
+					opcua.wait_until({nodeId: "B"}, v => v === true, 4000);
+				}
+			`,
+			wantErr: "onError's literal wait_until timeouts add up to 8s, more than MaxOnErrorRuntime 5s; " +
+				"the check adds every literal timeout in the code, whether or not each one runs",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			tc.set(&cfg, tc.script)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate refused a script whose literal waits fit its budget: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate accepted a script whose literal waits do not fit its budget")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("the refusal does not say the check added every literal timeout: %v", err)
+			}
+		})
 	}
 }
 

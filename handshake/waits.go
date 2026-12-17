@@ -36,21 +36,23 @@ const (
 	maxLiteralMillis = float64(maxLiteralWait / time.Millisecond)
 )
 
-// literalWaitTotal sums the literal timeouts of a block's wait_until calls,
-// read from the parsed block. A call counts when its callee is named
-// wait_until, as opcua.wait_until, opcua["wait_until"], an optional call of
-// either, or bare; Validate does not know the binding's namespace. The match
-// is by name alone, on purpose: a script's own object with a wait_until
-// method counts too, so its literal timeout can make Validate refuse a
-// script whose waits would fit. That errs on the safe side, and a script
-// that needs such a method can rename it. A timeout counts when it is a
-// number literal, with or without a unary plus. Anything else is computed,
-// so it is a person's to check, and counts as nothing rather than refusing
-// what it cannot read.
+// literalWaitTotal returns the sum of the literal timeouts of every
+// wait_until call site in the tree, read from the parsed block and
+// ignoring control flow; compileBlocks compares it with a block's budget.
+// The sum errs in both directions: waits
+// in branches that cannot all run are added, so a script whose worst
+// case fits can be refused, and a wait in a loop, a helper called more
+// than once, or a computed timeout counts once or as nothing, so a
+// script that does not fit can pass.
 //
-// The sum saturates at maxLiteralWait rather than wrapping: a literal too
-// big for a Duration is over every budget, which is the answer the check
-// wants.
+// A call counts when its callee is named wait_until -- bare,
+// opcua.wait_until, opcua["wait_until"], or an optional call of either
+// -- matched by name alone, so a script's own wait_until method counts
+// too. A timeout counts when it is a number literal, with or without a
+// unary plus; anything else is computed, a person's to check. A call
+// without a literal timeout counts as nothing here; a missing timeout
+// is refused when the wait runs (newWait). The sum saturates at
+// maxLiteralWait rather than wrapping.
 func literalWaitTotal(tree *ast.Program) time.Duration {
 	total := time.Duration(0)
 	for _, call := range waitCalls(tree) {
@@ -205,55 +207,86 @@ func checkWaitOptions(tree *ast.Program) error {
 		if !ok {
 			continue
 		}
-		var onTimeout ast.Expression // the last onTimeout property's value
-		named, replaced := false, false
-		for _, prop := range opts.Value {
-			var key string
-			var value ast.Expression
-			switch p := prop.(type) {
-			case *ast.PropertyKeyed:
-				if p.Computed {
-					replaced = named
-					continue
-				}
-				switch k := p.Key.(type) {
-				case *ast.StringLiteral:
-					key = string(k.Value)
-				case *ast.NumberLiteral:
-					// {1: true} has the key "1" at run time, which is no
-					// option, so it is refused here too.
-					key = numberKey(k)
-				default:
-					continue
-				}
-				// A getter or setter is not the option's value: run time
-				// reads the property, which is whatever the getter
-				// returns, so its value is left to the run-time check.
-				// A method, onTimeout() {}, is a function value.
-				if p.Kind == ast.PropertyKindValue || p.Kind == ast.PropertyKindMethod {
-					value = p.Value
-				}
-			case *ast.PropertyShort:
-				key = string(p.Name.Name)
-			default:
-				// A spread, ...opts.
-				replaced = named
-				continue
-			}
-			if err := waitOptionKey(key); err != nil {
-				return err
-			}
-			if key == "onTimeout" {
-				onTimeout, named, replaced = value, true, false
-			}
+		onTimeout, known, err := lastOnTimeout(opts)
+		if err != nil {
+			return err
 		}
-		if named && !replaced {
+		if known {
 			if err := checkOnTimeoutLiteral(onTimeout); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// lastOnTimeout refuses a property an options literal may not name and
+// returns the value of its last onTimeout property. known is false when it
+// names none, or when a computed key or a spread after it could replace it.
+func lastOnTimeout(opts *ast.ObjectLiteral) (ast.Expression, bool, error) {
+	var onTimeout ast.Expression
+	named, replaced := false, false
+	for _, prop := range opts.Value {
+		p := readOptionProp(prop)
+		switch {
+		case p.computed:
+			replaced = named
+		case p.plain:
+			if err := waitOptionKey(p.key); err != nil {
+				return nil, false, err
+			}
+			if p.key == "onTimeout" {
+				onTimeout, named, replaced = p.value, true, false
+			}
+		}
+	}
+	return onTimeout, named && !replaced, nil
+}
+
+// An optionProp is one property of a wait_until options literal, as
+// Validate reads it.
+type optionProp struct {
+	key      string
+	value    ast.Expression // nil for a getter or a setter
+	plain    bool           // key is the property's run-time key
+	computed bool           // a computed key or a spread, known only at run time
+}
+
+// readOptionProp reads one property of an options literal. A key that is
+// neither a name, a string nor a number is neither plain nor computed, and
+// names no option.
+func readOptionProp(prop ast.Property) optionProp {
+	switch p := prop.(type) {
+	case *ast.PropertyKeyed:
+		if p.Computed {
+			return optionProp{computed: true}
+		}
+		var key string
+		switch k := p.Key.(type) {
+		case *ast.StringLiteral:
+			key = string(k.Value)
+		case *ast.NumberLiteral:
+			// {1: true} has the key "1" at run time, which is no option,
+			// so it is refused here too.
+			key = numberKey(k)
+		default:
+			return optionProp{}
+		}
+		// A getter or setter is not the option's value: run time reads the
+		// property, which is whatever the getter returns, so its value is
+		// left to the run-time check. A method, onTimeout() {}, is a
+		// function value.
+		var value ast.Expression
+		if p.Kind == ast.PropertyKindValue || p.Kind == ast.PropertyKindMethod {
+			value = p.Value
+		}
+		return optionProp{key: key, value: value, plain: true}
+	case *ast.PropertyShort:
+		return optionProp{key: string(p.Name.Name), plain: true}
+	default:
+		// A spread, ...opts.
+		return optionProp{computed: true}
+	}
 }
 
 // numberKey renders a number literal used as a property key as the key it

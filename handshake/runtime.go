@@ -19,9 +19,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -67,13 +70,22 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	// No panic from a script or a binding leaves Run: a binding is protocol
 	// code that can blow up on a machine's bad answer, and in Benthos an
 	// escaped panic ends the process, with the machine left armed and
-	// neither cleanup run. A recovered panic is a script fault: persistent,
-	// and the cleanup still runs, because Run reads the error like any
-	// other.
+	// neither cleanup run. A recovered panic is a persistent fault, and the
+	// cleanup still runs, because Run reads the error like any other. The
+	// guards around the calls into the binding (guard.go) mark which side
+	// panicked: a *bindingPanic is a UMH bug in the binding, any other
+	// panic one in the engine (ScriptPanicError). Both carry the stack, so
+	// the log says which side failed and where.
 	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("the script or a binding panicked: %v", r)
+		r := recover()
+		if r == nil {
+			return
 		}
+		if bp, ok := r.(*bindingPanic); ok {
+			err = &BindingPanicError{Op: bp.op, Value: bp.value, Stack: bp.stack}
+			return
+		}
+		err = &ScriptPanicError{Value: r, Stack: debug.Stack()}
 	}()
 	vm := goja.New()
 	for name, value := range globals {
@@ -151,6 +163,13 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     would see msg.setpoint === 1.5 fail on a message that arrived as
 //     JSON. A json.Number that no Go parser reads as a finite number, such
 //     as 1e999, crosses as its own text rather than as a broken number.
+//   - An integer is a number while a JavaScript number holds it exactly,
+//     inside ±(2^53−1). One beyond it crosses as a *big.Int, which the
+//     script sees as a BigInt and compares as v === 9007199254740993n; a
+//     JavaScript number would round it without an error. A message carries
+//     no type, so its size decides, for a json.Number (jsonNumber) and a Go
+//     integer alike. A binding's value follows the binding's rule instead
+//     (ReadResponse.Value, bindingValue).
 //   - Every map whose keys are strings or integers becomes a plain object,
 //     integer keys in their decimal form; every slice and array becomes a
 //     plain array, a nil one an empty array. That holds for typed
@@ -194,17 +213,34 @@ func jsValue(v any) (any, error) {
 	return c.copy(v, 0)
 }
 
-// copyExport copies a value the script exported, such as the data it gave
-// success, by jsValue's rules, refusals included. Besides what jsValue
-// refused on the way in, a Go value here is one goja exports of its own,
-// holding a live handle into the VM or the engine: a *goja.Promise, whose
-// state the script can still settle after success, a goja.Proxy or an
-// ArrayBuffer, a script's function, or the Go error a caught binding error
-// carries in its value property. Result.Data holds plain data only. The
-// binding error itself is still the run's error on the Go side, for
-// errors.Is and errors.As.
+// bindingValue is jsValue for a value a binding returned. A binding gives a
+// 64-bit integer type as a *big.Int (ReadResponse.Value), so a Go integer
+// beyond ±(2^53−1) is a binding that broke that rule, and it is refused
+// rather than converted.
+func bindingValue(v any) (any, error) {
+	c := copier{left: maxMessageValues, ints: refuseWide}
+	return c.copy(v, 0)
+}
+
+// copyExport copies a value the script handed out of the VM -- the data it
+// gave success, the value it wrote, the inputs it passed call_method -- by
+// jsValue's rules, refusals included, so no live VM handle reaches a binding
+// or Result.Data. Besides what jsValue refused on the way in, a Go value
+// here is one goja exports of its own, holding a live handle into the VM or
+// the engine: a *goja.Promise, whose state the script can still settle after
+// success, a goja.Proxy or an ArrayBuffer, a script's function, or the Go
+// error a caught binding error carries in its value property. The binding
+// error itself is still the run's error on the Go side, for errors.Is and
+// errors.As.
+//
+// An integer the script exported is already what the script held, a
+// JavaScript number or a BigInt, so it leaves with the Go type goja gave it.
+// jsValue's limits apply here too: a value whose copy would visit more than
+// maxMessageValues values, or nest deeper than maxMessageDepth, is refused,
+// whatever the script built it for.
 func copyExport(v any) (any, error) {
-	return jsValue(v)
+	c := copier{left: maxMessageValues, ints: keepInts}
+	return c.copy(v, 0)
 }
 
 // maxMessageDepth is how deeply jsValue nests containers before it refuses
@@ -219,9 +255,30 @@ const maxMessageDepth = 1000
 // engine held.
 const maxMessageValues = 1_000_000
 
-// A copier is one jsValue or copyExport copy, and what it may still spend.
+// maxSafeInteger is the largest integer a JavaScript number holds exactly,
+// 2^53−1 (Number.MAX_SAFE_INTEGER).
+const maxSafeInteger = 1<<53 - 1
+
+// maxIntegerDigits bounds the digits jsonNumber reads exactly: 39 holds any
+// 128-bit integer, beyond what a machine's integer type holds. Parsing an
+// integer costs time quadratic in its digits, so a message carrying a
+// million-digit number would hold the engine for seconds.
+const maxIntegerDigits = 39
+
+// An intRule is what a copy does with a Go integer beyond ±(2^53−1).
+type intRule uint8
+
+const (
+	widenWide  intRule = iota // a *big.Int, the script's BigInt (jsValue)
+	refuseWide                // an error: the binding broke its rule (bindingValue)
+	keepInts                  // as it is: the script's own value (copyExport)
+)
+
+// A copier is one jsValue, bindingValue or copyExport copy, and what it may
+// still spend.
 type copier struct {
 	left int // maps, slices and elements the copy may still visit
+	ints intRule
 }
 
 // charge spends n of the copy's budget. A container is charged for itself
@@ -272,8 +329,10 @@ func (c *copier) copy(v any, depth int) (any, error) {
 			"the value is nested more than %d levels deep, or contains itself", maxMessageDepth)
 	}
 	switch t := v.(type) {
-	case nil, string, bool, int, int64, float64, time.Time:
+	case nil, string, bool, float64, time.Time:
 		return v, nil
+	case int, int64, uint, uint64, uintptr:
+		return c.integer(v, v)
 	case *big.Int:
 		// goja would bind a nil *big.Int as 0n, a number the caller never
 		// sent.
@@ -282,39 +341,11 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		}
 		return v, nil
 	case json.Number:
-		if i, err := t.Int64(); err == nil {
-			return i, nil
-		}
-		if f, err := t.Float64(); err == nil {
-			return f, nil
-		}
-		return t.String(), nil
+		return jsonNumber(t), nil
 	case map[string]any:
-		if err := c.charge(1 + len(t)); err != nil {
-			return nil, err
-		}
-		out := make(map[string]any, len(t))
-		for k, e := range t {
-			conv, err := c.copy(e, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[k] = conv
-		}
-		return out, nil
+		return c.copyMap(len(t), maps.All(t), depth)
 	case []any:
-		if err := c.charge(1 + len(t)); err != nil {
-			return nil, err
-		}
-		out := make([]any, len(t))
-		for i, e := range t {
-			conv, err := c.copy(e, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = conv
-		}
-		return out, nil
+		return c.copySlice(len(t), func(i int) any { return t[i] }, depth)
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
@@ -323,47 +354,135 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		if key == nil {
 			return goValue(v)
 		}
-		if err := c.charge(1 + rv.Len()); err != nil {
-			return nil, err
-		}
-		out := make(map[string]any, rv.Len())
-		for it := rv.MapRange(); it.Next(); {
-			conv, err := c.copy(it.Value().Interface(), depth+1)
-			if err != nil {
-				return nil, err
+		entries := func(yield func(string, any) bool) {
+			for it := rv.MapRange(); it.Next(); {
+				if !yield(key(it.Key()), it.Value().Interface()) {
+					return
+				}
 			}
-			out[key(it.Key())] = conv
 		}
-		return out, nil
+		return c.copyMap(rv.Len(), entries, depth)
 	case reflect.Slice, reflect.Array:
-		if err := c.charge(1 + rv.Len()); err != nil {
-			return nil, err
-		}
-		out := make([]any, rv.Len())
-		for i := range out {
-			conv, err := c.copy(rv.Index(i).Interface(), depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = conv
-		}
-		return out, nil
+		return c.copySlice(rv.Len(), func(i int) any { return rv.Index(i).Interface() }, depth)
 	default:
 		if plain, ok := plainTypes[rv.Kind()]; ok {
-			return rv.Convert(plain).Interface(), nil
+			// A named integer type is held to the same range as its plain one.
+			return c.integer(rv.Convert(plain).Interface(), v)
 		}
 		// A struct, a pointer, a channel, a func, a complex number.
 		return goValue(v)
 	}
 }
 
+// copyMap copies a map of n entries into a plain object, each value by
+// copy's rules. A container is charged for itself and its entries before
+// it is allocated or walked.
+func (c *copier) copyMap(n int, entries iter.Seq2[string, any], depth int) (any, error) {
+	if err := c.charge(1 + n); err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, n)
+	for k, e := range entries {
+		conv, err := c.copy(e, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = conv
+	}
+	return out, nil
+}
+
+// copySlice copies a slice or array of n elements, element i read by at,
+// into a plain array, charged like copyMap.
+func (c *copier) copySlice(n int, at func(int) any, depth int) (any, error) {
+	if err := c.charge(1 + n); err != nil {
+		return nil, err
+	}
+	out := make([]any, n)
+	for i := range out {
+		conv, err := c.copy(at(i), depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = conv
+	}
+	return out, nil
+}
+
+// integer applies the copy's intRule to an int, int64, uint, uint64 or
+// uintptr beyond ±(2^53−1). Any other value crosses as it is. original is
+// the value as the binding returned it, so a refusal names its own type.
+func (c *copier) integer(v any, original any) (any, error) {
+	if c.ints == keepInts {
+		return v, nil
+	}
+	var wide *big.Int
+	switch t := v.(type) {
+	case int:
+		if int64(t) >= -maxSafeInteger && int64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = big.NewInt(int64(t))
+	case int64:
+		if t >= -maxSafeInteger && t <= maxSafeInteger {
+			return v, nil
+		}
+		wide = big.NewInt(t)
+	case uint:
+		if uint64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(uint64(t))
+	case uint64:
+		if t <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(t)
+	case uintptr:
+		if uint64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(uint64(t))
+	default:
+		return v, nil
+	}
+	if c.ints == refuseWide {
+		return nil, fmt.Errorf(
+			"the binding returned the integer %s as a Go %T, which a JavaScript number cannot hold exactly: "+
+				"a binding returns a 64-bit integer type as a *big.Int", wide, original)
+	}
+	return wide, nil
+}
+
+// jsonNumber converts a json.Number by its size: an integer written in
+// plain digits inside ±(2^53−1) is an int64, a larger one of up to
+// maxIntegerDigits digits a *big.Int, which also holds an integer beyond
+// int64 such as ULInt's maximum, and anything else a float64. An integer
+// written with a fraction or an exponent, such as 1.0 or 1e20, is a float64
+// like any other. One no Go parser reads as a finite number, such as 1e999,
+// stays its own text.
+func jsonNumber(n json.Number) any {
+	if i, err := n.Int64(); err == nil && i >= -maxSafeInteger && i <= maxSafeInteger {
+		return i
+	}
+	if len(n) <= maxIntegerDigits+1 { // +1 for a sign
+		if wide, ok := new(big.Int).SetString(n.String(), 10); ok {
+			return wide
+		}
+	}
+	if f, err := n.Float64(); err == nil {
+		return f
+	}
+	return n.String()
+}
+
 // scriptValue hands a value the binding returned to the script, through
-// jsValue, so a read crosses the boundary by the same rules a message does:
-// a json.Number is a number, a typed container is a plain copy, and the
+// bindingValue, so a read crosses the boundary by the same rules a message
+// does: a json.Number is a number, a typed container is a plain copy, and the
 // script never writes into the binding's own map or backing array. A value
-// jsValue refuses is thrown as a TypeError, which the script can catch.
+// bindingValue refuses is thrown as a TypeError, which the script can catch.
 func scriptValue(vm *goja.Runtime, v any) goja.Value {
-	converted, err := jsValue(v)
+	converted, err := bindingValue(v)
 	if err != nil {
 		panic(vm.NewTypeError("%s", err.Error()))
 	}
@@ -445,80 +564,53 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			}
 			return scriptValue(vm, v)
 		},
-		"write": func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("write", &own)
-			raw, convErr := argObject(call, 0)
-			if convErr != nil {
-				rs.cleanupEvidence("write", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
-			}
-			err := e.writeOp(rs, raw, call.Argument(1).Export())
-			rs.cleanupEvidence("write", err)
+		"write": rs.entry("write", func(call goja.FunctionCall, _ *goja.Runtime) (goja.Value, error) {
+			raw, err := argObject(call, 0)
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, &argError{err}
 			}
-			return goja.Undefined()
-		},
-		"wait_until": func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("wait_until", &own)
-			raw, convErr := argObject(call, 0)
-			var pred func(any) bool
-			if convErr == nil {
-				pred, convErr = argPredicate(vm, call.Argument(1))
-			}
-			var timeoutMs float64
-			if convErr == nil {
-				timeoutMs, convErr = argNumber(call, 2)
-			}
-			var opts map[string]any
-			if convErr == nil {
-				opts, convErr = argObject(call, 3)
-			}
-			if convErr != nil {
-				rs.cleanupEvidence("wait_until", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
-			}
-			var pollMs *float64
-			if v, ok := opts["pollMs"]; ok && v != nil {
-				ms := optNumber(vm, v)
-				pollMs = &ms
-			}
-			v, err := e.waitUntil(rs, raw, pred, timeoutMs, pollMs, opts)
-			rs.cleanupEvidence("wait_until", err)
+			// The value crosses to the binding as plain data only, a
+			// copy (copyExport) whose refusal becomes a TypeError like
+			// any other bad argument, before the machine is asked:
+			// Export alone would hand the binding a live VM handle.
+			value, err := copyExport(call.Argument(1).Export())
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, &argError{err}
 			}
-			return scriptValue(vm, v)
-		},
+			return goja.Undefined(), e.writeOp(rs, raw, value)
+		}),
+		"wait_until": rs.entry("wait_until", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
+			args, err := argWait(call, vm)
+			if err != nil {
+				return nil, &argError{err}
+			}
+			w, err := e.newWait(rs, args)
+			if err != nil {
+				return nil, err
+			}
+			v, err := e.pollUntil(rs, w)
+			if err != nil {
+				return nil, err
+			}
+			return scriptValue(vm, v), nil
+		}),
 	}
 	if caller, ok := e.bind.(Caller[UnifiedAddress]); ok {
-		ns["call_method"] = func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
-			own := false
-			defer rs.recoverEvidence("call_method", &own)
+		ns["call_method"] = rs.entry("call_method", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
 			raw, convErr := argObject(call, 0)
 			var inputs []any
 			if convErr == nil {
 				inputs, convErr = argInputs(call, 1)
 			}
 			if convErr != nil {
-				rs.cleanupEvidence("call_method", convErr)
-				own = true
-				panic(vm.NewTypeError("%s", convErr.Error()))
+				return nil, &argError{convErr}
 			}
 			v, err := e.callOp(rs, caller, raw, inputs)
-			rs.cleanupEvidence("call_method", err)
 			if err != nil {
-				own = true
-				panic(vm.NewGoError(err))
+				return nil, err
 			}
-			return scriptValue(vm, v)
-		}
+			return scriptValue(vm, v), nil
+		})
 	}
 	if endings {
 		ns["success"] = func(call goja.FunctionCall, vm *goja.Runtime) goja.Value {
@@ -562,6 +654,37 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 	return ns
 }
 
+// entry wraps op as a dispatch entry (see namespace). run converts the
+// arguments, returning a conversion failure as an *argError so it is thrown
+// as a TypeError, and then runs the operation.
+func (rs *runState) entry(
+	op string, run func(goja.FunctionCall, *goja.Runtime) (goja.Value, error),
+) func(goja.FunctionCall, *goja.Runtime) goja.Value {
+	return func(call goja.FunctionCall, vm *goja.Runtime) (ret goja.Value) { //nolint:nonamedreturns // a deferred recover assigns to it; naming is the mechanism
+		own := false
+		defer rs.recoverEvidence(op, &own)
+		v, err := run(call, vm)
+		var conv *argError
+		if errors.As(err, &conv) {
+			rs.cleanupEvidence(op, conv.err)
+			own = true
+			panic(vm.NewTypeError("%s", conv.err.Error()))
+		}
+		rs.cleanupEvidence(op, err)
+		if err != nil {
+			own = true
+			panic(vm.NewGoError(err))
+		}
+		return v
+	}
+}
+
+// An argError is an argument that failed its conversion before the
+// operation ran (entry).
+type argError struct{ err error }
+
+func (e *argError) Error() string { return e.err.Error() }
+
 // recoverEvidence records a panic that unwinds through a dispatch entry as
 // the cleanup's evidence, then re-raises the same value, so control flow
 // does not change (see namespace). A callback the script passed into an
@@ -571,8 +694,8 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 // untouched.
 //
 // own marks the throws the entry raised itself, whose evidence the entry
-// already recorded, so a failure is recorded exactly once. Each entry
-// defers recoverEvidence directly, because recover only sees a panic when
+// already recorded, so a failure is recorded exactly once. entry defers
+// recoverEvidence directly, because recover only sees a panic when
 // the deferred function calls it itself.
 func (rs *runState) recoverEvidence(op string, own *bool) {
 	x := recover()
@@ -602,12 +725,36 @@ func panicAsError(x any) error {
 }
 
 // argObject converts argument i of a call into the address object a script
-// passes whole. The entry converts its own arguments rather than leaving it
-// to goja's reflective wrapper, which raises its TypeError before the
-// entry's body runs, where the entry cannot record it. The message keeps
-// the wording of goja's reflective conversion. A missing or null argument
-// converts to a nil address, so ParseAddress owns that refusal.
+// passes whole, a copy (copyExport) of plain data only: Export alone would
+// hand the binding the map the script built, which holds a live *goja.Promise
+// it could still settle or a function it could still call in an extra field.
+// The entry converts its own arguments rather than leaving it to goja's
+// reflective wrapper, which raises its TypeError before the entry's body
+// runs, where the entry cannot record it. The message keeps the wording of
+// goja's reflective conversion. A missing or null argument converts to a
+// nil address, so ParseAddress owns that refusal.
 func argObject(call goja.FunctionCall, i int) (map[string]any, error) {
+	v := call.Argument(i)
+	if v == goja.Undefined() || v == goja.Null() {
+		return nil, nil
+	}
+	m, ok := v.Export().(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf(
+			"could not convert function call parameter %d: could not convert %v to map[string]interface {}", i, v)
+	}
+	copied, err := copyExport(m)
+	if err != nil {
+		return nil, err
+	}
+	return copied.(map[string]any), nil
+}
+
+// argOptions converts wait_until's options object, which the engine reads
+// itself rather than handing to the binding: onTimeout may be a function,
+// whose JavaScript kind the refusal names (describeOption), so the object
+// crosses uncopied, by argObject's wording and nil rule.
+func argOptions(call goja.FunctionCall, i int) (map[string]any, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
 		return nil, nil
@@ -621,7 +768,8 @@ func argObject(call goja.FunctionCall, i int) (map[string]any, error) {
 }
 
 // argInputs converts call_method's second argument into the method's input
-// array; see argObject for why the entry owns the conversion.
+// array, a copy by copyExport's rules so no live VM handle crosses into the
+// binding; see argObject for why the entry owns the conversion.
 func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -632,12 +780,18 @@ func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 		return nil, fmt.Errorf(
 			"could not convert function call parameter %d: could not convert %v to []interface {}", i, v)
 	}
-	return s, nil
+	copied, err := copyExport(s)
+	if err != nil {
+		return nil, err
+	}
+	return copied.([]any), nil
 }
 
 // argNumber converts a call's numeric argument; see argObject for why the
 // entry owns the conversion. A JS number exports as int64 or float64,
-// whichever it fits, and both convert. A missing or null argument is 0.
+// whichever it fits, and both convert. A missing or null argument is 0, so
+// a caller that must refuse one, as wait_until refuses a missing timeout,
+// tells it apart before calling.
 func argNumber(call goja.FunctionCall, i int) (float64, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -665,6 +819,37 @@ func optNumber(vm *goja.Runtime, v any) float64 {
 		return n
 	}
 	return vm.ToValue(v).ToFloat()
+}
+
+// argWait converts wait_until's four arguments; see argObject for why the
+// entry owns the conversion. The first argument that fails its conversion
+// is the error. The timeout is required: a call that gives none, or gives
+// undefined or null, leaves it nil for newWait to refuse, because
+// argNumber would read it as 0, a timeout no wait can read with.
+func argWait(call goja.FunctionCall, vm *goja.Runtime) (waitArgs, error) {
+	var a waitArgs
+	var err error
+	if a.raw, err = argObject(call, 0); err != nil {
+		return a, err
+	}
+	if a.pred, err = argPredicate(vm, call.Argument(1)); err != nil {
+		return a, err
+	}
+	if v := call.Argument(2); v != goja.Undefined() && v != goja.Null() {
+		var ms float64
+		if ms, err = argNumber(call, 2); err != nil {
+			return a, err
+		}
+		a.timeoutMs = &ms
+	}
+	if a.opts, err = argOptions(call, 3); err != nil {
+		return a, err
+	}
+	if v, ok := a.opts["pollMs"]; ok && v != nil {
+		ms := optNumber(vm, v)
+		a.pollMs = &ms
+	}
+	return a, nil
 }
 
 // argPredicate converts wait_until's second argument into the Go callback
@@ -695,54 +880,62 @@ func argPredicate(vm *goja.Runtime, v goja.Value) (func(any) bool, error) {
 	}, nil
 }
 
+// live is checked before every request to the binding. After the run has
+// ended it refuses with errEnded: the ending functions abort the script by
+// throwing errEnded, and a throw is catchable, so the operations refuse
+// too. Once the run's clock has run out it refuses with the context's
+// error.
+func (rs *runState) live() error {
+	if rs.end != endNone {
+		return errEnded
+	}
+	return rs.ctx.Err()
+}
+
 // address is the first step of every operation that reaches the binding.
-// After the run has ended it refuses with errEnded: the ending functions
-// abort the script by throwing errEnded, and a throw is catchable, so the
-// operations refuse too. Once the run's clock has run out it refuses with
-// the context's error. Otherwise it parses the script's address, and
-// records a refused parse like any operation's fault, so what a binding
-// marks is what Run reports.
+// It refuses when the run is no longer live, and otherwise parses the
+// script's address, and records a refused parse like any operation's
+// fault, so what a binding marks is what Run reports.
 func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (UnifiedAddress, error) {
 	var none UnifiedAddress
-	if rs.end != endNone {
-		return none, errEnded
-	}
-	if err := rs.ctx.Err(); err != nil {
+	if err := rs.live(); err != nil {
 		return none, err
 	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := guardBinding("parse", func() (UnifiedAddress, error) {
+		return e.bind.ParseAddress(raw)
+	})
 	if err != nil {
 		return none, rs.fail("parse address", err)
 	}
 	return addr, nil
 }
 
-// readWithin is readOp bounded by the caller's own deadline rather than the
-// run's. It reports whether the read was cut off by that bound while the run
+// readWithin is one read of a wait, of the address the wait parsed once
+// (newWait), bounded by the wait's own end rather than the run's deadline.
+// It reports whether the read was cut off by that bound while the run
 // still had time, which is a wait running out rather than a machine fault --
 // and so is NOT recorded as one. A reply that arrives at or after the bound
 // is cut off too, even with a value: a binding that does not stop at its
 // context must not let a late answer confirm the wait.
 func (e *Engine[UnifiedAddress]) readWithin(
-	rs *runState, raw map[string]any, bound time.Time,
+	rs *runState, addr UnifiedAddress, bound time.Time,
 ) (value any, cutOff bool, err error) { //nolint:nonamedreturns // three results, and the middle one is the question
-	addr, err := e.address(rs, raw)
-	if err != nil {
+	// A run that ended since the last poll reports its own end.
+	if err = rs.live(); err != nil {
 		return nil, false, err
 	}
-	// Parsing takes time too. A run that ended meanwhile reports its own
-	// end, as address does, and a wait whose end has passed, such as one
-	// with a timeout of 0, is over without a read: a read sent now could
-	// not count.
-	if rs.ctx.Err() != nil {
-		return nil, false, rs.ctx.Err()
-	}
+	// A wait whose end has already passed is over without a read: a read
+	// sent now could not count. A timeout that converts to nothing is
+	// refused before the wait starts (waitTimeout), so what reaches here
+	// is a wait whose end passed between its start and this read.
 	if !pollNow().Before(bound) {
 		return nil, true, nil
 	}
 	ctx, cancel := context.WithDeadline(context.WithValue(rs.ctx, waitKey{}, true), bound)
 	defer cancel()
-	resp, err := e.bind.Read(ctx, addr)
+	resp, err := guardBinding("wait_until read", func() (ReadResponse, error) {
+		return e.bind.Read(ctx, addr)
+	})
 	// The wait's own bound passed during the read and the run's did not.
 	// While the run's context is live, the child ends only at the bound.
 	late := rs.ctx.Err() == nil && (ctx.Err() != nil || !pollNow().Before(bound))
@@ -758,12 +951,19 @@ func (e *Engine[UnifiedAddress]) readWithin(
 		if late && errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrPersistent) {
 			return nil, true, err
 		}
-		return nil, false, rs.fail("read "+e.bind.Describe(addr), err)
+		return nil, false, rs.fail("read "+e.describe(addr), err)
 	}
 	if late {
 		return nil, true, nil
 	}
 	return resp.Value, false, nil
+}
+
+// describe renders an address for an error message, in the binding's own
+// notation, guarded like every call into the binding during a run: a Describe that
+// panics is as much a UMH bug as a Read that does.
+func (e *Engine[UnifiedAddress]) describe(addr UnifiedAddress) string {
+	return guardBindingValue("describe", func() string { return e.bind.Describe(addr) })
 }
 
 // readOp runs one read and records the fault if it failed.
@@ -772,9 +972,11 @@ func (e *Engine[UnifiedAddress]) readOp(rs *runState, raw map[string]any) (any, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := e.bind.Read(rs.ctx, addr)
+	resp, err := guardBinding("read", func() (ReadResponse, error) {
+		return e.bind.Read(rs.ctx, addr)
+	})
 	if err != nil {
-		return nil, rs.fail("read "+e.bind.Describe(addr), err)
+		return nil, rs.fail("read "+e.describe(addr), err)
 	}
 	return resp.Value, nil
 }
@@ -789,8 +991,10 @@ func (e *Engine[UnifiedAddress]) writeOp(rs *runState, raw map[string]any, value
 	if err != nil {
 		return err
 	}
-	if err := e.bind.Write(rs.ctx, addr, value); err != nil {
-		return rs.fail("write "+e.bind.Describe(addr), err)
+	if err := guardBindingErr("write", func() error {
+		return e.bind.Write(rs.ctx, addr, value)
+	}); err != nil {
+		return rs.fail("write "+e.describe(addr), err)
 	}
 	return nil
 }
@@ -808,9 +1012,11 @@ func (e *Engine[UnifiedAddress]) callOp(
 	if err != nil {
 		return nil, err
 	}
-	resp, err := caller.Call(rs.ctx, addr, inputs)
+	resp, err := guardBinding("call", func() (CallResponse, error) {
+		return caller.Call(rs.ctx, addr, inputs)
+	})
 	if err != nil {
-		return nil, rs.fail("call "+e.bind.Describe(addr), err)
+		return nil, rs.fail("call "+e.describe(addr), err)
 	}
 	return resp.Outputs, nil
 }
