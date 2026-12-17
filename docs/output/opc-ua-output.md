@@ -424,7 +424,7 @@ So choose `max_retries` and `backoff` to cover the longest time the machine can 
 | `handshake.script` | none, required | The handshake, in JavaScript. Runs once per message, and keeps nothing from the last message. Must end by returning one of the [four endings](#how-a-run-ends). |
 | `handshake.onSuccess` | empty | Runs after a delivered run. Usually lowers the flag that made the machine act. |
 | `handshake.onError` | empty | Runs after every run that was not delivered, including one stopped at its deadline. Returns the machine to a state in which it can take the next message. |
-| `handshake.maxScriptRuntimeMs` | `120000` | The script's deadline in milliseconds. Set it well above the waits the script performs. The `wait_until` timeouts written as plain numbers in the script must not add up to more than this, or the output does not start. |
+| `handshake.maxScriptRuntimeMs` | `120000` | The script's deadline in milliseconds. Set it well above the waits the script performs. The `wait_until` timeouts written as plain numbers in the script must not add up to more than this, or the output does not start. The check adds every literal timeout in the script, whether or not each one runs; a timeout the script calculates counts as nothing. |
 | `handshake.maxOnSuccessRuntimeMs` | `15000` | The deadline of `onSuccess`. A cleanup block is usually one or two writes. |
 | `handshake.maxOnErrorRuntimeMs` | `15000` | The deadline of `onError`. |
 
@@ -443,12 +443,12 @@ The output does not start, and the error says why, when:
 - `nodeMappings` and a field of the programmable handshake are both set;
 - neither `script` nor a `nodeMappings` entry is set;
 - a deadline is below 1 or above 3600000;
-- the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline;
+- the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline. The check adds every literal timeout in the block, whether or not each one runs: it ignores the script's control flow, so the sum can be higher than any single run waits. A timeout the script calculates counts as nothing.
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
 - it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
 - `readback.maxWriteAttempts` is below 1, `readback.readbackTimeoutMs` is below 1 or above 3600000 while `readback.enabled` is true, or `readback.timeBetweenRetriesMs` is below 0 or above 3600000 while `readback.maxWriteAttempts` is above 1.
 
-A value the script calculates cannot be checked at startup. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
+A value the script calculates cannot be checked at startup. A `wait_until` that gives no timeout — a missing third argument, or `undefined` or `null` — is refused at run time as a persistent fault, and so is a timeout that is `0`, negative, `NaN` or below a nanosecond: each would end the wait before its first read. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent the same way, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
 ### Addresses
 
@@ -473,8 +473,8 @@ The script sees the incoming message as `msg`. A message `{"setpoint": 42}` give
 |---|---|---|
 | `opcua.read(address)` | the node's value | See [Reading values](#reading-values). |
 | `opcua.write(address, value)` | nothing | Writes one value in the address's `dataType`. See [Writing values](#writing-values). |
-| `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. See [Waiting](#waiting). |
-| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. If the declaration cannot be read for a reason a retry can fix, such as a lost connection or a status that clears, the method is not called and the run ends as transient. |
+| `opcua.wait_until(address, check, timeoutMs, options)` | the value that passed the check | Reads the node again and again until `check(value)` returns true, or until `timeoutMs` has passed. `timeoutMs` is required, in milliseconds. See [Waiting](#waiting). |
+| `opcua.call_method(address, inputs)` | the method's output arguments, as an array | Calls the method `address.nodeId` on the object `address.objectId`. `inputs` is an array, in the order the method declares its arguments. Each input is converted to its declared type with the rules of `write`. An input declared as an array or as a type not listed under the write rules, including a server's own type outside namespace 0, and every input of a method that declares no input arguments or whose declaration the server refuses for good, such as a server without the Browse service, is sent by its JavaScript type: `Boolean`, `Int64`, `Double` or `String`. A number sent this way follows the `Int64` and `Double` write rules: `NaN`, infinity and an integer of 2^53 or more end the run as persistent, and the method is not called. A BigInt is refused the same way, because there is no declared type to convert it to; only an input declared as `Int64`, `UInt64`, `Float` or `Double` takes one. If the declaration cannot be read for a reason a retry can fix, such as a lost connection or a status that clears, the method is not called and the run ends as transient. |
 
 The examples use a little JavaScript beyond these functions:
 
@@ -488,6 +488,11 @@ For more, see the [JavaScript guide](https://developer.mozilla.org/en-US/docs/We
 #### Reading values
 
 `opcua.read` returns `true` or `false` for `Boolean`, a number for the number types, a string for `String`, a date string such as `"2024-03-15T12:00:00Z"` for `DateTime`, and an array for a node that holds a one-dimensional array.
+
+Two types read the way JavaScript writes them:
+
+- A `Float` (REAL) value reads as its own shortest decimal: a node that holds 0.1 reads as `0.1`, not as the 32-bit widened `0.10000000149011612`, and comparing it with `===` works.
+- An `Int64` or `UInt64` value reads as a BigInt, exactly as the node holds it, also beyond 2^53: compare it as `v === 9007199254740993n`.
 
 **Only a *Good* status returns a value.** Any other status ends the run, and the error names the status and what to do about it. You will see one of these:
 
@@ -522,7 +527,6 @@ Use `read` there. A check that is always true says you are not waiting for anyth
 The rest of what `read` refuses:
 
 - An *Uncertain* read in `onError` or `onSuccess` is a failed read, too. If the block does not catch it, the block did not finish (see [Cleanup blocks](#cleanup-blocks)), and after `onError` that makes the run persistent.
-- An `Int64` or `UInt64` value beyond ±2^53 ends the run as persistent, because the script could not hold it exactly. A read returns ±2^53 itself, but a write refuses it: the write cannot tell 2^53 from a larger number that was rounded down to it.
 - A value of a type the script cannot hold, such as `ByteString`, `Guid`, `LocalizedText`, a structure or an array of two or more dimensions, ends the run as persistent.
 - A `Double` or `Float` value that is `NaN` or infinity, alone or in an array, ends the run as persistent: a comparison with it means nothing, and a write refuses the same values.
 
@@ -531,10 +535,10 @@ The rest of what `read` refuses:
 `opcua.write` never rounds or clamps an integer. A value it cannot write ends the run as persistent, and nothing is sent:
 
 - The integer types take whole numbers only: `42.0` works, `42.5` does not. The value must fit the type.
-- Integers are exact below 2^53 (9007199254740992), because JavaScript holds every number as a 64-bit floating-point number. 2^53 and every larger integer are refused, whether they came from the message or the script calculated them.
+- Integers are exact below 2^53 (9007199254740992), because JavaScript holds every number as a 64-bit floating-point number. A number of 2^53 or more is refused, whether it came from the message or the script calculated it: the write cannot tell 2^53 from a larger number that was rounded down to it. Write one as a BigInt instead, such as `9007199254740993n`, which the 64-bit types take exactly, up to the type's own range.
 - `Boolean` takes only `true` or `false`, and `String` only a string.
 - `DateTime` takes a date string such as `"2024-03-15T12:00:00Z"`. A string without a time zone, such as `"2024-03-15 12:00:00"` or `"2024-03-15"`, is read as UTC. OPC UA counts a DateTime in steps of 100 nanoseconds, so a date that is not a whole step, such as `"1970-01-01T00:00:00.000000001Z"`, is refused. The date must lie between 1677-09-21T00:12:43.1452242Z and 2262-04-11T23:47:16.8547758Z; a date outside that range is refused. That is a limit this output sets on what a script may write, not a limit of OPC UA, which carries years 1601 to 9999. A value you read is not bounded that way, so a script can be handed a date it would not be allowed to write back. The one exception is `0001-01-01T00:00:00Z`, which is written and read as the lowest OPC UA DateTime.
-- `Double` and `Float` take any finite number and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision, so compare a `Float` you read back with a tolerance, not with `===`.
+- `Double` and `Float` take any finite number, a whole number or a BigInt, and round it to their precision. They refuse `NaN` (not a number) and infinity. A `Float` has 32-bit precision: a value the node holds compares with `===` (a `Float` 0.1 reads as `0.1`), but a value the script computed from it needs a tolerance.
 - A node that holds an array cannot be written. A node that holds one element of an array, such as `ns=3;s="DB"."Values"[5]` on a Siemens PLC, is written like any other node.
 
 A write and a `call_method` succeed on any *Good* status, not only on plain `Good`. Two of them say something you may want to know, and both are logged with the node and the status:
@@ -548,7 +552,7 @@ An *Uncertain* or *Bad* status fails the call. A status in the persistent list u
 
 #### Waiting
 
-`opcua.wait_until(address, check, timeoutMs, options)` reads the node every 100 ms. `options` is optional:
+`opcua.wait_until(address, check, timeoutMs, options)` reads the node every 100 ms. `timeoutMs` is required and measured in milliseconds, such as `5000`; a call without it is refused when the script runs. `options` is optional:
 
 - `{ pollMs: 20 }` reads more often, for a fast machine. A larger value loads a slow server less.
 - `{ onTimeout: "persistent" }` makes a wait that runs out end the run as persistent instead of transient. Use it when a wait that runs out leaves the machine in an unknown state, as in the second example.
