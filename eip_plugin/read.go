@@ -400,10 +400,7 @@ func (g *EIPInput) readAndConvertAttribute(item *CIPReadItem) (string, error) {
 		return "", fmt.Errorf("failed to convert CIPItem to corresponding data: %w", err)
 	}
 
-	// convert the data into string
-	dataAsString := fmt.Sprintf("%v", data)
-
-	return dataAsString, nil
+	return encodeSingleValue(data)
 }
 
 // read either Tags or Attributes
