@@ -72,6 +72,7 @@ var _ = Describe("sensorconnect value type through tag_processor", func() {
 		Entry("numeric string", tagprocessortest.NumericString),
 		Entry("non-numeric string", tagprocessortest.NonNumericString),
 		Entry("17-digit numeric string", tagprocessortest.SeventeenDigitString),
+		Entry("string with a quote and a newline", tagprocessortest.QuotedMultilineString),
 		Entry("number", float64(tagprocessortest.PositiveInteger)),
 		Entry("fractional number", tagprocessortest.FractionalNumber),
 		Entry("boolean", true),

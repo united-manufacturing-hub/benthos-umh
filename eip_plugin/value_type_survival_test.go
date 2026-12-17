@@ -51,6 +51,7 @@ var _ = Describe("Ethernet/IP value type through tag_processor", func() {
 		Entry("numeric STRING", gologix.CIPTypeSTRING, tagprocessortest.NumericString),
 		Entry("non-numeric STRING", gologix.CIPTypeSTRING, tagprocessortest.NonNumericString),
 		Entry("17-digit numeric STRING", gologix.CIPTypeSTRING, tagprocessortest.SeventeenDigitString),
+		Entry("STRING with a quote and a newline", gologix.CIPTypeSTRING, tagprocessortest.QuotedMultilineString),
 		Entry("INT", gologix.CIPTypeINT, int16(tagprocessortest.NegativeInteger)),
 		Entry("DINT", gologix.CIPTypeDINT, int32(tagprocessortest.PositiveInteger)),
 		Entry("REAL", gologix.CIPTypeREAL, float32(tagprocessortest.FractionalNumber)),

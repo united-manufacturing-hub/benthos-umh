@@ -43,6 +43,7 @@ var _ = Describe("S7 value type through tag_processor", func() {
 		Entry("numeric STRING", "DB1.S0.4", s7String(tagprocessortest.NumericString), tagprocessortest.NumericString),
 		Entry("non-numeric STRING", "DB1.S0.3", s7String(tagprocessortest.NonNumericString), tagprocessortest.NonNumericString),
 		Entry("17-digit numeric STRING", "DB1.S0.17", s7String(tagprocessortest.SeventeenDigitString), tagprocessortest.SeventeenDigitString),
+		Entry("STRING with a quote and a newline", "DB1.S0.12", s7String(tagprocessortest.QuotedMultilineString), tagprocessortest.QuotedMultilineString),
 		Entry("digit CHAR", "DB1.C0", []byte{'5'}, "5"),
 		Entry("INT", "DB1.I0", []byte{0xFF, 0xFE}, tagprocessortest.NegativeInteger),
 		Entry("DINT", "DB1.DI0", []byte{0x00, 0x00, 0x00, 0x2A}, tagprocessortest.PositiveInteger),

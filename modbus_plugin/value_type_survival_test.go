@@ -44,6 +44,7 @@ var _ = Describe("Modbus value type through tag_processor", func() {
 		Entry("numeric STRING", "tag.holding.0.STRING:length=2", []byte(tagprocessortest.NumericString), tagprocessortest.NumericString),
 		Entry("non-numeric STRING", "tag.holding.0.STRING:length=2", nonNumericRegisters, tagprocessortest.NonNumericString),
 		Entry("17-digit numeric STRING", "tag.holding.0.STRING:length=9", seventeenDigitRegisters, tagprocessortest.SeventeenDigitString),
+		Entry("STRING with a quote and a newline", "tag.holding.0.STRING:length=6", []byte(tagprocessortest.QuotedMultilineString), tagprocessortest.QuotedMultilineString),
 		Entry("INT16", "tag.holding.0.INT16", []byte{0xFF, 0xFE}, tagprocessortest.NegativeInteger),
 		Entry("UINT32", "tag.holding.0.UINT32", []byte{0x00, 0x00, 0x00, 0x2A}, tagprocessortest.PositiveInteger),
 		Entry("FLOAT32", "tag.holding.0.FLOAT32", []byte{0x41, 0xBC, 0x00, 0x00}, tagprocessortest.FractionalNumber),

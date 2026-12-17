@@ -41,12 +41,13 @@ const tagProcessorLabel = "input_type_survival"
 // must stay a string, and SeventeenDigitString exceeds float64 precision, so
 // a string that passes through a number loses its last digit.
 const (
-	NumericString        = "1234"
-	NonNumericString     = "abc"
-	SeventeenDigitString = "83280661010132726"
-	NegativeInteger      = -2
-	PositiveInteger      = 42
-	FractionalNumber     = 23.5
+	NumericString         = "1234"
+	NonNumericString      = "abc"
+	SeventeenDigitString  = "83280661010132726"
+	QuotedMultilineString = "say \"hi\"\nbye" // a double quote and a newline, which JSON escapes
+	NegativeInteger       = -2
+	PositiveInteger       = 42
+	FractionalNumber      = 23.5
 )
 
 // tagProcessorYAML runs payloadStatement before the defaults set the
