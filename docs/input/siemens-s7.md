@@ -37,11 +37,12 @@ The input takes the following fields. Only `tcpDevice` and `addresses` are requi
 | `tcpDevice` | string | required | IP address or hostname of the PLC, optionally with a port, for example `192.168.0.1:102`. Without a port, the input connects to port 102. |
 | `rack` | integer | `0` | Rack of the CPU. |
 | `slot` | integer | `1` | Slot of the CPU in the rack. |
-| `timeBetweenReads` | duration | `1s` | Time between two reads, with a unit: `500ms`, `1s` or `2m`. The input refuses to start on a bare number such as `1000`. Zero or a negative value logs a warning, and the input uses `1s`. Low values can overload the PLC. |
-| `timeout` | integer, seconds | `10` | Timeout for connecting and for each read request. Keep it longer than `timeBetweenReads`: the connection closes after `timeout` seconds without a request, and the input then delivers no data (ENG-9007). |
+| `timeBetweenReads` | duration | `1s` | Time between two reads, with a unit: `ns`, `us`, `ms`, `s`, `m` or `h`, for example `500ms`, `1s` or `2m`. The input refuses to start on a bare number such as `1000`. Zero or a negative value logs a warning, and the input uses `1s`. Low values can overload the PLC. |
+| `timeout` | integer, seconds | `10` | Timeout for connecting and for each read request. Keep it longer than `timeBetweenReads`: the connection closes after `timeout` seconds without a request, and the input then delivers no data. `0` turns off both the timeout and that idle close; a PLC that stops answering then holds the read forever. |
 | `disableCPUInfo` | boolean | `false` | Set to `true` to skip reading the CPU information. Use it when the log shows `Failed to get CPU information`. |
-| `batchMaxSize` | integer | none | Deprecated and ignored. The input logs a warning when it is not `0`. The input negotiates the PDU size with the PLC when it connects. |
+| `batchMaxSize` | integer | none | Deprecated and ignored. The input logs a warning when it is not `0`. The input agrees the PDU (protocol data unit) size, the largest message either side sends, with the PLC when it connects. |
 | `addresses` | list of strings | required | The addresses to read. See [Address format](#address-format). |
+| `compatibility` | object | none | Opt-in behavior changes. See [Counters and timers in the old format](#counters-and-timers-in-the-old-format). |
 
 ## Address format
 
@@ -52,6 +53,8 @@ Each entry in `addresses` is a unified address: a Siemens address, then options 
 <Siemens address> = <area><size><offset>[.<bit>]
 ```
 
+The `.<bit>` part is required for a bit and not allowed otherwise: `DB5.DBX5` alone is refused.
+
 Examples: `DB5.DBD4:type=Real`, `DB5.DBX0.1`, `MW12:type=Int`, `I0.1`.
 
 | Part | What it means | Example |
@@ -59,12 +62,12 @@ Examples: `DB5.DBD4:type=Real`, `DB5.DBX0.1`, `MW12:type=Int`, `I0.1`.
 | `area` | Memory area in the PLC | `DB5.DB`, `M`, `I`, `Q` |
 | `size` | Size letter: `X` bit, `B` byte, `W` word, `D` double word | `D` in `DB5.DBD4` |
 | `offset` | Byte position within the area | `4` in `DB5.DBD4` |
-| `bit` | Bit number 0–7, for a bit address only | `1` in `DB5.DBX0.1` |
+| `bit` | Bit number 0–7, for a bit address only. Bit 0 is the least significant bit of the byte. | `1` in `DB5.DBX0.1` |
 | `type` | Data type, optional | `Real` in `DB5.DBD4:type=Real` |
 
 Without `type=`, the size letter gives the type: `X` is Bool, `B` is Byte, `W` is Word and `D` is DWord.
 
-The input refuses to start if an address contains `%`.
+Addresses are not case-sensitive: `db1.dbw0:type=int` reads the same as `DB1.DBW0:type=Int`. The input refuses to start if an address contains `%`. It does not read the peripheral areas that TIA Portal writes as `%IW0:P`.
 
 ### Memory areas
 
@@ -76,11 +79,11 @@ The area names the part of the PLC memory that an address reads.
 | `I` | Input | Process image of the inputs (sensors, switches) | `IW0`, `I0.1` |
 | `Q` | Output | Process image of the outputs (actuators, relays) | `QW0`, `Q0.1` |
 | `M` | Bit memory (Merker) | Internal flags and words | `MW10`, `M0.0` |
-| `T<n>` | Timer | Timer `n`, read as a Word, or in milliseconds with `type=S5Time` | `T3`, `T3:type=S5Time` |
+| `T<n>` | Timer, S7-300 and S7-400 only | Timer `n`, read as a Word, or in milliseconds with `type=S5Time`. An S7-1200 or S7-1500 has no such timers and refuses the address. | `T3`, `T3:type=S5Time` |
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
-Counters have no unified address yet: `C5` is refused. Read a counter with the old format, `C.W5`, which sends its raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters (ENG-9166).
+Counters have no unified address yet: `C5` is refused. Read a counter with the [old format](#the-old-address-format), `C.W5`, and set `compatibility.correct_counter_timer_reads` as [Counters and timers in the old format](#counters-and-timers-in-the-old-format) describes. The input sends the counter's raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters. Counters, like timers, exist on S7-300 and S7-400 only.
 
 ### Data types
 
@@ -90,16 +93,16 @@ Name a type with `type=`. It must fit the size letter. A type longer than 4 byte
 |------|------|-------------|----------------------|-----------------|
 | `Bool` | 1 bit | `X` | `true` or `false` | `DB1.DBX5.2` |
 | `Byte` | 1 byte | `B` | number 0 to 255 | `DB1.DBB10` |
-| `Char` | 1 byte | `B` | one character | `DB1.DBB10:type=Char` |
+| `Char` | 1 byte | `B` | one character; a byte from 0x80 up as the Latin-1 character | `DB1.DBB10:type=Char` |
 | `Word` | 2 bytes | `W` | number 0 to 65535 | `DB1.DBW20` |
 | `Int` | 2 bytes | `W` | number -32768 to 32767 | `DB1.DBW20:type=Int` |
 | `S5Time` | 2 bytes | `W` | duration in milliseconds, such as `1200` | `DB1.DBW30:type=S5Time` |
 | `Date` | 2 bytes | `W` | text, such as `2026-12-11` | `DB1.DBW36:type=Date` |
 | `DWord` | 4 bytes | `D` | number 0 to 4294967295 | `DB1.DBD100` |
 | `DInt` | 4 bytes | `D` | signed 32-bit number | `DB1.DBD100:type=DInt` |
-| `Real` | 4 bytes | `D` | 32-bit floating-point number; `NaN` and infinity as text | `DB1.DBD200:type=Real` |
+| `Real` | 4 bytes | `D` | 32-bit floating-point number; `NaN`, `+Inf` or `-Inf` as text | `DB1.DBD200:type=Real` |
 | `TOD` | 4 bytes | `D` | text, such as `12:34:56.789` | `DB1.DBD66:type=TOD` |
-| `LReal` | 8 bytes | `B` | 64-bit floating-point number; `NaN` and infinity as text | `DB1.DBB74:type=LReal` |
+| `LReal` | 8 bytes | `B` | 64-bit floating-point number; `NaN`, `+Inf` or `-Inf` as text | `DB1.DBB74:type=LReal` |
 | `LTOD` | 8 bytes | `B` | text, such as `12:34:56.789000000` | `DB1.DBB0:type=LTOD` |
 | `DT` | 8 bytes | `B` | text, such as `2026-12-11T12:34:56.789` | `DB1.DBB24:type=DT` |
 | `LDT` | 8 bytes | `B` | text, such as `2026-12-11T12:34:56.789000000` | `DB1.DBB12:type=LDT` |
@@ -107,31 +110,38 @@ Name a type with `type=`. It must fit the size letter. A type longer than 4 byte
 | `String[n]` | n + 2 bytes | `B` | text of up to n characters, n is 1 to 254 | `DB1.DBB86:type=String[20]` |
 | `WString[n]` | 2n + 4 bytes | `B` | text of up to n characters, n is 1 to 16382 | `DB1.DBB112:type=WString[20]` |
 
-Type names are not case-sensitive. Areas and size letters are: write them in capitals, as in `DB1.DBW0`. The input also accepts `Time_Of_Day`, `LTime_Of_Day` and `Date_And_Time` for `TOD`, `LTOD` and `DT`.
+The input also accepts `Time_Of_Day`, `LTime_Of_Day` and `Date_And_Time` for `TOD`, `LTOD` and `DT`.
 
-An address must fit into one reply from the PLC. The PLC sets the reply size, the PDU size, when the input connects; the input asks for 480 bytes. A reply holds 25 bytes besides the data, so at a PDU size of 240 a `String` holds up to 212 characters and a `WString` up to 105. An address that does not fit keeps the input from connecting: it logs `exceeds PDU size` on every attempt.
+An address must fit into one reply from the PLC. The PLC sets the PDU size when the input connects; the input asks for 480 bytes. A reply holds 25 bytes besides the data, so at a PDU size of 240 a `String` holds up to 212 characters and a `WString` up to 105. An address that does not fit keeps the input from connecting: it logs `exceeds PDU size` on every attempt.
 
-The same address with the same type may appear only once. Reading the same bytes as two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, is allowed. Both messages then carry the same `s7_address`, so with `s7_address` as tag name both values land on one topic. Set a tag name per address from `s7_unified_address` instead.
+Each address is checked against the others when the input starts:
+
+* The same address twice, in any case, stops the input with `duplicate address`.
+* One Siemens address with two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, stops the input. Both would send the same `s7_address`, so one tag would get two values. Keep one of them.
+* An address in the old format that reads the same bytes as a unified address, such as `DB1.W0` next to `DB1.DBW0`, is not read. The input logs a warning that names both. Counters and timers are not compared this way.
+* Addresses that read some of the same memory, such as `DB1.DBD0` and `DB1.DBB1`, or `DB1.DBB0` and `DB1.DBX0.7`, are all read. The input logs one warning that names each pair.
 
 The input does not decode SInt, USInt, UInt, UDInt, LInt, ULInt, LWord, Time, LTime and WChar. Read them as the type of the same size, for example `DInt` for `Time` (milliseconds), `Word` for `UInt` or two `DWord` addresses for `LInt`. The error message names the type to use.
 
 ### Dates and times
 
-The input sends a date, a time of day or a date and time as ISO 8601 text, as the PLC holds it. The text has no time zone, because the PLC clock has none. It sends a duration (`S5Time`) as a number of milliseconds.
+The input sends a date, a time of day or a date and time as ISO 8601 text, as the PLC holds it. The text has no time zone, because the S7 date and time formats carry none: the bytes do not say whether the PLC program stored UTC or local time. Check which one your program writes, for example with the CPU's time-of-day settings in TIA Portal, before you add an offset. It sends a duration (`S5Time`) as a number of milliseconds.
 
 The value does not set the message timestamp. The input sets no timestamp; the [tag processor](../processing/tag-processor.md) stamps each message with the time it processes it.
 
-The input does not check the bytes. Bytes that hold no valid date, such as all zeros, still give a date.
+The input does not check the bytes. Bytes that hold no valid date still give a date that looks real: twelve zero bytes read as `DTL` give `-0001-11-30T00:00:00.000000000`.
 
-To turn a date and time into Unix milliseconds in a `nodered_js` processor, add the time zone of the PLC clock yourself:
+To turn a `DT`, `LDT` or `DTL` value into Unix milliseconds in a `nodered_js` processor, add the time zone yourself. Keep one of the two lines:
 
 ```javascript
-// PLC clock in UTC
+// The PLC program stores UTC:
 msg.payload = new Date(msg.payload + "Z").getTime();
-// PLC clock at a fixed offset; daylight saving time is not applied
-msg.payload = new Date(msg.payload + "+01:00").getTime();
+// The PLC program stores local time at a fixed offset; daylight saving time is not applied:
+// msg.payload = new Date(msg.payload + "+01:00").getTime();
 return msg;
 ```
+
+This works for the types with a date. A `TOD` or `LTOD` value has no date, and the snippet turns it into `NaN`.
 
 Do not call `new Date(msg.payload)` without `Z` or an offset. JavaScript then reads the text in the time zone of the benthos-umh process, which differs between hosts. A `Date` such as `2026-12-11` is read as midnight UTC.
 
@@ -162,7 +172,7 @@ addresses:
 
 ### The old address format
 
-The input still reads addresses in the old format, and one input can mix both formats. Use unified addresses in new bridges. At startup the input logs an info line for each old address, with the unified address to use instead, where one exists. The old format uses the area names of the Snap7 library: `PE` for inputs, `PA` for outputs and `MK` for bit memory.
+The old format is the address format of earlier versions of this input, such as `DB1.DW20`. The input still reads it, and one input can mix both formats. Use unified addresses in new bridges. At startup the input logs an info line for each old address, with the unified address to use instead, where one exists. The old format uses the area names of the Snap7 library: `PE` for inputs, `PA` for outputs and `MK` for bit memory. Write it in capitals. Do not end an old address with a dot: `DB1.DW20.` is read, but its `s7_address` is not a valid tag name.
 
 ```text
 DB<number>.<type><offset>[.<extra>]
@@ -187,10 +197,25 @@ DB<number>.<type><offset>[.<extra>]
 | `T.W0` | `T0` |
 | `C.W0` | none yet, keep `C.W0` |
 
-Moving an address from the old format to a unified address changes two things downstream:
+Moving an address from the old format to a unified address changes these things downstream:
 
 * `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it.
-* `DT` changes its value. The old `DB1.DT0` sends Unix nanoseconds as a number. `DB1.DBB0:type=DT` sends text such as `2026-12-11T12:34:56.789`. Unix nanoseconds are too large for a 64-bit floating-point number, so `nodered_js` and the tag processor lose their last digits.
+* `DT` changes its value. The old `DB1.DT0` sends Unix nanoseconds as a number. `DB1.DBB0:type=DT` sends text such as `2026-12-11T12:34:56.789`. Unix nanoseconds are too large for a 64-bit floating-point number, so `nodered_js` and the tag processor lose their last digits and may print the number as `1.765468496789e+18`.
+
+#### Counters and timers in the old format
+
+An old counter or timer address such as `C.W5` or `T.W3` reads a different counter or timer than it names, unless you set a flag: `C.W5` reads counter 40 and `T.W3` reads timer 24, eight times the number. Number 0 reads the right one either way. The unified `T3` always reads timer 3.
+
+```yaml
+input:
+  s7comm:
+    compatibility:
+      correct_counter_timer_reads: true
+```
+
+With the flag, each old counter or timer address reads the one it names. The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and an explicit `false` all keep the old behavior. Without the flag, the input logs a warning at startup that names each address it affects, for example `C.W5 reads counter 40`. Turning the flag on changes the values those addresses send. A benthos-umh version without the flag refuses to start with `field compatibility not recognised`.
+
+#### Typed requests
 
 A unified address reads every type as plain bytes and decodes them in benthos-umh, except `Bool`, counters and timers. The old format asks the PLC for typed values. A PLC can refuse such a request with `CPU : Invalid Transport size`. A CPU 1211C did so for the old `DT` in a test on 11 December 2026; its firmware was not recorded.
 
@@ -202,7 +227,7 @@ The input then sends no value for any of its addresses, not only for the refused
 
 ## Output
 
-The input sends one message per address and read. The payload is the value: a number, `true` or `false`, or plain text. Each message carries two metadata fields:
+The input sends one message per address and read. The payload is the value as text: a decimal number, `true` or `false`, or plain text. Each message carries two metadata fields:
 
 | Metadata | Value | Example |
 |----------|-------|---------|
@@ -215,16 +240,17 @@ For an address in the old format, both fields hold the address as configured, su
 
 The input splits its addresses into requests, because the S7 protocol limits each request:
 
-- A request holds at most 20 addresses.
-- The request and its reply must each fit into the PDU size the PLC set when the input connected.
+* A request holds at most 20 addresses.
+* The request must fit into the PDU size the PLC set when the input connected. It takes 19 bytes plus 12 per address, so at a PDU size of 240 a request holds 18 addresses.
+* The reply must fit into the PDU size too. It takes 21 bytes plus, per address, 4 bytes and its data rounded up to an even number of bytes.
 
-With more than 20 addresses, or more data than one reply holds, every read makes several requests one after the other. Addresses in different requests are read at slightly different times, and each extra request adds a round trip to the PLC.
+The first limit an address list reaches sets the number of requests. At a PDU size of 240, 40 words need three requests. Each read then makes its requests one after the other. Addresses in different requests are read at slightly different times, and each extra request adds a round trip to the PLC.
 
 ## Delivery guarantees
 
 ### Delivery and acknowledgement
 
-The input polls: it waits `timeBetweenReads`, reads every address, and waits again. An S7 read carries no acknowledgement, so the input acknowledges nothing to the PLC. A read that completes sends one message per address and hands them to the pipeline as one batch, which the pipeline delivers at least once. A read that fails sends nothing: the values it already read are discarded. The addresses are read again on the next read, so what is lost is that moment's value, not the address. A value that changes and changes back between two reads is missed: polling samples the PLC, it does not subscribe to changes.
+The input polls: it waits `timeBetweenReads`, reads every address, and waits again. An S7 read carries no acknowledgement, so the input acknowledges nothing to the PLC. A read that completes sends one message per address and hands them to the pipeline as one batch. If an output rejects the batch, the input sends the same batch again from memory until it is accepted, so a value can arrive twice. A read that fails sends nothing: the values it already read are discarded. The log shows each failed read; no metric counts the discarded values. The addresses are read again on the next read, so what is lost is that moment's value, not the address. A value that changes and changes back between two reads is missed: polling samples the PLC, it does not subscribe to changes.
 
 ### State
 
@@ -236,14 +262,15 @@ The input sets no timestamp. Whatever timestamp a message carries is stamped aft
 
 ### Errors
 
-A request that fails, for example because the connection dropped, ends the read. The input logs `Failed to read batch <n>` and connects again. An address the PLC refuses also ends the read, but the connection stays open. The input then logs `the PLC refused <address>: <reason>` on every read. It sends no value for any address until the address is fixed, as [If the PLC refuses an address](#if-the-plc-refuses-an-address) describes. The input retries nothing within a read and has no dead-letter queue: every read starts fresh.
+A request that fails, for example because the connection dropped, ends the read. The input logs `Failed to read batch <n>` and connects again. An address the PLC refuses also ends the read, but the connection stays open. The input then logs `the PLC refused <address>: <reason>` on every read. It sends no value for any address until the address is fixed, as [If the PLC refuses an address](#if-the-plc-refuses-an-address) describes. The input retries no PLC request within a read and has no dead-letter queue: every read starts fresh. Only a batch an output rejects is sent again, as [Delivery and acknowledgement](#delivery-and-acknowledgement) describes.
 
 ### Limits
 
 * Polling misses a change that is shorter than `timeBetweenReads`. Do not count events by watching a value change; count them in the PLC and read the counter.
-* One refused address stops every value of the read (ENG-9023).
-* With `timeBetweenReads` longer than `timeout`, the input delivers no data (ENG-9007).
+* One refused address stops every value of the read.
+* With `timeBetweenReads` longer than `timeout`, the input delivers no data.
 * Each address must fit into one reply of the PLC, as [Data types](#data-types) describes.
-* Counters are read only as their raw word, through the old format (ENG-9166).
-* A DB number above 65535 or a byte offset above 2,097,151 reads other data without an error (ENG-9167).
+* Counters are read only as their raw word, through the old format.
+* A DB number above 65535 or a byte offset above 2,097,151 reads other data without an error.
 * The values of a read are held only in memory between the read and their delivery. A crash in that time loses them.
+* Discarded values are logged, not counted.
