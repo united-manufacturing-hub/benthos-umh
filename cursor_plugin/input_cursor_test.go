@@ -444,6 +444,12 @@ read:
 			Expect(build(strings.Replace(valid, "interval: 1s", "interval: 100ms", 1))).To(Succeed())
 		})
 
+		It("rejects a missing initial (ENG-9560)", func() {
+			Expect(build(strings.Replace(valid, "initial: '0'\n", "", 1))).
+				To(MatchError(ContainSubstring("initial")))
+			Expect(build(strings.Replace(valid, "initial: '0'", "initial: 'null'", 1))).To(Succeed())
+		})
+
 		It("rejects a missing or empty read (ENG-9559)", func() {
 			Expect(build(strings.Replace(valid, "read:\n  - mapping: root = deleted()\n", "", 1))).
 				To(MatchError(ContainSubstring("read")))

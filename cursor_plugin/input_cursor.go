@@ -84,8 +84,7 @@ A poll that returns no rows does not change the cursor. The input then waits `+"
 			Description("Bloblang that maps the last message of a batch to the next cursor. The result must be a number, a string, or an array or object of them.").
 			Examples("root = this.id", "root = @next_offset", `root = {"ts": this.ts, "id": this.id}`),
 		service.NewStringField(fieldInitial).
-			Description("The cursor before the first poll, as JSON. It applies only when `cursor_path` does not exist yet.").
-			Default("null").
+			Description("The cursor before the first poll, as JSON, such as `0` for an id or the byte offset of a file. It applies only while no cursor is saved. Required: a query such as `WHERE id > $1` matches no row with a `null` cursor.").
 			Examples("0", `"2026-01-01T00:00:00Z"`, `{"ts": "2026-01-01T00:00:00Z", "id": 0}`),
 		service.NewDurationField(fieldInterval).
 			Description("How long to wait after a poll that returned no rows or failed. At least `100ms`.").
