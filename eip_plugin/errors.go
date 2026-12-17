@@ -19,6 +19,8 @@ import (
 	"net"
 	"os"
 	"syscall"
+
+	"github.com/united-manufacturing-hub/benthos-umh/eip_plugin/internal/unconnected"
 )
 
 // gologix-library wraps around these errors. io.EOF and io.ErrUnexpectedEOF are
@@ -48,4 +50,15 @@ func isTransportError(err error) bool {
 
 	var netErr net.Error
 	return errors.As(err, &netErr)
+}
+
+// isControllerReply reports whether err is a CIP status the controller
+// answered a read with, such as a partial transfer (0x06) or an unknown tag:
+// the request reached the controller over a working session. Only the
+// unconnected transport's errors carry the status; gologix's are text, so a
+// connected read is never classified as one.
+func isControllerReply(err error) bool {
+	_, ok := unconnected.StatusOf(err)
+
+	return ok
 }

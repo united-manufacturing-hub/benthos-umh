@@ -16,9 +16,25 @@
 name: CI
 
 on:
+  # No branches filter: a stacked pull request bases on the pull request below
+  # it, not on staging, so the filter would silence CI for every PR in a stack.
   pull_request:
-    branches: [staging]
   merge_group:
+  # A manual dispatch is a full verification of the dispatched branch: it runs
+  # every job, ignoring the path filter. Do not dispatch while the merge queue
+  # runs PLC tests: the PLC jobs share global concurrency groups that keep one
+  # pending job each, so the dispatch can cancel the queue's waiting PLC job
+  # and eject its pull request.
+  workflow_dispatch:
+
+# A new push to a pull request cancels its older run. Every other event gets a
+# group of its own: a cancelled merge_group run ejects its pull request from
+# the queue, and a dispatch is a verification someone asked for.
+# Re-running an older run of a pull request joins the same group and cancels
+# the newest one, so re-run the newest run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -32,8 +48,9 @@ jobs:
     outputs:
       test_plc: ${{ steps.plc-check.outputs.test_plc }}
       # The release PR's code is the commit the release ships, so it runs every
-      # plugin's tests, PLC tests included, ignoring the path filter.
-      all: ${{ github.head_ref == 'release/next' }}
+      # plugin's tests, PLC tests included, ignoring the path filter. A manual
+      # dispatch claims a full verification, so it runs everything too.
+      all: ${{ github.event_name == 'workflow_dispatch' || github.head_ref == 'release/next' }}
       opcua: ${{ steps.filter.outputs.opcua }}
       handshake: ${{ steps.filter.outputs.handshake }}
       modbus: ${{ steps.filter.outputs.modbus }}
@@ -44,6 +61,8 @@ jobs:
       tag_processor: ${{ steps.filter.outputs.tag_processor }}
       topic_browser: ${{ steps.filter.outputs.topic_browser }}
       uns: ${{ steps.filter.outputs.uns }}
+      connect_patches: ${{ steps.filter.outputs.connect_patches }}
+      makefile: ${{ steps.filter.outputs.makefile }}
       nodered_js: ${{ steps.filter.outputs.nodered_js }}
       stream_processor: ${{ steps.filter.outputs.stream_processor }}
       downsampler: ${{ steps.filter.outputs.downsampler }}
@@ -54,6 +73,8 @@ jobs:
       pkg: ${{ steps.filter.outputs.pkg }}
       cmd: ${{ steps.filter.outputs.cmd }}
       gomod: ${{ steps.filter.outputs.gomod }}
+      plugins: ${{ steps.filter.outputs.plugins }}
+      scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -62,10 +83,16 @@ jobs:
       - name: Check if PLC tests should run
         id: plc-check
         env:
-          TEST_PLC: ${{ github.event_name == 'merge_group' || github.head_ref == 'release/next' }}
+          # head_ref is only set on pull_request, so merge_group and a manual
+          # dispatch are keyed on the event instead: both run the PLC tests,
+          # or a green run would not mean the PLC code was tested.
+          TEST_PLC: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.head_ref == 'release/next' }}
         run: echo "test_plc=$TEST_PLC" >> "$GITHUB_OUTPUT"
       - name: Detect changes
-        if: github.head_ref != 'release/next'
+        # Skipped when `all` is true: the release PR runs everything, and a
+        # dispatch would make paths-filter diff against the default branch,
+        # which says nothing about the dispatched branch.
+        if: ${{ github.event_name != 'workflow_dispatch' && github.head_ref != 'release/next' }}
         uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4
         id: filter
         with:
@@ -109,6 +136,12 @@ jobs:
             uns:
               - 'uns_plugin/**'
               - '!uns_plugin/**/*.md'
+            # predicate-quantifier: every ANDs the patterns of a filter, so
+            # alternatives go in one brace pattern.
+            connect_patches:
+              - '{patches/**,scripts/patch-connect.sh}'
+            makefile:
+              - 'Makefile*'
             nodered_js:
               - 'nodered_js_plugin/**'
               - '!nodered_js_plugin/**/*.md'
@@ -136,6 +169,12 @@ jobs:
               - 'cmd/**'
             gomod:
               - '{go.{mod,sum},third_party/**}'
+            # Every plugin's config spec, which the schema export reads.
+            plugins:
+              - '*_plugin/**'
+              - '!*_plugin/**/*.md'
+            scripts:
+              - '{.github/scripts/**,.github/workflows/ci.yml,scripts/**}'
   fossa:
     name: FOSSA License Scan
     needs: detect-changes
@@ -198,7 +237,8 @@ jobs:
   smoke-test-binary:
     needs: detect-changes
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 15
+    # The build and the patched Connect packages' tests take minutes each.
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -206,10 +246,55 @@ jobs:
           persist-credentials: false
       - name: Setup Go
         uses: ./.github/actions/setup-go
+      # make build fails unless the binary is built against patched
+      # Redpanda Connect (verify-patched).
       - name: Build
         run: make build
       - name: Start the binary
         run: tmp/bin/benthos --version
+      # Runs the tests the patches carry, against the copy make build has just
+      # patched (patch-connect reuses it).
+      - name: Test the connect patches
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        run: make test-connect-patches
+      # Upstream's unit tests of the patched packages. Its own step because the
+      # kafka package takes minutes.
+      - name: Test the patched Connect packages
+        if: |
+          needs.detect-changes.outputs.all == 'true' ||
+          needs.detect-changes.outputs.connect_patches == 'true' ||
+          needs.detect-changes.outputs.makefile == 'true' ||
+          needs.detect-changes.outputs.gomod == 'true'
+        timeout-minutes: 20
+        run: make test-connect-upstream
+
+  # The tests of the scripts the build and the release workflows run.
+  test-scripts:
+    needs: detect-changes
+    if: |
+      needs.detect-changes.outputs.all == 'true' ||
+      needs.detect-changes.outputs.scripts == 'true' ||
+      needs.detect-changes.outputs.makefile == 'true'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      # The build scripts call go. Plain setup-go: the shared action also
+      # installs GoReleaser, which these tests do not need.
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the scripts
+        run: make test-scripts
 
   test-opcua:
     needs: [detect-changes, lint]
@@ -328,7 +413,9 @@ jobs:
        needs.detect-changes.outputs.uns == 'true' ||
        needs.detect-changes.outputs.gomod == 'true' ||
        needs.detect-changes.outputs.cmd == 'true' ||
-       needs.detect-changes.outputs.pkg == 'true')
+       needs.detect-changes.outputs.pkg == 'true' ||
+       needs.detect-changes.outputs.connect_patches == 'true' ||
+       needs.detect-changes.outputs.makefile == 'true')
     uses: ./.github/workflows/test-uns.yml
     secrets: inherit
 
@@ -438,6 +525,30 @@ jobs:
     with:
       target: bundle
 
+  test-schema-export:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.cmd == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true' ||
+       needs.detect-changes.outputs.plugins == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: schema-export
+
+  test-tiktoken:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: tiktoken
+
   # Posts the JUnit reports of all test jobs as one comment on the pull request.
   # Not part of the required checks: a failure to post must not block a merge.
   test-report:
@@ -461,6 +572,8 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
+      - test-tiktoken
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # Using ubuntu-latest here on purpose, since it is faster for artifacts related interactions
     runs-on: ubuntu-latest
@@ -509,6 +622,7 @@ jobs:
       - license-eye
       - lint
       - smoke-test-binary
+      - test-scripts
       - test-opcua
       - test-modbus
       - test-s7
@@ -527,6 +641,8 @@ jobs:
       - test-ads
       - test-pkg
       - test-bundle
+      - test-schema-export
+      - test-tiktoken
     if: always()
     runs-on: ubuntu-latest
     steps:

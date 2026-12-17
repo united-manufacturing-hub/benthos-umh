@@ -24,7 +24,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"go/format"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -154,20 +156,21 @@ func generateFile(plugins []string, outputPath string) error {
 		return fmt.Errorf("template parse failed: %w", err)
 	}
 
-	f, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("create file failed: %w", err)
-	}
-	defer f.Close()
-
+	var buf bytes.Buffer
 	data := map[string]interface{}{
 		"Timestamp": time.Now().Format(time.RFC3339),
 		"Plugins":   plugins,
 	}
 
-	if err := tmpl.Execute(f, data); err != nil {
+	if err = tmpl.Execute(&buf, data); err != nil {
 		return fmt.Errorf("template execute failed: %w", err)
 	}
 
-	return nil
+	// gofmt the generated file, so regenerating it cannot break the lint.
+	formatted, err := format.Source(buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("format generated file failed: %w", err)
+	}
+
+	return os.WriteFile(outputPath, formatted, 0o644)
 }
