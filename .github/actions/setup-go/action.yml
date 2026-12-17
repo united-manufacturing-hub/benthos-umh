@@ -20,11 +20,19 @@ runs:
   using: composite
   steps:
     - name: Setup Go
+      id: setup-go
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
       with:
         go-version-file: go.mod
         cache-dependency-path: |
           go.sum
+    # Every job that uses this action shares one cache key, and only the job
+    # that misses it saves it. Downloading every module before that save keeps
+    # the cache complete for a job that builds the whole binary.
+    - name: Download all modules
+      if: steps.setup-go.outputs.cache-hit != 'true'
+      shell: bash
+      run: go mod download
     - name: Setup GoReleaser
       uses: goreleaser/goreleaser-action@1a80836c5c9d9e5755a25cb59ec6f45a3b5f41a8 # v7
       with:
