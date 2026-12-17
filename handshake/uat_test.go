@@ -1,5 +1,3 @@
-//go:build uat
-
 // Copyright 2025 UMH Systems GmbH
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Scenario harness for the handshake engine. It builds only with the uat
-// tag; make test-handshake runs it, as does
-//
-//	go test -tags uat -v ./handshake/
-//
+// Scenario harness for the handshake engine; make test-handshake runs it.
 // Each TestUATnn function is one scenario. The machine is a Binding whose
 // every answer is scripted per call, with a recorder that keeps what the
 // machine was asked, in what order, and when. A scenario's result is

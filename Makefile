@@ -193,15 +193,10 @@ test-noderedjs:
 	@TEST_NODERED_JS=true \
 		$(GINKGO_CMD) $(GINKGO_FLAGS) ./nodered_js_plugin/...
 
-# The handshake engine decides whether a machine got its instruction, so its
-# tests run with -race: the engine hands a binding to a script and a cleanup
-# block, and a run that outlives its own deadline is the failure mode that
-# matters most. Plain go test through gotestsum, not ginkgo -- this package
-# does not use it. Each run writes its own JUnit report in CI.
+# The handshake engine hands a machine to a script, so its tests run under -race.
 .PHONY: test-handshake
 test-handshake: $(GOTESTSUM)
-	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT)) -- -race -count=1 ./handshake/
-	@$(GOTESTSUM) --format pkgname $(if $(JUNIT_REPORT),--junitfile $(JUNIT_REPORT:.xml=-uat.xml)) -- -race -count=1 -tags uat ./handshake/
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./handshake/
 
 .PHONY: test-unit-opc
 test-unit-opc:
