@@ -237,6 +237,15 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("two old addresses alone, kept", []string{"DB1.W0", "DB1.I0"}, []string{"DB1.W0", "DB1.I0"}, nil),
 	)
 
+	It("refuses an old string longer than 254 characters instead of sizing its buffer", func() {
+		_, err := parseReadItem("DB1.S0.9223372036854775807")
+		Expect(err).To(MatchError(ContainSubstring("a string holds at most 254 characters")))
+
+		item, err := parseReadItem("DB1.S0.254")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(item.item.Data).To(HaveLen(256))
+	})
+
 	DescribeTable("addresses that read some of the same memory are named in pairs",
 		func(addresses []string, correctCounterTimers bool, want []string) {
 			parsed, err := parseAddresses(addresses)

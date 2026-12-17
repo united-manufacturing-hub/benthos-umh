@@ -270,6 +270,11 @@ func parseDeprecatedAddress(address string) (dataItem, deprecatedTypeToken, erro
 	case deprecatedTypeDateTime: // 8-byte
 		buflen = 8
 	case deprecatedTypeString:
+		// A String holds at most 254 characters; a larger length would only
+		// size a huge buffer, or overflow it.
+		if extra > dataTypes["string"].maxLength {
+			return dataItem{}, "", fmt.Errorf("a string holds at most %d characters, not %d", dataTypes["string"].maxLength, extra)
+		}
 		buflen = extra + stringHeaderLength
 		amount = buflen
 	default:
