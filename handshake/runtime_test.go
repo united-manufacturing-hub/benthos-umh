@@ -1024,3 +1024,101 @@ func TestRun_AValueOfSharedPartsIsRefusedQuickly(t *testing.T) {
 		})
 	}
 }
+
+// realValue is a named float32 type, as a binding's own REAL type might be.
+type realValue float32
+
+// writeRecorder is a fakeBinding that keeps every written value with its Go
+// type, which the ops log's %v cannot show.
+type writeRecorder struct {
+	fakeBinding
+	written map[string]any
+}
+
+func (w *writeRecorder) Write(ctx context.Context, addr string, value any) error {
+	w.mu.Lock()
+	w.written[addr] = value
+	w.mu.Unlock()
+	return w.fakeBinding.Write(ctx, addr, value)
+}
+
+// A REAL a binding returns as a float32 reaches the script as the decimal a
+// PLC tool shows for it, so a script compares it with === 0.1 and a
+// wait_until on it passes. Writing it back sends a float64 that converts to
+// the same float32, so the machine gets the bits it held.
+func TestRead_AREALReadsAsItsShortestDecimalAndWritesBackItsOwnBits(t *testing.T) {
+	b := &writeRecorder{
+		fakeBinding: fakeBinding{values: map[string]any{
+			"Real":   float32(0.1),
+			"Reals":  []any{float32(0.1), float32(0.2)},
+			"Named":  realValue(0.3),
+			"Inf":    float32(math.Inf(1)),
+			"NaN":    float32(math.NaN()),
+			"LReal":  float64(0.1),
+			"Rounds": float32(16777217), // 2^24+1, which a float32 rounds to 2^24
+		}},
+		written: map[string]any{},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.Script = `
+			const r = opcua.read({nodeId: "Real"});
+			const rs = opcua.read({nodeId: "Reals"});
+			const n = opcua.read({nodeId: "Named"});
+			const inf = opcua.read({nodeId: "Inf"});
+			const nan = opcua.read({nodeId: "NaN"});
+			const l = opcua.read({nodeId: "LReal"});
+			const big = opcua.read({nodeId: "Rounds"});
+			if (r !== 0.1 || rs.join(",") !== "0.1,0.2" || n !== 0.3 || inf !== Infinity ||
+					!Number.isNaN(nan) || l !== 0.1 || big !== 16777216) {
+				return opcua.error_persistent("read " + [r, rs, n, inf, nan, l, big].join(" "));
+			}
+			opcua.wait_until({nodeId: "Real"}, (v) => v === 0.1, 1000);
+			opcua.write({nodeId: "Real"}, r);
+			opcua.write({nodeId: "Typed"}, new Float32Array([0.1]));
+			return opcua.success({});
+		`
+	})
+	res := engine.Run(t.Context(), map[string]any{})
+	if res.Outcome != Delivered {
+		t.Fatalf("outcome %v, err %v", res.Outcome, res.Err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	back, ok := b.written["Real"].(float64)
+	if !ok || back != 0.1 || float32(back) != float32(0.1) {
+		t.Fatalf("the REAL was written back as %#v", b.written["Real"])
+	}
+	typed, _ := b.written["Typed"].([]any)
+	if len(typed) != 1 || typed[0] != float64(0.1) {
+		t.Fatalf("a Float32Array was written as %#v", b.written["Typed"])
+	}
+}
+
+// Every float32 survives the conversion: the float64 it crosses as converts
+// back to the same float32, so no REAL is changed by being read and
+// written back.
+func TestShortestFloat_EveryFloat32ConvertsBackToItself(t *testing.T) {
+	edges := []float32{
+		0, float32(math.Copysign(0, -1)), math.MaxFloat32, -math.MaxFloat32,
+		math.SmallestNonzeroFloat32, -math.SmallestNonzeroFloat32,
+		0.1, 0.2, 0.3, 1.0 / 3, 16777216, 16777217, 1e-38, 3.4e38,
+	}
+	for _, f := range edges {
+		if got := float32(shortestFloat(f)); got != f || math.Signbit(float64(got)) != math.Signbit(float64(f)) {
+			t.Fatalf("%v converted back to %v", f, got)
+		}
+	}
+	// A spread of bit patterns across every exponent, NaNs excluded.
+	for bits := uint32(0); bits < math.MaxUint32-1<<12; bits += 1<<12 + 7 {
+		f := math.Float32frombits(bits)
+		if f != f || math.IsInf(float64(f), 0) {
+			continue
+		}
+		if got := float32(shortestFloat(f)); got != f {
+			t.Fatalf("%v (bits %#x) converted back to %v", f, bits, got)
+		}
+	}
+	if !math.IsNaN(shortestFloat(float32(math.NaN()))) || !math.IsInf(shortestFloat(float32(math.Inf(-1))), -1) {
+		t.Fatal("a value that is not finite changed")
+	}
+}
