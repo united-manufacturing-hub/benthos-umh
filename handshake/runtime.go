@@ -212,18 +212,22 @@ func bindingValue(v any) (any, error) {
 	return c.copy(v, 0)
 }
 
-// copyExport copies a value the script exported, such as the data it gave
-// success, by jsValue's rules, refusals included. Besides what jsValue
-// refused on the way in, a Go value here is one goja exports of its own,
-// holding a live handle into the VM or the engine: a *goja.Promise, whose
-// state the script can still settle after success, a goja.Proxy or an
-// ArrayBuffer, a script's function, or the Go error a caught binding error
-// carries in its value property. Result.Data holds plain data only. The
-// binding error itself is still the run's error on the Go side, for
-// errors.Is and errors.As.
+// copyExport copies a value the script handed out of the VM -- the data it
+// gave success, the value it wrote, the inputs it passed call_method -- by
+// jsValue's rules, refusals included, so no live VM handle reaches a binding
+// or Result.Data. Besides what jsValue refused on the way in, a Go value
+// here is one goja exports of its own, holding a live handle into the VM or
+// the engine: a *goja.Promise, whose state the script can still settle after
+// success, a goja.Proxy or an ArrayBuffer, a script's function, or the Go
+// error a caught binding error carries in its value property. The binding
+// error itself is still the run's error on the Go side, for errors.Is and
+// errors.As.
 //
 // An integer the script exported is already what the script held, a
 // JavaScript number or a BigInt, so it leaves with the Go type goja gave it.
+// jsValue's limits apply here too: a value whose copy would visit more than
+// maxMessageValues values, or nest deeper than maxMessageDepth, is refused,
+// whatever the script built it for.
 func copyExport(v any) (any, error) {
 	c := copier{left: maxMessageValues, ints: keepInts}
 	return c.copy(v, 0)
@@ -555,7 +559,17 @@ func (e *Engine[UnifiedAddress]) namespace(rs *runState, endings bool) map[strin
 			if err != nil {
 				return nil, &argError{err}
 			}
-			return goja.Undefined(), e.writeOp(rs, raw, call.Argument(1).Export())
+			// The value crosses to the binding as plain data only, a
+			// copy (copyExport) whose refusal becomes a TypeError like
+			// any other bad argument, before the machine is asked:
+			// Export alone would hand the binding a live VM handle, such
+			// as a Promise the script could still settle or a Proxy
+			// whose traps it could still call.
+			value, err := copyExport(call.Argument(1).Export())
+			if err != nil {
+				return nil, &argError{err}
+			}
+			return goja.Undefined(), e.writeOp(rs, raw, value)
 		}),
 		"wait_until": rs.entry("wait_until", func(call goja.FunctionCall, vm *goja.Runtime) (goja.Value, error) {
 			args, err := argWait(call, vm)
@@ -722,7 +736,8 @@ func argObject(call goja.FunctionCall, i int) (map[string]any, error) {
 }
 
 // argInputs converts call_method's second argument into the method's input
-// array; see argObject for why the entry owns the conversion.
+// array, a copy by copyExport's rules so no live VM handle crosses into the
+// binding; see argObject for why the entry owns the conversion.
 func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 	v := call.Argument(i)
 	if v == goja.Undefined() || v == goja.Null() {
@@ -733,7 +748,11 @@ func argInputs(call goja.FunctionCall, i int) ([]any, error) {
 		return nil, fmt.Errorf(
 			"could not convert function call parameter %d: could not convert %v to []interface {}", i, v)
 	}
-	return s, nil
+	copied, err := copyExport(s)
+	if err != nil {
+		return nil, err
+	}
+	return copied.([]any), nil
 }
 
 // argNumber converts a call's numeric argument; see argObject for why the

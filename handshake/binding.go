@@ -54,12 +54,20 @@ type Binding[UnifiedAddress any] interface {
 	Read(ctx context.Context, address UnifiedAddress) (ReadResponse, error)
 
 	// Write sends one value to one address, and returns nil only when the machine
-	// accepted it. The value is what the script passed: a JavaScript number arrives
-	// as an int64 or a float64, a BigInt as a *big.Int. A JavaScript number beyond
-	// ±(2^53−1) may already be rounded. A binding writing to a 64-bit integer type
-	// therefore refuses a float64 beyond that range as ErrPersistent, and takes a
-	// *big.Int. The engine cannot refuse it: only the binding knows the target type,
-	// and the same float64 is a valid LREAL.
+	// accepted it. The value is a copy of the plain data the script passed, never a
+	// live JavaScript object: nil, a bool, a string, an int64 or a float64 (a
+	// JavaScript number), a *big.Int (a BigInt), a time.Time (a Date), a
+	// map[string]any (a plain object) or a []any (an array), nested as deeply as
+	// the script built it; a typed array is a []any of its own plain scalars. A
+	// value that is none of those -- a function, a Promise, a Proxy, an
+	// ArrayBuffer -- or that is too large, too deep or self-containing to copy, is
+	// refused as a TypeError before the machine is asked.
+	//
+	// A JavaScript number beyond ±(2^53−1) may already be rounded. A binding
+	// writing to a 64-bit integer type therefore refuses a float64 beyond that
+	// range as ErrPersistent, and takes a *big.Int. The engine cannot refuse it:
+	// only the binding knows the target type, and the same float64 is a valid
+	// LREAL.
 	Write(ctx context.Context, address UnifiedAddress, value any) error
 
 	// Describe renders an address for an error message, in the binding's own notation.
@@ -71,7 +79,9 @@ type Binding[UnifiedAddress any] interface {
 // without methods implements nothing rather than a method that always refuses.
 type Caller[UnifiedAddress any] interface {
 	// Call invokes the method at address with inputs, and returns nil only when
-	// the machine ran it.
+	// the machine ran it. Each input is a value as Write receives: a copy of the
+	// plain data the script passed. inputs is nil when the script passed none,
+	// and a refused input is a TypeError before the machine is asked.
 	Call(ctx context.Context, address UnifiedAddress, inputs []any) (CallResponse, error)
 }
 
