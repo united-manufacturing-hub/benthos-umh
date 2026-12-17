@@ -177,6 +177,11 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     otherwise bind by reflection, so Array.isArray would be false and a
 //     script's write would reach the caller's own map or backing array.
 //     The containers are copied, so the caller's message is never written to.
+//   - A float32, such as a REAL a binding read, crosses as the float64
+//     whose shortest decimal is the float32's own, so a REAL 0.1 reads as
+//     0.1 rather than 0.10000000149011612 and converts back to the same
+//     float32 when the script writes it (shortestFloat). A named float32
+//     type crosses the same way.
 //   - A float64 or float32 that is not finite crosses as the JavaScript
 //     number it is: Infinity, -Infinity or NaN. success refuses to return
 //     one, because it cannot be encoded as JSON.
@@ -207,7 +212,7 @@ func (e *scriptError) Unwrap() error { return e.cause }
 //     MarshalJSON then runs with the engine held. A complex number is
 //     refused like a struct.
 //
-// Everything else, such as a uint8 or a float32, crosses as it is.
+// Everything else, such as a uint8, crosses as it is.
 func jsValue(v any) (any, error) {
 	c := copier{left: maxMessageValues}
 	return c.copy(v, 0)
@@ -331,6 +336,8 @@ func (c *copier) copy(v any, depth int) (any, error) {
 	switch t := v.(type) {
 	case nil, string, bool, float64, time.Time:
 		return v, nil
+	case float32:
+		return shortestFloat(t), nil
 	case int, int64, uint, uint64, uintptr:
 		return c.integer(v, v)
 	case *big.Int:
@@ -366,12 +373,33 @@ func (c *copier) copy(v any, depth int) (any, error) {
 		return c.copySlice(rv.Len(), func(i int) any { return rv.Index(i).Interface() }, depth)
 	default:
 		if plain, ok := plainTypes[rv.Kind()]; ok {
-			// A named integer type is held to the same range as its plain one.
-			return c.integer(rv.Convert(plain).Interface(), v)
+			// A named integer type is held to the same range as its plain
+			// one, and a named float32 type converts like a float32.
+			converted := rv.Convert(plain).Interface()
+			if f, ok := converted.(float32); ok {
+				return shortestFloat(f), nil
+			}
+			return c.integer(converted, v)
 		}
 		// A struct, a pointer, a channel, a func, a complex number.
 		return goValue(v)
 	}
+}
+
+// shortestFloat converts f to the float64 whose shortest decimal is f's
+// own: 0.1 for a float32 0.1, where widening gives 0.10000000149011612.
+// float32 of the result is f again, so a value read and written back keeps
+// its bits. A value that is not finite widens as it is.
+func shortestFloat(f float32) float64 {
+	w := float64(f)
+	if math.IsNaN(w) || math.IsInf(w, 0) {
+		return w
+	}
+	d, err := strconv.ParseFloat(strconv.FormatFloat(w, 'g', -1, 32), 64)
+	if err != nil {
+		return w
+	}
+	return d
 }
 
 // copyMap copies a map of n entries into a plain object, each value by
