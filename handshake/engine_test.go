@@ -24,6 +24,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 // validConfig returns a configuration that can run, for tests that adapt it.
@@ -952,6 +954,59 @@ func TestRun_ReportsABindingPanicUnderADeadContextBesideTheContextError(t *testi
 			t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
 		}
 	})
+}
+
+// A binding that panics with a goja error type -- an exception it built
+// with a goja runtime of its own, or kept from one it wraps -- must have
+// its bug reported as the binding's panic, not swallowed by a script's
+// try/catch as a JavaScript throw: the catch does not run, and the run is
+// a persistent fault that names the operation and carries the stack.
+func TestRun_ABindingPanicWithAGojaExceptionIsNotAScriptThrow(t *testing.T) {
+	// A *goja.Exception, raised the only way one exists outside goja
+	// itself: thrown by a throwaway VM, then panicked by the binding.
+	otherVM := goja.New()
+	_, thrown := otherVM.RunString("throw new Error('the driver wrote past its buffer')")
+	if thrown == nil {
+		t.Fatal("the throwaway VM did not throw")
+	}
+	b := &panickyBinding{
+		fakeCaller: fakeCaller{fakeBinding: fakeBinding{values: map[string]any{}}},
+		panics:     map[string]any{"Write": thrown},
+	}
+	engine := newTestEngine(t, b, func(c *Config) {
+		c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+		c.Script = `
+			try {
+				opcua.write({nodeId: "Setpoint"}, 42);
+			} catch (e) {
+				opcua.write({nodeId: "Swallowed"}, true);
+			}
+			return opcua.success({delivered: true});
+		`
+	})
+
+	res := engine.Run(t.Context(), map[string]any{})
+
+	if res.Outcome != Persistent {
+		t.Fatalf("outcome %v, want Persistent: a binding panic is not a throw the script caught (err %v)",
+			res.Outcome, res.Err)
+	}
+	var bp *BindingPanicError
+	if !errors.As(res.Err, &bp) {
+		t.Fatalf("Err must be a binding panic, got %v", res.Err)
+	}
+	if bp.Op != "write" {
+		t.Errorf("the binding panicked during %q, want %q", bp.Op, "write")
+	}
+	if !strings.Contains(string(bp.Stack), "(*panickyBinding).Write") {
+		t.Errorf("the panic's stack must name the binding's Write, got:\n%s", bp.Stack)
+	}
+	if n := b.count("write Swallowed=true"); n != 0 {
+		t.Fatalf("the script's catch swallowed the binding's panic (ops: %v)", b.snapshot())
+	}
+	if n := b.count("write Reset=false"); n != 1 {
+		t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+	}
 }
 
 // A config with no script deadline at all is reachable from one omitted YAML

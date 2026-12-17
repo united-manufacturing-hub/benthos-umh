@@ -17,8 +17,6 @@ package handshake
 import (
 	"fmt"
 	"runtime/debug"
-
-	"github.com/dop251/goja"
 )
 
 // A BindingPanicError reports that the binding panicked while performing Op,
@@ -98,27 +96,14 @@ func guardBindingValue[T any](op string, call func() T) T {
 
 // repanicBinding, deferred around one call into the binding, re-raises a
 // panic that escaped the call as a *bindingPanic that carries the stack.
-// goja's own unwinding passes through untouched, so the guard changes no
-// control flow the script can see (gojaUnwinding).
+// Every panic is wrapped, whatever its type: goja raises its own throws,
+// interrupts and stack overflows between opcodes, in the interpreter's
+// frames, never inside a call into the binding, so a panic that reaches
+// this guard is the binding's. Wrapping one raised as a goja type keeps
+// it out of the script's try/catch, which would otherwise swallow a UMH
+// bug as a throw the script caught.
 func repanicBinding(op string) {
-	x := recover()
-	if x == nil {
-		return
+	if x := recover(); x != nil {
+		panic(&bindingPanic{op: op, value: x, stack: debug.Stack()})
 	}
-	if !gojaUnwinding(x) {
-		x = &bindingPanic{op: op, value: x, stack: debug.Stack()}
-	}
-	panic(x)
-}
-
-// gojaUnwinding reports whether x is a panic value goja itself raised: a
-// throw, an interrupt, or a stack overflow. The binding did not produce it,
-// so it must keep unwinding as it is: a throw stays catchable by the script,
-// and an interrupt still reads as the context's own error (wrapRunError).
-func gojaUnwinding(x any) bool {
-	switch x.(type) {
-	case *goja.Exception, *goja.InterruptedError, *goja.StackOverflowError:
-		return true
-	}
-	return false
 }
