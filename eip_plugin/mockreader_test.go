@@ -140,6 +140,24 @@ func (m *MockCIPReader) Read(tag string, data any) error {
 			return fmt.Errorf("mock CIP: tag '%s' is not string", tag)
 		}
 		*ptr = cast
+	case []bool:
+		sliceVal, ok := val.([]bool)
+		if !ok {
+			return fmt.Errorf("mock CIP: tag '%s' is not []bool", tag)
+		}
+		if len(ptr) != len(sliceVal) {
+			return fmt.Errorf("mock CIP: length mismatch. wanted %d got %d", len(ptr), len(sliceVal))
+		}
+		copy(ptr, sliceVal)
+	case []string:
+		sliceVal, ok := val.([]string)
+		if !ok {
+			return fmt.Errorf("mock CIP: tag '%s' is not []string", tag)
+		}
+		if len(ptr) != len(sliceVal) {
+			return fmt.Errorf("mock CIP: length mismatch. wanted %d got %d", len(ptr), len(sliceVal))
+		}
+		copy(ptr, sliceVal)
 	case []int8:
 		sliceVal, ok := val.([]int8)
 		if !ok {
