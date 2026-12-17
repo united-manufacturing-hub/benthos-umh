@@ -1,3 +1,0 @@
-kind: action
-body: "Siemens S7 input (s7comm): check flows that read counters or timers. Addresses such as `C.W5` and `T.W3` read the wrong counter or timer before (counter 40 and timer 24) and now read the one they name, so their values change after the update. (ENG-9022)"
-time: 2026-12-15T09:53:34.632139+01:00

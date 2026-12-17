@@ -114,19 +114,6 @@ func parseAddress(address string) (dataItem, typeToken, error) {
 	if !found {
 		return dataItem{}, "", errors.New("unknown data type")
 	}
-	// A counter or timer is 16 bits and needs its own transport: gos7
-	// multiplies the start of any other transport by 8.
-	//
-	// See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
-	if token == typeWord || token == typeInt {
-		switch area {
-		case areaCounter:
-			typeCode = typeCodeCounter
-		case areaTimer:
-			typeCode = typeCodeTimer
-		default:
-		}
-	}
 	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
 	var (
 		dbNumber int
@@ -217,6 +204,56 @@ func parseAddress(address string) (dataItem, typeToken, error) {
 	}
 
 	return item, token, nil
+}
+
+// useCounterTimerTransport gives every counter and timer read as a Word or an
+// Int the counter or timer transport, so it reads the counter or timer its
+// address names. With the Word or Int transport, gos7 multiplies the start by
+// 8: C.W5 reads counter 40. The input calls it only with the compatibility
+// flag correct_counter_timer_reads (ENG-9022).
+//
+// See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
+func useCounterTimerTransport(items []readItem) {
+	for i := range items {
+		if transport, ok := counterTimerTransport(items[i]); ok {
+			items[i].item.TypeCode = transport
+		}
+	}
+}
+
+// multipliedCounterTimerReads describes the addresses that read a different
+// counter or timer than they name without correct_counter_timer_reads, such as
+// "C.W5 reads counter 40". Number 0 reads the right one either way.
+func multipliedCounterTimerReads(items []readItem) []string {
+	var reads []string
+	for _, r := range items {
+		transport, ok := counterTimerTransport(r)
+		if !ok || r.item.TypeCode == transport || r.item.ByteOffset == 0 {
+			continue
+		}
+		name := "counter"
+		if transport == typeCodeTimer {
+			name = "timer"
+		}
+		reads = append(reads, fmt.Sprintf("%s reads %s %d", r.address, name, r.item.ByteOffset*8))
+	}
+	return reads
+}
+
+// counterTimerTransport returns the counter or timer transport for an item
+// that reads a counter or a timer as a Word or an Int.
+func counterTimerTransport(r readItem) (int, bool) {
+	if r.kind != string(typeWord) && r.kind != string(typeInt) {
+		return 0, false
+	}
+	switch r.item.AreaCode {
+	case areaCodeCounter:
+		return typeCodeCounter, true
+	case areaCodeTimer:
+		return typeCodeTimer, true
+	default:
+		return 0, false
+	}
 }
 
 // sameRead reports whether two items read the same bytes: the same area, block,
