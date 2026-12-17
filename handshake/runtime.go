@@ -317,8 +317,8 @@ func (c *copier) copy(v any, depth int) (any, error) {
 	switch t := v.(type) {
 	case nil, string, bool, float64, time.Time:
 		return v, nil
-	case int, int64, uint, uint64:
-		return c.integer(v)
+	case int, int64, uint, uint64, uintptr:
+		return c.integer(v, v)
 	case *big.Int:
 		// goja would bind a nil *big.Int as 0n, a number the caller never
 		// sent.
@@ -353,7 +353,7 @@ func (c *copier) copy(v any, depth int) (any, error) {
 	default:
 		if plain, ok := plainTypes[rv.Kind()]; ok {
 			// A named integer type is held to the same range as its plain one.
-			return c.integer(rv.Convert(plain).Interface())
+			return c.integer(rv.Convert(plain).Interface(), v)
 		}
 		// A struct, a pointer, a channel, a func, a complex number.
 		return goValue(v)
@@ -395,9 +395,10 @@ func (c *copier) copySlice(n int, at func(int) any, depth int) (any, error) {
 	return out, nil
 }
 
-// integer applies the copy's intRule to an int, int64, uint or uint64
-// beyond ±(2^53−1). Any other value crosses as it is.
-func (c *copier) integer(v any) (any, error) {
+// integer applies the copy's intRule to an int, int64, uint, uint64 or
+// uintptr beyond ±(2^53−1). Any other value crosses as it is. original is
+// the value as the binding returned it, so a refusal names its own type.
+func (c *copier) integer(v any, original any) (any, error) {
 	if c.ints == keepInts {
 		return v, nil
 	}
@@ -423,13 +424,18 @@ func (c *copier) integer(v any) (any, error) {
 			return v, nil
 		}
 		wide = new(big.Int).SetUint64(t)
+	case uintptr:
+		if uint64(t) <= maxSafeInteger {
+			return v, nil
+		}
+		wide = new(big.Int).SetUint64(uint64(t))
 	default:
 		return v, nil
 	}
 	if c.ints == refuseWide {
 		return nil, fmt.Errorf(
 			"the binding returned the integer %s as a Go %T, which a JavaScript number cannot hold exactly: "+
-				"a binding returns a 64-bit integer type as a *big.Int", wide, v)
+				"a binding returns a 64-bit integer type as a *big.Int", wide, original)
 	}
 	return wide, nil
 }

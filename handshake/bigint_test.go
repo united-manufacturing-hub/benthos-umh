@@ -78,7 +78,7 @@ func TestRead_AWideGoIntegerFromABindingIsRefused(t *testing.T) {
 	for _, v := range []any{
 		int64(1 << 53), int64(-(1 << 53)), int64(math.MaxInt64), uint64(math.MaxUint64),
 		[]any{int64(1), int64(math.MaxInt64)},
-		wideTag(math.MaxInt64),
+		wideTag(math.MaxInt64), uintptr(1 << 53),
 	} {
 		t.Run(fmt.Sprintf("%T %v", v, v), func(t *testing.T) {
 			b := &fakeBinding{values: map[string]any{"Total": v}}
@@ -94,6 +94,17 @@ func TestRead_AWideGoIntegerFromABindingIsRefused(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("the refusal names the type the binding returned", func(t *testing.T) {
+		b := &fakeBinding{values: map[string]any{"Total": wideTag(math.MaxInt64)}}
+		engine := newTestEngine(t, b, func(c *Config) {
+			c.Script = `opcua.read({nodeId: "Total"}); return opcua.success({});`
+		})
+		res := engine.Run(t.Context(), map[string]any{})
+		if res.Err == nil || !strings.Contains(res.Err.Error(), "as a Go handshake.wideTag") {
+			t.Fatalf("Err does not name the binding's type: %v", res.Err)
+		}
+	})
 
 	t.Run("the largest safe integer is a number", func(t *testing.T) {
 		b := &fakeBinding{values: map[string]any{"Count": int64(maxSafeInteger)}}
