@@ -9,6 +9,8 @@ An S7-1200 or S7-1500 gives out data only after two changes in TIA Portal:
 1. Turn off "Optimized block access" for each data block you read, then compile and download the block. The input reads by absolute address, and an optimized block has none. After compiling, the "Offset" column of the block shows the byte offset of each variable; use it in the address.
 2. In the "Protection" section of the CPU properties, select "Permit access with PUT/GET".
 
+PUT/GET has no authentication: any host that reaches the PLC on TCP port 102 can then read and also write every data block without optimized access, inputs, outputs and bit memory. The CPU's password protection does not cover it. Let only the UMH instance reach port 102, with a firewall or a separate network.
+
 ## Configuration
 
 The input needs the PLC's network address, the rack and slot of its CPU, and the list of addresses to read.
