@@ -240,6 +240,29 @@ func multipliedCounterTimerReads(items []readItem) []string {
 	return reads
 }
 
+// uncorrectedCounterTimerReads describes the addresses that read a counter or
+// timer with a type other than Word or Int, such as "C.DW5 reads counter 40".
+// correct_counter_timer_reads does not change them. A bit is left out: gos7
+// does not multiply the start of a bit access.
+func uncorrectedCounterTimerReads(items []readItem) []string {
+	var reads []string
+	for _, r := range items {
+		area := r.item.AreaCode
+		if area != areaCodeCounter && area != areaCodeTimer {
+			continue
+		}
+		if _, ok := counterTimerTransport(r); ok || r.item.TypeCode == typeCodeBit || r.item.ByteOffset == 0 {
+			continue
+		}
+		name := "counter"
+		if area == areaCodeTimer {
+			name = "timer"
+		}
+		reads = append(reads, fmt.Sprintf("%s reads %s %d", r.address, name, r.item.ByteOffset*8))
+	}
+	return reads
+}
+
 // counterTimerTransport returns the counter or timer transport for an item
 // that reads a counter or a timer as a Word or an Int.
 func counterTimerTransport(r readItem) (int, bool) {

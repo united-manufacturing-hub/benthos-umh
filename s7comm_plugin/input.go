@@ -202,6 +202,9 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 	} else if reads := multipliedCounterTimerReads(parsedAddresses); len(reads) > 0 {
 		mgr.Logger().Warnf("These addresses read a different counter or timer than they name: %s. Set compatibility.correct_counter_timer_reads to true to read the one each address names.", strings.Join(reads, ", "))
 	}
+	if reads := uncorrectedCounterTimerReads(parsedAddresses); len(reads) > 0 {
+		mgr.Logger().Warnf("These addresses read a different counter or timer than they name, and compatibility.correct_counter_timer_reads does not change that: %s. Read a counter or timer as W or I, for example C.W5.", strings.Join(reads, ", "))
+	}
 
 	m := &input{
 		conn:             connection,
