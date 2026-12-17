@@ -171,8 +171,12 @@ func expectSameTypeAndValue(decoded any, processed any) {
 			gomega.Expect(processed).To(gomega.BeNil())
 			return
 		}
+		bitSize := 64
+		if decodedValue.Kind() == reflect.Float32 {
+			bitSize = 32
+		}
 		processedNumber := expectNumber(processed)
-		gomega.Expect(strconv.ParseFloat(processedNumber, 64)).To(gomega.Equal(decodedValue.Float()))
+		gomega.Expect(strconv.ParseFloat(processedNumber, bitSize)).To(gomega.Equal(decodedFloat))
 	case reflect.Slice, reflect.Array:
 		expectSameElements(decodedValue, processed)
 	default:
