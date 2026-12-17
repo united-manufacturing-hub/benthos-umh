@@ -1006,15 +1006,21 @@ func TestLiteralWaitScanner_AWaitInAVarDeclarationCountsOnce(t *testing.T) {
 // The sum ignores control flow, and both of its limits are pinned here:
 // branches that cannot all run are added, so a script whose worst case
 // fits can be refused, and a wait in a loop counts once, so a script whose
-// worst case does not fit can pass.
+// worst case does not fit can pass. A cleanup block's waits are summed
+// the same way, against that block's own budget.
 func TestLiteralWaitScanner_TheSumIgnoresControlFlow(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		set     func(*Config, string) // where the script and its budget go
 		script  string
 		wantErr string // "" when the check accepts
 	}{
 		{
 			name: "branches are added",
+			set: func(c *Config, script string) {
+				c.MaxScriptRuntime = 5 * time.Second
+				c.Script = script
+			},
 			script: `
 				if (msg.ok) {
 					opcua.wait_until({nodeId: "A"}, v => v === true, 4000);
@@ -1023,10 +1029,15 @@ func TestLiteralWaitScanner_TheSumIgnoresControlFlow(t *testing.T) {
 				}
 				return opcua.success({});
 			`,
-			wantErr: "literal wait_until timeouts add up to 8s, more than MaxScriptRuntime 5s",
+			wantErr: "literal wait_until timeouts add up to 8s, more than MaxScriptRuntime 5s; " +
+				"the check adds every literal timeout in the code, whether or not each one runs",
 		},
 		{
 			name: "a wait in a loop counts once",
+			set: func(c *Config, script string) {
+				c.MaxScriptRuntime = 5 * time.Second
+				c.Script = script
+			},
 			script: `
 				for (let i = 0; i < 3; i++) {
 					opcua.wait_until({nodeId: "A"}, v => v === true, 2000);
@@ -1035,11 +1046,26 @@ func TestLiteralWaitScanner_TheSumIgnoresControlFlow(t *testing.T) {
 			`,
 			wantErr: "",
 		},
+		{
+			name: "a cleanup block's branches are added",
+			set: func(c *Config, script string) {
+				c.MaxOnErrorRuntime = 5 * time.Second
+				c.OnError = script
+			},
+			script: `
+				if (msg.ok) {
+					opcua.wait_until({nodeId: "A"}, v => v === true, 4000);
+				} else {
+					opcua.wait_until({nodeId: "B"}, v => v === true, 4000);
+				}
+			`,
+			wantErr: "onError's literal wait_until timeouts add up to 8s, more than MaxOnErrorRuntime 5s; " +
+				"the check adds every literal timeout in the code, whether or not each one runs",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validConfig()
-			cfg.MaxScriptRuntime = 5 * time.Second
-			cfg.Script = tc.script
+			tc.set(&cfg, tc.script)
 			err := cfg.Validate()
 			if tc.wantErr == "" {
 				if err != nil {

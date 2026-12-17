@@ -191,9 +191,10 @@ type Config struct {
 
 	// The three deadlines. MaxScriptRuntime must comfortably exceed the waits the script
 	// performs: it stops a runaway, not paces a machine. Validate refuses a block whose
-	// literal wait_until timeouts add up to more than its budget; the sum adds branches
-	// and counts a wait in a loop once, so it is an estimate, and at run time each wait
-	// is clamped to the time its block's budget has left.
+	// literal wait_until timeouts add up to more than its budget; the sum adds branches,
+	// counts a wait in a loop once, and counts a computed timeout as nothing, so it is
+	// an estimate, and at run time each wait is clamped to the time its block's budget
+	// has left.
 	MaxScriptRuntime    time.Duration
 	MaxOnSuccessRuntime time.Duration
 	MaxOnErrorRuntime   time.Duration
