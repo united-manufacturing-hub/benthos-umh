@@ -31,8 +31,14 @@ runs:
     # the cache complete for a job that builds the whole binary.
     - name: Download all modules
       if: steps.setup-go.outputs.cache-hit != 'true'
-      shell: bash
-      run: go mod download
+      # A proxy hiccup must not fail every job that misses the cache. Each
+      # retry is logged as a warning.
+      uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4
+      with:
+        timeout_minutes: 10
+        max_attempts: 3
+        retry_wait_seconds: 15
+        command: go mod download
     - name: Setup GoReleaser
       uses: goreleaser/goreleaser-action@1a80836c5c9d9e5755a25cb59ec6f45a3b5f41a8 # v7
       with:
