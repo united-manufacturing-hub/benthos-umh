@@ -1,0 +1,3 @@
+kind: new
+body: Cursor input (cursor) picks up new records from sources that only answer queries, such as a CSV file an ERP appends to or a SQL table. Each poll reads the records past a saved cursor, and the cursor is saved only after the output accepted them, so a clean restart sends nothing again and a crash sends at most one batch again. See the Cursor input documentation for the rules a query has to follow (ENG-9455)
+time: 2026-12-17T15:13:41.122592+01:00

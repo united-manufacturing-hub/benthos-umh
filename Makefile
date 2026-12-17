@@ -298,6 +298,10 @@ test-tiktoken: $(GOTESTSUM)
 test-pkg:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./pkg/...
 
+.PHONY: test-cursor
+test-cursor:
+	@$(GINKGO_CMD) $(GINKGO_FLAGS) --race ./cursor_plugin/...
+
 .PHONY: test-downsampler
 test-downsampler:
 	@$(GINKGO_CMD) $(GINKGO_FLAGS) ./downsampler_plugin/...

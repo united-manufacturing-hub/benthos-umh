@@ -65,6 +65,7 @@ jobs:
       nodered_js: ${{ steps.filter.outputs.nodered_js }}
       stream_processor: ${{ steps.filter.outputs.stream_processor }}
       downsampler: ${{ steps.filter.outputs.downsampler }}
+      cursor: ${{ steps.filter.outputs.cursor }}
       classic_to_core: ${{ steps.filter.outputs.classic_to_core }}
       snowflake_put: ${{ steps.filter.outputs.snowflake_put }}
       historian: ${{ steps.filter.outputs.historian }}
@@ -140,6 +141,9 @@ jobs:
             downsampler:
               - 'downsampler_plugin/**'
               - '!downsampler_plugin/**/*.md'
+            cursor:
+              - 'cursor_plugin/**'
+              - '!cursor_plugin/**/*.md'
             classic_to_core:
               - 'classic_to_core_plugin/**'
               - '!classic_to_core_plugin/**/*.md'
@@ -443,6 +447,19 @@ jobs:
     uses: ./.github/workflows/test-downsampler.yml
     secrets: inherit
 
+  test-cursor:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.cursor == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true' ||
+       needs.detect-changes.outputs.cmd == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: cursor
+
   test-classic-to-core:
     needs: [detect-changes, lint]
     if: |
@@ -554,6 +571,7 @@ jobs:
       - test-nodered-js
       - test-stream-processor
       - test-downsampler
+      - test-cursor
       - test-classic-to-core
       - test-snowflake-put
       - test-historian
@@ -623,6 +641,7 @@ jobs:
       - test-nodered-js
       - test-stream-processor
       - test-downsampler
+      - test-cursor
       - test-classic-to-core
       - test-snowflake-put
       - test-historian

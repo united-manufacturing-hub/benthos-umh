@@ -19,6 +19,7 @@ This section covers Benthos input plugins for collecting data from various indus
 - **[Ethernet/IP](ethernet-ip.md)** - Interfaces with Rockwell and other Ethernet/IP compatible controllers, mainly supporting the CIP protocol.
 
 - **[UNS Input](uns-input.md)** - Connects to UMH Core's Unified Namespace to consume and filter messages using regex patterns against UMH topic keys.
+- **[Cursor](cursor.md)** - Polls a source that only answers queries, such as a CSV file, a SQL table or a REST endpoint, for the records past a saved cursor, and saves the cursor only after the output accepted them.
 
 - **[More Input Plugins](https://docs.redpanda.com/redpanda-connect/components/inputs/about/)** - Additional built-in input plugins available in Benthos/Redpanda Connect for various data sources.
 
