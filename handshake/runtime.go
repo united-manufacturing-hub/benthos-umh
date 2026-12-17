@@ -24,6 +24,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -69,13 +70,22 @@ func runProgram(ctx context.Context, prog *goja.Program, globals map[string]any)
 	// No panic from a script or a binding leaves Run: a binding is protocol
 	// code that can blow up on a machine's bad answer, and in Benthos an
 	// escaped panic ends the process, with the machine left armed and
-	// neither cleanup run. A recovered panic is a script fault: persistent,
-	// and the cleanup still runs, because Run reads the error like any
-	// other.
+	// neither cleanup run. A recovered panic is a persistent fault, and the
+	// cleanup still runs, because Run reads the error like any other. The
+	// guards around the calls into the binding (guard.go) mark which side
+	// panicked: a *bindingPanic is a UMH bug in the binding, any other
+	// panic a fault on the script's side. Both carry the stack, so the log
+	// says which side failed and where.
 	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("the script or a binding panicked: %v", r)
+		r := recover()
+		if r == nil {
+			return
 		}
+		if bp, ok := r.(*bindingPanic); ok {
+			err = &BindingPanicError{Op: bp.op, Value: bp.value, Stack: bp.stack}
+			return
+		}
+		err = &ScriptPanicError{Value: r, Stack: debug.Stack()}
 	}()
 	vm := goja.New()
 	for name, value := range globals {
@@ -869,7 +879,9 @@ func (e *Engine[UnifiedAddress]) address(rs *runState, raw map[string]any) (Unif
 	if err := rs.live(); err != nil {
 		return none, err
 	}
-	addr, err := e.bind.ParseAddress(raw)
+	addr, err := guardBinding("parse", func() (UnifiedAddress, error) {
+		return e.bind.ParseAddress(raw)
+	})
 	if err != nil {
 		return none, rs.fail("parse address", err)
 	}
@@ -899,7 +911,9 @@ func (e *Engine[UnifiedAddress]) readWithin(
 	}
 	ctx, cancel := context.WithDeadline(rs.ctx, bound)
 	defer cancel()
-	resp, err := e.bind.Read(ctx, addr)
+	resp, err := guardBinding("wait_until read", func() (ReadResponse, error) {
+		return e.bind.Read(ctx, addr)
+	})
 	// The wait's own bound passed during the read and the run's did not.
 	// While the run's context is live, the child ends only at the bound.
 	late := rs.ctx.Err() == nil && (ctx.Err() != nil || !pollNow().Before(bound))
@@ -915,12 +929,19 @@ func (e *Engine[UnifiedAddress]) readWithin(
 		if late && errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrPersistent) {
 			return nil, true, err
 		}
-		return nil, false, rs.fail("read "+e.bind.Describe(addr), err)
+		return nil, false, rs.fail("read "+e.describe(addr), err)
 	}
 	if late {
 		return nil, true, nil
 	}
 	return resp.Value, false, nil
+}
+
+// describe renders an address for an error message, in the binding's own
+// notation, guarded like every other call into the binding: a Describe that
+// panics is as much a UMH bug as a Read that does.
+func (e *Engine[UnifiedAddress]) describe(addr UnifiedAddress) string {
+	return guardBindingValue("describe", func() string { return e.bind.Describe(addr) })
 }
 
 // readOp runs one read and records the fault if it failed.
@@ -929,9 +950,11 @@ func (e *Engine[UnifiedAddress]) readOp(rs *runState, raw map[string]any) (any, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := e.bind.Read(rs.ctx, addr)
+	resp, err := guardBinding("read", func() (ReadResponse, error) {
+		return e.bind.Read(rs.ctx, addr)
+	})
 	if err != nil {
-		return nil, rs.fail("read "+e.bind.Describe(addr), err)
+		return nil, rs.fail("read "+e.describe(addr), err)
 	}
 	return resp.Value, nil
 }
@@ -946,8 +969,10 @@ func (e *Engine[UnifiedAddress]) writeOp(rs *runState, raw map[string]any, value
 	if err != nil {
 		return err
 	}
-	if err := e.bind.Write(rs.ctx, addr, value); err != nil {
-		return rs.fail("write "+e.bind.Describe(addr), err)
+	if err := guardBindingErr("write", func() error {
+		return e.bind.Write(rs.ctx, addr, value)
+	}); err != nil {
+		return rs.fail("write "+e.describe(addr), err)
 	}
 	return nil
 }
@@ -965,9 +990,11 @@ func (e *Engine[UnifiedAddress]) callOp(
 	if err != nil {
 		return nil, err
 	}
-	resp, err := caller.Call(rs.ctx, addr, inputs)
+	resp, err := guardBinding("call", func() (CallResponse, error) {
+		return caller.Call(rs.ctx, addr, inputs)
+	})
 	if err != nil {
-		return nil, rs.fail("call "+e.bind.Describe(addr), err)
+		return nil, rs.fail("call "+e.describe(addr), err)
 	}
 	return resp.Outputs, nil
 }

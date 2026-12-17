@@ -733,37 +733,139 @@ func TestRun_TheDeadlineOutranksAnEndingTheScriptNeverStoppedFor(t *testing.T) {
 	}
 }
 
-// No panic from a script or a binding leaves Run: the recovered value is a
-// persistent fault, and the cleanup still runs, because a binding is
-// protocol code that can panic under a machine's bad answer as easily as a
-// script can call something wrongly.
-func TestRun_ABindingPanicIsAPersistentFaultNotACrash(t *testing.T) {
-	b := &fakeBinding{values: map[string]any{}}
-	engine := newTestEngine(t, b, func(c *Config) {
-		c.OnError = `opcua.write({nodeId: "Apply"}, false);`
-		c.Script = `
-			opcua.write({nodeId: "Setpoint"}, 42);
-			opcua.read({nodeId: "Loaded"});
-			return opcua.success({});
-		`
-	})
-	b.blockRead = func(context.Context) (ReadResponse, error) {
-		panic("machine answered a 0x0f status the driver does not map")
-	}
+// panickyBinding is a fake machine whose driver blows up in one method, one
+// time: a UMH bug in protocol code, not a mistake in the script. The hook is
+// consumed by the panic, so the cleanup block still reaches the machine.
+type panickyBinding struct {
+	fakeCaller
+	panics map[string]any // by method name: the call that blows up, and with what
+}
 
-	res := engine.Run(t.Context(), map[string]any{}) // must not take the process with it
-	if res.Outcome != Persistent {
-		t.Fatalf("outcome %v, want Persistent: a panic is not a delivery and not a retry (err %v)",
-			res.Outcome, res.Err)
+// blow panics with the value hooked for method, once.
+func (p *panickyBinding) blow(method string) {
+	p.mu.Lock()
+	v := p.panics[method]
+	delete(p.panics, method)
+	p.mu.Unlock()
+	if v != nil {
+		panic(v)
 	}
-	if res.Err == nil || !strings.Contains(res.Err.Error(), "panicked") {
-		t.Fatalf("Err must say the run panicked, got %v", res.Err)
-	}
-	if n := b.count("write Setpoint=42"); n != 1 {
-		t.Fatalf("the write before the panic happened once (ops: %v)", b.snapshot())
-	}
-	if n := b.count("write Apply=false"); n != 1 {
-		t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+}
+
+func (p *panickyBinding) ParseAddress(raw map[string]any) (string, error) {
+	p.blow("ParseAddress")
+	return p.fakeCaller.ParseAddress(raw)
+}
+
+func (p *panickyBinding) Read(ctx context.Context, addr string) (ReadResponse, error) {
+	p.blow("Read")
+	return p.fakeCaller.Read(ctx, addr)
+}
+
+func (p *panickyBinding) Write(ctx context.Context, addr string, value any) error {
+	p.blow("Write")
+	return p.fakeCaller.Write(ctx, addr, value)
+}
+
+func (p *panickyBinding) Call(ctx context.Context, addr string, inputs []any) (CallResponse, error) {
+	p.blow("Call")
+	return p.fakeCaller.Call(ctx, addr, inputs)
+}
+
+func (p *panickyBinding) Describe(addr string) string {
+	p.blow("Describe")
+	return p.fakeCaller.Describe(addr)
+}
+
+// No panic from a binding leaves Run, and none of them reads as the script's
+// fault: a binding is protocol code that can blow up under a machine's bad
+// answer, so every call into it is guarded and the run reports a persistent
+// fault that names the binding, the operation and the stack -- a UMH bug a
+// customer's log can tell apart from a script mistake. onError still runs,
+// because Run reads the error like any other.
+func TestRun_ABindingPanicIsAPersistentFaultNotACrash(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		script string
+		panics map[string]any
+		op     string // the operation the error names
+		frame  string // the binding's method the stack names
+	}{
+		{
+			name:   "parse",
+			script: `opcua.read({nodeId: "Loaded"});`,
+			panics: map[string]any{"ParseAddress": "no status code the driver maps"},
+			op:     "parse",
+			frame:  "(*panickyBinding).ParseAddress",
+		},
+		{
+			name:   "read",
+			script: `opcua.write({nodeId: "Setpoint"}, 42); opcua.read({nodeId: "Loaded"});`,
+			panics: map[string]any{"Read": "machine answered a 0x0f status the driver does not map"},
+			op:     "read",
+			frame:  "(*panickyBinding).Read",
+		},
+		{
+			name:   "wait_until read",
+			script: `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100);`,
+			panics: map[string]any{"Read": "machine answered a 0x0f status the driver does not map"},
+			op:     "wait_until read",
+			frame:  "(*panickyBinding).Read",
+		},
+		{
+			name:   "write",
+			script: `opcua.write({nodeId: "Setpoint"}, 42);`,
+			panics: map[string]any{"Write": "driver wrote past its buffer"},
+			op:     "write",
+			frame:  "(*panickyBinding).Write",
+		},
+		{
+			name:   "call",
+			script: `opcua.call_method({nodeId: "Reset"}, []);`,
+			panics: map[string]any{"Call": "driver miscounted the output arguments"},
+			op:     "call",
+			frame:  "(*panickyBinding).Call",
+		},
+		{
+			name:   "describe",
+			script: `opcua.wait_until({nodeId: "Loaded"}, v => v === true, 100);`,
+			panics: map[string]any{"Describe": "driver cannot render its own address"},
+			op:     "describe",
+			frame:  "(*panickyBinding).Describe",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &panickyBinding{
+				fakeCaller: fakeCaller{fakeBinding: fakeBinding{values: map[string]any{"Loaded": true}}},
+				panics:     test.panics,
+			}
+			engine := newTestEngine(t, b, func(c *Config) {
+				c.OnError = `opcua.write({nodeId: "Reset"}, false);`
+				c.Script = test.script
+			})
+
+			res := engine.Run(t.Context(), map[string]any{}) // must not take the process with it
+			if res.Outcome != Persistent {
+				t.Fatalf("outcome %v, want Persistent: a panic is not a delivery and not a retry (err %v)",
+					res.Outcome, res.Err)
+			}
+			var bp *BindingPanicError
+			if !errors.As(res.Err, &bp) {
+				t.Fatalf("Err must be a binding panic, got %v", res.Err)
+			}
+			if bp.Op != test.op {
+				t.Errorf("the binding panicked during %q, want %q", bp.Op, test.op)
+			}
+			if want := "the binding panicked during " + test.op + ": "; !strings.HasPrefix(bp.Error(), want) {
+				t.Errorf("Err must name the binding and its operation, got %q, want prefix %q", bp.Error(), want)
+			}
+			if !strings.Contains(string(bp.Stack), test.frame) {
+				t.Errorf("the stack must name the binding's %s, got:\n%s", test.frame, bp.Stack)
+			}
+			if n := b.count("write Reset=false"); n != 1 {
+				t.Fatalf("onError did not run after the panic (ops: %v)", b.snapshot())
+			}
+		})
 	}
 }
 

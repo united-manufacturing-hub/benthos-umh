@@ -73,7 +73,7 @@ func (e *Engine[UnifiedAddress]) newWait(rs *runState, a waitArgs) (waitCall[Uni
 	if err != nil {
 		return w, err
 	}
-	describe := e.bind.Describe(addr)
+	describe := e.describe(addr)
 	timeout, err := waitTimeout(*a.timeoutMs)
 	if err != nil {
 		return w, fmt.Errorf("wait_until on %s %w", describe, err)
