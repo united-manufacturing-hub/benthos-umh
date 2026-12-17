@@ -215,7 +215,7 @@ input:
       correct_counter_timer_reads: true
 ```
 
-With the flag, `C.W<n>`, `C.I<n>`, `T.W<n>` and `T.I<n>` read the counter or timer they name. The flag and the warning below cover only these four forms: any other old type on a counter or timer, such as `C.DW5`, still reads number × 8, without a warning. Use `W` or `I`. The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and an explicit `false` all keep the old behavior. Without the flag, the input logs a warning at startup that names each address it affects, for example `C.W5 reads counter 40`. Turning the flag on changes the values those addresses send. A benthos-umh version without the flag refuses to start with `field compatibility not recognised`.
+With the flag, `C.W<n>`, `C.I<n>`, `T.W<n>` and `T.I<n>` read the counter or timer they name. The flag and the warning below cover only these four forms: any other old type on a counter or timer, such as `C.DW5`, still reads number × 8, with or without the flag, and the input names it in a separate warning at startup. Use `W` or `I`. The flag is off unless you set it to `true`: an absent `compatibility` block, an absent key and an explicit `false` all keep the old behavior. Without the flag, the input logs a warning at startup that names each address it affects, for example `C.W5 reads counter 40`. Turning the flag on changes the values those addresses send. A benthos-umh version without the flag refuses to start with `field compatibility not recognised`.
 
 #### Typed requests
 
