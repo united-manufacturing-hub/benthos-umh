@@ -134,6 +134,48 @@ func replacingAddress(old readItem, items []readItem) (string, bool) {
 	return "", false
 }
 
+// overlappingAddresses describes every pair of addresses that read some of the
+// same memory, such as `"DB1.DW0" and "DB1.DBB0" overlap`. Both are still read
+// and each publishes its own value.
+func overlappingAddresses(items []readItem) []string {
+	var overlaps []string
+	for i, a := range items {
+		for _, b := range items[i+1:] {
+			aStart, aEnd := a.item.span()
+			bStart, bEnd := b.item.span()
+			if a.item.AreaCode != b.item.AreaCode || a.item.DBNumber != b.item.DBNumber || aStart >= bEnd || bStart >= aEnd {
+				continue
+			}
+			relation := "overlap"
+			if aStart == bStart && aEnd == bEnd {
+				relation = "read the same memory"
+			}
+			overlaps = append(overlaps, fmt.Sprintf("%q and %q %s", a.address, b.address, relation))
+		}
+	}
+	return overlaps
+}
+
+// span returns the memory an item reads as a half-open range: in bits for
+// the byte areas, in elements for counters and timers. A counter or timer read
+// with the Word transport starts at eight times its number, as gos7 sends it.
+func (i dataItem) span() (int, int) {
+	switch {
+	case i.AreaCode == areaCodeCounter || i.AreaCode == areaCodeTimer:
+		start := i.ByteOffset
+		if i.TypeCode != typeCodeCounter && i.TypeCode != typeCodeTimer {
+			start *= 8
+		}
+		return start, start + max(len(i.Data)/2, 1)
+	case i.TypeCode == typeCodeBit:
+		start := i.ByteOffset*8 + i.Bit
+		return start, start + 1
+	default:
+		start := i.ByteOffset * 8
+		return start, start + len(i.Data)*8
+	}
+}
+
 // sameBytes reports whether two items cover the same bytes or bit, whatever
 // transport reads them: the same area, block, start, bit and length.
 func (i dataItem) sameBytes(other dataItem) bool {
@@ -298,6 +340,9 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 		useCounterTimerTransport(parsedAddresses)
 	} else if reads := multipliedCounterTimerReads(parsedAddresses); len(reads) > 0 {
 		mgr.Logger().Warnf("These addresses read a different counter or timer than they name: %s. Set compatibility.correct_counter_timer_reads to true to read the one each address names.", strings.Join(reads, ", "))
+	}
+	if overlaps := overlappingAddresses(parsedAddresses); len(overlaps) > 0 {
+		mgr.Logger().Warnf("These addresses read some of the same memory, and each publishes its own value: %s. Remove one of each pair unless you need both tags.", strings.Join(overlaps, "; "))
 	}
 
 	m := &input{

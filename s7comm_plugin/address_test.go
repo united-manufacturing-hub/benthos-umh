@@ -237,6 +237,39 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("two old addresses alone, kept", []string{"DB1.W0", "DB1.I0"}, []string{"DB1.W0", "DB1.I0"}, nil),
 	)
 
+	DescribeTable("addresses that read some of the same memory are named in pairs",
+		func(addresses []string, correctCounterTimers bool, want []string) {
+			parsed, err := parseAddresses(addresses)
+			Expect(err).NotTo(HaveOccurred())
+			if correctCounterTimers {
+				useCounterTimerTransport(parsed)
+			}
+
+			Expect(overlappingAddresses(parsed)).To(Equal(want))
+		},
+		Entry("a byte inside a double word", []string{"DB1.DW0", "DB1.DBB0"}, false, []string{`"DB1.DW0" and "DB1.DBB0" overlap`}),
+		Entry("the last byte of a double word", []string{"DB1.DBD0", "DB1.DBB3"}, false, []string{`"DB1.DBD0" and "DB1.DBB3" overlap`}),
+		Entry("two words that share a byte", []string{"MW0", "MW1"}, false, []string{`"MW0" and "MW1" overlap`}),
+		Entry("a bit inside a byte", []string{"DB1.DBB0", "DB1.DBX0.7"}, false, []string{`"DB1.DBB0" and "DB1.DBX0.7" overlap`}),
+		Entry("two old addresses on the same bytes", []string{"DB1.W0", "DB1.I0"}, false, []string{`"DB1.W0" and "DB1.I0" read the same memory`}),
+		Entry("the same bit, old and unified", []string{"MK.X0.1", "M0.1"}, false, []string{`"MK.X0.1" and "M0.1" read the same memory`}),
+		Entry("a string and a byte inside it", []string{"DB1.DBB0:type=String[10]", "DB1.DBB11"}, false, []string{`"DB1.DBB0:type=String[10]" and "DB1.DBB11" overlap`}),
+		Entry("each pair once", []string{"DB1.DBD0", "DB1.DBW0", "DB1.DBB1"}, false, []string{
+			`"DB1.DBD0" and "DB1.DBW0" overlap`,
+			`"DB1.DBD0" and "DB1.DBB1" overlap`,
+			`"DB1.DBW0" and "DB1.DBB1" overlap`,
+		}),
+		Entry("T.W3 reads timer 24 without the flag", []string{"T.W3", "T24"}, false, []string{`"T.W3" and "T24" read the same memory`}),
+		Entry("T.W3 reads timer 3 with the flag", []string{"T.W3", "T3"}, true, []string{`"T.W3" and "T3" read the same memory`}),
+		Entry("one counter as a Word and as an Int", []string{"C.W5", "C.I5"}, false, []string{`"C.W5" and "C.I5" read the same memory`}),
+		Entry("adjacent words", []string{"MW0", "MW2"}, false, nil),
+		Entry("the string's last byte and the next one", []string{"DB1.DBB0:type=String[10]", "DB1.DBB12"}, false, nil),
+		Entry("two bits of one byte", []string{"M0.1", "M0.2"}, false, nil),
+		Entry("the same offset in two blocks", []string{"DB1.DBW0", "DB2.DBW0"}, false, nil),
+		Entry("the same offset in two areas", []string{"MW0", "IW0"}, false, nil),
+		Entry("T.W3 and timer 3 without the flag", []string{"T.W3", "T3"}, false, nil),
+	)
+
 	DescribeTable("an address that parses",
 		func(address string) {
 			_, err := parseAddresses([]string{address})
@@ -345,5 +378,19 @@ var _ = Describe("an input with an old address that a unified address replaces",
 		Expect(addresses).To(Equal([]string{"DB1.DBW0", "MW2"}))
 		Expect(strings.Count(logs.String(), "level=WARN")).To(Equal(1))
 		Expect(logs.String()).To(ContainSubstring(`Address \"DB1.W0\" is not read: the unified address \"DB1.DBW0\" reads the same bytes`))
+	})
+
+	It("reads overlapping addresses and warns once, naming each pair", func() {
+		var logs bytes.Buffer
+		logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		conf, err := configSpec.ParseYAML("tcpDevice: plc.local\naddresses: [DB1.DW0, DB1.DBB0, MW2]\n", nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		in, err := newInput(conf, service.MockResources(service.MockResourcesOptUseLogger(logger)))
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(in.addresses).To(HaveLen(3))
+		Expect(strings.Count(logs.String(), "level=WARN")).To(Equal(1))
+		Expect(logs.String()).To(ContainSubstring(`These addresses read some of the same memory, and each publishes its own value: \"DB1.DW0\" and \"DB1.DBB0\" overlap.`))
 	})
 })
