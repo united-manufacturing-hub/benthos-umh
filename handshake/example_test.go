@@ -81,9 +81,9 @@ func (m *exampleMachine) Describe(addr string) string { return addr }
 func Example() {
 	cfg := handshake.Config{
 		Script: `
-			const APPLY  = { nodeId: "ns=3;s=Params.Apply" };
+			const APPLY  = { nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" };
 			const LOADED = { nodeId: "ns=3;s=Params.Loaded" };
-			const OWNER  = { nodeId: "ns=3;s=Params.Owner" };
+			const OWNER  = { nodeId: "ns=3;s=Params.Owner", dataType: "String" };
 
 			if (opcua.read(APPLY) !== false || opcua.read(LOADED) !== false) {
 				return opcua.error_not_ready();
@@ -95,13 +95,13 @@ func Example() {
 			return opcua.success({ value: msg.payload.value });
 		`,
 		OnSuccess: `
-			opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);
-			opcua.write({ nodeId: "ns=3;s=Params.Owner" }, "");
+			opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+			opcua.write({ nodeId: "ns=3;s=Params.Owner", dataType: "String" }, "");
 		`,
 		OnError: `
 			if (opcua.read({ nodeId: "ns=3;s=Params.Owner" }) === "benthos") {
-				opcua.write({ nodeId: "ns=3;s=Params.Apply" }, false);
-				opcua.write({ nodeId: "ns=3;s=Params.Owner" }, "");
+				opcua.write({ nodeId: "ns=3;s=Params.Apply", dataType: "Boolean" }, false);
+				opcua.write({ nodeId: "ns=3;s=Params.Owner", dataType: "String" }, "");
 			}
 		`,
 		MaxScriptRuntime:    30 * time.Second,

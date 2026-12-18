@@ -959,7 +959,7 @@ func (e *Engine[UnifiedAddress]) readWithin(
 	if !pollNow().Before(bound) {
 		return nil, true, nil
 	}
-	ctx, cancel := context.WithDeadline(rs.ctx, bound)
+	ctx, cancel := context.WithDeadline(context.WithValue(rs.ctx, waitKey{}, true), bound)
 	defer cancel()
 	resp, err := guardBinding("wait_until read", func() (ReadResponse, error) {
 		return e.bind.Read(ctx, addr)

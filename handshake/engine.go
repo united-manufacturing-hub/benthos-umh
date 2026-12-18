@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -327,7 +328,12 @@ type Engine[UnifiedAddress any] struct {
 
 	blocks map[string]*goja.Program // compiled script, onSuccess, onError
 	mu     sync.Mutex               // one transaction at a time; Close waits for it
+	closed atomic.Bool              // set by Close; Run then refuses
 }
+
+// ErrClosed is the Err of a Result that Run returns after Close. The run did
+// not touch the machine.
+var ErrClosed = errors.New("handshake: engine closed")
 
 // New compiles the configuration and returns an Engine bound to one binding. It returns
 // an error only for a configuration that cannot run; everything that can go wrong later
@@ -366,10 +372,6 @@ func New[UnifiedAddress any](
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil
 }
 
-// defaultPollInterval is how often wait_until re-reads when neither the call
-// nor the config says (Config.PollInterval).
-const defaultPollInterval = 100 * time.Millisecond
-
 // minPollInterval is the shortest pause between two reads of a wait. A
 // shorter one reads the machine at wire speed.
 const minPollInterval = time.Millisecond
@@ -403,6 +405,9 @@ var ErrNotStarted = errors.New("the run never started")
 // ended afterwards. A run whose context ends before its script starts — including
 // while it waits for another run — never starts: it returns Transient with
 // ErrNotStarted, and neither the script nor a cleanup runs.
+//
+// After Close, Run returns a Transient Result whose Err is ErrClosed, without running
+// any block: the machine was not asked, so the message is safe to run again elsewhere.
 func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Result {
 	// A run whose context is already done never touches the machine: the
 	// script cannot send under a dead context, but onError would still
@@ -414,6 +419,9 @@ func (e *Engine[UnifiedAddress]) Run(ctx context.Context, msg map[string]any) Re
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return Result{Outcome: Transient, Err: ErrClosed}
+	}
 	// Waiting for the lock ignores the context, so a run queued behind
 	// another one can arrive here with its context done. It is refused
 	// the same way, before the script or a cleanup runs.
@@ -489,9 +497,12 @@ func (e *Engine[UnifiedAddress]) runCleanup(block string, budget time.Duration) 
 	return nil
 }
 
-// Close waits for a Run already in flight to finish. Each run builds and
-// discards its own runtime, so there is nothing else to release.
+// Close marks the engine closed and waits for a Run already in flight to
+// finish. Every later Run returns ErrClosed. Each run builds and discards its
+// own runtime, so there is nothing else to release. Close may be called more
+// than once.
 func (e *Engine[UnifiedAddress]) Close() error {
+	e.closed.Store(true)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return nil
