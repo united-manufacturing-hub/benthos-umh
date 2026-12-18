@@ -1,3 +1,0 @@
-kind: fixes
-body: "JavaScript processors: fixed a Goja sandbox escape reachable through customer-authored scripts in Node-RED JS and Tag Processor ([GHSA-943p-h5rg-xv8p](https://github.com/dop251/goja/security/advisories/GHSA-943p-h5rg-xv8p)). Update to a release that includes this fix. (ENG-8632)"
-time: 2026-12-08T14:39:04Z

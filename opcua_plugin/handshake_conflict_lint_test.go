@@ -86,43 +86,17 @@ func refusedByLint(t *testing.T, yamlConfig string, wantFields ...string) {
 }
 
 func TestHandshakeConflictLint(t *testing.T) {
-	// outputConflictLint: a config that sets a readback field together with
-	// a handshake field is refused, naming both fields with their blocks.
-	t.Run("enabled with script is refused at lint time, naming both fields", func(t *testing.T) {
-		refusedByLint(t, `
+	// A script next to read-back fields is not a lint error: the fields are
+	// ignored, so an existing config that gains a script keeps linting.
+	t.Run("read-back fields with a script are quiet", func(t *testing.T) {
+		lintedClean(t, `
 endpoint: "opc.tcp://localhost:4840"
-readback:
-  enabled: true
 handshake:
+  enabled: true
+  readbackTimeoutMs: 3000
   script: |
     return opcua.success({});
-`, "readback.enabled", "handshake.script")
-	})
-
-	t.Run("readbackTimeoutMs with onSuccess is refused at lint time, naming both fields", func(t *testing.T) {
-		refusedByLint(t, `
-endpoint: "opc.tcp://localhost:4840"
-readback:
-  readbackTimeoutMs: 3000
-handshake:
-  onSuccess: |
-    return;
-`, "readback.readbackTimeoutMs", "handshake.onSuccess")
-	})
-
-	// handshakeBlockLint: a read-back field still written under the
-	// handshake key is pointed at its new home, which Benthos's own
-	// unknown-field refusal does not name.
-	t.Run("a read-back field under handshake names its new home", func(t *testing.T) {
-		refusedByLint(t, `
-endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
-  enabled: false
-`, "write readback.enabled instead")
+`)
 	})
 
 	// handshakeBlockLint: a programmable block without a script is
@@ -144,27 +118,28 @@ handshake:
 `, "no script")
 	})
 
-	// The quiet shapes: script-only, readback-only and neither block.
+	// The quiet shapes: script only, read-back fields only, and no handshake
+	// block.
 	t.Run("a script-only block is quiet", func(t *testing.T) {
 		lintedClean(t, programmableHandshakeYAML)
 	})
 
-	t.Run("a readback-only block is quiet", func(t *testing.T) {
+	t.Run("read-back fields only are quiet", func(t *testing.T) {
 		lintedClean(t, readbackYAML)
 	})
 
-	t.Run("an empty readback block is quiet", func(t *testing.T) {
+	t.Run("an empty handshake block is quiet", func(t *testing.T) {
 		lintedClean(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback: {}
+handshake: {}
 `)
 	})
 
-	t.Run("no readback or handshake block at all is quiet", func(t *testing.T) {
+	t.Run("no handshake block is quiet", func(t *testing.T) {
 		lintedClean(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
@@ -174,10 +149,9 @@ nodeMappings:
 `)
 	})
 
-	// outputConflictLint: nodeMappings is the deprecated fixed write and
-	// lives outside the handshake block, so the block's own rule cannot see
-	// it; the constructor refuses it at Build time, and the lint rule makes
-	// it a deploy-time refusal like the other two.
+	// outputConflictLint: nodeMappings lives outside the handshake block, so
+	// the block's own rule cannot see it; the constructor refuses it at Build
+	// time, and the lint rule makes it a deploy-time refusal.
 	t.Run("nodeMappings with script is refused at lint time, naming both", func(t *testing.T) {
 		refusedByLint(t, `
 endpoint: "opc.tcp://localhost:4840"
@@ -204,12 +178,6 @@ handshake:
 `, "nodeMappings", "handshake field onError")
 	})
 
-	// nodeMappings with only the readback fields is the deprecated shape
-	// and must stay quiet.
-	t.Run("nodeMappings with a readback block is quiet", func(t *testing.T) {
-		lintedClean(t, readbackYAML)
-	})
-
 	// An EMPTY nodeMappings list builds with a script (the constructor
 	// refuses only a non-empty list), so the rule must not fire on it
 	// either.
@@ -228,23 +196,6 @@ handshake:
 // because both format it from one format string.
 func TestHandshakeConflictLint_SaysWhatTheConstructorSays(t *testing.T) {
 	for name, yamlConfig := range map[string]string{
-		"both blocks": `
-endpoint: "opc.tcp://localhost:4840"
-readback:
-  enabled: true
-handshake:
-  script: |
-    return opcua.success({});
-`,
-		"a read-back field under handshake": `
-endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
-  enabled: true
-`,
 		"a programmable field without a script": `
 endpoint: "opc.tcp://localhost:4840"
 handshake:

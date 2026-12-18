@@ -3,7 +3,7 @@
 The **OPC UA output** plugin writes data into an OPC UA server, such as a PLC. It can check a write in two ways:
 
 - The **programmable handshake** (Early access) runs the machine's own acknowledgement procedure, written as a short script, for every message. See [The programmable handshake](#the-programmable-handshake).
-- The **deprecated read-back** reads each node again after writing it.
+- The **read-back** (the default) reads each node again after writing it and compares the value.
 
 The plugin also supports dynamic configuration through interpolated fields.
 
@@ -25,9 +25,9 @@ This enables use cases such as:
 
 **Basic Configuration**
 
-> **Deprecation notice**
+> **Read-back or script**
 >
-> The read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) are deprecated. They still work, but they have moved from `handshake` into their own `readback` block: a config that still names one of them under `handshake` does not start (see [Migrating from the deprecated read-back](#migrating-from-the-deprecated-read-back)). A config that omits `readback` keeps the read-back with its defaults, exactly as before. `nodeMappings` is not deprecated. To check that the machine acted on a write, use the [programmable handshake](#the-programmable-handshake) instead. A config cannot set a `readback` field together with a field of the programmable handshake, or `nodeMappings` with a script.
+> The read-back fields (`enabled`, `readbackTimeoutMs`, `maxWriteAttempts`, `timeBetweenRetriesMs`) and the fields of the [programmable handshake](#the-programmable-handshake) share the `handshake` block. Without a `script`, the output writes the `nodeMappings` and reads them back. With a `script`, the script performs the writes and the read-back is off: the read-back fields are ignored, and the output logs a warning at startup that names them. A config cannot combine `nodeMappings` with a script.
 
 ```yaml
 output:
@@ -49,7 +49,7 @@ output:
         valueFrom: "enable_flag"
         dataType: "Boolean"     # OPC UA data type (required)
 
-    readback:
+    handshake:
       enabled: true               # enable read-back
       readbackTimeoutMs: 2000     # how long to wait for the new value to appear
 
@@ -82,12 +82,11 @@ The OPC UA output plugin supports the following commonly used data types for wri
 | Field                              | Description                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **nodeMappings** (array)           | <p>List of nodes to write to, each with:<br>- <code>nodeId</code>: The OPC UA Node ID, e.g., <code>"ns=2;s=MyVariable"</code><br>- <code>valueFrom</code>: The JSON field name (string) in your message containing the final value.<br>- <code>dataType</code>: The OPC UA data type for the value (e.g., <code>"Boolean"</code>, <code>"Int32"</code>, <code>"Double"</code>, etc.)</p> |
-| **handshake**                      | (Optional) Holds the fields of the [programmable handshake](#the-programmable-handshake) below, and nothing else: the deprecated read-back fields have moved into their own `readback` block.                                                                                                                                                                                                                                                     |
-| **readback**                       | (Optional) Holds the deprecated read-back fields below. A config that omits the block gets their defaults. A config cannot set one of these fields together with a field of the programmable handshake.                                                                                                                                                                                                                                             |
-| **readback.enabled**               | **Deprecated.** Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
-| **readback.readbackTimeoutMs**     | **Deprecated.** How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads: above an hour it is a unit mistake far more often than an intention. With `enabled: false` the value is not used and not checked.                                                                                                        |
-| **readback.maxWriteAttempts**      | **Deprecated.** Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
-| **readback.timeBetweenRetriesMs**  | **Deprecated.** Delay between write attempts (default 1000 ms). With `maxWriteAttempts` above 1, a negative value or one above 3600000 (one hour) is refused when the config loads. With one attempt the delay is not used and not checked.                                                                                                                                                                                                                                                                             |
+| **handshake**                      | (Optional) Holds the read-back fields below and the fields of the [programmable handshake](#the-programmable-handshake). A config that omits the block gets the read-back with its defaults. When `handshake.script` is set, the read-back fields are ignored. |
+| **handshake.enabled**              | Default `true` (for safe writes). If `true`, the plugin attempts to read the node(s) after writing. If the new value doesn’t match, the write is considered failed.                                                                                                                                                                                                                      |
+| **handshake.readbackTimeoutMs**    | How long to wait for the server to show the updated value (default 2000 ms). If it times out, the plugin fails (Benthos will not ACK the message). With `enabled: true`, a value below 1 or above 3600000 (one hour) is refused when the config loads. With `enabled: false` the value is not used and not checked.                                                                                                        |
+| **handshake.maxWriteAttempts**     | Number of write attempts if the server fails (default 1). A value below 1 is refused when the config loads, because it made the output report every message as written without sending anything.                                                                                                                                                                                                                                                                                                                                |
+| **handshake.timeBetweenRetriesMs** | Delay between write attempts (default 1000 ms). With `maxWriteAttempts` above 1, a negative value or one above 3600000 (one hour) is refused when the config loads. With one attempt the delay is not used and not checked.                                                                                                                                                                                                                                                                             |
 
 ***
 
@@ -116,7 +115,7 @@ output:
         valueFrom: "enable_flag"
         dataType: "Boolean"
 
-    readback:
+    handshake:
       enabled: true
       readbackTimeoutMs: 2000
       maxWriteAttempts: 3
@@ -138,19 +137,19 @@ If, for example, the `ns=2;s=MyEnableFlag` node is read-only or the server rejec
 
 **Read-back and acknowledgement**
 
-> This section describes the **deprecated read-back**. For the programmable handshake, see [below](#the-programmable-handshake).
+> This section describes the **read-back**. For the programmable handshake, see [below](#the-programmable-handshake).
 
 By default, the plugin **reads back** each node it wrote to confirm the new value appears. This ensures:
 
 1. **Benthos Message ACK**: If the read-back fails or times out, the output plugin fails. Benthos will _not_ acknowledge the message upstream, and you can configure fallback or retry strategies.
 2. **Consistent Setpoints**: If the OPC UA server discards or modifies the value, you’ll see an immediate error.
 
-> **Disable** the read-back by setting `readback.enabled: false` if you prefer no check (faster, but less safe).
+> **Disable** the read-back by setting `handshake.enabled: false` if you prefer no check (faster, but less safe).
 
 **Example**: If you disable the read-back:
 
 ```yaml
-readback:
+handshake:
   enabled: false
 ```
 
@@ -430,7 +429,7 @@ So choose `max_retries` and `backoff` to cover the longest time the machine can 
 
 A deadline must be between 1 and 3600000 (one hour). There is no way to turn a deadline off, because a cleanup block without one could stall the output forever with nothing in the log.
 
-The `handshake` block holds the fields above, and nothing else: the deprecated read-back has moved into its own `readback` block (see [Basic Configuration](#basic-configuration)). A config that sets a `readback` field together with one of the fields above does not start.
+The `handshake` block also holds the read-back fields (see [Basic Configuration](#basic-configuration)). When `script` is set, they are ignored, and the output logs a warning at startup that names them.
 
 ### Refused at startup
 
@@ -438,15 +437,13 @@ The output does not start, and the error says why, when:
 
 - `script`, `onSuccess` or `onError` does not compile;
 - a field of the programmable handshake is set, but `script` is missing or empty;
-- a `readback` field and a field of the programmable handshake are both set;
-- a read-back field is still named under `handshake`, where it lived before the move to `readback`;
 - `nodeMappings` and a field of the programmable handshake are both set;
 - neither `script` nor a `nodeMappings` entry is set;
 - a deadline is below 1 or above 3600000;
 - the `wait_until` timeouts written as plain numbers in a block add up to more than that block's deadline. The check adds every literal timeout in the block, whether or not each one runs: it ignores the script's control flow, so the sum can be higher than any single run waits. A timeout the script calculates counts as nothing.
 - the fourth argument of a `wait_until`, written out in the script, names an option other than `pollMs` and `onTimeout`;
 - it sets `onTimeout` to anything other than the text `"transient"` or `"persistent"`, such as a number;
-- `readback.maxWriteAttempts` is below 1, `readback.readbackTimeoutMs` is below 1 or above 3600000 while `readback.enabled` is true, or `readback.timeBetweenRetriesMs` is below 0 or above 3600000 while `readback.maxWriteAttempts` is above 1.
+- without a `script`, `handshake.maxWriteAttempts` is below 1, `handshake.readbackTimeoutMs` is below 1 or above 3600000 while `handshake.enabled` is true, or `handshake.timeBetweenRetriesMs` is below 0 or above 3600000 while `handshake.maxWriteAttempts` is above 1.
 
 A value the script calculates cannot be checked at startup. A `wait_until` that gives no timeout — a missing third argument, or `undefined` or `null` — is refused at run time as a persistent fault, and so is a timeout that is `0`, negative, `NaN` or below a nanosecond: each would end the wait before its first read. A calculated timeout or `pollMs` that is negative, `NaN` or above one hour ends the run as persistent the same way, unless the script catches the error. Any timeout longer than the time left before the block's deadline is shortened to end just before it. A wait shortened this way that runs out ends like any wait that runs out, not like a deadline.
 
@@ -674,15 +671,13 @@ Then nobody knows what state the machine is in. After a run that was not deliver
 
 A failed `read`, an *Uncertain* one included, is the exception, because a read cannot change the machine. A block can try a read, catch the failure and carry on, unless the block's deadline cut the read off: then the block did not finish, even if it caught the error. A failed read inside a `wait_until` is not an exception. It ends the wait, so the block did not finish.
 
-### Migrating from the deprecated read-back
+### Moving from the read-back to a script
 
-The deprecated read-back still works. Its fields have moved, though: they now live under a `readback` block of their own, no longer under `handshake`. A config that names one of them under `handshake` does not start; move it to `readback`, so `handshake.enabled: false` becomes `readback.enabled: false`. A config that omits the `readback` block keeps the read-back with its defaults, as before.
+A config that uses the read-back keeps working as before. Some read-back values that used to load are refused at startup, because they never worked: `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000 when `maxWriteAttempts` is above 1. One more change reaches a read-back config: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
 
-Some values that used to load are now refused at startup. `maxWriteAttempts: 0`, for example, acknowledged every message without writing it. The refused values are `maxWriteAttempts` below 1, `readbackTimeoutMs` below 1 or above 3600000 when `enabled` is true, and `timeBetweenRetriesMs` below 0 or above 3600000 when `maxWriteAttempts` is above 1. Otherwise a config that uses only the deprecated read-back behaves as before, with one exception: `autoReconnect: false` is now honoured, so a bridge configured that way no longer rebuilds a dropped session. The field defaults to `true`, so a config that does not name it is unaffected.
+When you move a config to the programmable handshake, add a `script` and remove `nodeMappings`. The read-back fields can stay; while `script` is set they are ignored.
 
-When you move a config to the programmable handshake, remove `nodeMappings` and the whole `readback` block. The output does not start while a `readback` field is set together with `script`.
-
-- **A plain write with no check** (`readback.enabled: false`): use a script that only writes and returns `opcua.success()`.
+- **A plain write with no check** (`handshake.enabled: false`): use a script that only writes and returns `opcua.success()`.
 - **A write with read-back** (`enabled: true`): replace the `nodeMappings` with a script that writes, reads back and compares:
 
   ```yaml
@@ -696,15 +691,15 @@ When you move a config to the programmable handshake, remove `nodeMappings` and 
       return opcua.success({ setpoint: msg.setpoint });
   ```
 
-- **Values are converted strictly in a script.** The deprecated read-back converts loosely. It turns the string `"123"` into an `Int32`, `0` and `1` into a `Boolean`, and `42.5` into `42`. A script's `opcua.write` refuses all three as persistent. If your messages carry values like these, convert them in the script, or before the output.
-- **Large integers.** The deprecated read-back writes an integer above 2^53 (9007199254740992) rounded, and reports success. A script refuses it.
+- **Values are converted strictly in a script.** The read-back path converts loosely. It turns the string `"123"` into an `Int32`, `0` and `1` into a `Boolean`, and `42.5` into `42`. A script's `opcua.write` refuses all three as persistent. If your messages carry values like these, convert them in the script, or before the output.
+- **Large integers.** The read-back path writes an integer above 2^53 (9007199254740992) rounded, and reports success. A script refuses it.
 - **Write retries** (`maxWriteAttempts`, `timeBetweenRetriesMs`) move out of the output and into the bridge (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). Retrying inside the output could run half a handshake again on a machine that already acted on the first half.
 
 ***
 
 ## Delivery guarantees
 
-- **Delivery**: at-least-once only if the bridge's input replays the messages the output hands back, or the output is wrapped in a `retry` without a limit. With a `fallback` to a dead-letter output, each message either reaches the machine or lands in the dead-letter output, as long as the dead-letter output can write it. If it cannot, the message is handed back to the input. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. The `uns` input does not replay a message: once a later message is acknowledged, the failed one is lost and can reach the machine zero times (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The deprecated read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
+- **Delivery**: at-least-once only if the bridge's input replays the messages the output hands back, or the output is wrapped in a `retry` without a limit. With a `fallback` to a dead-letter output, each message either reaches the machine or lands in the dead-letter output, as long as the dead-letter output can write it. If it cannot, the message is handed back to the input. The output acknowledges a message only after a delivered run, and hands back every other message, so a message can run more than once. The `uns` input does not replay a message: once a later message is acknowledged, the failed one is lost and can reach the machine zero times (see [Retries and the dead-letter queue](#retries-and-the-dead-letter-queue)). A run that ended early can still have changed the machine. Delivered means only that the script returned `success`. If the script did not wait for the machine's confirmation, it shows only that the server accepted the writes. The read-back retries a failed write by itself, up to `maxWriteAttempts`, and then hands the message back without an outcome prefix.
 - **State**: the output keeps nothing about a message. A repeated message runs the script again from the top, and nothing recognizes the repeat. The connection and its settings last as long as the output.
 - **Time**: the output does not read or check timestamps in the message. The deadlines bound the script, `onSuccess` and `onError`, including a call the server does not answer. One case is not cut off at the deadline: sending a request to a server that has stopped taking data in. The OPC UA client bounds each chunk it sends only by its own 10-second request timeout, so a large write can run past the deadline by that much per chunk. Each `wait_until` stops at its own timeout or at its block's deadline, whichever comes first. The deadlines come only from the config; a timeout can come from the message.
 - **Errors**:

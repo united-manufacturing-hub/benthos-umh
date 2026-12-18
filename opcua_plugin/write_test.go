@@ -65,7 +65,7 @@ opcua:
     - nodeId: "ns=4;i=6211"
       valueFrom: "status"
       dataType: "Boolean"
-  readback:
+  handshake:
     enabled: true
     readbackTimeoutMs: 2000
     maxWriteAttempts: 3

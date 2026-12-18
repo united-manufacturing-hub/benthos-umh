@@ -37,14 +37,14 @@ type OPCUAOutput struct {
 	// Output-specific fields
 	NodeMappings []NodeMapping
 
-	// The deprecated read-back, from the readback block
+	// The read-back, from the handshake block's read-back fields
 	ReadbackEnabled      bool
 	ReadbackTimeoutMs    int
 	MaxWriteAttempts     int
 	TimeBetweenRetriesMs int
 
 	// handshakeEngine runs the programmable handshake (handshake.script and
-	// its blocks) when the config chose it. It is nil on the deprecated
+	// its blocks) when the config sets a script. It is nil on the read-back
 	// path, which the fields above configure.
 	handshakeEngine *handshake.Engine[address]
 }
@@ -56,7 +56,7 @@ type NodeMapping struct {
 	DataType  *service.InterpolatedString `json:"dataType"`
 }
 
-// The deprecated read-back's defaults, for a config that omits a field.
+// The read-back's defaults, for a config that omits a field.
 const (
 	defaultReadbackEnabled      = true
 	defaultReadbackTimeoutMs    = 2000
@@ -68,7 +68,7 @@ const (
 func opcuaOutputConfig() *service.ConfigSpec {
 	return OPCUAConnectionConfigSpec.
 		Summary("OPC UA output plugin").
-		Description("The OPC UA output plugin writes data to an OPC UA server and optionally verifies the write via a read-back handshake.").
+		Description("The OPC UA output plugin writes data to an OPC UA server and confirms each write, by reading it back or by running the machine's own handshake script.").
 		Field(service.NewObjectListField("nodeMappings",
 			service.NewInterpolatedStringField("nodeId").
 				Description("The OPC UA node ID to write to. Supports dynamic values through interpolation.").
@@ -83,66 +83,49 @@ func opcuaOutputConfig() *service.ConfigSpec {
 				Example("${! json(\"dataType\") }")).
 			Description("List of node mappings defining which message fields to write to which OPC UA nodes. Optional only for the programmable handshake, whose script performs the writes.").
 			Optional()).
-		Field(service.NewObjectField("readback",
-			// The deprecated read-back. The fields keep their meaning and
-			// defaults; a config that sets one of them together with any
-			// handshake field is refused at config time.
-			service.NewBoolField("enabled").
-				Description("Deprecated: whether to enable read-back verification after writing. Configure the programmable handshake (handshake.script) instead.").
-				Optional().Deprecated(),
-			service.NewIntField("readbackTimeoutMs").
-				Description("Deprecated: how long to wait for the server to show the updated value. Configure the programmable handshake (handshake.script) instead.").
-				Optional().Deprecated(),
-			service.NewIntField("maxWriteAttempts").
-				Description("Deprecated: number of write attempts if the server fails. Configure the programmable handshake (handshake.script) instead.").
-				Optional().Deprecated(),
-			service.NewIntField("timeBetweenRetriesMs").
-				Description("Deprecated: delay between write attempts. Configure the programmable handshake (handshake.script) instead.").
-				Optional().Deprecated()).
-			Description("The deprecated read-back: after writing, the output reads each node again and compares the value. Configure the programmable handshake (handshake.script) instead; a config cannot combine the two.").
-			// Neither the block nor its fields declare a default: a default
-			// is injected whenever the block is omitted, which would make
-			// every programmable config look like it also set a read-back
-			// field. The constructor supplies the defaults for a config that
-			// omits the block.
-			Optional().Deprecated()).
-		Field(service.NewObjectField("handshake", handshake.ConfigFields("opcua")...).
-			Description("The programmable handshake: the machine's own procedure for accepting a write, as a script that runs once per message. A config cannot combine it with the deprecated read-back or with nodeMappings.").
+		Field(service.NewObjectField("handshake", append(readbackConfigFields(), handshake.ConfigFields("opcua")...)...).
+			Description("How the output confirms that the machine took a write. By default it reads each node back and compares the value (enabled, readbackTimeoutMs, maxWriteAttempts, timeBetweenRetriesMs). Set script to run the machine's own handshake instead: the script performs the writes, and the read-back fields are ignored.").
 			// The same refusals the constructor enforces, caught at lint
-			// time. The rule sees only what the user wrote, so the block's
-			// defaults never trigger it.
+			// time. The rule sees only what the user wrote.
 			LintRule(handshakeBlockLint).
 			Optional()).
-		// readback and nodeMappings sit outside the handshake block, so the
-		// block's rule cannot see them; this rule runs on the whole output
-		// config instead, and holds every refusal that crosses blocks.
+		// nodeMappings sits outside the handshake block, so the block's rule
+		// cannot see it; this rule runs on the whole output config instead.
 		LintRule(outputConflictLint)
 }
 
-// The read-back fields of the readback block, and the programmable fields of
-// the handshake block. A config that sets one of each is refused, and the
-// error names the two that conflict.
+// The read-back fields and the programmable fields, both in the handshake
+// block. A script turns the read-back off, so the read-back fields are
+// ignored when one is set.
 var (
 	readbackFields              = []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
 	programmableHandshakeFields = handshake.FieldNames
 )
 
+// readbackConfigFields declares the read-back's fields. They declare no
+// Default, so the output can tell a field the user wrote from one it fills
+// in; the constructor supplies the defaults.
+func readbackConfigFields() []*service.ConfigField {
+	return []*service.ConfigField{
+		service.NewBoolField("enabled").
+			Description(fmt.Sprintf("Whether to read each node back after writing and compare the value. Default: %t. Ignored when script is set.", defaultReadbackEnabled)).
+			Optional(),
+		service.NewIntField("readbackTimeoutMs").
+			Description(fmt.Sprintf("How long to wait for the server to show the written value, in milliseconds. Default: %d. Ignored when script is set.", defaultReadbackTimeoutMs)).
+			Optional(),
+		service.NewIntField("maxWriteAttempts").
+			Description(fmt.Sprintf("How many times to write if the write or its read-back fails. Default: %d. Ignored when script is set.", defaultMaxWriteAttempts)).
+			Optional(),
+		service.NewIntField("timeBetweenRetriesMs").
+			Description(fmt.Sprintf("The delay between two write attempts, in milliseconds. Default: %d. Ignored when script is set.", defaultTimeBetweenRetriesMs)).
+			Optional(),
+	}
+}
+
 // The config refusals that both the lint rules and newOPCUAOutput report, as
 // format strings. newOPCUAOutput formats them with fmt.Errorf; the lint rules
 // embed each as a Bloblang string literal and call its .format method, which
 // formats with Go's fmt verbs too. So the two texts cannot drift.
-
-// bothBlocksFormat refuses a config that sets a readback and a handshake
-// field. Its arguments are the readback field, the handshake field, and the
-// lists of both blocks' fields.
-const bothBlocksFormat = "the config sets both the deprecated read-back field readback.%s and the programmable handshake field handshake.%s: " +
-	"configure either the deprecated read-back (%s) or the programmable handshake (%s), not both"
-
-// movedFormat refuses a read-back field under the handshake key, where the
-// fields lived before they moved into their own block. Its argument is the
-// field, passed twice.
-const movedFormat = "the handshake block sets the read-back field %s: " +
-	"the read-back fields live in the readback block, so write readback.%s instead"
 
 // noScriptFormat refuses a handshake block that sets a programmable field,
 // its argument, but no script.
@@ -168,48 +151,36 @@ func bloblangList(names []string) string {
 	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
-// handshakeBlockLint refuses a handshake block that sets a read-back field,
-// which moved to the readback block, or a programmable field without the
-// script, wherever the config is linted. The upper-case words are Go values,
-// replaced by Bloblang literals before the rule is compiled.
+// handshakeBlockLint refuses a handshake block that sets a programmable
+// field without the script, wherever the config is linted. The upper-case
+// words are Go values, replaced by Bloblang literals before the rule is
+// compiled.
 var handshakeBlockLint = strings.NewReplacer(
-	"READBACK_FIELDS", bloblangList(readbackFields),
 	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
 	"SCRIPT_FIELD", strconv.Quote(handshake.FieldScript),
-	"MOVED_FORMAT", strconv.Quote(movedFormat),
 	"NO_SCRIPT_FORMAT", strconv.Quote(noScriptFormat),
 ).Replace(`let obj = if this.type() == "object" { this } else { {} }
 let keys = $obj.keys()
-let moved = READBACK_FIELDS.filter(f -> $keys.contains(f))
 let programmable = PROGRAMMABLE_FIELDS.filter(f -> $keys.contains(f))
-root = if $moved.length() > 0 {
-	MOVED_FORMAT.format($moved.index(0), $moved.index(0))
-} else if $programmable.length() > 0 && !$keys.contains(SCRIPT_FIELD) {
+root = if $programmable.length() > 0 && !$keys.contains(SCRIPT_FIELD) {
 	NO_SCRIPT_FORMAT.format($programmable.index(0))
 } else {
 	deleted()
 }`)
 
-// outputConflictLint refuses a config that sets a readback field together
-// with a handshake field, because the script performs the writes and the
-// read-back would have nothing to verify; nodeMappings together with a
-// handshake field, for the same reason; and a config that sets none of them,
-// because then nothing is written. It counts only a non-empty nodeMappings
-// list, as the constructor does. The upper-case words are replaced as in
-// handshakeBlockLint.
+// outputConflictLint refuses a config that sets nodeMappings together with
+// a programmable handshake field, because the script performs the writes,
+// and a config that sets neither, because then nothing is written. It counts
+// only a non-empty nodeMappings list, as the constructor does. The
+// upper-case words are replaced as in handshakeBlockLint.
 var outputConflictLint = strings.NewReplacer(
 	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
-	"READBACK_FIELDS", bloblangList(readbackFields),
-	"BOTH_BLOCKS_FORMAT", strconv.Quote(bothBlocksFormat),
 	"NODE_MAPPINGS_FORMAT", strconv.Quote(nodeMappingsWithHandshakeFormat),
 	"NO_WRITES_MESSAGE", strconv.Quote(noWritesMessage),
 ).Replace(`let obj = if this.type() == "object" { this } else { {} }
 let mappings = if $obj.nodeMappings.type() == "array" { $obj.nodeMappings.length() } else { 0 }
 let programmable = PROGRAMMABLE_FIELDS.filter(f -> $obj.exists("handshake." + f))
-let readback = READBACK_FIELDS.filter(f -> $obj.exists("readback." + f))
-root = if $readback.length() > 0 && $programmable.length() > 0 {
-	BOTH_BLOCKS_FORMAT.format($readback.index(0), $programmable.index(0), READBACK_FIELDS.join(", "), PROGRAMMABLE_FIELDS.join(", "))
-} else if $mappings > 0 && $programmable.length() > 0 {
+root = if $mappings > 0 && $programmable.length() > 0 {
 	NODE_MAPPINGS_FORMAT.format($programmable.index(0))
 } else if $mappings == 0 && $programmable.length() == 0 {
 	NO_WRITES_MESSAGE
@@ -219,12 +190,21 @@ root = if $readback.length() > 0 && $programmable.length() > 0 {
 
 // firstFieldPresent returns the first of fields the config sets explicitly.
 func firstFieldPresent(conf *service.ParsedConfig, fields []string) string {
-	for _, f := range fields {
-		if conf.Contains(f) {
-			return f
-		}
+	if present := fieldsPresent(conf, fields); len(present) > 0 {
+		return present[0]
 	}
 	return ""
+}
+
+// fieldsPresent returns the fields the config sets explicitly, in order.
+func fieldsPresent(conf *service.ParsedConfig, fields []string) []string {
+	var present []string
+	for _, f := range fields {
+		if conf.Contains(f) {
+			present = append(present, f)
+		}
+	}
+	return present
 }
 
 // newOPCUAOutput creates a new OPC UA output based on the provided configuration
@@ -235,22 +215,7 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 	}
 
 	handshakeConf := conf.Namespace("handshake")
-	// A read-back field under the handshake key, where it lived before it
-	// moved into its own block, is refused rather than dropped: dropping it
-	// would silently turn the read-back, on by default, back on.
-	if moved := firstFieldPresent(handshakeConf, readbackFields); moved != "" {
-		return nil, fmt.Errorf(movedFormat, moved, moved)
-	}
 	programmableField := firstFieldPresent(handshakeConf, programmableHandshakeFields)
-	readbackField := firstFieldPresent(conf.Namespace("readback"), readbackFields)
-	// The two blocks cannot share a config: the script performs the writes,
-	// so the read-back would have nothing to verify. The conflict is named
-	// before the missing script, so a config that sets both shapes hears
-	// about the conflict, not about a script it never meant to write.
-	if programmableField != "" && readbackField != "" {
-		return nil, fmt.Errorf(bothBlocksFormat, readbackField, programmableField,
-			strings.Join(readbackFields, ", "), strings.Join(programmableHandshakeFields, ", "))
-	}
 	if programmableField != "" && !handshakeConf.Contains(handshake.FieldScript) {
 		return nil, fmt.Errorf(noScriptFormat, programmableField)
 	}
@@ -264,15 +229,22 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 		if output.handshakeEngine, err = buildHandshakeEngine(handshakeConf, conn); err != nil {
 			return nil, err
 		}
+		// A script turns the read-back off. Its fields are ignored rather
+		// than refused, so a config that carried them before the script was
+		// added keeps starting; the warning says they have no effect.
+		if ignored := fieldsPresent(handshakeConf, readbackFields); len(ignored) > 0 {
+			mgr.Logger().Warnf("handshake.script is set, so the read-back is off and these fields are ignored: %s",
+				"handshake."+strings.Join(ignored, ", handshake."))
+		}
 		return output, nil
 	}
-	if err = output.parseDeprecatedReadback(conf.Namespace("readback")); err != nil {
+	if err = output.parseReadback(handshakeConf); err != nil {
 		return nil, err
 	}
 	return output, nil
 }
 
-// parseNodeMappings reads nodeMappings: required on the deprecated path and
+// parseNodeMappings reads nodeMappings: required on the read-back path and
 // refused on the programmable one, because there the script performs the
 // writes. programmableField is the first handshake field the config sets.
 func parseNodeMappings(conf *service.ParsedConfig, programmableField string) ([]NodeMapping, error) {
@@ -370,10 +342,10 @@ func buildHandshakeEngine(handshakeConf *service.ParsedConfig, conn *OPCUAConnec
 	return engine, nil
 }
 
-// parseDeprecatedReadback reads the deprecated read-back's fields from the
-// readback block, with their defaults for the ones the config omits, and
-// refuses numbers that cannot work.
-func (o *OPCUAOutput) parseDeprecatedReadback(readbackConf *service.ParsedConfig) error {
+// parseReadback reads the read-back's fields from the handshake block, with
+// their defaults for the ones the config omits, and refuses numbers that
+// cannot work.
+func (o *OPCUAOutput) parseReadback(readbackConf *service.ParsedConfig) error {
 	var err error
 	if o.ReadbackEnabled, err = optionalField(readbackConf, "enabled", defaultReadbackEnabled, (*service.ParsedConfig).FieldBool); err != nil {
 		return err
@@ -391,32 +363,31 @@ func (o *OPCUAOutput) parseDeprecatedReadback(readbackConf *service.ParsedConfig
 	// verifyWrite builds its context with exactly this timeout, so a zero
 	// one fails every read-back and the message is retried forever. The
 	// timeout is read only when the read-back is enabled, so a disabled one
-	// keeps accepting any value, as it did before these checks existed.
+	// accepts any value.
 	if o.ReadbackEnabled {
 		if o.ReadbackTimeoutMs < 1 {
-			return fmt.Errorf("readback.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
+			return fmt.Errorf("handshake.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
 				"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
 		}
-		if err = handshake.CheckMaxMillis("readback.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
+		if err = handshake.CheckMaxMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
 			return err
 		}
 	}
 	// Write's retry loop runs MaxWriteAttempts times, so below 1 it writes
 	// nothing and reports every message delivered.
 	if o.MaxWriteAttempts < 1 {
-		return fmt.Errorf("readback.maxWriteAttempts is %d: it must be at least 1, or nothing is ever written "+
+		return fmt.Errorf("handshake.maxWriteAttempts is %d: it must be at least 1, or nothing is ever written "+
 			"and every message is reported as delivered", o.MaxWriteAttempts)
 	}
 	// The delay is waited only between two attempts, so with a single attempt
-	// it is never read and, like a disabled read-back's timeout, not checked:
-	// such a config was accepted before these checks existed, and still is.
+	// it is never read and, like a disabled read-back's timeout, not checked.
 	if o.MaxWriteAttempts == 1 {
 		return nil
 	}
 	if o.TimeBetweenRetriesMs < 0 {
-		return fmt.Errorf("readback.timeBetweenRetriesMs is %d: a delay cannot be negative", o.TimeBetweenRetriesMs)
+		return fmt.Errorf("handshake.timeBetweenRetriesMs is %d: a delay cannot be negative", o.TimeBetweenRetriesMs)
 	}
-	return handshake.CheckMaxMillis("readback.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
+	return handshake.CheckMaxMillis("handshake.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
 }
 
 // optionalField reads the field name of conf with read, a ParsedConfig getter
@@ -439,7 +410,7 @@ func (o *OPCUAOutput) Connect(ctx context.Context) error {
 }
 
 // Close releases the programmable handshake engine, then the connection. On
-// the deprecated path there is no engine and this is the connection's own
+// the read-back path there is no engine and this is the connection's own
 // Close.
 func (o *OPCUAOutput) Close(ctx context.Context) error {
 	if o.handshakeEngine != nil {
@@ -464,7 +435,7 @@ func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 	}
 
 	// The programmable handshake runs the message's procedure against the
-	// machine; the deprecated path, below, writes the node mappings.
+	// machine; the read-back path, below, writes the node mappings.
 	if o.handshakeEngine != nil {
 		return o.runHandshake(ctx, msg)
 	}

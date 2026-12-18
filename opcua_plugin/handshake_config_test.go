@@ -15,6 +15,7 @@
 package opcua_plugin
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +25,10 @@ import (
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
 
-// These are the deprecation-path tests: the deprecated read-back fields
-// live in their own `readback` block next to the programmable `handshake`
-// block, a config that sets both is refused, and a config that sets only
-// the readback fields keeps the deprecated read-back's behavior and
-// defaults.
+// These are the config-shape tests: the read-back fields and the
+// programmable fields share the handshake block, a config without a script
+// keeps the read-back with its defaults, and a script turns the read-back
+// off, so its fields are ignored.
 
 // parseOutputForTest runs one output config through the same parse the
 // stream builder performs, and returns the constructed output.
@@ -41,26 +41,34 @@ func parseOutputForTest(t *testing.T, yamlConfig string) (*OPCUAOutput, error) {
 	return newOPCUAOutput(conf, service.MockResources())
 }
 
-// readbackYAML is a config that sets only the deprecated read-back fields.
+// mockResourcesLoggingTo returns resources whose logger writes to logs, so a
+// test can read what the constructor warned about.
+func mockResourcesLoggingTo(t *testing.T, logs *strings.Builder) *service.Resources {
+	t.Helper()
+	logger := service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(logs, nil)))
+	return service.MockResources(service.MockResourcesOptUseLogger(logger))
+}
+
+// readbackYAML is a config that sets only the read-back fields.
 const readbackYAML = `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: true
   readbackTimeoutMs: 3000
   maxWriteAttempts: 3
   timeBetweenRetriesMs: 500
 `
 
-// A config with only the readback fields parses into the deprecated read-back's
-// fields, unchanged.
-func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) {
+// A config with only the read-back fields parses into the read-back's
+// fields, unchanged. This is the shape every config had before the script.
+func TestHandshakeConfig_ReadBackFieldsConfigureTheReadBack(t *testing.T) {
 	output, err := parseOutputForTest(t, readbackYAML)
 	if err != nil {
-		t.Fatalf("a config with only the deprecated fields must still parse: %v", err)
+		t.Fatalf("a config with only the read-back fields must parse: %v", err)
 	}
 	if !output.ReadbackEnabled {
 		t.Error("ReadbackEnabled: got false, want true")
@@ -75,23 +83,23 @@ func TestHandshakeConfig_DeprecatedFieldsOnlyConfigureTheReadBack(t *testing.T) 
 		t.Errorf("TimeBetweenRetriesMs: got %d, want 500", output.TimeBetweenRetriesMs)
 	}
 	if output.handshakeEngine != nil {
-		t.Error("the deprecated fields must not build a programmable engine")
+		t.Error("the read-back fields must not build a programmable engine")
 	}
 }
 
-// A partial readback config gets the deprecated defaults for the fields it omits.
-func TestHandshakeConfig_PartialDeprecatedFieldsGetTheDeprecatedDefaults(t *testing.T) {
+// A partial read-back config gets the defaults for the fields it omits.
+func TestHandshakeConfig_PartialReadBackFieldsGetTheDefaults(t *testing.T) {
 	output, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: false
 `)
 	if err != nil {
-		t.Fatalf("partial deprecated config must parse: %v", err)
+		t.Fatalf("partial read-back config must parse: %v", err)
 	}
 	if output.ReadbackEnabled {
 		t.Error("ReadbackEnabled: got true, want false")
@@ -107,25 +115,16 @@ readback:
 	}
 }
 
-// A config with no readback block at all gets the deprecated defaults, and
-// so does an empty one; an empty handshake block is just a config that
-// wrote no programmable field, which is the same thing.
-func TestHandshakeConfig_NoReadbackBlockGetsTheDeprecatedDefaults(t *testing.T) {
+// A config with no handshake block gets the read-back with its defaults, and
+// so does an empty one.
+func TestHandshakeConfig_NoHandshakeBlockGetsTheReadBackDefaults(t *testing.T) {
 	for name, yamlConfig := range map[string]string{
-		"no readback block": `
+		"no handshake block": `
 endpoint: "opc.tcp://localhost:4840"
 nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-`,
-		"empty readback block": `
-endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-readback: {}
 `,
 		"empty handshake block": `
 endpoint: "opc.tcp://localhost:4840"
@@ -154,7 +153,7 @@ handshake: {}
 				t.Errorf("TimeBetweenRetriesMs: got %d, want 1000", output.TimeBetweenRetriesMs)
 			}
 			if output.handshakeEngine != nil {
-				t.Error("no engine may be built for the deprecated shape")
+				t.Error("no engine may be built without a script")
 			}
 		})
 	}
@@ -211,104 +210,61 @@ handshake:
 	defer output.handshakeEngine.Close()
 }
 
-// A config that sets a readback field and a handshake field is refused, and
-// the error names the two that conflict, with their blocks.
-func TestHandshakeConfig_DeprecatedAndProgrammableFieldsConflict(t *testing.T) {
-	_, err := parseOutputForTest(t, `
+// A script turns the read-back off. A config that also sets read-back
+// fields still starts, builds the engine, ignores the fields and says so in
+// one warning that names them. This is the config an existing bridge gets
+// when a script is added to it, for example in the Management Console,
+// whose form writes the read-back fields with their defaults.
+func TestHandshakeConfig_AScriptIgnoresTheReadBackFields(t *testing.T) {
+	conf, err := opcuaOutputConfig().ParseYAML(`
 endpoint: "opc.tcp://localhost:4840"
-readback:
-  enabled: true
-  readbackTimeoutMs: 2000
 handshake:
+  enabled: true
+  readbackTimeoutMs: 3000
+  maxWriteAttempts: 0
+  timeBetweenRetriesMs: 500
   script: |
     return opcua.success({});
-`)
-	if err == nil {
-		t.Fatal("a config that sets both blocks must be refused")
+`, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, want := range []string{"readback.enabled", "handshake.script"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the error must name the conflicting field %q: %v", want, err)
+	logs := &strings.Builder{}
+	mgr := mockResourcesLoggingTo(t, logs)
+	output, err := newOPCUAOutput(conf, mgr)
+	if err != nil {
+		t.Fatalf("a script next to read-back fields must start, the fields ignored: %v", err)
+	}
+	if output.handshakeEngine == nil {
+		t.Fatal("the script must build the engine")
+	}
+	defer output.handshakeEngine.Close()
+	if output.ReadbackEnabled || output.MaxWriteAttempts != 0 {
+		t.Errorf("the read-back fields must not be read when a script is set: enabled=%t attempts=%d",
+			output.ReadbackEnabled, output.MaxWriteAttempts)
+	}
+	got := logs.String()
+	for _, want := range []string{"read-back is off", "handshake.enabled", "handshake.readbackTimeoutMs", "handshake.maxWriteAttempts", "handshake.timeBetweenRetriesMs"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the warning must say %q, got: %s", want, got)
 		}
 	}
 }
 
-// Every readback field conflicts with every handshake field, and each pair
-// is named.
-func TestHandshakeConfig_EveryDeprecatedFieldConflictsWithEveryProgrammableOne(t *testing.T) {
-	// One type-valid value per field, so the pair is refused for the
-	// conflict, not for its shape.
-	values := map[string]string{
-		"enabled":               "true",
-		"readbackTimeoutMs":     "2000",
-		"maxWriteAttempts":      "1",
-		"timeBetweenRetriesMs":  "1000",
-		"script":                "\"return opcua.success({});\"",
-		"onSuccess":             "''",
-		"onError":               "''",
-		"maxScriptRuntimeMs":    "1000",
-		"maxOnSuccessRuntimeMs": "1000",
-		"maxOnErrorRuntimeMs":   "1000",
+// A script without read-back fields logs no warning about them.
+func TestHandshakeConfig_AScriptAloneLogsNoReadBackWarning(t *testing.T) {
+	conf, err := opcuaOutputConfig().ParseYAML(programmableHandshakeYAML, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	deprecatedFields := []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
-	programmableFields := []string{"script", "onSuccess", "onError", "maxScriptRuntimeMs", "maxOnSuccessRuntimeMs", "maxOnErrorRuntimeMs"}
-	for _, deprecated := range deprecatedFields {
-		for _, field := range programmableFields {
-			yamlConfig := `
-endpoint: "opc.tcp://localhost:4840"
-readback:
-  ` + deprecated + `: ` + values[deprecated] + `
-handshake:
-  ` + field + `: ` + values[field] + `
-`
-			_, err := parseOutputForTest(t, yamlConfig)
-			if err == nil {
-				t.Errorf("readback.%s with handshake.%s must be refused", deprecated, field)
-				continue
-			}
-			if !strings.Contains(err.Error(), "readback."+deprecated) || !strings.Contains(err.Error(), "handshake."+field) {
-				t.Errorf("the error must name both readback.%s and handshake.%s: %v", deprecated, field, err)
-			}
-		}
+	logs := &strings.Builder{}
+	output, err := newOPCUAOutput(conf, mockResourcesLoggingTo(t, logs))
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// A read-back field still written under the handshake key, where it lived
-// before the blocks split, is refused with the field's new home rather than
-// dropped: dropping it would silently turn the read-back, on by default,
-// back on.
-func TestHandshakeConfig_AReadBackFieldUnderHandshakeNamesItsNewHome(t *testing.T) {
-	for name, yamlConfig := range map[string]string{
-		"enabled": `
-endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
-  enabled: false
-`,
-		"maxWriteAttempts": `
-endpoint: "opc.tcp://localhost:4840"
-nodeMappings:
-  - nodeId: "ns=2;s=Setpoint"
-    valueFrom: "value"
-    dataType: "Int32"
-handshake:
-  maxWriteAttempts: 3
-`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := parseOutputForTest(t, yamlConfig)
-			if err == nil {
-				t.Fatal("a read-back field under handshake must be refused, not dropped")
-			}
-			for _, want := range []string{"readback", name} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("the error must say %q: %v", want, err)
-				}
-			}
-		})
+	defer output.handshakeEngine.Close()
+	if strings.Contains(logs.String(), "read-back is off") {
+		t.Errorf("no read-back field is set, so there is nothing to warn about: %s", logs.String())
 	}
 }
 
@@ -358,7 +314,7 @@ handshake:
 	}
 }
 
-// The node mappings are the deprecated fixed write; the script replaces them,
+// The node mappings are the read-back path's fixed write; the script replaces them,
 // so the two cannot be combined.
 func TestHandshakeConfig_ProgrammablePathRefusesNodeMappings(t *testing.T) {
 	_, err := parseOutputForTest(t, `
@@ -381,15 +337,15 @@ handshake:
 	}
 }
 
-// The deprecated path still requires the node mappings, as it always did.
-func TestHandshakeConfig_DeprecatedPathStillRequiresNodeMappings(t *testing.T) {
+// The read-back path still requires the node mappings, as it always did.
+func TestHandshakeConfig_ReadBackPathStillRequiresNodeMappings(t *testing.T) {
 	_, err := parseOutputForTest(t, `
 endpoint: "opc.tcp://localhost:4840"
-readback:
+handshake:
   enabled: true
 `)
 	if err == nil {
-		t.Fatal("the deprecated path without nodeMappings must be refused")
+		t.Fatal("the read-back path without nodeMappings must be refused")
 	}
 	if !strings.Contains(err.Error(), "node mapping") {
 		t.Errorf("the error must still speak of node mappings: %v", err)
@@ -463,11 +419,10 @@ handshake:
 // The same four configs through the stream builder, which is the deploy-time
 // path a user's config actually takes.
 func TestHandshakeConfig_StreamBuilder(t *testing.T) {
-	bothBlocks := `
+	both := `
 endpoint: "opc.tcp://localhost:4840"
-readback:
-  enabled: true
 handshake:
+  enabled: true
   script: |
     return opcua.success({});
 `
@@ -476,9 +431,9 @@ handshake:
 		yaml    string
 		wantErr bool
 	}{
-		{name: "only readback fields builds", yaml: readbackYAML},
+		{name: "only read-back fields builds", yaml: readbackYAML},
 		{name: "only programmable fields builds", yaml: programmableHandshakeYAML},
-		{name: "both is refused", yaml: bothBlocks, wantErr: true},
+		{name: "both builds, the read-back fields ignored", yaml: both},
 		{
 			name: "neither builds",
 			yaml: `
@@ -536,7 +491,7 @@ func indentForBuilder(yamlConfig string) string {
 	return strings.Join(lines, "\n")
 }
 
-// The deprecated read-back path's numbers are refused when they cannot work.
+// The read-back's numbers are refused when they cannot work.
 //
 // maxWriteAttempts is the one that matters. The write loop is
 // `for attempt := 1; attempt <= MaxWriteAttempts`, so zero or less runs it
@@ -544,7 +499,7 @@ func indentForBuilder(yamlConfig string) string {
 // nil, and Write returns success for every message. The read-back is inside
 // the same loop, so it does not run either. A single unchecked integer
 // turned the output into a silent acknowledger.
-func TestDeprecatedHandshake_RefusesNumbersThatCannotWork(t *testing.T) {
+func TestReadBack_RefusesNumbersThatCannotWork(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, says string
 	}{
@@ -579,7 +534,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: true
   `+tc.yaml+`
 `)
@@ -593,7 +548,7 @@ readback:
 	}
 }
 
-// The deprecated read-back's own numbers, checked at the one moment the
+// The read-back's own numbers, checked at the one moment the
 // mistake is still cheap.
 //
 // An hour is not a long wait, it is a wrong one, a unit mistake far more
@@ -601,7 +556,7 @@ readback:
 // timeout is refused too: verifyWrite builds its context with exactly this
 // number, so the read would be dead on arrival and every message retried
 // forever.
-func TestHandshakeConfig_TheDeprecatedNumbersAreBounded(t *testing.T) {
+func TestHandshakeConfig_TheReadBackNumbersAreBounded(t *testing.T) {
 	config := func(field, value string) string {
 		return `
 endpoint: "opc.tcp://localhost:4840"
@@ -609,7 +564,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: true
   ` + field + `: ` + value + `
 `
@@ -628,7 +583,7 @@ readback:
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseOutputForTest(t, config(tc.field, tc.value))
 			if err == nil {
-				t.Fatalf("readback.%s: %s was accepted", tc.field, tc.value)
+				t.Fatalf("handshake.%s: %s was accepted", tc.field, tc.value)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("refused for the wrong reason: %v", err)
@@ -640,7 +595,7 @@ readback:
 	// boundary is the rule and not an off-by-one.
 	for _, field := range []string{"readbackTimeoutMs", "timeBetweenRetriesMs"} {
 		if _, err := parseOutputForTest(t, config(field, "3600000")); err != nil {
-			t.Errorf("readback.%s: exactly the limit must be allowed, got %v", field, err)
+			t.Errorf("handshake.%s: exactly the limit must be allowed, got %v", field, err)
 		}
 	}
 }
@@ -657,7 +612,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: false
   readbackTimeoutMs: `+value+`
 `)
@@ -682,7 +637,7 @@ nodeMappings:
   - nodeId: "ns=2;s=Setpoint"
     valueFrom: "value"
     dataType: "Int32"
-readback:
+handshake:
   enabled: false
   maxWriteAttempts: 1
   timeBetweenRetriesMs: `+value+`

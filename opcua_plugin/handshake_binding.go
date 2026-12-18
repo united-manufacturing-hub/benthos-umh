@@ -920,7 +920,7 @@ type uaType struct {
 }
 
 // uaTypes are the types the binding converts, in TypeID order. The
-// nodeMappings of the deprecated path accept the same names, but convert with
+// nodeMappings of the read-back path accept the same names, but convert with
 // their own convertToVariant: a type added here is also accepted in
 // nodeMappings, so convertToVariant must support it too.
 // TestSupportedDataTypeNames_ArePinned fails until both are updated.
@@ -1220,7 +1220,7 @@ func float64Value(value any) (float64, error) {
 }
 
 // dateTimeFormats are the formats a DateTime may arrive in, the same ones the
-// deprecated path accepts.
+// read-back path accepts.
 var dateTimeFormats = []string{
 	time.RFC3339,
 	time.RFC3339Nano,
