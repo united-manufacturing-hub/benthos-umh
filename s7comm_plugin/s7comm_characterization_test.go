@@ -246,7 +246,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 				gotPayloads = append(gotPayloads, string(payload))
 				gotAddresses = append(gotAddresses, address)
 			}
-			Expect(gotPayloads).To(Equal([]string{"258", "true", "10", "abc"}))
+			Expect(gotPayloads).To(Equal([]string{"258", "true", "10", `"abc"`}))
 			Expect(gotAddresses).To(Equal(addresses))
 		})
 

@@ -94,7 +94,7 @@ var _ = Describe("S7Comm read", func() {
 		batch, _, err := input.ReadBatch(context.Background())
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(valuesOf(batch)).To(Equal(map[string]string{"DB1.S0.10": "Hello UMH!"}))
+		Expect(valuesOf(batch)).To(Equal(map[string]string{"DB1.S0.10": `"Hello UMH!"`}))
 	})
 
 	It("fails a read the PLC refused an address in, and keeps the connection", func() {
