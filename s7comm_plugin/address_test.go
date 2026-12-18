@@ -77,7 +77,7 @@ var _ = Describe("Siemens addresses", func() {
 		},
 		Entry("a leading percent sign from TIA Portal", "%DB5.DBW2", "remove the %"),
 		Entry("a colon with nothing after it", "DB5.DBW2:", "nothing after the colon"),
-		Entry("a counter, left out until its BCD coding is verified", "C5", "use the old format C.W5"),
+		Entry("a counter, left out until its BCD coding is verified", "C5", "use the old format C.W5 with compatibility.correct_counter_timer_reads: true"),
 		Entry("a timer as a type other than Word or S5Time", "T3:type=Int", "a timer is read as a Word or with type=S5Time"),
 		Entry("lowercase letters in the old format, which takes capitals only", "db1.w0", "nor an address in the old format"),
 		Entry("a percent sign on a merker", "%MW12", "remove the %"),
@@ -180,6 +180,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("output real", "PA.R4", `use "QD4:type=Real"`),
 		Entry("counter, which has no unified address yet", "C.W0", `"C.W0" uses the old format`),
 		Entry("timer", "T.W3", `use "T3"`),
+		Entry("timer, which reads another timer without the flag", "T.W3", `Unless compatibility.correct_counter_timer_reads is true, "T.W3" reads timer 24, so "T3" reads a different timer`),
 		Entry("a block number on a non-DB area, which is ignored", "PE1.X0.1", `use "I0.1"`),
 	)
 
@@ -203,6 +204,16 @@ var _ = Describe("Siemens addresses", func() {
 		_, err := parseAddresses([]string{"DB1.DBW0", "MW2", "DB1.DBW0:type=Int"})
 
 		Expect(err).To(MatchError(`addresses "DB1.DBW0" and "DB1.DBW0:type=Int" read DB1.DBW0 as Word and as Int, and both would send s7_address "DB1.DBW0": keep one of them`))
+	})
+
+	It("names no other timer for timer 0, which reads the same timer either way", func() {
+		Expect(deprecatedAddressNotice("T.W0")).NotTo(ContainSubstring("different timer"))
+	})
+
+	It("refuses one location read with two lengths, which would send two values under one s7_address", func() {
+		_, err := parseAddresses([]string{"DB1.DBB0:type=String[1]", "DB1.DBB0:type=String[3]"})
+
+		Expect(err).To(MatchError(`addresses "DB1.DBB0:type=String[1]" and "DB1.DBB0:type=String[3]" read DB1.DBB0 with two lengths, and both would send s7_address "DB1.DBB0": keep one of them`))
 	})
 
 	It("refuses the same address twice, in any case", func() {

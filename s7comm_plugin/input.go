@@ -89,6 +89,11 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if i < j && a.location == b.location && a.kind != b.kind {
 				return nil, fmt.Errorf("addresses %q and %q read %s as %s and as %s, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.kind, b.kind, a.location)
 			}
+			// DB1.DBB0:type=String[1] and DB1.DBB0:type=String[3] read two
+			// lengths and would send one s7_address with two values.
+			if i < j && a.location == b.location && a.kind == b.kind && !a.item.sameRead(b.item) {
+				return nil, fmt.Errorf("addresses %q and %q read %s with two lengths, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.location)
+			}
 		}
 	}
 
