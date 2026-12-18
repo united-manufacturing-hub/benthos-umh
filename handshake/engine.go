@@ -366,7 +366,7 @@ func New[UnifiedAddress any](
 	// wait_until pauses this long when a call sets no pollMs: the documented
 	// default when the config sets none, and never below minPollInterval.
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = DefaultPollInterval
+		cfg.PollInterval = defaultPollInterval
 	}
 	cfg.PollInterval = max(cfg.PollInterval, minPollInterval)
 	return &Engine[UnifiedAddress]{bind: p, cfg: cfg, ns: ns, blocks: blocks}, nil

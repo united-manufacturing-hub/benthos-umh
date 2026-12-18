@@ -597,7 +597,7 @@ func TestFault_AFlagThatFlaps(t *testing.T) {
 // outcomeIs reads the outcome class off the error the output hands the flow.
 //
 // It matches the prefix, not the whole string. The text of a
-// handshake.OutcomeError starts with the class ("handshake ended transient:
+// outcomeError starts with the class ("handshake ended transient:
 // ..."), and everything after it is the fault's detail, which the script
 // partly writes. Matching anywhere in the string would let a run that ended
 // transient satisfy a "persistent" assertion whenever the detail contained

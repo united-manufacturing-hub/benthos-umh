@@ -15,7 +15,9 @@
 package opcua_plugin
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -229,5 +231,52 @@ endpoint: "opc.tcp://localhost:4840"
 				t.Errorf("the lint error must carry the constructor's text\n lint:        %v\n constructor: %v", lintErr, constructorErr)
 			}
 		})
+	}
+}
+
+// programmableHandshakeFields is a copy of the names handshake.ConfigFields
+// declares, because the handshake package keeps them unexported. This test
+// reads the declared names from the opcua output's own spec, so a field
+// added to or renamed in ConfigFields fails here until the copy follows.
+func TestProgrammableHandshakeFields_MatchTheDeclaredFields(t *testing.T) {
+	var spec []byte
+	service.GlobalEnvironment().WalkOutputs(func(name string, view *service.ConfigView) {
+		if name != "opcua" {
+			return
+		}
+		var err error
+		if spec, err = view.FormatJSON(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if spec == nil {
+		t.Fatal("the opcua output is not registered")
+	}
+	var doc struct {
+		Config struct {
+			Children []struct {
+				Name     string `json:"name"`
+				Children []struct {
+					Name string `json:"name"`
+				} `json:"children"`
+			} `json:"children"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(spec, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var declared []string
+	for _, field := range doc.Config.Children {
+		if field.Name != "handshake" {
+			continue
+		}
+		for _, child := range field.Children {
+			if !slices.Contains(readbackFields, child.Name) {
+				declared = append(declared, child.Name)
+			}
+		}
+	}
+	if !slices.Equal(declared, programmableHandshakeFields) {
+		t.Errorf("handshake.ConfigFields declares %v, programmableHandshakeFields lists %v", declared, programmableHandshakeFields)
 	}
 }

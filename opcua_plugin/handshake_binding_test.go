@@ -1699,7 +1699,7 @@ func TestBinding_ErrorsNameTheOperationAddressAndReason(t *testing.T) {
 func TestBinding_StatusSurvivesTheWrapping(t *testing.T) {
 	b := newTestBinding(&fakeMachine{writeFn: writeStatus(ua.StatusBadTypeMismatch)})
 	writeErr := b.Write(context.Background(), mustAddress("ns=2;s=Setpoint", "Int32", ""), int64(1))
-	var err error = &handshake.OutcomeError{
+	var err error = &outcomeError{
 		Outcome: handshake.Persistent,
 		Err:     fmt.Errorf("write ns=2;s=Setpoint (Int32) failed: %w", writeErr),
 	}

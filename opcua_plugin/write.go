@@ -106,10 +106,17 @@ func opcuaOutputConfig() *service.ConfigSpec {
 // The read-back fields and the programmable fields, both in the handshake
 // block. A script turns the read-back off, so the read-back fields are
 // ignored when one is set.
+// programmableHandshakeFields are the names handshake.ConfigFields declares;
+// TestProgrammableHandshakeFields_MatchTheDeclaredFields keeps the two lists
+// equal.
 var (
 	readbackFields              = []string{"enabled", "readbackTimeoutMs", "maxWriteAttempts", "timeBetweenRetriesMs"}
-	programmableHandshakeFields = handshake.FieldNames
+	programmableHandshakeFields = []string{scriptField, "onSuccess", "onError", "maxScriptRuntimeMs", "maxOnSuccessRuntimeMs", "maxOnErrorRuntimeMs"}
 )
+
+// scriptField is the programmable handshake's script. Setting it switches
+// the output from the read-back to the programmable handshake.
+const scriptField = "script"
 
 // readbackConfigFields declares the read-back's fields. They declare no
 // Default, so the output can tell a field the user wrote from one it fills
@@ -166,7 +173,7 @@ func bloblangList(names []string) string {
 // compiled.
 var handshakeBlockLint = strings.NewReplacer(
 	"PROGRAMMABLE_FIELDS", bloblangList(programmableHandshakeFields),
-	"SCRIPT_FIELD", strconv.Quote(handshake.FieldScript),
+	"SCRIPT_FIELD", strconv.Quote(scriptField),
 	"NO_SCRIPT_FORMAT", strconv.Quote(noScriptFormat),
 ).Replace(`let obj = if this.type() == "object" { this } else { {} }
 let keys = $obj.keys()
@@ -225,7 +232,7 @@ func newOPCUAOutput(conf *service.ParsedConfig, mgr *service.Resources) (*OPCUAO
 
 	handshakeConf := conf.Namespace("handshake")
 	programmableField := firstFieldPresent(handshakeConf, programmableHandshakeFields)
-	if programmableField != "" && !handshakeConf.Contains(handshake.FieldScript) {
+	if programmableField != "" && !handshakeConf.Contains(scriptField) {
 		return nil, fmt.Errorf(noScriptFormat, programmableField)
 	}
 
@@ -378,7 +385,7 @@ func (o *OPCUAOutput) parseReadback(readbackConf *service.ParsedConfig) error {
 			return fmt.Errorf("handshake.readbackTimeoutMs is %d: it must be at least 1, or the read-back "+
 				"times out before it starts and no message is ever confirmed", o.ReadbackTimeoutMs)
 		}
-		if err = handshake.CheckMaxMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
+		if err = checkReadbackMillis("handshake.readbackTimeoutMs", o.ReadbackTimeoutMs); err != nil {
 			return err
 		}
 	}
@@ -396,7 +403,21 @@ func (o *OPCUAOutput) parseReadback(readbackConf *service.ParsedConfig) error {
 	if o.TimeBetweenRetriesMs < 0 {
 		return fmt.Errorf("handshake.timeBetweenRetriesMs is %d: a delay cannot be negative", o.TimeBetweenRetriesMs)
 	}
-	return handshake.CheckMaxMillis("handshake.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
+	return checkReadbackMillis("handshake.timeBetweenRetriesMs", o.TimeBetweenRetriesMs)
+}
+
+// maxReadbackMillis is the longest read-back timeout or retry delay, one
+// hour.
+const maxReadbackMillis = 3_600_000
+
+// checkReadbackMillis refuses a read-back millisecond value above one hour.
+// It names field as the user wrote it, and checks only the upper bound.
+func checkReadbackMillis(field string, ms int) error {
+	if ms > maxReadbackMillis {
+		return fmt.Errorf("%s is %d: at most %d (one hour) is allowed; check the units, this is milliseconds",
+			field, ms, maxReadbackMillis)
+	}
+	return nil
 }
 
 // optionalField reads the field name of conf with read, a ParsedConfig getter
@@ -625,20 +646,20 @@ var errOutputStopping = errors.New("the output is stopping")
 
 // runHandshake runs one message through the configured handshake script.
 // The output never retries a handshake itself: a run that did not deliver is
-// handed back as a *handshake.OutcomeError, whose text carries the class, and
+// handed back as a *outcomeError, whose text carries the class, and
 // the flow decides what to do with it. A delivered run adds the script's
 // result to the message's sync-response store, for a caller that reads one.
 func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) error {
 	content, err := msg.AsStructured()
 	if err != nil {
-		return &handshake.OutcomeError{
+		return &outcomeError{
 			Outcome: handshake.Persistent,
 			Err:     fmt.Errorf("the message is not JSON, so the script cannot see it: %w", err),
 		}
 	}
 	obj, ok := content.(map[string]any)
 	if !ok {
-		return &handshake.OutcomeError{
+		return &outcomeError{
 			Outcome: handshake.Persistent,
 			Err:     fmt.Errorf("the message is %T, not a JSON object, so the script cannot see it", content),
 		}
@@ -680,7 +701,7 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	}
 	if result.Outcome != handshake.Delivered {
 		logPanicStack(o.Log, result.Err)
-		return &handshake.OutcomeError{Outcome: result.Outcome, Err: result.Err, CleanupErr: result.CleanupErr}
+		return &outcomeError{Outcome: result.Outcome, Err: result.Err, CleanupErr: result.CleanupErr}
 	}
 	// The machine has the write request and acted on it. A cleanup that did
 	// not finish does not change that; the flow is told, not asked to run the

@@ -264,7 +264,7 @@ func TestRunHandshake_TransientIsHandedBack(t *testing.T) {
 	if err == nil {
 		t.Fatal("a transient run must be handed back as an error")
 	}
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Transient {
 		t.Errorf("the run must be handed back as a transient outcome: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
 	if err == nil {
 		t.Fatal("a persistent run must be handed back as an error")
 	}
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Persistent {
 		t.Errorf("the run must be handed back as a persistent outcome: %v", err)
 	}
@@ -371,7 +371,7 @@ func TestRunHandshake_AStopIsNotPersistent(t *testing.T) {
 	if err == nil {
 		t.Fatal("an interrupted run is not a delivery")
 	}
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if errors.As(err, &outcome) {
 		t.Errorf("an interrupted run must not carry a class, it ended %s: %v", outcome.Outcome, err)
 	}
@@ -396,7 +396,7 @@ func TestRunHandshake_AWriteThatNeverStartsIsHandedBackUnclassed(t *testing.T) {
 	if err == nil {
 		t.Fatal("a run that never started is not a delivery")
 	}
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if errors.As(err, &outcome) {
 		t.Errorf("a run that never started must not carry a class, it ended %s: %v", outcome.Outcome, err)
 	}
@@ -448,7 +448,7 @@ func TestRunHandshake_AStopDuringOnErrorKeepsThePersistentClass(t *testing.T) {
 		t.Fatal("onError never wrote, so the stop never arrived and the test proves nothing")
 	}
 	assertOutcome(t, err, "persistent")
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if !errors.As(err, &outcome) {
 		t.Errorf("the script's persistent ending must be handed back as an outcome: %v", err)
 	}
@@ -492,7 +492,7 @@ func TestRunHandshake_ACallerDeadlineDuringOnErrorKeepsThePersistentClass(t *tes
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatal("the caller's deadline never passed, so the test proves nothing")
 	}
-	var outcome *handshake.OutcomeError
+	var outcome *outcomeError
 	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Persistent {
 		t.Fatalf("the script's own deadline must keep the persistent class: %v", err)
 	}
