@@ -507,9 +507,3 @@ func (e *Engine[UnifiedAddress]) Close() error {
 	defer e.mu.Unlock()
 	return nil
 }
-
-// Closed reports whether Close has been called. A caller checks it to refuse
-// work before doing its own setup, such as connecting.
-func (e *Engine[UnifiedAddress]) Closed() bool {
-	return e.closed.Load()
-}

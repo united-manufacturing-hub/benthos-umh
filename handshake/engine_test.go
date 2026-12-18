@@ -1373,14 +1373,8 @@ func TestRun_AfterCloseIsRefused(t *testing.T) {
 		c.Script = `opcua.read({nodeId: "Ready"}); return opcua.success({});`
 		c.OnError = `opcua.write({nodeId: "Reset"}, true);`
 	})
-	if engine.Closed() {
-		t.Fatal("a new engine must not report closed")
-	}
 	if err := engine.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-	if !engine.Closed() {
-		t.Fatal("Closed must report true after Close")
 	}
 
 	res := engine.Run(t.Context(), map[string]any{})

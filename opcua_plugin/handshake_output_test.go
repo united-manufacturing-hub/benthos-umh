@@ -505,32 +505,48 @@ func TestRunHandshake_ACallerDeadlineDuringOnErrorKeepsThePersistentClass(t *tes
 }
 
 // After Close, a Write is refused instead of falling through to the
-// deprecated path, which would acknowledge the message without writing.
+// read-back path, which would acknowledge the message without writing. The
+// refusal is not service.ErrNotConnected, which would make Benthos call
+// Connect and open a session nothing closes.
 func TestWrite_AfterCloseIsRefused(t *testing.T) {
 	output := newHandshakeOutput(t, okMachine(), `return opcua.success({});`, "", "")
 	if err := output.Close(context.Background()); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	err := output.Write(context.Background(), service.NewMessage([]byte(`{}`)))
-	if err == nil {
-		t.Fatal("a Write after Close must not be acknowledged")
+	if !errors.Is(err, errOutputClosed) {
+		t.Fatalf("a Write after Close must report errOutputClosed, got %v", err)
 	}
-	if !errors.Is(err, service.ErrNotConnected) {
-		t.Errorf("a Write after Close must report service.ErrNotConnected, got %v", err)
+	if errors.Is(err, service.ErrNotConnected) {
+		t.Errorf("a Write after Close must not ask Benthos to reconnect: %v", err)
+	}
+}
+
+// After Close, Connect refuses before it dials, so nothing reopens a session.
+func TestConnect_AfterCloseIsRefused(t *testing.T) {
+	output := newHandshakeOutput(t, okMachine(), `return opcua.success({});`, "", "")
+	if err := output.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := output.Connect(context.Background()); !errors.Is(err, errOutputClosed) {
+		t.Errorf("a Connect after Close must report errOutputClosed, got %v", err)
+	}
+	if output.Client != nil {
+		t.Error("a Connect after Close must not open a client")
 	}
 }
 
 // A run that reaches a closed engine, such as one racing Close, is refused
 // the same way and touches nothing.
-func TestRunHandshake_AClosedEngineIsNotConnected(t *testing.T) {
+func TestRunHandshake_AClosedEngineIsRefused(t *testing.T) {
 	fake := okMachine()
 	output := newHandshakeOutput(t, fake, `opcua.read({ nodeId: "ns=2;s=Ready" }); return opcua.success({});`, "", "")
 	if err := output.handshakeEngine.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
-	if !errors.Is(err, service.ErrNotConnected) {
-		t.Errorf("a run on a closed engine must report service.ErrNotConnected, got %v", err)
+	if !errors.Is(err, errOutputClosed) {
+		t.Errorf("a run on a closed engine must report errOutputClosed, got %v", err)
 	}
 	if len(fake.ops) != 0 {
 		t.Errorf("a closed engine must not touch the machine, it saw %v", fake.ops)

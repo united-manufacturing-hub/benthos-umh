@@ -22,6 +22,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopcua/opcua/ua"
@@ -47,7 +48,15 @@ type OPCUAOutput struct {
 	// its blocks) when the config sets a script. It is nil on the read-back
 	// path, which the fields above configure.
 	handshakeEngine *handshake.Engine[address]
+
+	// closed is set by Close. Connect and Write refuse once it is set, so a
+	// Write after Close cannot reconnect and leave a session nothing closes.
+	closed atomic.Bool
 }
+
+// errOutputClosed refuses a Connect or Write after Close. It is not
+// service.ErrNotConnected, which would make Benthos call Connect again.
+var errOutputClosed = errors.New("the OPC UA output is closed")
 
 // NodeMapping defines how to map message fields to OPC UA nodes
 type NodeMapping struct {
@@ -401,6 +410,9 @@ func optionalField[T any](conf *service.ParsedConfig, name string, def T, read f
 
 // Connect establishes a connection to the OPC UA server
 func (o *OPCUAOutput) Connect(ctx context.Context) error {
+	if o.closed.Load() {
+		return errOutputClosed
+	}
 	if o.Client != nil {
 		return nil
 	}
@@ -413,6 +425,7 @@ func (o *OPCUAOutput) Connect(ctx context.Context) error {
 // the read-back path there is no engine and this is the connection's own
 // Close.
 func (o *OPCUAOutput) Close(ctx context.Context) error {
+	o.closed.Store(true)
 	if o.handshakeEngine != nil {
 		if err := o.handshakeEngine.Close(); err != nil {
 			o.Log.Warnf("closing the handshake engine: %v", err)
@@ -424,8 +437,8 @@ func (o *OPCUAOutput) Close(ctx context.Context) error {
 // Write writes a message to the OPC UA server
 func (o *OPCUAOutput) Write(ctx context.Context, msg *service.Message) error {
 	// After Close, a Write is refused before it can reconnect.
-	if o.handshakeEngine != nil && o.handshakeEngine.Closed() {
-		return service.ErrNotConnected
+	if o.closed.Load() {
+		return errOutputClosed
 	}
 	// Establish connection if not connected
 	if o.Client == nil {
@@ -647,8 +660,9 @@ func (o *OPCUAOutput) runHandshake(ctx context.Context, msg *service.Message) er
 	defer stopRun()
 
 	result := o.handshakeEngine.Run(runCtx, obj)
+	// A run that raced Close found the engine closed and touched nothing.
 	if errors.Is(result.Err, handshake.ErrClosed) {
-		return service.ErrNotConnected
+		return errOutputClosed
 	}
 	// A run cut short because the pipeline is stopping says nothing about the
 	// message: the engine reports it like its own deadline, as persistent, but
