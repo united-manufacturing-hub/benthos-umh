@@ -277,6 +277,7 @@ var _ = Describe("Siemens addresses", func() {
 		Entry("the same offset in two blocks", []string{"DB1.DBW0", "DB2.DBW0"}, false, nil),
 		Entry("the same offset in two areas", []string{"MW0", "IW0"}, false, nil),
 		Entry("T.W3 and timer 3 without the flag", []string{"T.W3", "T3"}, false, nil),
+		Entry("a bit in a counter area, which cannot be placed", []string{"C.X5.1", "C.W40"}, false, nil),
 	)
 
 	DescribeTable("an address that parses",
