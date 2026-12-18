@@ -77,6 +77,14 @@ var _ = Describe("correct_counter_timer_reads compatibility flag", func() {
 		}))
 	})
 
+	It("reads a unified timer address with the timer transport, with or without the flag", func() {
+		absent, _ := parseInput("[T3]", "")
+		enabled, _ := parseInput("[T3]", "compatibility:\n  correct_counter_timer_reads: true\n")
+
+		Expect(absent).To(Equal(map[string]int{"T3": typeCodeTimer}))
+		Expect(enabled).To(Equal(map[string]int{"T3": typeCodeTimer}))
+	})
+
 	It("warns once, naming the counter or timer each address reads, when the flag is off", func() {
 		_, logs := parseInput("[C.W5, T.W3, C.W0, DB1.W0]", "")
 

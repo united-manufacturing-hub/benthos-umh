@@ -16,6 +16,7 @@ package s7comm_plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,12 +47,16 @@ type input struct {
 }
 
 // readItem is one address to read: the string the user wrote, the item it
-// parses to and the decoder of its type.
+// parses to and the decoder of its type. kind names the type, so that the same
+// bytes may be read as two types but not twice as one. location is the
+// address without its options, sent as s7_address.
 type readItem struct {
-	address string
-	decode  decoderFunc
-	kind    string
-	item    dataItem
+	address   string
+	location  string
+	oldFormat bool
+	decode    decoderFunc
+	kind      string
+	item      dataItem
 }
 
 // parseAddresses parses the addresses of the config in order into the items
@@ -60,17 +65,11 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 	parsedAddresses := make([]readItem, 0, len(addresses))
 
 	for _, address := range addresses {
-		item, token, err := parseAddress(address)
+		parsed, err := parseReadItem(address)
 		if err != nil {
 			return nil, fmt.Errorf("address %q: %w", address, err)
 		}
-
-		parsedAddresses = append(parsedAddresses, readItem{
-			address: address,
-			decode:  decoderFor(token),
-			kind:    string(token),
-			item:    item,
-		})
+		parsedAddresses = append(parsedAddresses, parsed)
 	}
 
 	// check for duplicates
@@ -84,10 +83,161 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if a.kind == b.kind && a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
+			// DB1.DBW0 and DB1.DBW0:type=Int send the same s7_address with
+			// two values, so one tag would get both. DB1.W0 and DB1.DBW0
+			// have two locations, so they stay two tags.
+			if i < j && a.location == b.location && a.kind != b.kind {
+				return nil, fmt.Errorf("addresses %q and %q read %s as %s and as %s, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.kind, b.kind, a.location)
+			}
+			// DB1.DBB0:type=String[1] and DB1.DBB0:type=String[3] read two
+			// lengths and would send one s7_address with two values.
+			if i < j && a.location == b.location && a.kind == b.kind && !a.item.sameRead(b.item) {
+				return nil, fmt.Errorf("addresses %q and %q read %s with two lengths, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.location)
+			}
 		}
 	}
 
 	return parsedAddresses, nil
+}
+
+// replacedAddress is an address in the old format that a unified address
+// replaces.
+type replacedAddress struct {
+	old, unified string
+}
+
+// dropReplacedOldAddresses drops every address in the old format that reads
+// the same bytes as a unified address, whatever their types: the unified
+// address is the one to keep, so DB1.W0 next to DB1.DBW0 reads once.
+// Counters and timers are kept: without correct_counter_timer_reads, T.W3
+// reads timer 24, not the timer T3 reads.
+func dropReplacedOldAddresses(items []readItem) ([]readItem, []replacedAddress) {
+	kept := make([]readItem, 0, len(items))
+	var replaced []replacedAddress
+	for _, old := range items {
+		unified, found := replacingAddress(old, items)
+		if !found {
+			kept = append(kept, old)
+			continue
+		}
+		replaced = append(replaced, replacedAddress{old: old.address, unified: unified})
+	}
+	return kept, replaced
+}
+
+// replacingAddress returns the unified address that reads the same bytes as
+// old, if old is in the old format and there is one.
+func replacingAddress(old readItem, items []readItem) (string, bool) {
+	if !old.oldFormat || old.item.AreaCode == areaCodeCounter || old.item.AreaCode == areaCodeTimer {
+		return "", false
+	}
+	for _, other := range items {
+		if !other.oldFormat && old.item.sameBytes(other.item) {
+			return other.address, true
+		}
+	}
+	return "", false
+}
+
+// overlappingAddresses describes every pair of addresses that read some of the
+// same memory, such as `"DB1.DW0" and "DB1.DBB0" overlap`. Both are still read
+// and each publishes its own value.
+func overlappingAddresses(items []readItem) []string {
+	var overlaps []string
+	for i, a := range items {
+		if !a.item.spanKnown() {
+			continue
+		}
+		for _, b := range items[i+1:] {
+			if !b.item.spanKnown() {
+				continue
+			}
+			aStart, aEnd := a.item.span()
+			bStart, bEnd := b.item.span()
+			if a.item.AreaCode != b.item.AreaCode || a.item.DBNumber != b.item.DBNumber || aStart >= bEnd || bStart >= aEnd {
+				continue
+			}
+			relation := "overlap"
+			if aStart == bStart && aEnd == bEnd {
+				relation = "read the same memory"
+			}
+			overlaps = append(overlaps, fmt.Sprintf("%q and %q %s", a.address, b.address, relation))
+		}
+	}
+	return overlaps
+}
+
+// spanKnown reports whether span can place the item. A bit in a counter or
+// timer area cannot be placed: gos7 sends its start unmultiplied, and what a
+// PLC reads there is not known.
+func (i dataItem) spanKnown() bool {
+	isCounterOrTimer := i.AreaCode == areaCodeCounter || i.AreaCode == areaCodeTimer
+	return !isCounterOrTimer || i.TypeCode != typeCodeBit
+}
+
+// span returns the memory an item reads as a half-open range: in bits for
+// the byte areas, in elements for counters and timers. A counter or timer read
+// with the Word transport starts at eight times its number, as gos7 sends it.
+func (i dataItem) span() (int, int) {
+	switch {
+	case i.AreaCode == areaCodeCounter || i.AreaCode == areaCodeTimer:
+		start := i.ByteOffset
+		if i.TypeCode != typeCodeCounter && i.TypeCode != typeCodeTimer {
+			start *= 8
+		}
+		return start, start + max(len(i.Data)/2, 1)
+	case i.TypeCode == typeCodeBit:
+		start := i.ByteOffset*8 + i.Bit
+		return start, start + 1
+	default:
+		start := i.ByteOffset * 8
+		return start, start + len(i.Data)*8
+	}
+}
+
+// sameBytes reports whether two items cover the same bytes or bit, whatever
+// transport reads them: the same area, block, start, bit and length.
+func (i dataItem) sameBytes(other dataItem) bool {
+	isBit, otherIsBit := i.TypeCode == typeCodeBit, other.TypeCode == typeCodeBit
+	return i.AreaCode == other.AreaCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		isBit == otherIsBit &&
+		i.Bit == other.Bit &&
+		len(i.Data) == len(other.Data)
+}
+
+// sameRead reports whether two items read the same bytes: the same area, block,
+// offset, bit, type code, amount and buffer size.
+func (i dataItem) sameRead(other dataItem) bool {
+	return i.AreaCode == other.AreaCode &&
+		i.TypeCode == other.TypeCode &&
+		i.DBNumber == other.DBNumber &&
+		i.ByteOffset == other.ByteOffset &&
+		i.Bit == other.Bit &&
+		i.Amount == other.Amount &&
+		len(i.Data) == len(other.Data)
+}
+
+// parseReadItem parses one unified address or one address in the old format.
+func parseReadItem(address string) (readItem, error) {
+	if isUnifiedAddress(address) {
+		parsed, err := parseAddress(address)
+		if err != nil {
+			return readItem{}, err
+		}
+		return readItem{address: address, location: parsed.location, decode: parsed.typ.decode, kind: parsed.typ.name, item: parsed.item}, nil
+	}
+
+	if !deprecatedRegexAddr.MatchString(address) {
+		return readItem{}, errors.New("invalid address: not a unified address, such as DB5.DBW2 or MW12, nor an address in the old format, such as DB5.W2 in capitals")
+	}
+	item, token, err := parseDeprecatedAddress(address)
+	if err != nil {
+		return readItem{}, err
+	}
+
+	return readItem{address: address, location: address, oldFormat: true, decode: deprecatedDecoderFor(token), kind: string(token), item: item}, nil
 }
 
 // compatibilityFlags is the set of compatibility flags the s7comm input
@@ -142,13 +292,15 @@ var configSpec = service.NewConfigSpec().
 		Advanced().
 		Examples(false, true)).
 	Field(service.NewStringListField("addresses").
-		Description("S7 memory addresses to read. Addresses are automatically batched to respect "+
+		Description("Unified addresses to read: a Siemens address as TIA Portal shows it, without the leading %, then options such as :type=Real. Addresses are automatically batched to respect "+
 			"protocol limits (max 20 per request) and PDU size. "+
-			"Format: DB<n>.<type><offset>[.extra] for data blocks, AREA.<type><offset>[.extra] for others. "+
-			"Areas: DB (data block, requires block number), MK (marker), PE (input), PA (output), C (counter), T (timer). "+
-			"Types: X (bit), B (byte), W (word), DW (dword), I (int), DI (dint), R (real), DT (datetime), C (char), S (string). "+
-			"For bits (X), add bit number 0-7. For strings (S), add max length.").
-		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"})).
+			"Format: <area><size><offset>[.<bit>][:type=<Type>], for example DB5.DBD4:type=Real, DB5.DBX0.1, MW12:type=Int, I0.1. "+
+			"Areas: DB<n>.DB (data block), M (bit memory), I (input), Q (output), T<n> (timer); counters only in the old format (C.W5). "+
+			"Size letters: X (bit, add the bit number 0-7), B (byte), W (word), D (double word). Without type= the size letter gives Bool, Byte, Word or DWord. "+
+			"Types: Bool, Byte, Char, Word, Int, S5Time, Date, DWord, DInt, Real, TOD, LReal, LTOD, DT, LDT, DTL, String[n], WString[n]. "+
+			"A type longer than 4 bytes uses B with its start byte, for example DB5.DBB12:type=LReal. "+
+			"The old format (DB1.DW20, MK.W0, PE.X0.1) is still read.").
+		Examples([]string{"DB5.DBD4:type=Real"}, []string{"DB5.DBX0.1"}, []string{"MW12:type=Int", "M10.1"}, []string{"DB5.DBB20:type=String[20]", "DB3.DBB160:type=DTL"}, []string{"DB1.DW20"})).
 	Field(compatibilityFlags.Field())
 
 // newInput parses the config into an input. It does not connect; Connect does.
@@ -184,14 +336,20 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 	}
 
 	for _, address := range addresses {
-		if warning := deprecatedAddressWarning(address); warning != "" {
-			mgr.Logger().Warn(warning)
+		// Info, not a warning: the old format stays supported until the
+		// product meeting agrees to deprecate it (engineering handbook).
+		if notice := deprecatedAddressNotice(address); notice != "" {
+			mgr.Logger().Info(notice)
 		}
 	}
 
 	parsedAddresses, err := parseAddresses(addresses)
 	if err != nil {
 		return nil, err
+	}
+	parsedAddresses, replaced := dropReplacedOldAddresses(parsedAddresses)
+	for _, r := range replaced {
+		mgr.Logger().Warnf("Address %q is not read: the unified address %q reads the same bytes and replaces it. Remove %q from the addresses.", r.old, r.unified, r.old)
 	}
 
 	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
@@ -202,6 +360,9 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error
 		useCounterTimerTransport(parsedAddresses)
 	} else if reads := multipliedCounterTimerReads(parsedAddresses); len(reads) > 0 {
 		mgr.Logger().Warnf("These addresses read a different counter or timer than they name: %s. Set compatibility.correct_counter_timer_reads to true to read the one each address names.", strings.Join(reads, ", "))
+	}
+	if overlaps := overlappingAddresses(parsedAddresses); len(overlaps) > 0 {
+		mgr.Logger().Warnf("These addresses read some of the same memory, and each publishes its own value: %s. Remove one of each pair unless you need both tags.", strings.Join(overlaps, "; "))
 	}
 	if reads := uncorrectedCounterTimerReads(parsedAddresses); len(reads) > 0 {
 		mgr.Logger().Warnf("These addresses read a different counter or timer than they name, and compatibility.correct_counter_timer_reads does not change that: %s. Read a counter or timer as W or I, for example C.W5.", strings.Join(reads, ", "))
@@ -330,7 +491,10 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 			// Note: Depending on your requirements, you may want to reset the buffer
 			// after creating each message or keep accumulating data in it.
 			msg := service.NewMessage(dataAsBytes)
-			msg.MetaSet("s7_address", item.address)
+			// As ads_unified_address and ads_symbol_name_original: the whole
+			// entry, and the address without its options, which fits a topic.
+			msg.MetaSet("s7_address", item.location)
+			msg.MetaSet("s7_unified_address", item.address)
 
 			// Append the new message to the msgs slice
 			msgs = append(msgs, msg)

@@ -1,4 +1,4 @@
-// Copyright 2024 UMH Systems GmbH
+// Copyright 2026 UMH Systems GmbH
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,274 +19,369 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
-// The address grammar: from the string a user types to a dataItem and its type token.
-
-const (
-	addressRegexp = `^(?P<` + groupArea + `>[A-Z]+)(?P<` + groupNumber + `>[0-9]*)\.(?P<` + groupType + `>[A-Z]+)(?P<` +
-		groupStart + `>[0-9]+)(?:\.(?P<` + groupExtra + `>.*))?$`
-)
+// This file implements the unified address: a Siemens address and its options, such as DB5.DBD4:type=Real.
 
 var (
-	regexAddr = regexp.MustCompile(addressRegexp)
+	dataBlockRegexp = regexp.MustCompile(`^DB([0-9]+)\.DB([XBWD])([0-9]+)(?:\.([0-9]+))?$`)
+	memoryRegexp    = regexp.MustCompile(`^([MIQ])([BWD]?)([0-9]+)(?:\.([0-9]+))?$`)
+	counterRegexp   = regexp.MustCompile(`^([CT])([0-9]+)$`)
+	typeRegexp      = regexp.MustCompile(`^([A-Za-z0-9_]+)(?:\[([0-9]+)\])?$`)
+
 	areaCodes = map[areaToken]int{
-		areaProcessInput:  areaCodeProcessInput,
-		areaProcessOutput: areaCodeProcessOutput,
-		areaMerker:        areaCodeMerker,
-		areaDataBlock:     areaCodeDataBlock,
-		areaCounter:       areaCodeCounter,
-		areaTimer:         areaCodeTimer,
+		areaDataBlock: areaCodeDataBlock,
+		areaMerker:    areaCodeMerker,
+		areaInput:     areaCodeProcessInput,
+		areaOutput:    areaCodeProcessOutput,
+		areaTimer:     areaCodeTimer,
 	}
-	typeCodes = map[typeToken]int{
-		typeBit:      typeCodeBit,
-		typeByte:     typeCodeByte,
-		typeChar:     typeCodeChar,
-		typeString:   typeCodeChar,
-		typeWord:     typeCodeWord,
-		typeInt:      typeCodeInt,
-		typeDWord:    typeCodeDWord,
-		typeDInt:     typeCodeDInt,
-		typeReal:     typeCodeReal,
-		typeDateTime: typeCodeDateTime,
+
+	// dataTypes are the types type= names, keyed by lowercase name.
+	dataTypes = map[string]dataType{
+		"bool":          {name: "Bool", letter: sizeBit, length: 1, decode: decodeBool},
+		"byte":          {name: "Byte", letter: sizeByte, length: 1, decode: decodeByte},
+		"char":          {name: "Char", letter: sizeByte, length: 1, decode: decodeChar},
+		"word":          {name: "Word", letter: sizeWord, length: 2, decode: decodeWord},
+		"int":           {name: "Int", letter: sizeWord, length: 2, decode: decodeInt},
+		"s5time":        {name: "S5Time", letter: sizeWord, length: 2, decode: decodeS5Time},
+		"date":          {name: "Date", letter: sizeWord, length: 2, decode: decodeDate},
+		"dword":         {name: "DWord", letter: sizeDouble, length: 4, decode: decodeDWord},
+		"dint":          {name: "DInt", letter: sizeDouble, length: 4, decode: decodeDInt},
+		"real":          {name: "Real", letter: sizeDouble, length: 4, decode: decodeReal},
+		"tod":           {name: "TOD", letter: sizeDouble, length: 4, decode: decodeTimeOfDay},
+		"time_of_day":   {name: "TOD", letter: sizeDouble, length: 4, decode: decodeTimeOfDay},
+		"lreal":         {name: "LReal", letter: sizeByte, length: 8, decode: decodeLReal},
+		"ltod":          {name: "LTOD", letter: sizeByte, length: 8, decode: decodeLongTimeOfDay},
+		"ltime_of_day":  {name: "LTOD", letter: sizeByte, length: 8, decode: decodeLongTimeOfDay},
+		"dt":            {name: "DT", letter: sizeByte, length: 8, decode: decodeDateAndTime},
+		"date_and_time": {name: "DT", letter: sizeByte, length: 8, decode: decodeDateAndTime},
+		"ldt":           {name: "LDT", letter: sizeByte, length: 8, decode: decodeLongDateAndTime},
+		"dtl":           {name: "DTL", letter: sizeByte, length: 12, decode: decodeDTL},
+		"string":        {name: "String", letter: sizeByte, maxLength: 254, decode: decodeString},
+		"wstring":       {name: "WString", letter: sizeByte, maxLength: 16382, decode: decodeWString},
+	}
+
+	// unsupportedDataTypes maps a type the input does not decode to the
+	// type of the same size to read it as.
+	unsupportedDataTypes = map[string]string{
+		"sint":  "Byte",
+		"usint": "Byte",
+		"uint":  "Word",
+		"wchar": "Word",
+		"udint": "DWord",
+		"time":  "DInt",
+		"lint":  "two DWords",
+		"ulint": "two DWords",
+		"lword": "two DWords",
+		"ltime": "two DWords",
 	}
 )
 
-// deprecatedAddressWarning returns a warning if the address uses the old format.
-// NOTE: when migrating configs the metadata address will change as well, keep that
-// in mind when enforcing deprecation.
-func deprecatedAddressWarning(address string) string {
-	if !regexAddr.MatchString(address) {
-		return ""
-	}
-	groups := make(map[string]string)
-	for i, name := range regexAddr.SubexpNames()[1:] {
-		groups[name] = regexAddr.FindStringSubmatch(address)[1:][i]
-	}
-	if groups[groupArea] == string(areaDataBlock) || groups[groupNumber] == "" {
-		return ""
-	}
-	suggestion := fmt.Sprintf("%s.%s%s", groups[groupArea], groups[groupType], groups[groupStart])
-	if groups[groupExtra] != "" {
-		suggestion += "." + groups[groupExtra]
-	}
-	return fmt.Sprintf("address %q uses a deprecated format, use %q instead — block numbers are ignored for %s and will be rejected in a future version",
-		address, suggestion, groups[groupArea])
+// dataType is a type that type= names.
+type dataType struct {
+	name      string
+	letter    sizeLetter
+	length    int // in bytes; 0 for a string type, whose length is in the address
+	maxLength int
+	decode    decoderFunc
 }
 
-// parseAddress parses one address into the item to request and its type token,
-// which picks the codec of its value.
-func parseAddress(address string) (dataItem, typeToken, error) {
-	// Parse the address into the different parts
-	if !regexAddr.MatchString(address) {
-		return dataItem{}, "", fmt.Errorf("invalid address %q", address)
-	}
-	names := regexAddr.SubexpNames()[1:]
-	parts := regexAddr.FindStringSubmatch(address)[1:]
-	if len(names) != len(parts) {
-		return dataItem{}, "", fmt.Errorf("names %v do not match parts %v", names, parts)
-	}
-	groups := make(map[string]string, len(names))
-	for i, n := range names {
-		groups[n] = parts[i]
-	}
-
-	// Check that we do have the required entries in the address
-	if _, found := groups[groupArea]; !found {
-		return dataItem{}, "", errors.New("area is missing from address")
-	}
-
-	if _, found := groups[groupType]; !found {
-		return dataItem{}, "", errors.New("type is missing from address")
-	}
-	if _, found := groups[groupStart]; !found {
-		return dataItem{}, "", errors.New("start address is missing from address")
-	}
-	token := typeToken(groups[groupType])
-
-	// Lookup the item values from names and check the params
-	area := areaToken(groups[groupArea])
-	areaCode, found := areaCodes[area]
-	if !found {
-		return dataItem{}, "", errors.New("invalid area")
-	}
-	typeCode, found := typeCodes[token]
-	if !found {
-		return dataItem{}, "", errors.New("unknown data type")
-	}
-	// Only DB uses block numbers; PE, PA, MK, C, T have a single memory region.
-	var (
-		dbNumber int
-		err      error
-	)
-	switch area {
-	case areaDataBlock:
-		if groups[groupNumber] == "" {
-			return dataItem{}, "", errors.New("DB requires a block number (e.g., DB1.DW20)")
-		}
-		dbNumber, err = strconv.Atoi(groups[groupNumber])
-		if err != nil {
-			return dataItem{}, "", fmt.Errorf("invalid DB number: %w", err)
-		}
+// bytesFor returns the number of bytes to read, given the characters of a string type.
+func (t dataType) bytesFor(characters int) int {
+	switch t.name {
+	case "String":
+		return characters + stringHeaderLength
+	case "WString":
+		return 2*characters + wideStringHeaderLength
 	default:
+		return t.length
 	}
-	start, err := strconv.Atoi(groups[groupStart])
+}
+
+// defaultDataTypes are the types a size letter gives without type=.
+var defaultDataTypes = map[sizeLetter]string{
+	sizeBit:    "bool",
+	sizeByte:   "byte",
+	sizeWord:   "word",
+	sizeDouble: "dword",
+}
+
+// isUnifiedAddress reports whether address is a unified address rather than
+// one in the old format. A colon or % counts, so that their errors name this
+// format. Case does not count: db5.dbw2 is DB5.DBW2.
+func isUnifiedAddress(address string) bool {
+	if strings.ContainsAny(address, ":%") {
+		return true
+	}
+
+	address = strings.ToUpper(address)
+	return dataBlockRegexp.MatchString(address) ||
+		memoryRegexp.MatchString(address) ||
+		counterRegexp.MatchString(address)
+}
+
+// unifiedAddress is a parsed unified address.
+type unifiedAddress struct {
+	item dataItem
+	// location is the Siemens address without its options, in capitals.
+	location string
+	// typ is the type that type= names, or the size letter's default.
+	typ dataType
+	// typeGiven reports whether the address has type=, which a write
+	// requires and a read does not.
+	typeGiven bool
+	// characters is the length of a String or WString, 0 for other types.
+	characters int
+}
+
+// parseAddress parses a unified address. Case does not count in the location,
+// the option name or the type name.
+func parseAddress(address string) (unifiedAddress, error) {
+	if strings.Contains(address, "%") {
+		return unifiedAddress{}, errors.New("remove the %: TIA Portal shows it, the address does not take it (DB5.DBW2, not %DB5.DBW2)")
+	}
+
+	location, rawOptions, hasOptions := strings.Cut(address, ":")
+	if hasOptions && rawOptions == "" {
+		return unifiedAddress{}, errors.New("nothing after the colon: remove it, or add an option such as type=Int")
+	}
+	options, err := parseOptions(rawOptions)
 	if err != nil {
-		return dataItem{}, "", fmt.Errorf("invalid start address: %w", err)
+		return unifiedAddress{}, err
+	}
+	location = strings.ToUpper(location)
+	rawType, typeGiven := options[optionType]
+
+	if match := counterRegexp.FindStringSubmatch(location); match != nil {
+		// A PLC likely sends a counter BCD-coded (Sharp7 decodes it so), which
+		// is not verified on a PLC with counters, so a unified address leaves
+		// counters out for now. ENG-9166 verifies the coding and adds them:
+		// https://linear.app/united-manufacturing-hub/issue/ENG-9166
+		if areaToken(match[1]) == areaCounter {
+			return unifiedAddress{}, fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s with compatibility.correct_counter_timer_reads: true, which sends the counter's raw word", match[2])
+		}
+		item, typ, timerErr := timerItem(match[2], rawType)
+		if timerErr != nil {
+			return unifiedAddress{}, timerErr
+		}
+		return unifiedAddress{item: item, location: location, typ: typ, typeGiven: typeGiven}, nil
 	}
 
-	// Check the amount parameter if any
-	var extra, bit int
-	switch token {
-	case typeString:
-		// We require an extra parameter
-		x := groups[groupExtra]
-		if x == "" {
-			return dataItem{}, "", errors.New("extra parameter required")
-		}
-
-		extra, err = strconv.Atoi(x)
+	var (
+		area              areaToken
+		dbNumber          int
+		letter            sizeLetter
+		rawOffset, rawBit string
+	)
+	switch match := dataBlockRegexp.FindStringSubmatch(location); {
+	case match != nil:
+		area, letter, rawOffset, rawBit = areaDataBlock, sizeLetter(match[2]), match[3], match[4]
+		dbNumber, err = strconv.Atoi(match[1])
 		if err != nil {
-			return dataItem{}, "", fmt.Errorf("invalid extra parameter: %w", err)
-		}
-		if extra < 1 {
-			return dataItem{}, "", fmt.Errorf("invalid extra parameter %d", extra)
-		}
-	case typeBit:
-		// We require an extra parameter
-		x := groups[groupExtra]
-		if x == "" {
-			return dataItem{}, "", errors.New("extra parameter required")
-		}
-
-		bit, err = strconv.Atoi(x)
-		if err != nil {
-			return dataItem{}, "", fmt.Errorf("invalid extra parameter: %w", err)
-		}
-		if bit < 0 || bit > 7 {
-			// Ensure bit address is valid
-			return dataItem{}, "", fmt.Errorf("invalid extra parameter: bit address %d out of range", bit)
+			return unifiedAddress{}, fmt.Errorf("invalid DB number: %w", err)
 		}
 	default:
-		if groups[groupExtra] != "" {
-			return dataItem{}, "", errors.New("extra parameter specified but not used")
+		memory := memoryRegexp.FindStringSubmatch(location)
+		if memory == nil {
+			return unifiedAddress{}, notSiemensAddressError(location)
+		}
+		area, letter, rawOffset, rawBit = areaToken(memory[1]), sizeLetter(memory[2]), memory[3], memory[4]
+		if letter == "" {
+			letter = sizeBit
 		}
 	}
 
-	// Get the required buffer size
-	amount := 1
-	var buflen int
-	switch token {
-	case typeBit, typeByte, typeChar: // 8-bit types
-		buflen = 1
-	case typeWord, typeInt: // 16-bit types
-		buflen = 2
-	case typeDWord, typeDInt, typeReal: // 32-bit types
-		buflen = 4
-	case typeDateTime: // 8-byte
-		buflen = 8
-	case typeString:
-		buflen = extra + stringHeaderLength
-		amount = buflen
-	default:
-		return dataItem{}, "", errors.New("invalid data type")
+	offset, err := strconv.Atoi(rawOffset)
+	if err != nil {
+		return unifiedAddress{}, fmt.Errorf("invalid offset: %w", err)
 	}
 
-	// Setup the data item
-	item := dataItem{
-		AreaCode:   areaCode,
-		TypeCode:   typeCode,
-		Bit:        bit,
-		DBNumber:   dbNumber,
-		ByteOffset: start,
-		Amount:     amount,
-		Data:       make([]byte, buflen),
+	typ, characters, err := resolveDataType(rawType, letter, area)
+	if err != nil {
+		return unifiedAddress{}, err
 	}
 
-	return item, token, nil
+	parsed := unifiedAddress{
+		item: dataItem{
+			AreaCode:   areaCodes[area],
+			DBNumber:   dbNumber,
+			ByteOffset: offset,
+		},
+		location:   location,
+		typ:        typ,
+		typeGiven:  typeGiven,
+		characters: characters,
+	}
+	if letter == sizeBit {
+		bit, err := parseBit(rawBit)
+		if err != nil {
+			return unifiedAddress{}, err
+		}
+		parsed.item.TypeCode, parsed.item.Bit, parsed.item.Amount, parsed.item.Data = typeCodeBit, bit, 1, make([]byte, 1)
+
+		return parsed, nil
+	}
+	if rawBit != "" {
+		return unifiedAddress{}, fmt.Errorf("only a bit address takes a bit number, such as %s", bitAddressExample(area))
+	}
+
+	// Read as bytes: the S7-1200 refuses some transport sizes, such as DT's.
+	length := typ.bytesFor(characters)
+	parsed.item.TypeCode, parsed.item.Amount, parsed.item.Data = typeCodeByte, length, make([]byte, length)
+
+	return parsed, nil
 }
 
-// useCounterTimerTransport gives every counter and timer read as a Word or an
-// Int the counter or timer transport, so it reads the counter or timer its
-// address names. With the Word or Int transport, gos7 multiplies the start by
-// 8: C.W5 reads counter 40. The input calls it only with the compatibility
-// flag correct_counter_timer_reads (ENG-9022).
+// notSiemensAddressError is the error for a location that is no Siemens
+// address. An address in the old format cannot take options, so its error
+// names the unified address to use.
+func notSiemensAddressError(location string) error {
+	if deprecatedRegexAddr.MatchString(location) {
+		if suggestion, ok := unifiedAddressOfDeprecated(location); ok {
+			return fmt.Errorf("%q is an address in the old format and cannot take options; its unified address is %q", location, suggestion)
+		}
+		return fmt.Errorf("%q is an address in the old format and cannot take options", location)
+	}
+	return fmt.Errorf("%q is not a Siemens address, such as DB5.DBW2 or MW12, so it cannot take options such as type=", location)
+}
+
+// bitAddressExample is a bit address in area, such as DB5.DBX0.1 or M12.5.
+func bitAddressExample(area areaToken) string {
+	if area == areaDataBlock {
+		return "DB5.DBX0.1"
+	}
+	return string(area) + "12.5"
+}
+
+// resolveDataType returns the type that rawType names, or the default of
+// letter, and the characters of a string type.
+func resolveDataType(rawType string, letter sizeLetter, area areaToken) (dataType, int, error) {
+	if rawType == "" {
+		return dataTypes[defaultDataTypes[letter]], 0, nil
+	}
+
+	match := typeRegexp.FindStringSubmatch(rawType)
+	if match == nil {
+		return dataType{}, 0, fmt.Errorf("invalid type %q", rawType)
+	}
+	name := strings.ToLower(match[1])
+	typ, known := dataTypes[name]
+	if !known {
+		if instead, unsupported := unsupportedDataTypes[name]; unsupported {
+			return dataType{}, 0, fmt.Errorf("type %s is not supported, use %s, the type of the same size", match[1], instead)
+		}
+		return dataType{}, 0, fmt.Errorf("unknown type %q", rawType)
+	}
+
+	var characters int
+	switch {
+	case typ.maxLength > 0 && match[2] == "":
+		return dataType{}, 0, fmt.Errorf("type %s needs a length, such as %s[20]", typ.name, typ.name)
+	case typ.maxLength > 0:
+		var err error
+		characters, err = strconv.Atoi(match[2])
+		if err != nil || characters < 1 || characters > typ.maxLength {
+			return dataType{}, 0, fmt.Errorf("the length of %s must be 1 to %d", typ.name, typ.maxLength)
+		}
+	case match[2] != "":
+		return dataType{}, 0, fmt.Errorf("type %s takes no length", typ.name)
+	}
+
+	if letter != typ.letter {
+		return dataType{}, 0, fmt.Errorf("%s does not fit size letter %s: %s", typ.name, letter, typ.letterHint(area))
+	}
+
+	return typ, characters, nil
+}
+
+// letterHint says which size letter a type is addressed with.
+func (t dataType) letterHint(area areaToken) string {
+	sizePrefix := string(area)
+	switch t.letter {
+	case sizeBit:
+		if area == areaDataBlock {
+			return fmt.Sprintf("%s is a bit, use DBX with a bit number", t.name)
+		}
+		return fmt.Sprintf("%s is a bit, use %s with a bit number, such as %s0.1", t.name, area, area)
+	case sizeByte:
+		if t.length == 1 {
+			return fmt.Sprintf("%s is 1 byte, use %sB", t.name, sizePrefix)
+		}
+		return fmt.Sprintf("%s is longer than 4 bytes, use %sB with its start byte", t.name, sizePrefix)
+	case sizeWord:
+		return fmt.Sprintf("%s is 2 bytes, use %sW", t.name, sizePrefix)
+	default:
+		return fmt.Sprintf("%s is 4 bytes, use %sD", t.name, sizePrefix)
+	}
+}
+
+// parseOptions parses the key=value options after the first colon.
+// An unknown key is an error, so that a typo is not dropped.
+func parseOptions(raw string) (map[string]string, error) {
+	options := map[string]string{}
+	if raw == "" {
+		return options, nil
+	}
+
+	for _, option := range strings.Split(raw, ":") {
+		key, value, hasValue := strings.Cut(option, "=")
+		// Option names ignore case like type names do, so Type=Real works.
+		if !strings.EqualFold(key, optionType) {
+			return nil, fmt.Errorf("unknown option %q, the only option is type", key)
+		}
+		key = optionType
+		if !hasValue || value == "" {
+			return nil, fmt.Errorf("option %q needs a value, such as type=Int", key)
+		}
+		if _, given := options[key]; given {
+			return nil, fmt.Errorf("option %q is given twice", key)
+		}
+		options[key] = value
+	}
+
+	return options, nil
+}
+
+// parseBit parses the bit number of a bit address.
+func parseBit(raw string) (int, error) {
+	if raw == "" {
+		return 0, errors.New("a bit address needs a bit number, such as DB5.DBX0.1 or M10.1")
+	}
+	bit, err := strconv.Atoi(raw)
+	if err != nil || bit > 7 {
+		return 0, fmt.Errorf("invalid bit number %q, use bit 0 to 7", raw)
+	}
+
+	return bit, nil
+}
+
+// timerItem returns the item of a timer, decoded as a Word or as S5Time. It
+// needs the timer transport: gos7 multiplies any other start by 8.
 //
 // See https://github.com/robinson/gos7/blob/df9d9b03d23d/multi.go#L164
-func useCounterTimerTransport(items []readItem) {
-	for i := range items {
-		if transport, ok := counterTimerTransport(items[i]); ok {
-			items[i].item.TypeCode = transport
-		}
-	}
-}
-
-// multipliedCounterTimerReads describes the addresses that read a different
-// counter or timer than they name without correct_counter_timer_reads, such as
-// "C.W5 reads counter 40". Number 0 reads the right one either way.
-func multipliedCounterTimerReads(items []readItem) []string {
-	var reads []string
-	for _, r := range items {
-		transport, ok := counterTimerTransport(r)
-		if !ok || r.item.TypeCode == transport || r.item.ByteOffset == 0 {
-			continue
-		}
-		name := "counter"
-		if transport == typeCodeTimer {
-			name = "timer"
-		}
-		reads = append(reads, fmt.Sprintf("%s reads %s %d", r.address, name, r.item.ByteOffset*8))
-	}
-	return reads
-}
-
-// uncorrectedCounterTimerReads describes the addresses that read a counter or
-// timer with a type other than Word or Int, such as "C.DW5 reads counter 40".
-// correct_counter_timer_reads does not change them. A bit is left out: gos7
-// does not multiply the start of a bit access.
-func uncorrectedCounterTimerReads(items []readItem) []string {
-	var reads []string
-	for _, r := range items {
-		area := r.item.AreaCode
-		if area != areaCodeCounter && area != areaCodeTimer {
-			continue
-		}
-		if _, ok := counterTimerTransport(r); ok || r.item.TypeCode == typeCodeBit || r.item.ByteOffset == 0 {
-			continue
-		}
-		name := "counter"
-		if area == areaCodeTimer {
-			name = "timer"
-		}
-		reads = append(reads, fmt.Sprintf("%s reads %s %d", r.address, name, r.item.ByteOffset*8))
-	}
-	return reads
-}
-
-// counterTimerTransport returns the counter or timer transport for an item
-// that reads a counter or a timer as a Word or an Int.
-func counterTimerTransport(r readItem) (int, bool) {
-	if r.kind != string(typeWord) && r.kind != string(typeInt) {
-		return 0, false
-	}
-	switch r.item.AreaCode {
-	case areaCodeCounter:
-		return typeCodeCounter, true
-	case areaCodeTimer:
-		return typeCodeTimer, true
+func timerItem(rawNumber string, rawType string) (dataItem, dataType, error) {
+	typ := dataTypes["word"]
+	switch {
+	case rawType == "", strings.EqualFold(rawType, "Word"):
+	case strings.EqualFold(rawType, "S5Time"):
+		typ = dataTypes["s5time"]
 	default:
-		return 0, false
+		return dataItem{}, dataType{}, errors.New("a timer is read as a Word or with type=S5Time")
 	}
-}
+	number, err := strconv.Atoi(rawNumber)
+	if err != nil {
+		return dataItem{}, dataType{}, fmt.Errorf("invalid offset: %w", err)
+	}
 
-// sameRead reports whether two items read the same bytes: the same area, block,
-// offset, bit, type code, amount and buffer size.
-func (i dataItem) sameRead(other dataItem) bool {
-	return i.AreaCode == other.AreaCode &&
-		i.TypeCode == other.TypeCode &&
-		i.DBNumber == other.DBNumber &&
-		i.ByteOffset == other.ByteOffset &&
-		i.Bit == other.Bit &&
-		i.Amount == other.Amount &&
-		len(i.Data) == len(other.Data)
+	item := dataItem{
+		AreaCode:   areaCodeTimer,
+		TypeCode:   typeCodeTimer,
+		ByteOffset: number,
+		Amount:     1,
+		Data:       make([]byte, 2),
+	}
+
+	return item, typ, nil
 }
