@@ -2,14 +2,14 @@
 
 The Siemens S7 input reads values from S7-300, S7-400, S7-1200 and S7-1500 PLCs over the S7 communication protocol. It sends one message per configured address on every read. The input only reads: it never writes to the PLC.
 
-This page describes the configuration, the address format and what each message carries. To process the data, go to [Data types](#data-types), [Dates and times](#dates-and-times) and [Output](#output). To connect a PLC, start at [Configuration](#configuration).
+This page describes the configuration, the address format and what each message carries. To process the data, go to [Data types](#data-types), [Dates and times](#dates-and-times) and [Output](#output). To connect a PLC, start at [Configuration](#configuration). What happens to values when a read fails or the process stops is in [Delivery guarantees](#delivery-guarantees).
 
 An S7-1200 or S7-1500 gives out data only after two changes in TIA Portal:
 
 1. Turn off "Optimized block access" for each data block you read, then compile and download the block. The input reads by absolute address, and an optimized block has none. After compiling, the "Offset" column of the block shows the byte offset of each variable; use it in the address.
 2. In the "Protection" section of the CPU properties, select "Permit access with PUT/GET".
 
-PUT/GET has no authentication: any host that reaches the PLC on TCP port 102 can then read and also write every data block without optimized access, inputs, outputs and bit memory. The CPU's password protection does not cover it. Let only the UMH instance reach port 102, with a firewall or a separate network.
+PUT/GET has no authentication: any host that reaches the PLC on TCP port 102 can then read and also write every data block without optimized access, inputs, outputs and bit memory. The partial protection levels of the CPU do not block it; only "No access (complete protection)" does, and that also blocks this input. Let only the UMH instance reach port 102, with a firewall or a separate network.
 
 ## Configuration
 
@@ -85,7 +85,7 @@ The area names the part of the PLC memory that an address reads.
 
 A bit outside a data block has no size letter: `M10.1`, `I0.1`, `Q4.7`.
 
-Counters have no unified address yet: `C5` is refused. Read a counter with the [old format](#the-old-address-format), `C.W5`, and set `compatibility.correct_counter_timer_reads` as [Counters and timers in the old format](#counters-and-timers-in-the-old-format) describes. The input sends the counter's raw word. A PLC likely codes the count in BCD, so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters. Counters, like timers, exist on S7-300 and S7-400 only; on an S7-1200 or S7-1500 a counter address stops every value of the read, as for timers.
+Counters have no unified address yet: `C5` is refused. Read a counter with the [old format](#the-old-address-format), `C.W5`, and set `compatibility.correct_counter_timer_reads` as [Counters and timers in the old format](#counters-and-timers-in-the-old-format) describes. The input sends the counter's raw word. A PLC likely codes the count in BCD (binary-coded decimal, one decimal digit per 4 bits), so a count of 12 arrives as 18 (`0x0012`); this is not verified on a PLC with counters. Counters, like timers, exist on S7-300 and S7-400 only; on an S7-1200 or S7-1500 a counter address stops every value of the read, as for timers.
 
 ### Data types
 
@@ -120,7 +120,7 @@ Each address is checked against the others when the input starts:
 
 * The same address twice, in any case, stops the input with `duplicate address`.
 * One Siemens address with two types, such as `DB1.DBW0` and `DB1.DBW0:type=Int`, stops the input. Both would send the same `s7_address`, so one tag would get two values. Keep one of them.
-* An address in the old format that reads exactly the same bytes as a unified address, such as `DB1.W0` next to `DB1.DBW0`, is not read. The input logs a warning that names both. Counters and timers are not compared this way.
+* An address in the old format that reads exactly the same bytes as a unified address, such as `DB1.W0` next to `DB1.DBW0`, is not read. The input logs a warning that names both. Counters and timers are not dropped this way.
 * Addresses that read some of the same memory, in either format, such as `DB1.DBD0` and `DB1.DBB1`, or `DB1.DBB0` and `DB1.DBX0.7`, are all read. The input logs one warning that names each pair.
 
 The input does not decode SInt, USInt, UInt, UDInt, LInt, ULInt, LWord, Time, LTime and WChar. Read them as the type of the same size, for example `DInt` for `Time` (milliseconds), `Word` for `UInt` or two `DWord` addresses for `LInt`. The error message names the type to use.
@@ -143,7 +143,15 @@ msg.payload = new Date(msg.payload + "Z").getTime();
 return msg;
 ```
 
-This works for the types with a date; for `LDT` and `DTL` JavaScript keeps the first three of the nine fraction digits. A `TOD` or `LTOD` value has no date, and the snippet turns it into `NaN`: split it on `:` to get milliseconds since midnight instead.
+This works for the types with a date; for `LDT` and `DTL` JavaScript keeps the first three of the nine fraction digits. A `TOD` or `LTOD` value has no date, and the snippet turns it into `NaN`. To get milliseconds since midnight instead:
+
+```javascript
+// TOD or LTOD to milliseconds since midnight; digits after the third are dropped:
+const [h, m, s] = msg.payload.split(":");
+const [whole, fraction = ""] = s.split(".");
+msg.payload = ((Number(h) * 60 + Number(m)) * 60 + Number(whole)) * 1000 + Number(fraction.slice(0, 3).padEnd(3, "0"));
+return msg;
+```
 
 Do not call `new Date(msg.payload)` without `Z` or an offset. JavaScript then reads the text in the time zone of the benthos-umh process, which differs between hosts. A `Date` such as `2026-12-11` is read as midnight UTC.
 
@@ -201,7 +209,7 @@ DB<number>.<type><offset>[.<extra>]
 
 Moving an address from the old format to a unified address changes these things downstream:
 
-* `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it. With `s7_address` as tag name, the tag moves to a new topic, and its history continues under the new name.
+* `s7_address` and `s7_unified_address` carry the address in the format it is written in, so they change with it. `s7_address` of a unified address is always in capitals. With `s7_address` as tag name, the tag moves to a new topic, and its history continues under the new name.
 * `DT` changes its value. The old `DB1.DT0` sends Unix nanoseconds as a number. `DB1.DBB0:type=DT` sends text such as `2026-12-11T12:34:56.789`. Unix nanoseconds are too large for a 64-bit floating-point number, so `nodered_js` and the tag processor lose their last digits and may print the number as `1.765468496789e+18`.
 
 #### Counters and timers in the old format
@@ -219,7 +227,7 @@ With the flag, `C.W<n>`, `C.I<n>`, `T.W<n>` and `T.I<n>` read the counter or tim
 
 #### Typed requests
 
-A unified address reads every type as plain bytes and decodes them in benthos-umh, except `Bool`, counters and timers. The old format asks the PLC for typed values. A PLC can refuse such a request with `CPU : Invalid Transport size`. A CPU 1211C did so for the old `DT` in a test on 11 December 2026; its firmware was not recorded.
+A unified address reads every type as plain bytes and decodes them in benthos-umh, except `Bool`, counters and timers. The old format asks the PLC for typed values. A PLC can refuse such a request with `CPU : Invalid Transport size`. An S7-1200 CPU 1211C refuses the old `DT` this way.
 
 ### If the PLC refuses an address
 
@@ -233,7 +241,7 @@ The input sends one message per address and read. The payload is the value as te
 
 | Metadata | Value | Example |
 |----------|-------|---------|
-| `s7_address` | The Siemens address, without options. It contains only characters a UNS topic allows, so it can serve as the tag name. Its dots split the topic: `DB5.DBD4` as tag name gives the virtual path `DB5` and the name `DBD4`. | `DB5.DBD4` |
+| `s7_address` | The Siemens address, without options, in capitals: `db5.dbd4:type=real` sends `DB5.DBD4`. It contains only characters a UNS topic allows, so it can serve as the tag name. Its dots split the topic: `DB5.DBD4` as tag name gives the virtual path `DB5` and the name `DBD4`. | `DB5.DBD4` |
 | `s7_unified_address` | The unified address, exactly as configured. It tells two reads of the same bytes as different types apart. | `DB5.DBD4:type=Real` |
 
 For an address in the old format, both fields hold the address as configured, such as `DB1.DW20`.
