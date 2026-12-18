@@ -140,7 +140,13 @@ func replacingAddress(old readItem, items []readItem) (string, bool) {
 func overlappingAddresses(items []readItem) []string {
 	var overlaps []string
 	for i, a := range items {
+		if !a.item.spanKnown() {
+			continue
+		}
 		for _, b := range items[i+1:] {
+			if !b.item.spanKnown() {
+				continue
+			}
 			aStart, aEnd := a.item.span()
 			bStart, bEnd := b.item.span()
 			if a.item.AreaCode != b.item.AreaCode || a.item.DBNumber != b.item.DBNumber || aStart >= bEnd || bStart >= aEnd {
@@ -154,6 +160,14 @@ func overlappingAddresses(items []readItem) []string {
 		}
 	}
 	return overlaps
+}
+
+// spanKnown reports whether span can place the item. A bit in a counter or
+// timer area cannot be placed: gos7 sends its start unmultiplied, and what a
+// PLC reads there is not known.
+func (i dataItem) spanKnown() bool {
+	isCounterOrTimer := i.AreaCode == areaCodeCounter || i.AreaCode == areaCodeTimer
+	return !isCounterOrTimer || i.TypeCode != typeCodeBit
 }
 
 // span returns the memory an item reads as a half-open range: in bits for
