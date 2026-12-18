@@ -160,7 +160,7 @@ func parseAddress(address string) (unifiedAddress, error) {
 		// counters out for now. ENG-9166 verifies the coding and adds them:
 		// https://linear.app/united-manufacturing-hub/issue/ENG-9166
 		if areaToken(match[1]) == areaCounter {
-			return unifiedAddress{}, fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s, which sends the counter's raw word", match[2])
+			return unifiedAddress{}, fmt.Errorf("counters are not read with a unified address yet: use the old format C.W%s with compatibility.correct_counter_timer_reads: true, which sends the counter's raw word", match[2])
 		}
 		item, typ, timerErr := timerItem(match[2], rawType)
 		if timerErr != nil {

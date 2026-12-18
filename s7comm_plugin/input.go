@@ -89,6 +89,11 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if i < j && a.location == b.location && a.kind != b.kind {
 				return nil, fmt.Errorf("addresses %q and %q read %s as %s and as %s, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.kind, b.kind, a.location)
 			}
+			// DB1.DBB0:type=String[1] and DB1.DBB0:type=String[3] read two
+			// lengths and would send one s7_address with two values.
+			if i < j && a.location == b.location && a.kind == b.kind && !a.item.sameRead(b.item) {
+				return nil, fmt.Errorf("addresses %q and %q read %s with two lengths, and both would send s7_address %q: keep one of them", a.address, b.address, a.location, a.location)
+			}
 		}
 	}
 
@@ -242,8 +247,9 @@ var compatibilityFlags = compatibility.New()
 // correctCounterTimerReads is the compatibility flag
 // correct_counter_timer_reads: read a counter or timer address such as C.W5
 // with the counter or timer transport, so it reads counter 5 rather than
-// counter 40. Off by default, because switching it on changes the value of
-// every counter or timer address with a number other than 0 (ENG-9022).
+// counter 40. It covers C.W, C.I, T.W and T.I only. Off by default, because
+// switching it on changes the value of each such address with a number other
+// than 0 (ENG-9022).
 var correctCounterTimerReads = compatibilityFlags.Declare("correct_counter_timer_reads",
 	"Read the counter or timer you addressed instead of a different one.")
 

@@ -64,6 +64,11 @@ func deprecatedAddressNotice(address string) string {
 	notice := fmt.Sprintf("address %q uses the old format", address)
 	if suggestion, ok := unifiedAddressOfDeprecated(address); ok {
 		notice += fmt.Sprintf(": use %q instead", suggestion)
+		// Without correct_counter_timer_reads, T.W3 reads timer 24, so the
+		// unified address reads another timer than the old one does.
+		if start, err := strconv.Atoi(groups[groupStart]); err == nil && area == deprecatedAreaTimer && start != 0 {
+			notice += fmt.Sprintf(". Unless compatibility.correct_counter_timer_reads is true, %q reads timer %d, so %q reads a different timer", address, start*8, suggestion)
+		}
 	}
 	if area != deprecatedAreaDataBlock && groups[groupNumber] != "" {
 		notice += ". The block number is ignored for " + string(area)
