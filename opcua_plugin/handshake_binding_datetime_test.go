@@ -77,11 +77,13 @@ func TestDateTime_WriteEncodesTheWireTicks(t *testing.T) {
 	}{
 		{"a recent time with sub-second ticks", "2024-01-02T03:04:05.123456Z", 133486382451234560},
 		{"a time before 1970", "1700-06-01T00:00:00Z", 31371840000000000},
-		{"the latest whole tick int64 nanoseconds hold", "2262-04-11T23:47:16.8547758Z", 208678456368547758},
+		{"a time after 2262", "2300-01-01T00:00:00Z", 220582656000000000},
+		{"the latest time the encoder sends exactly", "9999-12-31T23:59:58.9999999Z", 2650467743989999999},
 		{"one tick after 1970", "1970-01-01T00:00:00.0000001Z", 116444736000000001},
 		{"one tick before 1970", "1969-12-31T23:59:59.9999999Z", 116444735999999999},
-		{"a whole second just after the earliest", "1677-09-21T00:12:44Z", 24211015640000000},
-		{"the earliest whole tick int64 nanoseconds hold", "1677-09-21T00:12:43.1452242Z", 24211015631452242},
+		{"a time before 1677", "1677-09-21T00:12:43Z", 24211015630000000},
+		{"a whole second after 1601", "1601-01-01T00:00:01Z", 10000000},
+		{"the earliest time the encoder sends exactly", "1601-01-01T00:00:00.0000001Z", 1},
 		{"the zero time, sent as the OPC UA minimum", "0001-01-01T00:00:00Z", 0},
 	}
 	for _, tc := range cases {
@@ -105,14 +107,12 @@ func TestDateTime_WriteEncodesTheWireTicks(t *testing.T) {
 // than a 100 ns tick, which it would truncate, is refused before
 // anything reaches the machine, and the refusal is persistent: the same
 // value fails the same way every time.
-func TestDateTime_WriteRefusesDatesTheEncoderWouldWrap(t *testing.T) {
+func TestDateTime_WriteRefusesDatesTheEncoderWouldChange(t *testing.T) {
 	for _, value := range []string{
-		"2300-01-01T00:00:00Z",
-		"2262-04-11T23:47:16.854775808Z",
-		"1677-09-21T00:12:43Z",
-		"1677-09-21T00:12:43.1452241Z",
 		"1601-01-01T00:00:00Z",
-		"9999-12-31",
+		"1600-12-31T23:59:59Z",
+		"9999-12-31T23:59:59Z",
+		"9999-12-31T23:59:59.5Z",
 		// Finer than one 100 ns tick: the encoder would truncate these.
 		"1970-01-01T00:00:00.000000001Z",
 		"1969-12-31T23:59:59.999999999Z",

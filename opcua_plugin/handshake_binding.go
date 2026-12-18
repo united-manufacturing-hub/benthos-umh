@@ -1231,42 +1231,25 @@ var dateTimeFormats = []string{
 	"2006-01-02",
 }
 
-// The DateTimes a script may write. This is our bound, not the wire's: OPC UA
-// carries 1601 to 9999, and gopcua has encoded that whole range since v0.9.4
-// (ua/buffer.go WriteTime). It was the wire's bound once, which is where the
-// numbers come from -- gopcua v0.9.1 encoded through time.Time.UnixNano, an
-// int64 of nanoseconds since 1970, and sent anything outside it as some other
-// date -- and it is kept deliberately now that the encoder is wider.
-//
-// The reason to keep it: in a write to a plant, a year outside this range is a
-// script that computed its date wrongly far more often than an operator who
-// meant it, and a timestamp that is wrong but valid-looking is the expensive
-// kind. Refusing it names the mistake at the point it was made. Widen this if a
-// real machine ever needs a date outside it; nothing below depends on the
-// width.
-//
-// Each bound is the outermost whole 100 ns tick inside the old range, because a
-// time between ticks is refused by the separate check in parseDateTime.
+// The DateTimes a script may write: every one the encoder sends exactly.
+// ua.Buffer.WriteTime sends 1601-01-01T00:00:00Z and anything earlier as
+// tick 0, the null DateTime, and 9999-12-31T23:59:59Z and anything later as
+// the maximum Int64, which means "the latest time"; so each bound is one
+// tick inside those.
 var (
-	minWritableDateTime = time.Unix(0, math.MinInt64/dateTimeTick*dateTimeTick).UTC()
-	maxWritableDateTime = time.Unix(0, math.MaxInt64/dateTimeTick*dateTimeTick).UTC()
+	minWritableDateTime = time.Date(1601, 1, 1, 0, 0, 0, dateTimeTick, time.UTC)
+	maxWritableDateTime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC).Add(-dateTimeTick)
 )
 
 // dateTimeTick is the resolution of an OPC UA DateTime: 100 ns.
 const dateTimeTick = 100
 
-// parseDateTime parses a DateTime the script passed as a string. It refuses
-// two different things, both as persistent, and they no longer share a reason:
-//
-//   - A date outside minWritableDateTime..maxWritableDateTime, which is the
-//     bound this package chooses. See the comment on those two.
-//   - A time finer than one 100 ns tick, which the encoder would move to a
-//     neighboring tick. That one is still the wire's: ua.Buffer.WriteTime
-//     computes t.Nanosecond()/100 and truncates, in v0.9.4 as in v0.9.1.
-//
-// Either way the point is the same: writing the value would put a wrong,
-// valid-looking date on the machine. The zero time (0001-01-01T00:00:00Z) is
-// kept: the encoder sends it as tick 0, the OPC UA minimum DateTime.
+// parseDateTime parses a DateTime the script passed as a string. It refuses,
+// as persistent, a date outside minWritableDateTime..maxWritableDateTime and
+// a time finer than one 100 ns tick, which ua.Buffer.WriteTime truncates:
+// either would put a wrong, valid-looking date on the machine. The zero time
+// (0001-01-01T00:00:00Z) is kept: the encoder sends it as tick 0, the OPC UA
+// minimum DateTime.
 func parseDateTime(s string) (time.Time, error) {
 	// time.Parse keeps nine fractional digits and drops the rest, so
 	// .0000001001 would arrive as a whole tick. The digits it drops are
@@ -1489,11 +1472,8 @@ func finiteRead(f float64) error {
 	return nil
 }
 
-// formatTime renders a DateTime the server holds for a script. The time
-// arrives decoded, over the whole OPC UA range: gopcua's ua.Buffer.ReadTime
-// has read 1601 to 9999 since v0.9.2, which is below the v0.9.4 this builds
-// against. So a read is not bounded the way a write is, and a script can be
-// handed a date it would not be allowed to write back.
+// formatTime renders a DateTime for a script, or for an error message, as
+// RFC 3339 with up to nine fractional digits.
 func formatTime(t time.Time) string { return t.Format(time.RFC3339Nano) }
 
 // widen converts a slice of any narrower integer type into int64s.
