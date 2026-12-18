@@ -250,6 +250,22 @@ func TestBinding_Describe(t *testing.T) {
 	}
 }
 
+// A write or call status with info bits set is classed by its condition
+// alone, as a read's is: BadTypeMismatch with an info bit is still a
+// mismatch, and a retry cannot fix it.
+func TestStatusErr_IgnoresTheInfoBits(t *testing.T) {
+	withInfo := ua.StatusBadTypeMismatch | 0x0400 // an info type and a flag
+	if err := statusErr(withInfo); !errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("statusErr(%#x) = %v, want persistent", uint32(withInfo), err)
+	}
+	if err := requestErr(fmt.Errorf("opcua: request 9: %w", withInfo)); !errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("requestErr(%#x) = %v, want persistent", uint32(withInfo), err)
+	}
+	if err := statusErr(ua.StatusBadTimeout | 0x0400); errors.Is(err, handshake.ErrPersistent) {
+		t.Errorf("BadTimeout with an info bit must stay transient: %v", err)
+	}
+}
+
 // A status the server will give again for the same request is marked
 // persistent; a fault of the moment is not. The rule applied: will the
 // server answer the same way if the request is sent again unchanged? The

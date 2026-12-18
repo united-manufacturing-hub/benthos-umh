@@ -704,14 +704,15 @@ var recurringStatuses = map[ua.StatusCode]bool{
 	ua.StatusBadTooManyArguments:   true,
 }
 
-// requestErr classifies an error the request as a whole failed with. A
+// requestErr classifies an error the request as a whole failed with, by its
+// status without the info bits. A
 // server that refuses the whole request, for example with
 // BadServiceUnsupported, returns its status as the error, and that status is
 // classed like a per-node one; anything else is a transport fault and stays
 // transient.
 func requestErr(err error) error {
 	var code ua.StatusCode
-	if errors.As(err, &code) && recurringStatuses[code] {
+	if errors.As(err, &code) && recurringStatuses[baseStatus(code)] {
 		// The marker wraps err itself, so whatever err said around the
 		// status stays reachable.
 		return persistentError{err}
@@ -858,9 +859,10 @@ var statusCodeByName = func() map[string]ua.StatusCode {
 }()
 
 // statusErr returns a status the server sent as an error, marking the ones
-// it will give again persistent.
+// it will give again persistent. The info bits qualify a status without
+// changing it, so the lookup ignores them, as the read path does.
 func statusErr(code ua.StatusCode) error {
-	if recurringStatuses[code] {
+	if recurringStatuses[baseStatus(code)] {
 		return persistentError{code}
 	}
 	return code
