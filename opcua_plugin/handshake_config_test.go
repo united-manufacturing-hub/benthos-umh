@@ -551,8 +551,7 @@ handshake:
 // The read-back's own numbers, checked at the one moment the
 // mistake is still cheap.
 //
-// An hour is not a long wait, it is a wrong one, a unit mistake far more
-// often than an intention, and both paths refuse it. A zero read-back
+// Above one hour, both paths refuse the value. A zero read-back
 // timeout is refused too: verifyWrite builds its context with exactly this
 // number, so the read would be dead on arrival and every message retried
 // forever.
