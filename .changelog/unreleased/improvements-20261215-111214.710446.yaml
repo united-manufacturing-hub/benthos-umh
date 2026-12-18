@@ -1,0 +1,3 @@
+kind: improvements
+body: Beckhoff ADS input (ads) with transmissionMode `serverOnChange2` or `serverCycle2` now samples a global variable in the PLC task whose cycle equals `cycleTime`. Before, it fell back to `serverOnChange` or `serverCycle`, which run in the first task. With no task at that cycle, or a `cycleTime` of 0, it still falls back, and the warning lists the task cycles that would work (ENG-9210)
+time: 2026-12-15T11:12:14.710446+01:00

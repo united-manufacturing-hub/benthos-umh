@@ -19,7 +19,7 @@ godebug x509negativeserial=1
 require (
 	github.com/RuneRoven/benthosAlarm v1.0.0
 	github.com/RuneRoven/benthosSMTP v0.0.1
-	github.com/RuneRoven/go-ads/v2 v2.3.4
+	github.com/RuneRoven/go-ads/v2 v2.4.0
 	github.com/apache/pulsar-client-go v0.21.0
 	github.com/bufbuild/protocompile v0.14.1
 	github.com/cespare/xxhash/v2 v2.3.0

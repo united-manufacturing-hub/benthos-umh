@@ -17,13 +17,14 @@ package errclass
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/united-manufacturing-hub/benthos-umh/pkg/umh/errclass/errfield"
 )
 
 // Rule gives a Kind to the errors or log records it matches. Create it with
-// ErrorIs, ErrorMatches, ErrorContains or MessageIs, and pass it to
+// ErrorIs, ErrorMatches, ErrorContains, MessageIs or AttrIs, and pass it to
 // Component.Classifier.
 type Rule struct {
 	kind *Kind
@@ -31,6 +32,19 @@ type Rule struct {
 	matches func(error) bool
 	// msg is set for a rule that matches the message of a log record.
 	msg string
+	// attrKey and attrValue are set for a rule that matches an attribute of
+	// a log record.
+	attrKey, attrValue string
+}
+
+// matchesRecord reports whether r, a rule that matches log records only,
+// matches a record with the message msg and the attributes attrs.
+func (r Rule) matchesRecord(msg string, attrs map[string]string) bool {
+	if r.attrKey != "" {
+		v, ok := attrs[r.attrKey]
+		return ok && v == r.attrValue
+	}
+	return r.msg == msg
 }
 
 // ErrorIs returns the Rule that gives kind to every error for which
@@ -71,11 +85,28 @@ func MessageIs(msg string, kind *Kind) Rule {
 	return Rule{kind: kind, msg: msg}
 }
 
+// AttrIs returns the Rule that gives kind to every warning and error record
+// with the attribute key whose value is the string value. Like MessageIs, it
+// applies only to the records of a library that logs through Logger.Slog. Use
+// it for a library that marks each record with a stable code, so that a
+// reworded message keeps its Kind. A key inside a slog group is written with
+// the group names in front, joined by dots, e.g. "conn.code". AttrIs panics if
+// key or value is empty.
+func AttrIs(key string, value string, kind *Kind) Rule {
+	if key == "" || value == "" {
+		panic("errclass: AttrIs rule with an empty key or value")
+	}
+	return Rule{kind: kind, attrKey: key, attrValue: value}
+}
+
 // Classifier gives the errors and log records of one component their Kind.
 // Create it with Component.Classifier.
 type Classifier struct {
 	component *Component
 	rules     []Rule
+	// matchesAttrs is whether a rule matches an attribute of a log record,
+	// so the Logger collects a record's attributes only when one does.
+	matchesAttrs bool
 }
 
 // Classifier returns a Classifier that tries rules in order. The first rule
@@ -85,10 +116,10 @@ type Classifier struct {
 //
 // An error is matched by the ErrorIs, ErrorMatches and ErrorContains rules
 // only. A log record of a library is matched by every rule: a MessageIs rule
-// matches the record's message, and the other rules match the error among its
-// fields. So a MessageIs rule placed before the error rules decides by the
-// message alone, and one placed after them applies only if no error rule
-// matched.
+// matches the record's message, an AttrIs rule one of its attributes, and the
+// other rules match the error among its fields. So a MessageIs or AttrIs rule
+// placed before the error rules decides by the record alone, and one placed
+// after them applies only if no error rule matched.
 //
 // Classifier panics if a rule has no Kind, a Kind of another component, or
 // neither an error to match nor a message, such as a zero Rule. Declare the
@@ -101,11 +132,12 @@ func (c *Component) Classifier(rules ...Rule) *Classifier {
 			panic(fmt.Sprintf("errclass: rule %d of component %q has no Kind", i, c.name))
 		case !c.owns(r.kind):
 			panic(fmt.Sprintf("errclass: rule %d of component %q has the Kind %s of another component", i, c.name, r.kind.name))
-		case r.matches == nil && r.msg == "":
-			panic(fmt.Sprintf("errclass: rule %d of component %q matches neither an error nor a message; create rules with ErrorIs, ErrorMatches, ErrorContains or MessageIs", i, c.name))
+		case r.matches == nil && r.msg == "" && r.attrKey == "":
+			panic(fmt.Sprintf("errclass: rule %d of component %q matches neither an error, a message nor an attribute; create rules with ErrorIs, ErrorMatches, ErrorContains, MessageIs or AttrIs", i, c.name))
 		}
 	}
-	return &Classifier{component: c, rules: rules}
+	matchesAttrs := slices.ContainsFunc(rules, func(r Rule) bool { return r.attrKey != "" })
+	return &Classifier{component: c, rules: rules, matchesAttrs: matchesAttrs}
 }
 
 // Messages returns the messages of the MessageIs rules, in order. A test can
@@ -114,11 +146,24 @@ func (c *Component) Classifier(rules ...Rule) *Classifier {
 func (c *Classifier) Messages() []string {
 	var msgs []string
 	for _, r := range c.rules {
-		if r.matches == nil {
+		if r.matches == nil && r.attrKey == "" {
 			msgs = append(msgs, r.msg)
 		}
 	}
 	return msgs
+}
+
+// AttrValues returns the values of the AttrIs rules for the attribute key, in
+// order. A test can check them against the codes the library defines, so that
+// a code the library adds or drops fails the test.
+func (c *Classifier) AttrValues(key string) []string {
+	var values []string
+	for _, r := range c.rules {
+		if r.attrKey == key {
+			values = append(values, r.attrValue)
+		}
+	}
+	return values
 }
 
 // Classify returns the Kind of err. It returns the first of:
@@ -157,13 +202,24 @@ func (c *Classifier) Classify(err error) *Kind {
 //
 //	kind := classifier.ClassifyMessage(msg, err)
 //	log.Warn(kind.Errorf("%s: %w", msg, err))
+//
+// ClassifyMessage applies no AttrIs rule, since it has no attributes to match.
 func (c *Classifier) ClassifyMessage(msg string, err error) *Kind {
+	return c.classifyRecord(msg, nil, err)
+}
+
+// classifyRecord returns the Kind of a library's log record with the message
+// msg and the attributes attrs that carries err, which may be nil. It
+// returns the first of the Kind err was created with, the Kind of the first
+// rule that matches the record or err, and the component's unclassified
+// Kind.
+func (c *Classifier) classifyRecord(msg string, attrs map[string]string, err error) *Kind {
 	if kind := c.createdKind(err); kind != nil {
 		return kind
 	}
 	for _, r := range c.rules {
 		if r.matches == nil {
-			if r.msg == msg {
+			if r.matchesRecord(msg, attrs) {
 				return r.kind
 			}
 		} else if err != nil && r.matches(err) {
