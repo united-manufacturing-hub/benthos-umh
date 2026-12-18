@@ -572,7 +572,7 @@ An address with `acceptStatusCodes` is refused by `wait_until` before anything i
 
 #### Reading under a status that holds
 
-Some nodes carry a non-Good status permanently: a sensor past its calibration limit, a node left in manual, a simulated node on a line still being commissioned. Waiting for one of those never ends. To read the value anyway, name the status on the address:
+Some nodes carry a non-Good status permanently: a sensor past its calibration limit, a node left in manual, a simulated node on a line still being commissioned, or a server that marks a node *Uncertain* for good. Waiting for one of those never ends, and every message fails until the status changes. `acceptStatusCodes` is the escape hatch for that: it lets the script use the value anyway, so writes keep flowing while you fix the node at the server. To read the value, name the status on the address:
 
 ```javascript
 const TEMP = { nodeId: "ns=2;s=Oven.Temp",
@@ -582,6 +582,8 @@ const r = opcua.read(TEMP);   // { value: 212.4, status: "UncertainSensorNotAccu
 ```
 
 An address with `acceptStatusCodes` returns that object from every read, including a *Good* one, so the script reads the same way whatever the server answers. Name only the statuses you mean: `acceptStatusCodes: ["UncertainSubstituteValue"]` accepts an operator's manual override, and nothing else. A name that is not an OPC UA status, or that names a *Good* or *Bad* status, is refused when the script runs.
+
+Every read that returns a value under an accepted non-Good status logs a warning that names the node, the status and `acceptStatusCodes`. The bridge is degraded while that happens: remove the status from `acceptStatusCodes` once the node reads *Good* again.
 
 A *Bad* status is never accepted. The specification requires the server to send no value with one.
 

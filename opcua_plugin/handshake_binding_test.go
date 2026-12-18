@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gopcua/opcua/ua"
+	"github.com/redpanda-data/benthos/v4/public/service"
 
 	"github.com/united-manufacturing-hub/benthos-umh/handshake"
 )
@@ -1900,6 +1902,45 @@ func TestRead_AcceptStatusCodesReturnsTheSameShapeForEveryStatus(t *testing.T) {
 		}
 		if got["value"] != float64(212.4) || got["status"] != tc.want {
 			t.Errorf("%s: got %#v, want value 212.4 and status %q", statusName(tc.status), got, tc.want)
+		}
+	}
+}
+
+// acceptStatusCodes is an escape hatch, so a value it lets through under a
+// non-Good status is logged as a warning that names the node, the status and
+// the setting. A Good read through the same address logs nothing.
+func TestRead_AnAcceptedStatusIsLoggedAsAWarning(t *testing.T) {
+	a, err := parseAddress(map[string]any{
+		"nodeId":            "ns=2;s=Oven.Temp",
+		"acceptStatusCodes": []any{"UncertainSensorNotAccurate"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status ua.StatusCode
+		warns  bool
+	}{
+		{ua.StatusUncertainSensorNotAccurate, true},
+		{ua.StatusOK, false},
+	} {
+		logs := &strings.Builder{}
+		b := newTestBinding(&fakeMachine{readFn: readValue(tc.status, mustVariant(ua.NewVariant(float64(212.4))))})
+		b.log = service.NewLoggerFromSlog(slog.New(slog.NewTextHandler(logs, nil)))
+		if _, err := b.Read(context.Background(), a); err != nil {
+			t.Fatalf("%s: %v", statusName(tc.status), err)
+		}
+		got := logs.String()
+		if !tc.warns {
+			if got != "" {
+				t.Errorf("a Good read must log nothing, got: %s", got)
+			}
+			continue
+		}
+		for _, want := range []string{"level=WARN", "ns=2;s=Oven.Temp", "UncertainSensorNotAccurate", "acceptStatusCodes"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the warning must say %q, got: %s", want, got)
+			}
 		}
 	}
 }

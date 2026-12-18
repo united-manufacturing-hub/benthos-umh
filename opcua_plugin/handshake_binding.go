@@ -327,6 +327,7 @@ func (b *binding) read(ctx context.Context, a address) (any, error) {
 	if a.accept == nil {
 		return value, nil
 	}
+	b.noteAcceptedStatus(a, status)
 	// An address that named any status answers the same shape every time,
 	// Good reads included. A shape that followed the status could not be
 	// written against: the script would have to test which one it got.
@@ -464,6 +465,19 @@ func (b *binding) noteGoodSubStatus(op string, a address, code ua.StatusCode) {
 		return
 	}
 	b.log.Infof("%s %s: the server answered %s", op, b.Describe(a), statusName(code))
+}
+
+// noteAcceptedStatus warns that a read returned a value under a non-Good
+// status only because the address names it in acceptStatusCodes.
+// acceptStatusCodes is an escape hatch: it turns off the check that stops a
+// run on such a read, so the run is degraded, and the warning names the
+// setting to remove once the node reads Good again.
+func (b *binding) noteAcceptedStatus(a address, code ua.StatusCode) {
+	if isGoodStatus(code) || b.log == nil {
+		return
+	}
+	b.log.Warnf("read %s: the server answered %s, and the value was used because the address lists it in acceptStatusCodes. "+
+		"Remove it from acceptStatusCodes once the node reads Good again", b.Describe(a), statusName(code))
 }
 
 // conn returns the connection the next operation runs on. A missing
