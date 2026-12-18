@@ -112,8 +112,8 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Entry("merker", "MK.W6", parsedItem{0x83, 0x04, 0, 6, 1, 0, 2}),
 		Entry("process input", "PE.X0.1", parsedItem{0x81, 0x01, 0, 0, 1, 1, 1}),
 		Entry("process output", "PA.B2", parsedItem{0x82, 0x02, 0, 2, 1, 0, 1}),
-		Entry("counter", "C.W0", parsedItem{0x1C, 0x04, 0, 0, 1, 0, 2}),
-		Entry("timer", "T.W0", parsedItem{0x1D, 0x04, 0, 0, 1, 0, 2}),
+		Entry("counter, with the Word transport, so gos7 reads counter 40 (see correct_counter_timer_reads)", "C.W5", parsedItem{0x1C, 0x04, 0, 5, 1, 0, 2}),
+		Entry("timer, with the Word transport, so gos7 reads timer 24", "T.W3", parsedItem{0x1D, 0x04, 0, 3, 1, 0, 2}),
 		Entry("block number on a non-DB area is ignored (deprecated format)", "MK1.W6", parsedItem{0x83, 0x04, 0, 6, 1, 0, 2}),
 	)
 
@@ -142,6 +142,14 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		_, err := parseAddresses([]string{"DB6.S86.9", "DB6.W0", "DB6.S86.9"})
 
 		Expect(err).To(MatchError(`duplicate address "DB6.S86.9"`))
+	})
+
+	It("reads a counter and a timer as Word and as Int, as staging did, but not twice the same way", func() {
+		_, err := parseAddresses([]string{"C.W5", "C.I5", "T.W3", "T.I3"})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = parseAddresses([]string{"C.W5", "C.W5"})
+		Expect(err).To(MatchError(`duplicate address "C.W5"`))
 	})
 
 	DescribeTable("the bytes of a read become a value",

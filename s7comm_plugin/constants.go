@@ -83,5 +83,7 @@ const (
 	typeCodeDWord    = 0x06
 	typeCodeDInt     = 0x07
 	typeCodeReal     = 0x08
+	typeCodeCounter  = 0x1C
+	typeCodeTimer    = 0x1D
 	typeCodeDateTime = 0x0F // see https://support.industry.siemens.com/cs/document/36479/date_and_time-format-for-s7-?dti=0&lc=en-DE
 )

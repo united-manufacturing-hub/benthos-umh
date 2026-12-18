@@ -17,9 +17,12 @@ package s7comm_plugin
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redpanda-data/benthos/v4/public/service"
+
+	"github.com/united-manufacturing-hub/benthos-umh/pkg/compatibility"
 )
 
 // The s7comm input: its config spec, the address list and the read loop.
@@ -47,6 +50,7 @@ type input struct {
 type readItem struct {
 	address string
 	decode  decoderFunc
+	kind    string
 	item    dataItem
 }
 
@@ -64,6 +68,7 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 		parsedAddresses = append(parsedAddresses, readItem{
 			address: address,
 			decode:  decoderFor(token),
+			kind:    string(token),
 			item:    item,
 		})
 	}
@@ -74,7 +79,9 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 			if i == j {
 				continue
 			}
-			if a.item.sameRead(b.item) {
+			// The type token counts too: C.W5 and C.I5 share the counter
+			// transport but decode differently, so they are two tags.
+			if a.kind == b.kind && a.item.sameRead(b.item) {
 				return nil, fmt.Errorf("duplicate address %q", a.address)
 			}
 		}
@@ -82,6 +89,19 @@ func parseAddresses(addresses []string) ([]readItem, error) {
 
 	return parsedAddresses, nil
 }
+
+// compatibilityFlags is the set of compatibility flags the s7comm input
+// recognizes inside its `compatibility` config block.
+var compatibilityFlags = compatibility.New()
+
+// correctCounterTimerReads is the compatibility flag
+// correct_counter_timer_reads: read a counter or timer address such as C.W5
+// with the counter or timer transport, so it reads counter 5 rather than
+// counter 40. It covers C.W, C.I, T.W and T.I only. Off by default, because
+// switching it on changes the value of each such address with a number other
+// than 0 (ENG-9022).
+var correctCounterTimerReads = compatibilityFlags.Declare("correct_counter_timer_reads",
+	"Read the counter or timer you addressed instead of a different one.")
 
 // configSpec defines the configuration options available for the input plugin.
 // It outlines the required information to establish a connection with the PLC and the data to be read.
@@ -128,10 +148,11 @@ var configSpec = service.NewConfigSpec().
 			"Areas: DB (data block, requires block number), MK (marker), PE (input), PA (output), C (counter), T (timer). "+
 			"Types: X (bit), B (byte), W (word), DW (dword), I (int), DI (dint), R (real), DT (datetime), C (char), S (string). "+
 			"For bits (X), add bit number 0-7. For strings (S), add max length.").
-		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"}))
+		Examples([]string{"DB1.DW20"}, []string{"DB1.X5.2"}, []string{"MK.W0"}, []string{"PE.W0", "PA.W0"})).
+	Field(compatibilityFlags.Field())
 
 // newInput parses the config into an input. It does not connect; Connect does.
-func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
+func newInput(conf *service.ParsedConfig, mgr *service.Resources) (*input, error) {
 	connection, err := parseConnectionConfig(conf)
 	if err != nil {
 		return nil, err
@@ -173,6 +194,19 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 		return nil, err
 	}
 
+	flags, err := compatibilityFlags.Parse(conf, mgr.Logger())
+	if err != nil {
+		return nil, err
+	}
+	if flags.Enabled(correctCounterTimerReads) {
+		useCounterTimerTransport(parsedAddresses)
+	} else if reads := multipliedCounterTimerReads(parsedAddresses); len(reads) > 0 {
+		mgr.Logger().Warnf("These addresses read a different counter or timer than they name: %s. Set compatibility.correct_counter_timer_reads to true to read the one each address names.", strings.Join(reads, ", "))
+	}
+	if reads := uncorrectedCounterTimerReads(parsedAddresses); len(reads) > 0 {
+		mgr.Logger().Warnf("These addresses read a different counter or timer than they name, and compatibility.correct_counter_timer_reads does not change that: %s. Read a counter or timer as W or I, for example C.W5.", strings.Join(reads, ", "))
+	}
+
 	m := &input{
 		conn:             connection,
 		timeBetweenReads: timeBetweenReads,
@@ -182,7 +216,7 @@ func newInput(conf *service.ParsedConfig, mgr *service.Resources) (service.Batch
 		newClient:        newGos7Client,
 	}
 
-	return service.AutoRetryNacksBatched(m), nil
+	return m, nil
 }
 
 //------------------------------------------------------------------------------
@@ -191,7 +225,11 @@ func init() {
 	err := service.RegisterBatchInput(
 		"s7comm", configSpec,
 		func(conf *service.ParsedConfig, mgr *service.Resources) (service.BatchInput, error) {
-			return newInput(conf, mgr)
+			in, err := newInput(conf, mgr)
+			if err != nil {
+				return nil, err
+			}
+			return service.AutoRetryNacksBatched(in), nil
 		})
 	if err != nil {
 		panic(err)
