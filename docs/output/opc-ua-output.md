@@ -384,6 +384,10 @@ What happens next depends on the bridge's input:
 - Most inputs replay every message the output hands back until it is acknowledged (`auto_replay_nacks`, on by default), a persistent one included.
 - The `uns` input does not replay it. It logs the error, and the message is lost once a later message is acknowledged.
 
+> **A temporary setup**
+>
+> A persistent message should go straight to the dead-letter queue, without a retry. The setup below cannot do that yet: `retry` cannot read the outcome, so it retries a persistent message as well, and each retry runs the script and `onError` against the machine again. Use it until the output reports the outcome in a form `retry` can act on ([benthos-umh#506](https://github.com/united-manufacturing-hub/benthos-umh/pull/506)); this section changes then. Keep `max_retries` low if a repeated `onError` could disturb your machine.
+
 In both cases, wrap the output in `retry` and `fallback`. `retry` retries a message a limited number of times. `fallback` then sends a message that still fails to the next output, the dead-letter queue. A message is lost only if the dead-letter queue cannot take it either, for example because the disk is full. `fallback` then hands the error back to the input, as if there were no dead-letter queue:
 
 ```yaml
