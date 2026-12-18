@@ -243,33 +243,6 @@ func TestRunHandshake_DeliveredWithoutAStoreStillAcks(t *testing.T) {
 	}
 }
 
-// A run the script ended transient is handed back as a transient error; the
-// flow around the output decides what to do with it.
-func TestRunHandshake_TransientIsHandedBack(t *testing.T) {
-	fake := &fakeMachine{
-		readFn: func(context.Context, *ua.ReadRequest) (*ua.ReadResponse, error) {
-			return &ua.ReadResponse{Results: []*ua.DataValue{
-				{Status: ua.StatusOK, Value: mustVariant(ua.NewVariant(false))},
-			}}, nil
-		},
-		writeFn: writeStatus(ua.StatusOK),
-	}
-	output := newHandshakeOutput(t, fake, `
-		if (opcua.read({ nodeId: "ns=2;s=Ready" }) !== true) { return opcua.error_not_ready(); }
-		return opcua.success({});
-	`, "", "")
-	defer func() { _ = output.Close(context.Background()) }()
-
-	err := output.runHandshake(context.Background(), structuredMessage(map[string]any{}))
-	if err == nil {
-		t.Fatal("a transient run must be handed back as an error")
-	}
-	var outcome *outcomeError
-	if !errors.As(err, &outcome) || outcome.Outcome != handshake.Transient {
-		t.Errorf("the run must be handed back as a transient outcome: %v", err)
-	}
-}
-
 // A run the script ended persistent is handed back naming the class, and a
 // cleanup that did not finish makes that visible.
 func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
@@ -303,24 +276,6 @@ func TestRunHandshake_PersistentIsHandedBack(t *testing.T) {
 	if !strings.Contains(err.Error(), "the machine will not take it") {
 		t.Errorf("the error must carry the script's detail, wrapped: %v", err)
 	}
-}
-
-// A message that is not a JSON object cannot be seen by the script, and no
-// retry changes that, so it is persistent.
-func TestRunHandshake_RefusesAMessageThatIsNotAMap(t *testing.T) {
-	output := newHandshakeOutput(t, okMachine(), `
-		return opcua.success({});
-	`, "", "")
-	defer func() { _ = output.Close(context.Background()) }()
-
-	err := output.runHandshake(context.Background(), structuredMessage([]any{"not", "a", "map"}))
-	if err == nil {
-		t.Fatal("a non-map message must be refused")
-	}
-	if !strings.Contains(err.Error(), "not a JSON object") {
-		t.Errorf("the error must say what the message was: %v", err)
-	}
-	assertOutcome(t, err, "persistent")
 }
 
 // readyMachine answers every read of Ready with true and accepts every

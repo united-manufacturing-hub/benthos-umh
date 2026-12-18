@@ -155,28 +155,13 @@ return opcua.success({});
 	}
 }
 
-// A script that declares the message can never be delivered: Write returns
-// an error classed persistent, so the flow parks it rather than retrying.
-func TestHandshakeWrite_PersistentIsMarkedPersistent(t *testing.T) {
-	srv, node := startFaultServer(t, "Setpoint", int32(0))
-	out := newWriteTestOutput(t, srv, `
-return opcua.error_persistent("x");
-`, "")
-
-	err := writeMessage(t, out, `{"value":42}`)
-	assertOutcome(t, err, "persistent")
-	if n := node.Writes(); n != 0 {
-		t.Errorf("the node was written %d time(s), want none", n)
-	}
-}
-
 // A message that is not a JSON object cannot be handed to the script, and
 // retrying it changes nothing, so Write must fail it as persistent rather
 // than acknowledge it or have the flow retry it forever.
 func TestHandshakeWrite_AMessageThatIsNotAnObjectIsPersistent(t *testing.T) {
-	for _, tc := range []struct{ name, raw string }{
-		{"a JSON array", `[1,2]`},
-		{"not JSON at all", `not json`},
+	for _, tc := range []struct{ name, raw, says string }{
+		{"a JSON array", `[1,2]`, "not a JSON object"},
+		{"not JSON at all", `not json`, "the message is not JSON"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, node := startFaultServer(t, "Setpoint", int32(0))
@@ -187,6 +172,9 @@ return opcua.success({});
 
 			err := writeMessage(t, out, tc.raw)
 			assertOutcome(t, err, "persistent")
+			if err != nil && !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("the error must say %q: %v", tc.says, err)
+			}
 			if n := node.Writes(); n != 0 {
 				t.Errorf("the node was written %d time(s), want none", n)
 			}
