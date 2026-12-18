@@ -52,6 +52,7 @@ jobs:
       # dispatch claims a full verification, so it runs everything too.
       all: ${{ github.event_name == 'workflow_dispatch' || github.head_ref == 'release/next' }}
       opcua: ${{ steps.filter.outputs.opcua }}
+      handshake: ${{ steps.filter.outputs.handshake }}
       modbus: ${{ steps.filter.outputs.modbus }}
       s7: ${{ steps.filter.outputs.s7 }}
       sparkplug: ${{ steps.filter.outputs.sparkplug }}
@@ -101,6 +102,10 @@ jobs:
             opcua:
               - 'opcua_plugin/**'
               - '!opcua_plugin/**/*.md'
+            # The handshake tree gets its own filter, and its own job.
+            handshake:
+              - 'handshake/**'
+              - '!handshake/**/*.md'
             modbus:
               - 'modbus_plugin/**'
               - '!modbus_plugin/**/*.md'
@@ -526,6 +531,18 @@ jobs:
     with:
       target: schema-export
 
+  test-handshake:
+    needs: [detect-changes, lint]
+    if: |
+      always() &&
+      needs.lint.result == 'success' &&
+      (needs.detect-changes.outputs.all == 'true' ||
+       needs.detect-changes.outputs.handshake == 'true' ||
+       needs.detect-changes.outputs.gomod == 'true')
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      target: handshake
+
   test-tiktoken:
     needs: [detect-changes, lint]
     if: |
@@ -561,6 +578,7 @@ jobs:
       - test-pkg
       - test-bundle
       - test-schema-export
+      - test-handshake
       - test-tiktoken
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # Using ubuntu-latest here on purpose, since it is faster for artifacts related interactions
@@ -630,6 +648,7 @@ jobs:
       - test-pkg
       - test-bundle
       - test-schema-export
+      - test-handshake
       - test-tiktoken
     if: always()
     runs-on: ubuntu-latest
