@@ -39,8 +39,8 @@ require (
 	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/prometheus/client_golang v1.25.0
-	github.com/redpanda-data/benthos/v4 v4.85.0
-	github.com/redpanda-data/connect/public/bundle/free/v4 v4.120.0
+	github.com/redpanda-data/benthos/v4 v4.86.0
+	github.com/redpanda-data/connect/public/bundle/free/v4 v4.123.0
 	github.com/robinson/gos7 v0.0.0-20261127075228-df9d9b03d23d
 	github.com/sirupsen/logrus v1.10.2
 	github.com/snowflakedb/gosnowflake/v2 v2.4.0
@@ -412,7 +412,7 @@ require (
 	github.com/redpanda-data/common-go/authz v0.3.0 // indirect
 	github.com/redpanda-data/common-go/license v0.0.0-20260318014216-2bbd72bde0a0 // indirect
 	github.com/redpanda-data/common-go/redpanda-otel-exporter v0.4.1-0.20261019160728-edb16e9af083 // indirect
-	github.com/redpanda-data/connect/v4 v4.120.0 // indirect
+	github.com/redpanda-data/connect/v4 v4.123.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rickb777/period v1.3.0 // indirect
 	github.com/rickb777/plural/v2 v2.1.1 // indirect
