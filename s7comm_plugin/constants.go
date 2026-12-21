@@ -14,42 +14,70 @@
 
 package s7comm_plugin
 
-// A token is a part of an address as the user types it, as DB and DW in
-// DB1.DW20. A code is the number the S7 protocol uses for it in a request.
+// A token is a part of an address as the user types it, as DB and DBD in
+// DB1.DBD20. A code is the number the S7 protocol uses for it in a request.
 // Tokens are named once here. Code that branches on a type or an area uses
 // these constants and not string literals, so that a renamed or added token is
 // a compile error or an exhaustive-switch finding, and not a case that silently
 // never matches.
 
-// typeToken is the type token of an address.
-type typeToken string
+// deprecatedTypeToken is the type token of the deprecated format, such as DW.
+type deprecatedTypeToken string
 
 const (
-	typeBit      typeToken = "X"
-	typeByte     typeToken = "B"
-	typeChar     typeToken = "C"
-	typeString   typeToken = "S"
-	typeWord     typeToken = "W"
-	typeInt      typeToken = "I"
-	typeDWord    typeToken = "DW"
-	typeDInt     typeToken = "DI"
-	typeReal     typeToken = "R"
-	typeDateTime typeToken = "DT"
+	deprecatedTypeBit      deprecatedTypeToken = "X"
+	deprecatedTypeByte     deprecatedTypeToken = "B"
+	deprecatedTypeChar     deprecatedTypeToken = "C"
+	deprecatedTypeString   deprecatedTypeToken = "S"
+	deprecatedTypeWord     deprecatedTypeToken = "W"
+	deprecatedTypeInt      deprecatedTypeToken = "I"
+	deprecatedTypeDWord    deprecatedTypeToken = "DW"
+	deprecatedTypeDInt     deprecatedTypeToken = "DI"
+	deprecatedTypeReal     deprecatedTypeToken = "R"
+	deprecatedTypeDateTime deprecatedTypeToken = "DT"
 )
 
-// areaToken is the area token of an address, such as DB or MK.
+// deprecatedAreaToken is the area token of the deprecated format, such as MK.
+type deprecatedAreaToken string
+
+const (
+	deprecatedAreaProcessInput  deprecatedAreaToken = "PE"
+	deprecatedAreaProcessOutput deprecatedAreaToken = "PA"
+	deprecatedAreaMerker        deprecatedAreaToken = "MK"
+	deprecatedAreaDataBlock     deprecatedAreaToken = "DB"
+	deprecatedAreaCounter       deprecatedAreaToken = "C"
+	deprecatedAreaTimer         deprecatedAreaToken = "T"
+)
+
+// areaToken is the area of an address, as TIA Portal names it.
 type areaToken string
 
 const (
-	areaProcessInput  areaToken = "PE"
-	areaProcessOutput areaToken = "PA"
-	areaMerker        areaToken = "MK"
-	areaDataBlock     areaToken = "DB"
-	areaCounter       areaToken = "C"
-	areaTimer         areaToken = "T"
+	areaDataBlock areaToken = "DB"
+	areaMerker    areaToken = "M"
+	areaInput     areaToken = "I"
+	areaOutput    areaToken = "Q"
+	areaCounter   areaToken = "C"
+	areaTimer     areaToken = "T"
 )
 
-// The names of the parts of an address in addressRegexp.
+// sizeLetter is the size letter of a Siemens address, as W in MW12.
+type sizeLetter string
+
+const (
+	sizeBit    sizeLetter = "X"
+	sizeByte   sizeLetter = "B"
+	sizeWord   sizeLetter = "W"
+	sizeDouble sizeLetter = "D"
+)
+
+// optionType is the option of a Siemens address that names its type.
+const optionType = "type"
+
+// wideStringHeaderLength is the declared and actual length in front of an S7 WSTRING.
+const wideStringHeaderLength = 4
+
+// The names of the parts of an address in deprecatedAddressRegexp.
 const (
 	groupArea   = "area"
 	groupNumber = "no"
@@ -83,5 +111,7 @@ const (
 	typeCodeDWord    = 0x06
 	typeCodeDInt     = 0x07
 	typeCodeReal     = 0x08
+	typeCodeCounter  = 0x1C
+	typeCodeTimer    = 0x1D
 	typeCodeDateTime = 0x0F // see https://support.industry.siemens.com/cs/document/36479/date_and_time-format-for-s7-?dti=0&lc=en-DE
 )

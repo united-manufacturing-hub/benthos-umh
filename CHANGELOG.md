@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.22.0]
+
+### Fixes
+
+- The Management Console no longer flags valid switch, group_by, workflow and reject_errored configurations as invalid: the schemas this release ships describe a list of cases as a list, a workflow's ordered branch tiers as the list of lists they are, and a reject_errored output's child output as an allowed configuration. The ads input is listed as a UMH plugin in the exported schemas again, after the generated plugin registry had missed it. (ENG-8842)
+
+### Early access
+
+Early access features are off by default, aren't available to everyone yet, and can still change or break.
+
+- UNS input (uns) with `compatibility.reliable_delivery: true` keeps every message in flight until your pipeline acknowledges it, and redelivers a rejected message until it is accepted instead of losing it. Two cases still lose readings: a processor that merges the batch in front of an output that rejects per message, and a record whose `kafka_key` header is empty or does not match your patterns. Off unless you set it. Enabling it changes the metrics the input emits, refuses some values the default engine accepts and drops keyless records, so read "What changes when you enable it" in the UNS input documentation first (ENG-5105)
+- OPC UA input (opcua) and UNS input (uns): an unknown key in `compatibility`, such as a misspelled flag, logs a warning that names it and the keys the plugin recognizes. On the OPC UA input this replaces an info line (ENG-5105)
+
 ## [v0.21.1]
 
 ### Fixes
