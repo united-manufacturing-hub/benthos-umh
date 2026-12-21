@@ -237,7 +237,7 @@ The input then sends no value for any of its addresses, not only for the refused
 
 ## Output
 
-The input sends one message per address and read. The payload is the value as text: a decimal number, `true` or `false`, or plain text. Each message carries two metadata fields:
+The input sends one message per address and read. The payload is the value as JSON: a decimal number, `true` or `false`, or text in double quotes. A STRING, WSTRING, CHAR, date, time of day or date and time is text, such as `"Hello"` or `"12:34:56.789"`. Each message carries two metadata fields:
 
 | Metadata | Value | Example |
 |----------|-------|---------|
