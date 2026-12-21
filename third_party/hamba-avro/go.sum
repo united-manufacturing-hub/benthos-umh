@@ -1,7 +1,7 @@
 github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPEgAXnvj1Ro=
 github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
-github.com/iskorotkov/avro/v2 v2.35.0 h1:UJoOjHeInrzB09APUZP28nJxyWeKenrPctDVx3VS3C4=
-github.com/iskorotkov/avro/v2 v2.35.0/go.mod h1:msR3h6CL3GwE4r6s8LgN1dUUHlm8mHx8tVvCZF8H5Xo=
+github.com/iskorotkov/avro/v2 v2.35.1 h1:beU6UmPARoyE0B2VvGNJKGeYHanihUHY1trWGo0fo1w=
+github.com/iskorotkov/avro/v2 v2.35.1/go.mod h1:msR3h6CL3GwE4r6s8LgN1dUUHlm8mHx8tVvCZF8H5Xo=
 github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9Gz0M=
 github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

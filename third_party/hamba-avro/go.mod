@@ -3,7 +3,7 @@ module github.com/hamba/avro/v2
 
 go 1.27.5
 
-require github.com/iskorotkov/avro/v2 v2.35.0
+require github.com/iskorotkov/avro/v2 v2.35.1
 
 require (
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
