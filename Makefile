@@ -193,6 +193,11 @@ test-noderedjs:
 	@TEST_NODERED_JS=true \
 		$(GINKGO_CMD) $(GINKGO_FLAGS) ./nodered_js_plugin/...
 
+# The handshake engine hands a machine to a script, so its tests run under -race.
+.PHONY: test-handshake
+test-handshake: $(GOTESTSUM)
+	@$(GOTESTSUM) $(GOTESTSUM_FLAGS) ./handshake/
+
 .PHONY: test-unit-opc
 test-unit-opc:
 	@TEST_OPCUA_UNIT=true \
