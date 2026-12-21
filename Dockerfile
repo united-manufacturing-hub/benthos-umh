@@ -32,6 +32,7 @@ COPY ./patches ./patches
 RUN make patch-connect
 
 COPY ./pkg ./pkg
+COPY ./handshake ./handshake
 COPY ./cmd ./cmd
 COPY ./beckhoff_ads_plugin ./beckhoff_ads_plugin
 COPY ./downsampler_plugin ./downsampler_plugin
