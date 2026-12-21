@@ -310,10 +310,10 @@ An `alias` replaces the name in `eip_tag_name`, and so in the topic. With `alias
 The payload's `value` depends on the message body:
 
 * A number arrives as a JSON number, such as `42`. The `tag_processor` writes every number in the exponent form that [Message body](#message-body) describes for REAL and LREAL, whatever its data type. The UDINT body `1602715317` arrives as `1.602715317e+09`. A consumer that expects an integer may refuse this form. Go's `encoding/json`, for example, returns an error when it decodes the value into an `int64`.
-* A 64-bit integer above 9,007,199,254,740,992 (2^53) or below -9,007,199,254,740,992, such as a LINT or an LWORD, can lose its last digits. The `tag_processor` reads every number as a 64-bit floating-point number, which holds only some of these integers exactly. The LINT `9007199254740993` arrives as `9.007199254740992e+15`, and `-9007199254740993` as `-9.007199254740992e+15`. `9007199254740994` arrives exactly, as `9.007199254740994e+15`. An LWORD that holds bit flags can lose its lowest bits this way. With bits 63 and 0 set, it arrives as `9.223372036854776e+18`, the same as with bit 63 alone.
+* A 64-bit integer above 9,007,199,254,740,992 (2^53) or below -9,007,199,254,740,992, such as a LINT or an LWORD, or an element of such an array, can lose its last digits. The `tag_processor` reads every number as a 64-bit floating-point number, which holds only some of these integers exactly. The LINT `9007199254740993` arrives as `9.007199254740992e+15`, and the same value in the LINT array `[9007199254740993,2]` arrives as `"[9007199254740992,2]"`, and `-9007199254740993` as `-9.007199254740992e+15`. `9007199254740994` arrives exactly, as `9.007199254740994e+15`. An LWORD that holds bit flags can lose its lowest bits this way. With bits 63 and 0 set, it arrives as `9.223372036854776e+18`, the same as with bit 63 alone.
 * A REAL or LREAL that is not a number or is infinite arrives as a JSON string: `"NaN"`, `"+Inf"` or `"-Inf"`.
 * A `bool` arrives as `true` or `false`.
-* An array arrives as a JSON string of the body, such as `"[30,40,50]"`, not as a JSON array.
+* An array arrives as a JSON string, such as `"[30,40,50]"`, not as a JSON array. The string is the array as the `tag_processor` writes it again, so an integer element above 2^53 loses precision as described above.
 * A STRING, for a tag or an attribute, arrives as a JSON string, such as `"Hello World"`. A STRING that holds `2340925` arrives as the string `"2340925"`.
 
 ## listAllTags
