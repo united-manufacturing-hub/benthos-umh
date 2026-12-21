@@ -4,7 +4,7 @@ This section covers Benthos output plugins for writing data to various industria
 
 ## Available Output Plugins
 
-- **[OPC UA Output](opc-ua-output.md)** - Writes data to OPC UA servers with optional read-back confirmation (handshake). Supports multiple data types and provides safe setpoint operations for industrial control systems.
+- **[OPC UA Output](opc-ua-output.md)** - Writes data to OPC UA servers with an optional read-back check or a programmable handshake. Supports multiple data types and provides safe setpoint operations for industrial control systems.
 
 - **[UNS Output](uns-output.md)** - Publishes batched messages to the Unified Namespace in `umh-core`, auto-deriving `umh-topic`, sanitising keys, and writing them to the internal Kafka broker.
 

@@ -666,6 +666,20 @@ func TestRun_ACleanupWaitThatHeldIsNotAFailedCleanup(t *testing.T) {
 	}
 }
 
+func TestOutcome_String(t *testing.T) {
+	for o, want := range map[Outcome]string{
+		Unknown:     "unknown",
+		Delivered:   "delivered",
+		Transient:   "transient",
+		Persistent:  "persistent",
+		Outcome(42): "Outcome(42)",
+	} {
+		if got := o.String(); got != want {
+			t.Errorf("Outcome(%d).String() = %q, want %q", uint8(o), got, want)
+		}
+	}
+}
+
 // A binding that names the operation and the address in its own error, as
 // the OPC UA one does, must not have them said twice in one line: "read
 // ns=2;s=Ready failed: read ns=2;s=Ready: ..." reads as two failures.
