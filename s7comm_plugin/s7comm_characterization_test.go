@@ -112,8 +112,8 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		Entry("merker", "MK.W6", parsedItem{0x83, 0x04, 0, 6, 1, 0, 2}),
 		Entry("process input", "PE.X0.1", parsedItem{0x81, 0x01, 0, 0, 1, 1, 1}),
 		Entry("process output", "PA.B2", parsedItem{0x82, 0x02, 0, 2, 1, 0, 1}),
-		Entry("counter", "C.W0", parsedItem{0x1C, 0x04, 0, 0, 1, 0, 2}),
-		Entry("timer", "T.W0", parsedItem{0x1D, 0x04, 0, 0, 1, 0, 2}),
+		Entry("counter, with the Word transport, so gos7 reads counter 40 (see correct_counter_timer_reads)", "C.W5", parsedItem{0x1C, 0x04, 0, 5, 1, 0, 2}),
+		Entry("timer, with the Word transport, so gos7 reads timer 24", "T.W3", parsedItem{0x1D, 0x04, 0, 3, 1, 0, 2}),
 		Entry("block number on a non-DB area is ignored (deprecated format)", "MK1.W6", parsedItem{0x83, 0x04, 0, 6, 1, 0, 2}),
 	)
 
@@ -142,6 +142,14 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		_, err := parseAddresses([]string{"DB6.S86.9", "DB6.W0", "DB6.S86.9"})
 
 		Expect(err).To(MatchError(`duplicate address "DB6.S86.9"`))
+	})
+
+	It("reads a counter and a timer as Word and as Int, as staging did, but not twice the same way", func() {
+		_, err := parseAddresses([]string{"C.W5", "C.I5", "T.W3", "T.I3"})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = parseAddresses([]string{"C.W5", "C.W5"})
+		Expect(err).To(MatchError(`duplicate address "C.W5"`))
 	})
 
 	DescribeTable("the bytes of a read become a value",
@@ -184,12 +192,12 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 
 	Describe("the tokens of an address", func() {
 		It("keeps the expression that addresses are matched against", func() {
-			Expect(addressRegexp).To(Equal(
+			Expect(deprecatedAddressRegexp).To(Equal(
 				`^(?P<area>[A-Z]+)(?P<no>[0-9]*)\.(?P<type>[A-Z]+)(?P<start>[0-9]+)(?:\.(?P<extra>.*))?$`))
 		})
 
 		It("knows every type token: it parses, and its value decodes", func() {
-			tokens := tokensOf(typeCodes)
+			tokens := tokensOf(deprecatedTypeCodes)
 			Expect(tokens).To(ConsistOf("X", "B", "C", "S", "W", "I", "DW", "DI", "R", "DT"))
 
 			for _, token := range tokens {
@@ -207,7 +215,7 @@ var _ = Describe("S7Comm input behavior that must not change", func() {
 		})
 
 		It("knows every area token", func() {
-			tokens := tokensOf(areaCodes)
+			tokens := tokensOf(deprecatedAreaCodes)
 			Expect(tokens).To(ConsistOf("PE", "PA", "MK", "DB", "C", "T"))
 
 			for _, token := range tokens {
@@ -454,22 +462,26 @@ s7comm:
 	})
 })
 
-// logRecorder keeps what a stream logs, so a test can see the warnings the
-// input raises while it is created.
+// logRecorder keeps what a stream logs, so a test can see the warnings and
+// info lines the input logs while it is created.
 type logRecorder struct {
 	mutex    sync.Mutex
 	warnings []string
+	infos    []string
 }
 
 func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
 
 func (r *logRecorder) Handle(_ context.Context, record slog.Record) error {
-	if record.Level != slog.LevelWarn {
-		return nil
-	}
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	r.warnings = append(r.warnings, record.Message)
+	switch record.Level {
+	case slog.LevelWarn:
+		r.warnings = append(r.warnings, record.Message)
+	case slog.LevelInfo:
+		r.infos = append(r.infos, record.Message)
+	default:
+	}
 	return nil
 }
 
@@ -477,9 +489,22 @@ func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
 func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
 
 // warningsOf creates the input from the YAML and returns the warnings it logs.
+func warningsOf(inputYAML string) []string {
+	warnings, _ := logsOf(inputYAML)
+	return warnings
+}
+
+// infosOf creates the input from the YAML and returns the info lines it logs.
+func infosOf(inputYAML string) []string {
+	_, infos := logsOf(inputYAML)
+	return infos
+}
+
+// logsOf creates the input from the YAML and returns the warnings and info
+// lines it logs.
 // The device is a closed port, so the stream fails to connect fast and the
 // context ends it.
-func warningsOf(inputYAML string) []string {
+func logsOf(inputYAML string) ([]string, []string) {
 	recorder := &logRecorder{}
 	builder := service.NewStreamBuilder()
 	builder.SetLogger(slog.New(recorder))
@@ -501,7 +526,7 @@ func warningsOf(inputYAML string) []string {
 
 	recorder.mutex.Lock()
 	defer recorder.mutex.Unlock()
-	return append([]string(nil), recorder.warnings...)
+	return append([]string(nil), recorder.warnings...), append([]string(nil), recorder.infos...)
 }
 
 func byteAddresses(count int) []string {
@@ -589,28 +614,23 @@ var _ = Describe("S7Comm input limits and warnings that must not change", func()
 	Describe("what the input warns about when it is created", func() {
 		const device = "tcpDevice: 127.0.0.1:1\n"
 
-		It("warns about a block number on a non-DB area, and suggests the address without it", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [MK0.W6]")
+		It("logs an old address at info, not as a warning, with the unified address to use", func() {
+			warnings, infos := logsOf("s7comm:\n  " + device + "  addresses: [MK0.W6]")
 
-			Expect(warnings).To(ContainElement(And(ContainSubstring("deprecated format"), ContainSubstring(`"MK.W6"`))))
+			Expect(infos).To(ContainElement(And(ContainSubstring("old format"), ContainSubstring(`"MW6"`), ContainSubstring("block number"))))
+			Expect(warnings).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
-		It("keeps the extra part of the address in the suggestion", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [PE1.X0.1]")
+		It("logs nothing about the format of an address it cannot read, the parser refuses it", func() {
+			warnings, infos := logsOf("s7comm:\n  " + device + "  addresses: [garbage]")
 
-			Expect(warnings).To(ContainElement(ContainSubstring(`"PE.X0.1"`)))
+			Expect(append(warnings, infos...)).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
-		It("does not warn about an address it cannot read, the parser refuses it", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [garbage]")
+		It("logs nothing about the format of a unified address", func() {
+			infos := infosOf("s7comm:\n  " + device + "  addresses: [DB1.DBW0, MW6, I0.1, T3]")
 
-			Expect(warnings).NotTo(ContainElement(ContainSubstring("deprecated")))
-		})
-
-		It("does not warn about a DB address or an address without a block number", func() {
-			warnings := warningsOf("s7comm:\n  " + device + "  addresses: [DB1.W0, MK.W6]")
-
-			Expect(warnings).NotTo(ContainElement(ContainSubstring("deprecated")))
+			Expect(infos).NotTo(ContainElement(ContainSubstring("old format")))
 		})
 
 		It("warns that batchMaxSize is ignored", func() {

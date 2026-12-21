@@ -389,14 +389,18 @@ func (c *copier) copy(v any, depth int) (any, error) {
 // shortestFloat converts f to the float64 whose shortest decimal is f's
 // own: 0.1 for a float32 0.1, where widening gives 0.10000000149011612.
 // float32 of the result is f again, so a value read and written back keeps
-// its bits. A value that is not finite widens as it is.
+// its bits; where parsing the shortest decimal double-rounds away from f
+// (two float32 values exist whose shortest decimal lands on the neighbor
+// when read back through float64, ±7.038531e-26), the exact widening is
+// returned instead, which keeps the bits and gives up only the shortest
+// decimal. A value that is not finite widens as it is.
 func shortestFloat(f float32) float64 {
 	w := float64(f)
 	if math.IsNaN(w) || math.IsInf(w, 0) {
 		return w
 	}
 	d, err := strconv.ParseFloat(strconv.FormatFloat(w, 'g', -1, 32), 64)
-	if err != nil {
+	if err != nil || float32(d) != f {
 		return w
 	}
 	return d

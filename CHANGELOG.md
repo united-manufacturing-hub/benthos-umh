@@ -1,5 +1,55 @@
 # Changelog
 
+## [v0.23.0]
+
+### Improvements
+
+- Siemens S7 input (s7comm) reads addresses as TIA Portal shows them, such as `DB5.DBD4`, `MW12` or `I0.1`, in capitals or lowercase, and reads LReal, WString, S5Time, Date, TOD, LTOD, DT, LDT and DTL with a `:type=` option, for example `DB5.DBB12:type=LReal`. Dates and times arrive as ISO 8601 text, S5Time as milliseconds. Addresses in the old format, such as `DB1.DW20`, still work, except a string longer than 254 characters, such as `DB1.S0.300`, which now stops the input at startup; at startup the log names the address to use instead, where one exists. Counters keep the old format only. An old address that reads the same bytes as a unified one is not read, and the log says so; addresses that read some of the same memory are named in a warning at startup. Each message also carries the new metadata field `s7_unified_address` with the address as configured. (ENG-7558)
+- Updated the bundled Redpanda Connect components from v4.120.0 to v4.123.0. See the [Redpanda Connect v4.121.0](https://github.com/redpanda-data/connect/releases/tag/v4.121.0), [v4.122.0](https://github.com/redpanda-data/connect/releases/tag/v4.122.0) and [v4.123.0](https://github.com/redpanda-data/connect/releases/tag/v4.123.0) release notes for the full list
+- Updated the bundled Redpanda Connect core (redpanda-data/benthos) from v4.85.0 to v4.86.0. See the [Benthos v4.86.0 changelog](https://github.com/redpanda-data/benthos/blob/v4.86.0/CHANGELOG.md) for the full list
+- Kafka input (kafka_franz) and Redpanda input (redpanda) can now start a partition with no committed offset from a chosen time. Set `start_offset: timestamp` and the new `start_timestamp` to an RFC 3339 time, and the partition starts from its first record at or after that time, or from its end when no record is that new. Before, `start_offset` offered only `earliest`, `latest` and `committed`
+- SFTP output (sftp) with the all-bytes codec can now write each message through a temporary file: with `atomic_writes: true`, the output writes a hidden temporary file in the target directory and renames it to the target path, so a reader of the target path never sees an empty or partial file. A reader whose glob pattern also matches dot-prefixed names, such as `/upload/*`, can still see the temporary file itself. Before, a reader watching the target path could see a file before its data was written
+- SFTP output (sftp) with the all-bytes codec now closes the target file after each message, and a message written to a path that already has a file replaces that file, matching what the documentation already said. Before, every message was appended to the target file, so all messages of a batch ended up in one file. To keep messages accumulating in one file, use the append codec instead, which writes each message to the end of the file
+
+### Fixes
+
+- UNS output (uns): a data contract whose schema reaches a `$dynamicAnchor` through a `$ref` that points into another schema resource, for example `contract#/$defs/stuff`, validated a message against the wrong anchor, so a message the contract allows could fail validation, and a message the contract forbids could be written to the topic tree. The `$dynamicRef` now resolves to the outermost anchor in the chain, as the JSON Schema spec defines. (ENG-9625)
+- Kafka input (kafka_franz) and Redpanda input (redpanda) with a consumer group now count a partition that has no committed offset in the input_pending metric from the first record the input fetched from it, and as nothing before that. Before, such a partition counted from the start of the partition log, so an input started from the end of the log (`start_offset: latest`) reported the whole retained log as a backlog it would never read. A partition the input reads from its log start (`start_offset: earliest`) still counts from there
+- Schema Registry decode processor (schema_registry_decode) now decodes Debezium date and time fields correctly. Before, a Debezium Year (io.debezium.time.Year) decoded to January 1 of 1970 plus its value, so a year of 2024 came out as 1 January 3994, and a Debezium MicroTimestamp (io.debezium.time.MicroTimestamp) before 1677 or after 2262 overflowed and decoded to a wrong time. A Year now decodes to January 1 of the year it names, and a MicroTimestamp decodes correctly across its whole range
+- A processor that reshapes a batch of messages (a `mapping` that deletes messages, `split`, `group_by`, `group_by_value`, `select_parts`) now gives each message it returns the context of the message it was derived from. Before, a returned message carried the context of whichever message sat at its position in the batch, so a later failure was attributed to the wrong source message: that message was delivered again, and the message that had failed was acknowledged without being written
+- With `error_handling.strict` enabled, a failed message is now handled on its own. Whether a failed message skips the remaining processors is decided for each message instead of from the first message of its batch, and a processor that acts across a batch is given only the messages that have not failed. The processors of a `batching` policy now skip a message that has failed, a message that has already failed is rejected before it joins the batch of an input or output, and a batch is rejected whole when a message fails within `batching` processors that also combine or remove messages. A `while` processor makes its `check` against the messages that have not failed, a `branch` processor reports an alignment error when its child processors move a failed message, and a `cached` processor no longer stores the result of a message that failed. Before, a failed message elsewhere in a batch could be combined, rewritten or dropped and then acknowledged, and a failed first message caused the messages behind it to be written unprocessed
+- try_catch processor (try_catch) no longer runs its `catch` processors on messages that did not fail when a processor within it expands one message into several. Before, the `catch` processors then also ran on the messages that had not failed
+- When the processors of a pipeline return more than one batch, an output error that identifies the messages that failed now applies to those messages alone, instead of to every message that shared a batch with them. Before, those other messages were treated as failed as well and delivered again
+- An input with a `batching` policy no longer acknowledges a message that a processor expanded into several when one of those other than the first is rejected. Before, the input treated the whole original message as delivered and the rejected part was lost
+- A value substituted for `${NAME}` in a config no longer ends the line it is on when it holds a carriage return, next line (U+0085), line separator (U+2028) or paragraph separator (U+2029). Before, the rest of such a value was read as config. These characters are now escaped as a line feed already was, a carriage return at the end of a value is removed, and a value that is not valid UTF-8 is now an error
+- Memory cache (memory) no longer rejects adding a key whose time to live has expired. Before, a `dedupe` processor that saw the same key again and again could drop it forever; a key now passes again once its time to live ends
+- The output_sent metric now counts all the messages that the archive processor (archive) combined into one. Before, the count was discarded on the way out of the processor, so an archived batch counted as a single sent message
+
+### Security updates
+
+Update to reduce your attack surface.
+
+- github.com/coder/websocket, now v1.8.16 — reachable only through the Nanomsg input and output (nanomsg) with a `ws://` or `wss://` URL: a peer could make the bridge reserve far more memory than its WebSocket handshake carries, until it runs out of memory ([GHSA-33vc-2298-wqj8](https://github.com/coder/websocket/security/advisories/GHSA-33vc-2298-wqj8)). (ENG-9618)
+
+### Early access
+
+Early access features are off by default, aren't available to everyone yet, and can still change or break.
+
+- Siemens S7 input (s7comm) with `compatibility.correct_counter_timer_reads: true` reads the counter or timer an address names. Without it, addresses such as `C.W5` and `T.W3` read counter 40 and timer 24, as before, and the input logs a warning that names each affected address at startup. Off unless you set it. The flag covers `W` and `I` only: an address such as `C.DW5` still reads counter 40, and the input names it in a warning. Switching it on changes the value of every `W` or `I` counter or timer address with a number other than 0 (ENG-9022)
+
+## [v0.22.0]
+
+### Fixes
+
+- The Management Console no longer flags valid switch, group_by, workflow and reject_errored configurations as invalid: the schemas this release ships describe a list of cases as a list, a workflow's ordered branch tiers as the list of lists they are, and a reject_errored output's child output as an allowed configuration. The ads input is listed as a UMH plugin in the exported schemas again, after the generated plugin registry had missed it. (ENG-8842)
+
+### Early access
+
+Early access features are off by default, aren't available to everyone yet, and can still change or break.
+
+- UNS input (uns) with `compatibility.reliable_delivery: true` keeps every message in flight until your pipeline acknowledges it, and redelivers a rejected message until it is accepted instead of losing it. Two cases still lose readings: a processor that merges the batch in front of an output that rejects per message, and a record whose `kafka_key` header is empty or does not match your patterns. Off unless you set it. Enabling it changes the metrics the input emits, refuses some values the default engine accepts and drops keyless records, so read "What changes when you enable it" in the UNS input documentation first (ENG-5105)
+- OPC UA input (opcua) and UNS input (uns): an unknown key in `compatibility`, such as a misspelled flag, logs a warning that names it and the keys the plugin recognizes. On the OPC UA input this replaces an info line (ENG-5105)
+
 ## [v0.21.1]
 
 ### Fixes
