@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/franz_reader_ordered.go b/internal/impl/kafka/franz_reader_ordered.go
-index a6c6296..32c9f01 100644
+index 3db16a9..01aaf10 100644
 --- a/internal/impl/kafka/franz_reader_ordered.go
 +++ b/internal/impl/kafka/franz_reader_ordered.go
 @@ -11,12 +11,16 @@
@@ -59,16 +59,16 @@ index a6c6296..32c9f01 100644
  //------------------------------------------------------------------------------
  
  // FranzReaderOrdered implements a kafka reader using the franz-go library.
-@@ -109,6 +139,8 @@ type FranzReaderOrdered struct {
- 	readBackOff           backoff.BackOff
- 	topicLagRefreshPeriod time.Duration
- 	batchMaxSize          uint64
-+	keyFilter             *regexp.Regexp
-+	keyFiltered           *service.MetricCounter
+@@ -110,6 +140,8 @@ type FranzReaderOrdered struct {
+ 	topicLagRefreshPeriod   time.Duration
+ 	uncommittedFromLogStart bool
+ 	batchMaxSize            uint64
++	keyFilter               *regexp.Regexp
++	keyFiltered             *service.MetricCounter
  
  	// lagMetricName is the name of the consumer lag gauge emitted by this
  	// reader. It is owned by the input rather than the reader so that inputs
-@@ -156,39 +188,73 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
+@@ -158,39 +190,73 @@ func NewFranzReaderOrderedFromConfig(conf *service.ParsedConfig, res *service.Re
  		return nil, err
  	}
  
@@ -156,7 +156,7 @@ index a6c6296..32c9f01 100644
  		// The record lives on for checkpointing, but we don't need the contents
  		// going forward so discard these. This looked fine to me but could
  		// potentially be a source of problems so treat this as sus.
-@@ -198,6 +264,19 @@ func recordsToBatch(records []*kgo.Record, consumerLag *ConsumerLag) (batch batc
+@@ -200,6 +266,19 @@ func recordsToBatch(records []*kgo.Record, consumerLag *ConsumerLag) (batch batc
  	return
  }
  
@@ -176,7 +176,7 @@ index a6c6296..32c9f01 100644
  //------------------------------------------------------------------------------
  
  type partitionCache struct {
-@@ -238,10 +317,21 @@ func (p *partitionCache) push(bufferSize, maxBatchSize uint64, batch *batchWithR
+@@ -240,10 +319,21 @@ func (p *partitionCache) push(bufferSize, maxBatchSize uint64, batch *batchWithR
  		// collapse as many of our new batch into it as possible.
  		indexEnd := len(p.cache) - 1
  
@@ -200,7 +200,7 @@ index a6c6296..32c9f01 100644
  				break
  			}
  
-@@ -284,64 +374,81 @@ func (p *partitionCache) pop() *batchWithAckFn {
+@@ -286,64 +376,81 @@ func (p *partitionCache) pop() *batchWithAckFn {
  	p.mut.Lock()
  	defer p.mut.Unlock()
  
@@ -330,9 +330,9 @@ index a6c6296..32c9f01 100644
  	}
  }
  
-@@ -633,7 +740,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
- 					return
+@@ -640,7 +747,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
  				}
+ 				starts.note(startsGen, p.Topic, p.Partition, p.Records[0].Offset)
  
 -				batch := recordsToBatch(p.Records, consumerLag)
 +				batch := recordsToBatch(p.Records, consumerLag, f.keyFilter, f.keyFiltered)
@@ -945,7 +945,7 @@ index 0000000..c9270c9
 +	require.ErrorContains(t, err, "key_pattern cannot be combined with unordered_processing.enabled")
 +}
 diff --git a/internal/impl/kafka/franz_reader_toggled.go b/internal/impl/kafka/franz_reader_toggled.go
-index 3246414..0d269f0 100644
+index 78cbecd..46a3189 100644
 --- a/internal/impl/kafka/franz_reader_toggled.go
 +++ b/internal/impl/kafka/franz_reader_toggled.go
 @@ -11,10 +11,15 @@
