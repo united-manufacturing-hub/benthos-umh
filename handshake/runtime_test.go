@@ -1102,6 +1102,9 @@ func TestShortestFloat_EveryFloat32ConvertsBackToItself(t *testing.T) {
 		0, float32(math.Copysign(0, -1)), math.MaxFloat32, -math.MaxFloat32,
 		math.SmallestNonzeroFloat32, -math.SmallestNonzeroFloat32,
 		0.1, 0.2, 0.3, 1.0 / 3, 16777216, 16777217, 1e-38, 3.4e38,
+		// The two float32 values whose shortest decimal double-rounds to
+		// the neighbor when it is parsed back through float64.
+		math.Float32frombits(0x15ae43fd), math.Float32frombits(0x95ae43fd),
 	}
 	for _, f := range edges {
 		if got := float32(shortestFloat(f)); got != f || math.Signbit(float64(got)) != math.Signbit(float64(f)) {
