@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.24.0]
+
+### Fixes
+
+- OPC UA output (opcua): the read-back, which reads each node again after writing it, acknowledged every message without writing anything to the machine when handshake.maxWriteAttempts was 0. That config now refuses to start and names the field; set it to 1 or more. The output also refuses to start with handshake.readbackTimeoutMs below 1 or above 3600000 while handshake.enabled is true, and with handshake.timeBetweenRetriesMs below 0 or above 3600000 while handshake.maxWriteAttempts is above 1 (ENG-8172)
+
+### Early access
+
+Early access features are off by default, aren't available to everyone yet, and can still change or break.
+
+- OPC UA output (opcua): the programmable handshake confirms that the machine acted on a value, not only that the OPC UA server accepted it. You write the handshake your PLC expects, such as raising a request flag and waiting for the machine to confirm, as a short JavaScript script, and the output runs it for every message. A message counts as delivered only when your script reports success. Switch it on by setting handshake.script. Without a script, the output checks each write with the read-back as before. See the [OPC UA output docs](https://docs.umh.app/benthos-umh/output/opc-ua-output) (ENG-8130)
+
 ## [v0.23.0]
 
 ### Improvements
