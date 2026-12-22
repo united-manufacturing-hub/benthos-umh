@@ -126,6 +126,7 @@ linters:
     misspell:
       ignore-rules:
         - cancelled
+        - mosquitto
       locale: US
     nolintlint:
       require-specific: true
@@ -182,6 +183,8 @@ output:
 
 run:
   allow-parallel-runners: true
+  build-tags:
+    - specification
   concurrency: 4
   modules-download-mode: readonly
   issues-exit-code: 1
