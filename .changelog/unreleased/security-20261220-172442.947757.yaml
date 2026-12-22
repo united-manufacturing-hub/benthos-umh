@@ -1,4 +1,4 @@
 kind: security
 body: |-
-  github.com/go-mysql-org/go-mysql, now v1.17.1 — not reachable through benthos-umh: its only user, the MySQL CDC input (`mysql_cdc`), is an enterprise-licensed component that cannot start in the benthos-umh binary ([GHSA-ww2m-xhgx-rjmr](https://github.com/go-mysql-org/go-mysql/security/advisories/GHSA-ww2m-xhgx-rjmr)). (ENG-9619)
+  github.com/go-mysql-org/go-mysql, now v1.17.1 — not reachable through benthos-umh: its only user, the MySQL CDC input (`mysql_cdc`), is an enterprise-licensed component that cannot start in the benthos-umh binary ([GHSA-ww2m-xhgx-rjmr](https://github.com/go-mysql-org/go-mysql/security/advisories/GHSA-ww2m-xhgx-rjmr), [CVE-2026-156308](https://www.cve.org/CVERecord?id=CVE-2026-156308)). (ENG-9619)
 time: 2026-12-20T17:24:42.947757109Z
