@@ -353,7 +353,7 @@ var _ = Describe("Siemens addresses", func() {
 			gotAddresses = append(gotAddresses, address)
 			gotUnified = append(gotUnified, unified)
 		}
-		Expect(gotPayloads).To(Equal([]string{"258", "12:34:56.789", "13493"}))
+		Expect(gotPayloads).To(Equal([]string{"258", `"12:34:56.789"`, "13493"}))
 		Expect(gotAddresses).To(Equal([]string{"DB1.W0", "DB3.DBD66", "DB3.DBW36"}))
 		Expect(gotUnified).To(Equal(addresses))
 	})

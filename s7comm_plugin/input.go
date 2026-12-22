@@ -16,6 +16,7 @@ package s7comm_plugin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -481,11 +482,11 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 		for _, item := range b {
 			value := item.decode(item.item.Data)
 
-			// The message carries the value as text, whatever its type.
-			dataAsString := fmt.Sprintf("%v", value)
-
-			// Convert the string representation to a []byte
-			dataAsBytes := []byte(dataAsString)
+			dataAsBytes, err := encodePayload(value)
+			if err != nil {
+				s.log.Errorf("Failed to encode the value of address %s: %v", item.address, err)
+				continue
+			}
 
 			// Create a new message with the current state of the buffer
 			// Note: Depending on your requirements, you may want to reset the buffer
@@ -504,6 +505,16 @@ func (s *input) ReadBatch(ctx context.Context) (service.MessageBatch, service.Ac
 	return msgs, func(_ context.Context, _ error) error {
 		return nil // Acknowledgment handling here if needed
 	}, nil
+}
+
+// encodePayload quotes a string value as JSON, because tag_processor parses the
+// payload as JSON and turns an unquoted numeric string into a number
+func encodePayload(value any) ([]byte, error) {
+	text, isString := value.(string)
+	if !isString {
+		return []byte(fmt.Sprintf("%v", value)), nil
+	}
+	return json.Marshal(text)
 }
 
 func (s *input) pause(ctx context.Context) error {

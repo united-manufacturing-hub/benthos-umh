@@ -140,6 +140,24 @@ func (m *MockCIPReader) Read(tag string, data any) error {
 			return fmt.Errorf("mock CIP: tag '%s' is not string", tag)
 		}
 		*ptr = cast
+	case []bool:
+		sliceVal, ok := val.([]bool)
+		if !ok {
+			return fmt.Errorf("mock CIP: tag '%s' is not []bool", tag)
+		}
+		if len(ptr) != len(sliceVal) {
+			return fmt.Errorf("mock CIP: length mismatch. wanted %d got %d", len(ptr), len(sliceVal))
+		}
+		copy(ptr, sliceVal)
+	case []string:
+		sliceVal, ok := val.([]string)
+		if !ok {
+			return fmt.Errorf("mock CIP: tag '%s' is not []string", tag)
+		}
+		if len(ptr) != len(sliceVal) {
+			return fmt.Errorf("mock CIP: length mismatch. wanted %d got %d", len(ptr), len(sliceVal))
+		}
+		copy(ptr, sliceVal)
 	case []int8:
 		sliceVal, ok := val.([]int8)
 		if !ok {
@@ -242,12 +260,10 @@ func (m *MockCIPReader) Read(tag string, data any) error {
 }
 
 // currently not used
-func (m *MockCIPReader) GetAttrSingle(_ gologix.CIPClass, _ gologix.CIPInstance, _ gologix.CIPAttribute) (*gologix.CIPItem, error) {
-	//	key := [3]uint16{uint16(cls), uint16(inst), uint16(attr)}
-	//
-	//	item, ok := m.Attrs[key]
-	//	if !ok {
-	//		return nil, fmt.Errorf("mock CIP: attribute not found for cls=%d, inst=%d, attr=%d", cls, inst, attr)
-	//	}
-	return nil, fmt.Errorf("mock CIP: GetAttrSingle not implemented")
+func (m *MockCIPReader) GetAttrSingle(cls gologix.CIPClass, inst gologix.CIPInstance, attr gologix.CIPAttribute) (*gologix.CIPItem, error) {
+	item, ok := m.Attrs[[3]uint16{uint16(cls), uint16(inst), uint16(attr)}]
+	if !ok {
+		return nil, fmt.Errorf("mock CIP: attribute not found for cls=%d, inst=%d, attr=%d", cls, inst, attr)
+	}
+	return item, nil
 }
