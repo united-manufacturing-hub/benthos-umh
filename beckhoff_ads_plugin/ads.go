@@ -390,7 +390,7 @@ func (a *AdsCommInput) rebuildIfDegraded() error {
 // aborted then are expected, so they are logged at debug rather than as faults.
 func shuttingDown(ctx context.Context) bool { return ctx.Err() != nil }
 
-// connectHint names the likely cause: a failed dial, one of go-ads' two drop
+// connectHint names the likely cause: a failed dial, one of go-ads' refusal
 // verdicts, or a session the PLC rejected at the AMS layer.
 func connectHint(err error) string {
 	if isDialFailure(err) {
@@ -402,6 +402,8 @@ func connectHint(err error) string {
 		return "the PLC accepted the TCP connection but closed it without serving a single AMS frame - the route is not authorizing this client: check that username/password are valid, that hostIP is the address the PLC sees (set it explicitly behind NAT or a VPN), and that the route is not held by another client on the same host"
 	case dropEstablished:
 		return "the PLC dropped a connection that was already carrying AMS frames - this is a transport or device-side reset, not a configuration error: check the network path (VPN or subnet router flaps), and whether another client is evicting this one, since a Beckhoff AMS router serves one TCP connection per host and closes the older"
+	case dropRouteSilent:
+		return "the PLC accepted the TCP connection but answered no ADS request - a stale or duplicate route entry for this client's AMS NetID, or another client using the same IP, can hold the PLC's router in this state: check the PLC's route table and that hostIP is the address the PLC sees"
 	}
 	return "the PLC accepted the TCP connection then rejected the ADS session - check that targetAMS matches the PLC's own AMS NetID, that username/password are valid for route registration, and that runtimePort addresses a running runtime (851 on TwinCAT 3, 801 on TwinCAT 2)"
 }
@@ -544,7 +546,7 @@ func (a *AdsCommInput) logConnectFailure(err error) {
 	switch {
 	case isRouteFault(err):
 		// Before isTransportGone: route activation wraps the probe's
-		// ErrTransportClosed, so a route the PLC will not serve would otherwise
+		// closed transport, so a route the PLC will not serve would otherwise
 		// be logged as a short drop.
 		a.Log.Error(fmt.Errorf("%w; hint: %s", err, routeFaultHint))
 	case isTransportGone(err):

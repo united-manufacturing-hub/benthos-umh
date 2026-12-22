@@ -148,6 +148,51 @@ For fast-changing values, set `cycleTime` close to the PLC task cycle time (typi
 Which of the four transmission modes applies, and what the `2` variants change, is in
 [Transmission modes](configuration.md#transmission-modes).
 
+## Limits and sizing
+
+A PLC past its notification capacity does not refuse the subscription. It stops sending, drops
+subscriptions, or in the worst case stops the runtime until it is power-cycled. Every notification
+takes memory in the PLC's AMS router, which other clients on the PLC, such as an HMI, share. When
+the PLC reports its router memory, the ADS library stops subscribing before the router runs out and
+the input warns with `ads::plc_overloaded`. When it cannot read the router memory, the input logs
+`ads::plc_capability_missing` and subscribes without that check. The rules below keep a setup away
+from that point.
+
+- Keep notifications under 550 per PLC, counting every client and this input's heartbeat.
+- For long symbol lists, use `readType: interval`. Polling holds no state on the PLC.
+- Subscribe to a struct or array instead of each of its members.
+- Prefer `serverCycle` to `serverOnChange` for large sets.
+- At a `cycleTime` of 10 ms or less, set `maxDelay` to 10–20 ms.
+- On TwinCAT 2.10, use a `cycleTime` of 500 ms or more and a wired link.
+- Poll at 100 ms or slower, or 500 ms or slower on a small CPU such as the CX7000.
+
+The ADS library's authors measured these on four PLCs. Each figure is one run on one PLC and
+varies with CPU, TwinCAT version and other clients, so treat it as a guide, not a limit:
+
+| Measurement | CX8190 (TC3) | CX7000 (TC3) | CX1020 (TC2.11) | TwinCAT 2.10 CE |
+|---|---|---|---|---|
+| One poll of 550 symbols, p50 / p99 (`interval`) | 7.3 / 9.3 ms | 15.7 / 29 ms | 3.9 / 5.4 ms | 7.9 / 8.8 ms |
+| One poll of 5000 symbols, p50 (Wi-Fi) | 47 ms | 166 ms | 24 ms | 70 ms |
+| PLC CPU, polling 10 → 5000 symbols at 100 ms (lab test) | 42 → 44 % | 41 → 50 % | 21 → 21 % | 22 → 22 % |
+| Highest clean notification rate | 274,000 samples/s | 25,000–49,000 samples/s | 98,000 samples/s | 97,000 samples/s |
+| Notifications held at 10 ms cycle, `maxDelay` 0 | 200 (failed at 400) | failed at 50 | 1000 | 1000 |
+| Notifications held at 10 ms cycle, `maxDelay` 10–20 ms | 800 | 400 | not measured | not measured |
+
+Polling up to 5000 symbols did not change the PLC's free router memory. The remaining figures in
+this paragraph come from the go-ads lab tests and are not in its published results: free router
+memory moved by 1 KB at most, and at 100 ms polling moved the PLC's real-time CPU load by 2
+percentage points at most, except on the
+CX7000 (9 points). Polling back to back, one read after the other, raised it by up to 13 points
+on the CX8190 and 16 on the CX7000. Those steps ran 20 s each; the longest
+polling run, 550 symbols back to back for 2 hours, had no read errors.
+
+A poll also returns about 1 MB at most on TwinCAT 2 and 4 MB on TwinCAT 3, so keep the symbols of
+one input below that size; 5000 small symbols take about 40 KB. A second input to the same PLC
+needs its own source address that the PLC sees, or it displaces the first (see
+[Prerequisites](README.md#prerequisites)). Test setup, router memory per notification and the full
+results are in
+[go-ads PERFORMANCE.md](https://github.com/RuneRoven/go-ads/blob/v2.4.0/docs/PERFORMANCE.md).
+
 ## What to expect from notifications
 
 ### First batch completeness

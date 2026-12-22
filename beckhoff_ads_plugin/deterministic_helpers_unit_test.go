@@ -1131,7 +1131,7 @@ var _ = Describe("connectHint", func() {
 	})
 
 	It("blames the route when the PLC served no frame at all", func() {
-		err := fmt.Errorf("connect: %w", adsLib.ErrRouteNotServed)
+		err := fmt.Errorf("connect: %w", adsLib.CodeRouteNotServed)
 		hint := connectHint(err)
 		Expect(connectDropKind(err)).To(Equal(dropRouteNotServed))
 		Expect(hint).To(ContainSubstring("hostIP"))
@@ -1139,10 +1139,18 @@ var _ = Describe("connectHint", func() {
 	})
 
 	It("blames the network when an established connection was dropped", func() {
-		err := fmt.Errorf("connect: %w", adsLib.ErrEstablishedDropped)
+		err := fmt.Errorf("connect: %w", adsLib.CodeTCPDroppedEstablished)
 		hint := connectHint(err)
 		Expect(connectDropKind(err)).To(Equal(dropEstablished))
 		Expect(hint).To(ContainSubstring("not a configuration error"))
+	})
+
+	It("points at the route table when the PLC answered no ADS request", func() {
+		err := fmt.Errorf("connect: %w", adsLib.CodeRouteSilent)
+		hint := connectHint(err)
+		Expect(connectDropKind(err)).To(Equal(dropRouteSilent))
+		Expect(hint).To(ContainSubstring("route table"))
+		Expect(hint).NotTo(ContainSubstring("runtimePort"))
 	})
 
 	It("leaves an unrelated error unclassified", func() {
@@ -1294,7 +1302,7 @@ var _ = Describe("logConnectFailure", func() {
 
 	It("warns and promises a retry when the PLC dropped the transport", func() {
 		a, recs := newInput()
-		err := fmt.Errorf("DownloadDataTypes failed: %w", adsLib.ErrTransportClosed)
+		err := fmt.Errorf("DownloadDataTypes failed: %w", adsLib.CodeTCPClosed)
 
 		a.logConnectFailure(err)
 
@@ -1320,7 +1328,7 @@ var _ = Describe("logConnectFailure", func() {
 		// The wrapping made this read as a blip that would retry itself; only a
 		// person can fix a route the PLC will not serve.
 		a, recs := newInput()
-		err := errors.New(`route registration during connect: route "benthosADS-1.2.3.4" was registered but the PLC did not serve it within 10s (3 redials): ads: client transport closed`)
+		err := fmt.Errorf("connect: %w", errRouteNeverServed)
 
 		a.logConnectFailure(err)
 
@@ -1330,7 +1338,7 @@ var _ = Describe("logConnectFailure", func() {
 
 	It("keeps a route the PLC will not serve an error, since it needs a person", func() {
 		a, recs := newInput()
-		err := fmt.Errorf("connect: %w", adsLib.ErrRouteNotServed)
+		err := fmt.Errorf("connect: %w", adsLib.CodeRouteNotServed)
 
 		a.logConnectFailure(err)
 
@@ -1340,9 +1348,8 @@ var _ = Describe("logConnectFailure", func() {
 })
 
 var _ = Describe("connect retry gate", func() {
-	routeErr := fmt.Errorf("connect: %w", adsLib.ErrRouteNotServed)
-	// Connect returns an activation timeout wrapped like this (go-ads session.go:770).
-	activationErr := errors.New(`route registration during connect: route "benthosADS-1.2.3.4" was registered but the PLC did not serve it within 10s (3 redials): timeout`)
+	routeErr := fmt.Errorf("connect: %w", adsLib.CodeRouteNotServed)
+	activationErr := fmt.Errorf("connect: %w", errRouteNeverServed)
 
 	newInput := func() (*AdsCommInput, *[]capturedLog) {
 		log, recs := capturingLogger()
@@ -1355,12 +1362,14 @@ var _ = Describe("connect retry gate", func() {
 		},
 		Entry("the drop verdict", routeErr, true),
 		Entry("activation gave up", activationErr, true),
-		Entry("registration refused", errors.New("route registration failed during connect: route registration failed with error code: 1796"), true),
+		Entry("registration refused", errRouteRefused, true),
 		Entry("a registration wrapper alone is not a route fault", errors.New("route registration during connect: boom"), false),
+		Entry("a registration that no device answered is not a route fault", errRouteUnanswered, false),
+		Entry("a deaf router wrapped in a registration error is not a route fault", errRouteDeafRouter, false),
 		Entry("a failed redial after registration is not a route fault",
 			fmt.Errorf("TCP reconnect after route registration failed: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), false),
 		Entry("a refused session is not a route fault", errors.New("ADS error 0x706"), false),
-		Entry("a dropped transport is not a route fault", adsLib.ErrTransportClosed, false),
+		Entry("a dropped transport is not a route fault", adsLib.CodeTCPClosed, false),
 	)
 
 	It("ramps an ordinary failure from 1s to a 1m ceiling", func() {
@@ -1489,7 +1498,7 @@ var _ = Describe("logReadFailure", func() {
 	It("warns on a dropped transport", func() {
 		a, recs := newInput(&fakeClient{})
 
-		a.logReadFailure(2, fmt.Errorf("read: %w", adsLib.ErrTransportClosed))
+		a.logReadFailure(2, fmt.Errorf("read: %w", adsLib.CodeTCPClosed))
 
 		Expect((*recs)[0].Level).To(Equal(slog.LevelWarn))
 		Expect((*recs)[0].Msg).To(ContainSubstring("dropped"))
@@ -1600,8 +1609,8 @@ var _ = Describe("setupNotifications", func() {
 		// go-ads reports this per symbol rather than as an error, so an
 		// all-skipped batch would otherwise look like a successful connect.
 		a := newInput(&fakeClient{notifyResults: []NotifyResult{
-			{SymbolName: "MAIN.a", Skipped: adsLib.ErrBatchSymbolUnresolved},
-			{SymbolName: "MAIN.b", Skipped: adsLib.ErrBatchSymbolUnresolved},
+			{SymbolName: "MAIN.a", Skipped: adsLib.CodeSymbolNotFound},
+			{SymbolName: "MAIN.b", Skipped: adsLib.CodeSymbolNotFound},
 		}})
 
 		Expect(a.setupNotifications(context.Background())).To(MatchError(ContainSubstring("no symbols registered")))
@@ -1621,15 +1630,15 @@ var _ = Describe("setupNotifications", func() {
 		},
 		Entry("symbols the PLC does not know",
 			[]NotifyResult{
-				{SymbolName: "MAIN.a", Skipped: adsLib.ErrBatchSymbolUnresolved},
-				{SymbolName: "MAIN.b", Skipped: adsLib.ErrBatchSymbolUnresolved},
+				{SymbolName: "MAIN.a", Skipped: adsLib.CodeSymbolNotFound},
+				{SymbolName: "MAIN.b", Skipped: adsLib.CodeSymbolNotFound},
 			}, kindSymbolConfig),
 		Entry("symbols the PLC refused with an ADS code",
 			[]NotifyResult{{SymbolName: "MAIN.a", Code: 0x710}, {SymbolName: "MAIN.b", Code: 0x710}}, kindSymbolConfig),
 		Entry("symbols stranded by a cache reload",
 			[]NotifyResult{
-				{SymbolName: "MAIN.a", Skipped: adsLib.ErrNotificationStrandedByReload},
-				{SymbolName: "MAIN.b", Skipped: adsLib.ErrBatchSymbolUnresolved},
+				{SymbolName: "MAIN.a", Skipped: adsLib.CodeNotifSymbolVanished},
+				{SymbolName: "MAIN.b", Skipped: adsLib.CodeSymbolNotFound},
 			}, kindInternalBug),
 	)
 
@@ -1653,7 +1662,7 @@ var _ = Describe("setupNotifications partial success", func() {
 			Symbols:          []PlcSymbol{{Name: "MAIN.ok"}, {Name: "MAIN.typo"}, {Name: "MAIN.refused"}},
 			client: &fakeClient{notifyResults: []NotifyResult{
 				{SymbolName: "MAIN.ok", Registered: true},
-				{SymbolName: "MAIN.typo", Skipped: adsLib.ErrBatchSymbolUnresolved},
+				{SymbolName: "MAIN.typo", Skipped: adsLib.CodeSymbolNotFound},
 				{SymbolName: "MAIN.refused", Code: 0x70A},
 			}},
 		}
@@ -1709,7 +1718,7 @@ var _ = Describe("ReadBatch dispatch", func() {
 var _ = Describe("BatchReadError", func() {
 	It("counts the failures against the batch size", func() {
 		err := &BatchReadError{Requested: 40, Failed: []NotifyResult{
-			{SymbolName: "MAIN.typo", Skipped: adsLib.ErrBatchSymbolUnresolved},
+			{SymbolName: "MAIN.typo", Skipped: adsLib.CodeSymbolNotFound},
 			{SymbolName: "MAIN.gone", Code: 0x710},
 		}}
 		Expect(err.Error()).To(Equal("2 of 40 symbols failed"))
@@ -1740,7 +1749,7 @@ var _ = Describe("finishConnect failure branches", func() {
 		Entry("connect refused",
 			&fakeClient{connectErr: errors.New("ADS error 0x706")}, "interval", "0x706"),
 		Entry("symbol table upload interrupted",
-			&fakeClient{loadSymbolsErr: fmt.Errorf("upload: %w", adsLib.ErrTransportClosed)}, "interval", "transport closed"),
+			&fakeClient{loadSymbolsErr: fmt.Errorf("upload: %w", &adsLib.Error{Code: adsLib.CodeTCPClosed})}, "interval", "ams.tcp.closed"),
 		// Symbol metadata has to resolve, or initSymbolIndex adds a warning of
 		// its own and the count stops being about the failure under test.
 		Entry("notification registration failed",
@@ -2428,7 +2437,7 @@ var _ = Describe("waitForInitialSamples", func() {
 
 		Expect(a.waitForInitialSamples(context.Background(), []NotifyResult{
 			{SymbolName: "MAIN.ok", Registered: true},
-			{SymbolName: "MAIN.rejected", Skipped: adsLib.ErrBatchSymbolUnresolved},
+			{SymbolName: "MAIN.rejected", Skipped: adsLib.CodeSymbolNotFound},
 		})).To(Succeed())
 		Expect(a.pendingInitial).To(HaveLen(1), "a rejected symbol never sends a sample")
 	})

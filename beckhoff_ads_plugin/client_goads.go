@@ -249,8 +249,8 @@ func (c *goADSClient) AddNotifications(ctx context.Context, cfgs []NotifyConfig,
 	return out, nil
 }
 
-// dropKind classifies a transport drop during Connect; the two verdicts want
-// opposite remedies, so the distinction crosses the seam as a plugin value.
+// dropKind classifies how the PLC refused a session during Connect; each
+// verdict wants a different remedy, so it crosses the seam as a plugin value.
 type dropKind int
 
 const (
@@ -259,16 +259,20 @@ const (
 	dropRouteNotServed
 	// dropEstablished: a connection that had carried AMS frames was dropped.
 	dropEstablished
+	// dropRouteSilent: accepted, but no ADS request was ever answered.
+	dropRouteSilent
 )
 
-// connectDropKind maps a Connect error onto a dropKind. The sentinels are on
+// connectDropKind maps a Connect error onto a dropKind. The codes are on
 // Connect's error only; a running session's drop never reaches the caller.
 func connectDropKind(err error) dropKind {
 	switch {
-	case errors.Is(err, adsLib.ErrRouteNotServed):
+	case errors.Is(err, adsLib.CodeRouteNotServed):
 		return dropRouteNotServed
-	case errors.Is(err, adsLib.ErrEstablishedDropped):
+	case errors.Is(err, adsLib.CodeTCPDroppedEstablished):
 		return dropEstablished
+	case errors.Is(err, adsLib.CodeRouteSilent):
+		return dropRouteSilent
 	default:
 		return dropUnknown
 	}

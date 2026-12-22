@@ -50,10 +50,12 @@ var (
 
 	classifier = component.Classifier(
 		errclass.MessageIs("socket closed", kindClosed),
+		errclass.AttrIs("code", "lib.bad_config", kindBadConfig),
 		errclass.ErrorIs(errTimeout, kindTimedOut),
 		errclass.ErrorIs(errClosed, kindClosed),
 		errclass.ErrorContains("reported no version", kindNoVersion),
 		errclass.MessageIs("retrying", kindRetrying),
+		errclass.AttrIs("code", "lib.retrying", kindRetrying),
 	)
 )
 
@@ -315,7 +317,54 @@ var _ = Describe("Logger.Slog", func() {
 			"read failed", []any{"error", errors.New("device reported no version")}, kindNoVersion),
 		Entry("the Kind the record's error was created with, over every rule",
 			"socket closed", []any{"error", kindBadConfig.Errorf("x")}, kindBadConfig),
+		Entry("an AttrIs rule before the error rules wins over the error, whatever the message",
+			"reworded text", []any{"code", "lib.bad_config", "error", errTimeout}, kindBadConfig),
+		Entry("an error rule before an AttrIs rule wins over the attribute",
+			"reworded text", []any{"code", "lib.retrying", "error", errClosed}, kindClosed),
+		Entry("an AttrIs rule after the error rules, where no error rule matches the error",
+			"reworded text", []any{"code", "lib.retrying", "error", errors.New("boom")}, kindRetrying),
+		Entry("an AttrIs rule, next to a group",
+			"reworded text", []any{slog.Group("conn", "x", 1), "code", "lib.bad_config"}, kindBadConfig),
+		Entry("not an AttrIs rule, for an attribute with another value",
+			"reworded text", []any{"code", "lib.other"}, component.Unclassified()),
+		Entry("not an AttrIs rule, for the value under another key",
+			"reworded text", []any{"category", "lib.bad_config"}, component.Unclassified()),
+		Entry("not an AttrIs rule, for the value inside a group, whose key has the group in front",
+			"reworded text", []any{slog.Group("conn", "code", "lib.bad_config")}, component.Unclassified()),
 	)
+
+	It("classifies by message and error as before for a classifier without AttrIs rules", func() {
+		c := errclass.NewComponent(newComponentName())
+		closed := c.UserKind("closed")
+		timedOut := c.UserKind("timed_out")
+		noAttrs := c.Classifier(errclass.MessageIs("socket closed", closed), errclass.ErrorIs(errTimeout, timedOut))
+		out, recs := captureOut()
+		log := errclass.NewLogger(service.MockResources(service.MockResourcesOptUseLogger(out)), noAttrs)
+
+		log.Slog().Warn("socket closed", "code", "lib.bad_config")
+		log.Slog().Warn("read failed", "error", errTimeout)
+		log.Slog().Warn("something new", "code", "lib.bad_config")
+
+		Expect((*recs)[0].attrs).To(HaveKeyWithValue("error_kind", closed.String()))
+		Expect((*recs)[1].attrs).To(HaveKeyWithValue("error_kind", timedOut.String()))
+		Expect((*recs)[2].attrs).To(HaveKeyWithValue("error_kind", c.Unclassified().String()))
+	})
+
+	It("matches an AttrIs rule by an attribute of the Logger", func() {
+		log, recs := capture()
+		log.Slog().With("code", "lib.bad_config").Warn("reworded text")
+
+		Expect((*recs)[0].attrs).To(HaveKeyWithValue("error_kind", "test::bad_config"))
+	})
+
+	It("matches an AttrIs rule by the last value of a repeated key, as the log line shows it", func() {
+		log, recs := capture()
+		log.Slog().With("code", "lib.bad_config").Warn("overwritten by a number", "code", 7)
+		log.Slog().With("code", "something.else").Warn("overwritten by a string", "code", "lib.bad_config")
+
+		Expect((*recs)[0].attrs).To(HaveKeyWithValue("error_kind", "test::unclassified"))
+		Expect((*recs)[1].attrs).To(HaveKeyWithValue("error_kind", "test::bad_config"))
+	})
 
 	It("tags a record nothing classified as unclassified, and leaves Info untagged", func() {
 		log, recs := capture()
@@ -454,6 +503,7 @@ var _ = Describe("Classifier.ClassifyMessage", func() {
 		Entry("the first rule that matches, the message before the error", "socket closed", errTimeout, kindClosed),
 		Entry("the Kind the error was created with, before every rule", "socket closed", kindDataLoss.Errorf("lost"), kindDataLoss),
 		Entry("unclassified, when nothing matches", "something new", nil, component.Unclassified()),
+		Entry("not an AttrIs rule, which has no attributes to match", "lib.bad_config", nil, component.Unclassified()),
 	)
 
 	It("gives a line logged with its Kind that Kind", func() {
@@ -536,6 +586,11 @@ var _ = Describe("Component", func() {
 		Expect(func() { errclass.MessageIs("", kindClosed) }).To(Panic())
 	})
 
+	It("panics on an AttrIs rule with an empty key or value", func() {
+		Expect(func() { errclass.AttrIs("", "lib.x", kindClosed) }).To(Panic())
+		Expect(func() { errclass.AttrIs("code", "", kindClosed) }).To(Panic())
+	})
+
 	It("panics on an ErrorContains rule with an empty substring", func() {
 		Expect(func() { errclass.ErrorContains("", kindClosed) }).To(Panic())
 	})
@@ -548,6 +603,7 @@ var _ = Describe("Component", func() {
 		},
 		Entry("ErrorIs without a Kind", errclass.ErrorIs(errClosed, nil)),
 		Entry("MessageIs without a Kind", errclass.MessageIs("x", nil)),
+		Entry("AttrIs without a Kind", errclass.AttrIs("code", "x", nil)),
 		Entry("a Kind of another component", errclass.ErrorIs(errClosed, foreignKind)),
 		Entry("a zero Rule", errclass.Rule{}),
 	)
@@ -561,6 +617,7 @@ var _ = Describe("Component", func() {
 				errclass.ErrorMatches(func(error) bool { return false }, own),
 				errclass.ErrorContains("x", own),
 				errclass.MessageIs("x", c.Unclassified()),
+				errclass.AttrIs("code", "x", own),
 			)
 		}).NotTo(Panic())
 	})
@@ -577,5 +634,12 @@ var _ = Describe("Kind.Owner", func() {
 var _ = Describe("Classifier.Messages", func() {
 	It("returns the messages of the MessageIs rules, in order", func() {
 		Expect(classifier.Messages()).To(Equal([]string{"socket closed", "retrying"}))
+	})
+})
+
+var _ = Describe("Classifier.AttrValues", func() {
+	It("returns the values of the AttrIs rules for a key, in order", func() {
+		Expect(classifier.AttrValues("code")).To(Equal([]string{"lib.bad_config", "lib.retrying"}))
+		Expect(classifier.AttrValues("category")).To(BeEmpty())
 	})
 })

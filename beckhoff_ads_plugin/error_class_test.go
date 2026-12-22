@@ -49,6 +49,30 @@ var udpTimeout = &net.OpError{Op: "read", Net: "udp4", Err: os.ErrDeadlineExceed
 // when the host answers with ICMP port unreachable.
 var udpRefused = &net.OpError{Op: "read", Net: "udp4", Err: &os.SyscallError{Syscall: "recvfrom", Err: syscall.ECONNREFUSED}}
 
+// The errors go-ads v2.4.0 returns for a route it could not get served. Each
+// is built as go-ads builds it.
+var (
+	// conn_route.go:72: the PLC refused the UDP registration.
+	errRouteRefused = fmt.Errorf("connect: %w", &adsLib.Error{
+		Code: adsLib.CodeRouteRegisterFailed, Op: "AddRemoteRoute",
+		Err: errors.New("route registration failed with error code: 1796"),
+	})
+	// session.go:1046: the route was registered but never served; the last
+	// probe saw a closed transport.
+	errRouteNeverServed = &adsLib.Error{
+		Code: adsLib.CodeRouteActivationFailed,
+		Err:  fmt.Errorf("route %q, 10s: %w", "benthosADS-1.2.3.4", &adsLib.Error{Code: adsLib.CodeTCPClosed}),
+	}
+	// conn_route.go:62: newError wraps whatever the exchange failed with, here
+	// a router that answered nothing.
+	errRouteDeafRouter = &adsLib.Error{
+		Code: adsLib.CodeRouteRegisterFailed, Op: "AddRemoteRoute",
+		Err: &adsLib.Error{Code: adsLib.CodeRouterUnresponsive},
+	}
+	// conn_route.go:62: no device answered the UDP registration.
+	errRouteUnanswered = &adsLib.Error{Code: adsLib.CodeRouteRegisterFailed, Op: "AddRemoteRoute", Err: udpTimeout}
+)
+
 // goADSRecord sends one record through the go-ads log bridge, as go-ads would.
 func goADSRecord(level slog.Level, msg string, args ...any) capturedLog {
 	log, recs := capturingLogger()
@@ -87,6 +111,8 @@ var _ = Describe("classifier", func() {
 		Entry(nil, kindReconnectFailing, "reconnect_failing", "user"),
 		Entry(nil, kindRouteFault, "route_fault", "user"),
 		Entry(nil, kindPLCNotRunning, "plc_not_running", "user"),
+		Entry(nil, kindPLCOverloaded, "plc_overloaded", "user"),
+		Entry(nil, kindPLCCapabilityMissing, "plc_capability_missing", "user"),
 		Entry(nil, kindSymbolConfig, "symbol_config", "user"),
 		Entry(nil, kindInvalidHostAMS, "invalid_host_ams", "user"),
 		Entry(nil, kindInvalidTargetAMS, "invalid_target_ams", "user"),
@@ -111,65 +137,71 @@ var _ = Describe("classifier", func() {
 		Entry("hostAMS does not parse", kindInvalidHostAMS.Errorf("hostAMS %q is not a valid AMS NetID: %w", "1.2", errors.New("bad")), kindInvalidHostAMS),
 		Entry("targetAMS does not parse", kindInvalidTargetAMS.Errorf("targetAMS %q is not a valid AMS NetID: %w", "1.2", errors.New("bad")), kindInvalidTargetAMS),
 		Entry("go-ads rejected the session options", sessionCreateError(errors.New("remote.IP must be set")), kindSessionCreateFailed),
-		Entry("router answered nothing", fmt.Errorf("connect: %w", adsLib.ErrRouterUnresponsive), kindTargetUnreachable),
+		Entry("router answered nothing", fmt.Errorf("connect: %w", adsLib.CodeRouterUnresponsive), kindTargetUnreachable),
 		Entry("TCP dial failed", fmt.Errorf("connect: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), kindTargetUnreachable),
 		Entry("UDP exchange timed out", fmt.Errorf("identify: %w", udpTimeout), kindTargetUnreachable),
 		Entry("target discovery timed out while creating the session",
 			sessionCreateError(fmt.Errorf("discovery failed: identify: %w", udpTimeout)), kindTargetUnreachable),
 		Entry("target discovery refused while creating the session",
 			sessionCreateError(fmt.Errorf("discovery failed: identify: %w", udpRefused)), kindTargetUnreachable),
-		// The text of go-ads v2.3.4 session.go:443.
+		// The error of go-ads v2.4.0 session.go:387.
 		Entry("a device that reports no TwinCAT version, with runtimePort 0",
-			sessionCreateError(errors.New("ads: NewSession: 10.13.37.52 (CX-1234) reported no TwinCAT version, so the runtime "+
-				"AMS port cannot be inferred; set remote.AMS.Port explicitly (801 on TwinCAT 2, 851 on TwinCAT 3)")),
+			sessionCreateError(&adsLib.Error{
+				Code: adsLib.CodeTargetDiscoveryFailed, Op: "NewSession",
+				Err: errors.New("10.13.37.52 (CX-1234) reports no TwinCAT version; set remote.AMS.Port (801 TC2, 851 TC3)"),
+			}),
 			kindTargetPortNotFound),
+		Entry("target discovery whose UDP exchange timed out, with its code",
+			sessionCreateError(&adsLib.Error{Code: adsLib.CodeTargetDiscoveryFailed, Op: "IdentifyRemote", Err: udpTimeout}),
+			kindTargetUnreachable),
 		Entry("a refused TCP read is not an unanswered UDP exchange",
 			&net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNREFUSED}}, kindUnclassified),
 		Entry("TCP socket timed out on a live session", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, kindReadTimeout),
-		Entry("subscribe stranded by a cache reload", fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.ErrNotificationStrandedByReload), kindInternalBug),
-		Entry("route not served, though the transport closed too", fmt.Errorf("%w: %w", adsLib.ErrRouteNotServed, adsLib.ErrTransportClosed), kindRouteFault),
-		Entry("runtime not in RUN", fmt.Errorf("route is served but %w (ADS state 15)", adsLib.ErrRuntimeNotRunning), kindPLCNotRunning),
+		Entry("subscribe stranded by a cache reload", fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.CodeNotifSymbolVanished), kindInternalBug),
+		Entry("route not served, though the transport closed too", fmt.Errorf("%w: %w", adsLib.CodeRouteNotServed, adsLib.CodeTCPClosed), kindRouteFault),
+		Entry("runtime not in RUN", fmt.Errorf("route is served but %w (ADS state 15)", adsLib.CodeRuntimeNotRunning), kindPLCNotRunning),
 		Entry("router rejected the port", adsLib.AMSError{Code: adsLib.ReturnCodeGlobalTargetPortNotFound}, kindTargetPortNotFound),
 		Entry("device rejected the port", fmt.Errorf("read: %w", adsLib.ReturnCodeGlobalTargetPortNotFound), kindTargetPortNotFound),
 		Entry("symbol not found", fmt.Errorf("GetSymbolInfoByName failed: %w", adsLib.ReturnCodeDeviceSymbolNoFound), kindSymbolConfig),
-		Entry("batch symbol unresolved", fmt.Errorf("item: %w", adsLib.ErrBatchSymbolUnresolved), kindSymbolConfig),
-		Entry("batch read without a result for the item", adsLib.ErrBatchNoResult, kindReadGap),
-		Entry("batch read value that did not parse", fmt.Errorf("item: %w", adsLib.ErrBatchValueUnparsable), kindReadGap),
-		Entry("batch read symbol removed from the cache", adsLib.ErrBatchSymbolVanished, kindReadGap),
-		Entry("notification symbol subscribed twice", fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.ErrNotificationDuplicate), kindSymbolConfig),
-		Entry("notification symbol removed by an online change", adsLib.ErrNotificationSymbolVanished, kindSymbolConfig),
-		Entry("notification on a second update channel", adsLib.ErrNotificationChannelMismatch, kindInternalBug),
+		Entry("batch symbol unresolved", fmt.Errorf("item: %w", adsLib.CodeSymbolNotFound), kindSymbolConfig),
+		Entry("batch read without a result for the item", adsLib.CodeReadNoResult, kindReadGap),
+		Entry("batch read value that did not parse", fmt.Errorf("item: %w", adsLib.CodeValueUnparsable), kindReadGap),
+		Entry("batch read symbol removed from the cache", adsLib.CodeSymbolCacheStranded, kindSymbolCacheMiss),
+		Entry("notification symbol subscribed twice", fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.CodeNotifDuplicate), kindSymbolConfig),
+		Entry("notification symbol removed by an online change", adsLib.CodeSymbolRemovedByOnlineChange, kindSymbolConfig),
+		Entry("notification on a second update channel", adsLib.CodeNotifChannelMismatch, kindInternalBug),
 		Entry("batch subscribe aborted after a transport failure",
-			fmt.Errorf("%w: batch aborted at item %d", adsLib.ErrNotificationTransportFailure, 3), kindConnectionDropped),
-		Entry("batch subscribe whose transport closed", fmt.Errorf("%w: %w", adsLib.ErrNotificationTransportFailure, adsLib.ErrTransportClosed), kindConnectionDropped),
-		Entry("transport closed", fmt.Errorf("read: %w", adsLib.ErrTransportClosed), kindConnectionDropped),
-		Entry("established connection dropped", adsLib.ErrEstablishedDropped, kindConnectionDropped),
-		Entry("session disconnected", adsLib.ErrDisconnected, kindConnectionDropped),
+			fmt.Errorf("%w: batch aborted at item %d", adsLib.CodeNotifAddTransportFailed, 3), kindConnectionDropped),
+		Entry("batch subscribe whose transport closed", fmt.Errorf("%w: %w", adsLib.CodeNotifAddTransportFailed, adsLib.CodeTCPClosed), kindConnectionDropped),
+		Entry("transport closed", fmt.Errorf("read: %w", adsLib.CodeTCPClosed), kindConnectionDropped),
+		Entry("established connection dropped", adsLib.CodeTCPDroppedEstablished, kindConnectionDropped),
+		Entry("session disconnected", adsLib.CodeSessionDisconnected, kindConnectionDropped),
+		Entry("a go-ads error, by its code", fmt.Errorf("read: %w", &adsLib.Error{Code: adsLib.CodeTCPReadFailed, Err: io.EOF}), kindConnectionDropped),
 		Entry("request deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), kindReadTimeout),
+		Entry("request timeout, by its code", &adsLib.Error{Code: adsLib.CodeRequestTimeout}, kindReadTimeout),
 		Entry("a socket read that did not time out", &net.OpError{Op: "read", Net: "tcp", Err: io.EOF}, kindUnclassified),
 		Entry("anything else", errors.New("boom"), kindUnclassified),
 	)
 
 	It("keeps the Kind an error was created with, whatever it wraps", func() {
 		Expect(classifier.Classify(kindSymbolConfig.Errorf("boom"))).To(Equal(kindSymbolConfig))
-		Expect(classifier.Classify(kindSymbolConfig.Errorf("x: %w", adsLib.ErrTransportClosed))).To(Equal(kindSymbolConfig))
+		Expect(classifier.Classify(kindSymbolConfig.Errorf("x: %w", adsLib.CodeTCPClosed))).To(Equal(kindSymbolConfig))
 	})
 
-	DescribeTable("matches the route faults go-ads returns untyped by their text, and only those",
+	DescribeTable("matches route faults by their code, and only those",
 		func(err error, want *errclass.Kind) {
 			Expect(classifier.Classify(err)).To(Equal(want))
 		},
-		Entry("PLC refused the registration", errors.New("route registration failed during connect: route registration failed with error code: 1796"), kindRouteFault),
-		Entry("route registered but never served, though the probe saw a closed transport",
-			fmt.Errorf("route registration during connect: %w", fmt.Errorf(`route "benthosADS-1.2.3.4" was registered but the PLC did not serve it within 10s (3 redials): %w`, adsLib.ErrTransportClosed)),
-			kindRouteFault),
-		Entry("a deaf router is not a route fault", fmt.Errorf("route registration failed during connect: %w", adsLib.ErrRouterUnresponsive), kindTargetUnreachable),
+		Entry("PLC refused the registration", errRouteRefused, kindRouteFault),
+		Entry("route registered but never served, though the probe saw a closed transport", errRouteNeverServed, kindRouteFault),
+		Entry("a deaf router is not a route fault, though go-ads wrapped it in a registration error", errRouteDeafRouter, kindTargetUnreachable),
+		Entry("a registration that no device answered over UDP", errRouteUnanswered, kindTargetUnreachable),
 		Entry("a redial after registration that was refused",
-			fmt.Errorf("TCP reconnect after route registration failed: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}),
+			fmt.Errorf("connect: %w", &adsLib.Error{Code: adsLib.CodeTCPDialFailed, Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}),
 			kindTargetUnreachable),
-		Entry("a registration whose probe connection dropped", fmt.Errorf("route registration failed during connect: %w", adsLib.ErrTransportClosed), kindConnectionDropped),
-		Entry("a registration wrapper around nothing typed", errors.New("route registration failed during connect: boom"), kindUnclassified),
-		Entry("typed errors still classify", fmt.Errorf("connect: %w", adsLib.ErrRuntimeNotRunning), kindPLCNotRunning),
+		Entry("a registration whose probe connection dropped", fmt.Errorf("connect: %w", &adsLib.Error{Code: adsLib.CodeTCPClosed}), kindConnectionDropped),
+		Entry("route-registration text without a code", errors.New("route registration failed with error code: 1796"), kindUnclassified),
+		Entry("other codes still classify", fmt.Errorf("connect: %w", adsLib.CodeRuntimeNotRunning), kindPLCNotRunning),
 	)
 
 	// The predicates decide retries and log levels; the classifier decides the
@@ -193,17 +225,13 @@ var _ = Describe("classifier", func() {
 			}
 		},
 		Entry("route not served, though the transport closed too",
-			fmt.Errorf("%w: %w", adsLib.ErrRouteNotServed, adsLib.ErrTransportClosed), kindRouteFault),
-		Entry("PLC refused the registration",
-			errors.New("route registration failed during connect: route registration failed with error code: 1796"), kindRouteFault),
-		Entry("route registered but never served, though the probe saw a closed transport",
-			fmt.Errorf(`route "benthosADS-1.2.3.4" was registered but the PLC did not serve it within 10s (3 redials): %w`, adsLib.ErrTransportClosed),
-			kindRouteFault),
-		Entry("a deaf router wrapped in route-registration text",
-			fmt.Errorf("route registration failed with error code: %w", adsLib.ErrRouterUnresponsive), nil),
-		Entry("transport closed", fmt.Errorf("read: %w", adsLib.ErrTransportClosed), kindConnectionDropped),
-		Entry("session disconnected", fmt.Errorf("read: %w", adsLib.ErrDisconnected), kindConnectionDropped),
-		Entry("established connection dropped", adsLib.ErrEstablishedDropped, kindConnectionDropped),
+			fmt.Errorf("%w: %w", adsLib.CodeRouteNotServed, adsLib.CodeTCPClosed), kindRouteFault),
+		Entry("PLC refused the registration", errRouteRefused, kindRouteFault),
+		Entry("route registered but never served, though the probe saw a closed transport", errRouteNeverServed, kindRouteFault),
+		Entry("a deaf router wrapped in a registration error", errRouteDeafRouter, nil),
+		Entry("transport closed", fmt.Errorf("read: %w", adsLib.CodeTCPClosed), kindConnectionDropped),
+		Entry("session disconnected", fmt.Errorf("read: %w", adsLib.CodeSessionDisconnected), kindConnectionDropped),
+		Entry("established connection dropped", adsLib.CodeTCPDroppedEstablished, kindConnectionDropped),
 		Entry("request deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), kindReadTimeout),
 		Entry("TCP socket deadline", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, kindReadTimeout),
 	)
@@ -220,29 +248,46 @@ var _ = Describe("classifier", func() {
 })
 
 var _ = Describe("go-ads record classification", func() {
-	decisive, fallbacks := messageRules()
-
-	It("has an expected Kind for every MessageIs rule, and a rule for every expected Kind", func() {
-		Expect(classifier.Messages()).To(ConsistOf(slices.Collect(maps.Keys(messageKinds))))
-		Expect(classifier.Messages()).To(ContainElements(slices.Collect(maps.Keys(fallbacks))))
+	It("has a rule for every code in codeKindContract, and no other", func() {
+		Expect(classifier.AttrValues("code")).To(ConsistOf(slices.Collect(maps.Keys(codeKindContract))))
+		Expect(classifier.Messages()).To(BeEmpty(), "go-ads message texts are not stable; match the code")
 	})
 
-	for _, msg := range decisive {
-		want := messageKinds[msg]
-		It("tags go-ads message "+strconv.Quote(msg)+" as "+want.String()+", whatever its error", func() {
-			Expect(goADSRecord(slog.LevelError, msg)).To(haveKind(want))
-			// An error that would classify differently must not win over the message.
-			Expect(goADSRecord(slog.LevelError, msg, "error", adsLib.ErrRouterUnresponsive)).To(haveKind(want))
+	for code, want := range codeKindContract {
+		It("tags a go-ads record with the code "+code+" as "+want.String()+", whatever its message and error", func() {
+			Expect(goADSRecord(slog.LevelWarn, "any text", "code", code, "category", "x")).To(haveKind(want))
+			// An error that would classify differently must not win over the code.
+			Expect(goADSRecord(slog.LevelError, "any text", "code", code, "error", adsLib.CodeRuntimeNotRunning)).
+				To(haveKind(want))
+		})
+
+		wantErr := want
+		if k, ok := errorKindContract[code]; ok {
+			wantErr = k
+		}
+		It("gives an error with the code "+code+" the Kind "+wantErr.String(), func() {
+			err := fmt.Errorf("op: %w", &adsLib.Error{Code: adsLib.Code(code), Err: errors.New("cause")})
+			Expect(classifier.Classify(err)).To(Equal(wantErr))
 		})
 	}
 
-	for msg, kind := range fallbacks {
-		It("tags "+strconv.Quote(msg)+" by its error first, then by its message", func() {
-			Expect(goADSRecord(slog.LevelError, msg, "error", adsLib.ErrRuntimeNotRunning)).To(haveKind(kindPLCNotRunning))
-			Expect(goADSRecord(slog.LevelError, msg, "error", adsLib.ErrTransportClosed)).To(haveKind(kindConnectionDropped))
-			Expect(goADSRecord(slog.LevelError, msg, "error", errors.New("boom"))).To(haveKind(kind))
-		})
-	}
+	It("tags a record whose error is a router that answers nothing as target_unreachable, whatever its code", func() {
+		rec := goADSRecord(slog.LevelWarn, "any text", "code", string(adsLib.CodeNotifHeartbeatSilent),
+			"error", &adsLib.Error{Code: adsLib.CodeRouterUnresponsive})
+		Expect(rec).To(haveKind(kindTargetUnreachable))
+	})
+
+	It("tags a record whose code says the return code decides by the PLC's return code", func() {
+		rec := goADSRecord(slog.LevelWarn, "the PLC refused a read item", "code", string(adsLib.CodeReadItemFailed),
+			"ads_code", "0x0710", "error", adsLib.ReturnCodeDeviceSymbolNoFound)
+		Expect(rec).To(haveKind(kindSymbolConfig))
+	})
+
+	It("tags a record with a deliberately unclassified code by its error", func() {
+		rec := goADSRecord(slog.LevelWarn, "symbols or datatypes could not be loaded from the PLC",
+			"code", string(adsLib.CodeSymbolLoadFailed), "error", adsLib.CodeTCPClosed)
+		Expect(rec).To(haveKind(kindConnectionDropped))
+	})
 
 	It("classifies an unlisted record by its error value", func() {
 		rec := goADSRecord(slog.LevelWarn, "send request failed",
@@ -252,7 +297,7 @@ var _ = Describe("go-ads record classification", func() {
 
 	It("finds the error among the attributes a logger was built with", func() {
 		log, recs := capturingLogger()
-		classified(log).Slog().With("err", adsLib.ErrTransportClosed).Warn("some go-ads warning")
+		classified(log).Slog().With("err", adsLib.CodeTCPClosed).Warn("some go-ads warning")
 		Expect((*recs)[0]).To(haveKind(kindConnectionDropped))
 	})
 
@@ -263,76 +308,101 @@ var _ = Describe("go-ads record classification", func() {
 
 	It("leaves info and debug records untagged", func() {
 		for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
-			rec := goADSRecord(level, "session disconnected, reconnecting; no data is read until it succeeds")
+			rec := goADSRecord(level, "the session lost its connection", "code", string(adsLib.CodeSessionDisconnected))
 			Expect(rec.Attrs).NotTo(HaveKey("error_kind"))
 			Expect(rec.Attrs).NotTo(HaveKey("error_owner"))
 		}
 	})
 })
 
-var _ = Describe("go-ads message table guard", func() {
-	It("finds every classified message in the pinned go-ads source", func() {
-		// A go-ads bump that rewords a message fails here instead of silently
-		// turning that message into ads::unclassified.
-		src, version := goADSSource()
+var _ = Describe("go-ads code table guard", func() {
+	It("has a rule or a reason for every warning and error code of the pinned go-ads", func() {
+		// A go-ads bump that adds a code fails here, so that it gets a row in
+		// codeKinds or an entry in deliberatelyUnclassified. One that drops a
+		// code fails to compile, or fails here as stale.
+		categories, version := goADSCodes()
 
-		var missing []string
-		for _, msg := range classifier.Messages() {
-			if !strings.Contains(src, strconv.Quote(msg)) {
-				missing = append(missing, msg)
+		var uncovered, stale, notWarnings []string
+		for code, category := range categories {
+			_, ruled := codeKindContract[code]
+			_, listed := deliberatelyUnclassified[code]
+			switch {
+			case category == "event":
+				// Logged at Info, which the bridge does not classify.
+				if ruled || listed {
+					notWarnings = append(notWarnings, code)
+				}
+			case !ruled && !listed:
+				uncovered = append(uncovered, code)
+			case ruled && listed:
+				stale = append(stale, code)
 			}
 		}
-		Expect(missing).To(BeEmpty(), "messages not found as string literals in go-ads %s", version)
-
-		// The untyped route faults and the missing TwinCAT version are matched
-		// by a fragment of a format string, not by a whole literal.
-		for _, text := range append(slices.Clone(untypedRouteFaults), noTwinCATVersion) {
-			Expect(src).To(ContainSubstring(text), "error text not found in go-ads %s", version)
+		for code := range deliberatelyUnclassified {
+			if _, ok := categories[code]; !ok {
+				stale = append(stale, code)
+			}
 		}
+		Expect(uncovered).To(BeEmpty(), "go-ads %s codes with neither a row in codeKinds nor an entry in deliberatelyUnclassified", version)
+		Expect(stale).To(BeEmpty(), "deliberatelyUnclassified entries that go-ads %s no longer has, or that codeKinds also maps", version)
+		Expect(notWarnings).To(BeEmpty(), "go-ads %s event codes, which are logged at Info only", version)
 	})
 
-	It("has a rule or a reason for every warning and error message in the pinned go-ads source", func() {
-		// A go-ads bump that adds a warning or an error fails here, so that it
-		// gets a rule or an entry in deliberatelyUnclassified.
-		src, version := goADSSource()
-		found := goADSLogMessages(src)
-		// The extraction finds a message of each call form.
-		Expect(found).To(HaveKey("header too short"), "Error")
-		Expect(found).To(HaveKey("PLC closed connection, transport down"), "Log")
-		Expect(found).To(HaveKey("reconnect step failed, retrying"), "logAttempt")
-		Expect(found).To(HaveKey(
-			"no notification heartbeat within the allowed window; treating this session's subscriptions as dead and re-subscribing"), "msg :=")
-
-		var uncovered, stale []string
-		for msg := range found {
-			_, ruled := messageKinds[msg]
-			_, listed := deliberatelyUnclassified[msg]
-			if !ruled && !listed {
-				uncovered = append(uncovered, msg)
-			}
-		}
-		for msg := range deliberatelyUnclassified {
-			if !found[msg] {
-				stale = append(stale, msg)
-			}
-		}
-		Expect(uncovered).To(BeEmpty(), "go-ads %s messages with neither a MessageIs rule nor an entry in deliberatelyUnclassified", version)
-		Expect(stale).To(BeEmpty(), "deliberatelyUnclassified entries that go-ads %s no longer logs", version)
+	It("finds no warning or error in the pinned go-ads source that is logged without a code", func() {
+		// go-ads v2.4.0 logs every warning and error through logCode, which
+		// adds the code. One logged with a literal message would get no rule.
+		Expect(goADSLogMessages(goADSSource())).To(BeEmpty())
 	})
 })
 
-// goADSSource returns the non-test Go source of the pinned go-ads module and
-// its version. It fails the spec if the module is not in the module cache.
-func goADSSource() (string, string) {
+// goADSModule returns the directory and version of the pinned go-ads module.
+// It fails the spec if the module is not in the module cache.
+func goADSModule() (string, string) {
 	out, err := exec.Command("go", "list", "-m", "-json", "github.com/RuneRoven/go-ads/v2").Output()
 	Expect(err).NotTo(HaveOccurred())
 	var mod struct{ Dir, Version string }
 	Expect(json.Unmarshal(out, &mod)).To(Succeed())
 	Expect(mod.Dir).NotTo(BeEmpty(), "go-ads %s is not in the module cache; run go mod download", mod.Version)
+	return mod.Dir, mod.Version
+}
 
-	files, err := filepath.Glob(filepath.Join(mod.Dir, "*.go"))
+// goADSCodeRow matches a row of the code table in go-ads' ERRORS.md and
+// captures the code and its category.
+var goADSCodeRow = regexp.MustCompile("(?m)^\\| `([a-z0-9_.]+)` \\| ([^|]+?) \\|")
+
+// goADSCodeConst matches a Code constant in the go-ads source and captures
+// its value.
+var goADSCodeConst = regexp.MustCompile(`(?m)^\s+Code[A-Za-z0-9]+\s+Code = "([a-z0-9_.]+)"`)
+
+// goADSCodes returns the category of every code of the pinned go-ads module,
+// read from its ERRORS.md, and the module's version. It fails the spec if
+// ERRORS.md lists other codes than the source defines.
+func goADSCodes() (map[string]string, string) {
+	dir, version := goADSModule()
+	doc, err := os.ReadFile(filepath.Join(dir, "ERRORS.md"))
 	Expect(err).NotTo(HaveOccurred())
-	Expect(files).NotTo(BeEmpty(), "no Go files in %s", mod.Dir)
+
+	categories := map[string]string{}
+	for _, m := range goADSCodeRow.FindAllStringSubmatch(string(doc), -1) {
+		categories[m[1]] = m[2]
+	}
+	Expect(categories).NotTo(BeEmpty(), "no codes in go-ads %s ERRORS.md", version)
+
+	var defined []string
+	for _, m := range goADSCodeConst.FindAllStringSubmatch(goADSSource(), -1) {
+		defined = append(defined, m[1])
+	}
+	Expect(slices.Collect(maps.Keys(categories))).To(ConsistOf(defined),
+		"go-ads %s ERRORS.md and its Code constants differ", version)
+	return categories, version
+}
+
+// goADSSource returns the non-test Go source of the pinned go-ads module.
+func goADSSource() string {
+	dir, _ := goADSModule()
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(files).NotTo(BeEmpty(), "no Go files in %s", dir)
 	var src strings.Builder
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
@@ -342,7 +412,7 @@ func goADSSource() (string, string) {
 		Expect(err).NotTo(HaveOccurred())
 		src.Write(b)
 	}
-	return src.String(), mod.Version
+	return src.String()
 }
 
 // goLiteral matches a Go interpreted string literal.
@@ -394,7 +464,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 		a := &AdsCommInput{Log: classified(log)}
 
 		a.logBatchFailures(&BatchReadError{Requested: 3, Failed: []NotifyResult{
-			{SymbolName: "MAIN.gap", Skipped: adsLib.ErrBatchNoResult},
+			{SymbolName: "MAIN.gap", Skipped: adsLib.CodeReadNoResult},
 			{SymbolName: "MAIN.typo", Code: 0x710},
 		}})
 
@@ -410,7 +480,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 
 		a.logBatchFailures(&BatchReadError{Requested: 2, Failed: []NotifyResult{{
 			SymbolName: "MAIN.typo",
-			Skipped:    fmt.Errorf("%w: %w", adsLib.ErrBatchSymbolUnresolved, adsLib.ReturnCodeDeviceSymbolNoFound),
+			Skipped:    fmt.Errorf("%w: %w", adsLib.CodeSymbolNotFound, adsLib.ReturnCodeDeviceSymbolNoFound),
 		}}})
 
 		Expect(*recs).To(ConsistOf(haveKind(kindSymbolConfig)))
@@ -424,7 +494,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 			NotificationChan: make(chan *Update, 8),
 			client: &fakeClient{notifyResults: []NotifyResult{
 				{SymbolName: "MAIN.ok", Registered: true},
-				{SymbolName: "MAIN.a", Skipped: fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.ErrNotificationStrandedByReload)},
+				{SymbolName: "MAIN.a", Skipped: fmt.Errorf("symbol %q: %w", "MAIN.a", adsLib.CodeNotifSymbolVanished)},
 			}},
 		}
 		a.NotificationChan <- &Update{Variable: "MAIN.ok", Value: "1"}
@@ -447,7 +517,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 			Expect(*recs).To(ConsistOf(haveKind(want)))
 		},
 		Entry("PLC did not answer in time", fmt.Errorf("read: %w", context.DeadlineExceeded), kindReadTimeout),
-		Entry("connection dropped", adsLib.ErrTransportClosed, kindConnectionDropped),
+		Entry("connection dropped", adsLib.CodeTCPClosed, kindConnectionDropped),
 		Entry("anything else", errors.New("boom"), kindUnclassified),
 	)
 
@@ -457,7 +527,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 		log, recs := capturingLogger()
 		a := &AdsCommInput{Log: classified(log), client: &fakeClient{}}
 
-		a.logReadFailure(2, fmt.Errorf("read: %w: %w", context.DeadlineExceeded, adsLib.ErrTransportClosed))
+		a.logReadFailure(2, fmt.Errorf("read: %w: %w", context.DeadlineExceeded, adsLib.CodeTCPClosed))
 
 		Expect(*recs).To(ConsistOf(SatisfyAll(
 			HaveField("Level", slog.LevelWarn),
@@ -475,18 +545,19 @@ var _ = Describe("plugin log lines carry their class", func() {
 
 			Expect(*recs).To(ConsistOf(haveKind(want)))
 		},
-		Entry("route not served", fmt.Errorf("connect: %w", adsLib.ErrRouteNotServed), kindRouteFault),
-		Entry("route registration refused", errors.New("route registration failed during connect: route registration failed with error code: 1796"), kindRouteFault),
-		Entry("transport dropped", adsLib.ErrTransportClosed, kindConnectionDropped),
+		Entry("route not served", fmt.Errorf("connect: %w", adsLib.CodeRouteNotServed), kindRouteFault),
+		Entry("route registration refused", errRouteRefused, kindRouteFault),
+		Entry("route registered but never served", errRouteNeverServed, kindRouteFault),
+		Entry("transport dropped", adsLib.CodeTCPClosed, kindConnectionDropped),
 		Entry("dial failed", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, kindTargetUnreachable),
 		Entry("unrecognized", errors.New("ADS error 0x706"), kindUnclassified),
-		Entry("a dropped transport around a stopped runtime", fmt.Errorf("%w: %w", adsLib.ErrTransportClosed, adsLib.ErrRuntimeNotRunning), kindPLCNotRunning),
+		Entry("a dropped transport around a stopped runtime", fmt.Errorf("%w: %w", adsLib.CodeTCPClosed, adsLib.CodeRuntimeNotRunning), kindPLCNotRunning),
 	)
 
 	It("gives the plugin line and the returned error the same error_kind", func() {
 		log, recs := capturingLogger()
 		a := &AdsCommInput{Log: classified(log), TargetIP: "1.2.3.4", TargetPort: 48898, RuntimePort: 851}
-		err := fmt.Errorf("%w: %w", adsLib.ErrTransportClosed, adsLib.ErrRuntimeNotRunning)
+		err := fmt.Errorf("%w: %w", adsLib.CodeTCPClosed, adsLib.CodeRuntimeNotRunning)
 
 		a.logConnectFailure(err)
 		returned := classifier.EnrichForLog(err)
@@ -528,7 +599,7 @@ var _ = Describe("plugin log lines carry their class", func() {
 			Symbols: []PlcSymbol{{Name: "MAIN.typo"}, {Name: "MAIN.stranded"}},
 			client: &fakeClient{notifyResults: []NotifyResult{
 				{SymbolName: "MAIN.typo", Skipped: fmt.Errorf("resolve symbol %q: %w", "MAIN.typo", adsLib.ReturnCodeDeviceSymbolNoFound)},
-				{SymbolName: "MAIN.stranded", Skipped: fmt.Errorf("symbol %q: %w", "MAIN.stranded", adsLib.ErrNotificationStrandedByReload)},
+				{SymbolName: "MAIN.stranded", Skipped: fmt.Errorf("symbol %q: %w", "MAIN.stranded", adsLib.CodeNotifSymbolVanished)},
 			}},
 		}
 
@@ -629,9 +700,9 @@ var _ = Describe("plugin log lines carry their class", func() {
 	})
 
 	It("prefixes a Connect error only once", func() {
-		err := classifier.EnrichForLog(classifier.EnrichForLog(adsLib.ErrTransportClosed))
+		err := classifier.EnrichForLog(classifier.EnrichForLog(adsLib.CodeTCPClosed))
 		Expect(strings.Count(err.Error(), "[error_kind=")).To(Equal(1))
-		Expect(err).To(MatchError(adsLib.ErrTransportClosed))
+		Expect(err).To(MatchError(adsLib.CodeTCPClosed))
 	})
 })
 
@@ -648,19 +719,24 @@ var _ = Describe("UMH-CORE-45M message forms", func() {
 		Expect(err.Error()).To(HavePrefix("[error_kind=ads::target_unreachable error_owner=user] "))
 	})
 
+	// Since go-ads v2.4.0 the records carry a code, and the message is the
+	// code's catalog text.
 	It("heartbeat", func() {
 		Expect(goADSRecord(slog.LevelError,
-			"no notification heartbeat within the allowed window; treating this session's subscriptions as dead and re-subscribing",
+			"no notification heartbeat within the allowed window; re-subscribing",
+			"code", "ads.notif.heartbeat_silent", "category", "transient",
 			"cycle", 2*time.Second, "missedTicks", 5)).To(SatisfyAll(notReported, haveKind(kindHeartbeatResubscribe)))
 	})
 
 	It("connection dropped", func() {
-		Expect(goADSRecord(slog.LevelError, "PLC dropped an established connection, transport down",
+		Expect(goADSRecord(slog.LevelWarn, "the PLC closed a connection that had carried frames",
+			"code", "ams.tcp.dropped_established", "category", "transient",
 			"error", io.EOF, "framesPeer", 0)).To(SatisfyAll(notReported, haveKind(kindConnectionDropped)))
 	})
 
 	It("session disconnected", func() {
-		Expect(goADSRecord(slog.LevelError, "session disconnected, reconnecting; no data is read until it succeeds",
+		Expect(goADSRecord(slog.LevelWarn, "the session lost its connection; no data is read until it reconnects",
+			"code", "ads.session.disconnected", "category", "transient",
 			"flapCount", 2)).To(SatisfyAll(notReported, haveKind(kindSessionDisconnected)))
 	})
 
@@ -671,24 +747,22 @@ var _ = Describe("UMH-CORE-45M message forms", func() {
 	})
 
 	It("reconnect failing", func() {
-		err := fmt.Errorf("route registration failed after probe: %w",
-			fmt.Errorf("route registration got no usable answer in 6s over 3 attempts: %w", udpTimeout))
-		Expect(goADSRecord(slog.LevelError, "reconnect step failed, retrying",
-			"stage", "route", "error", err, "attempt", 1)).To(notReported)
+		Expect(goADSRecord(slog.LevelWarn, "a reconnect attempt failed; retrying",
+			"code", "ads.session.reconnect_failed", "category", "transient",
+			"stage", "route", "error", errRouteUnanswered, "attempt", 1)).To(notReported)
 	})
 
 	It("symbol not found", func() {
-		err := fmt.Errorf(`symbol ".SCADA.PD.Hubzahl_Soll" not found and on-demand lookup failed: %w`,
-			fmt.Errorf("GetSymbolInfoByName(.SCADA.PD.Hubzahl_Soll) failed: ADS error in WriteRead: %w",
-				adsLib.ReturnCodeDeviceSymbolNoFound))
-		Expect(goADSRecord(slog.LevelError, "error getting symbol for batch notification",
-			"error", err, "symbol", ".SCADA.PD.Hubzahl_Soll")).To(SatisfyAll(notReported, haveKind(kindSymbolConfig)))
+		Expect(goADSRecord(slog.LevelWarn, "the PLC refused a symbol lookup by name",
+			"code", "ads.symbol.lookup_failed", "category", "config", "ads_code", "0x0710",
+			"error", fmt.Errorf("GetSymbolInfoByName(.SCADA.PD.Hubzahl_Soll): %w", adsLib.ReturnCodeDeviceSymbolNoFound),
+			"symbol", ".SCADA.PD.Hubzahl_Soll")).To(SatisfyAll(notReported, haveKind(kindSymbolConfig)))
 	})
 
 	It("route registration", func() {
 		log, recs := capturingLogger()
 		a := &AdsCommInput{Log: classified(log), TargetIP: "192.168.40.25", TargetPort: 48898, RuntimePort: 801}
-		err := errors.New("route registration failed during connect: route registration failed with error code: 1796")
+		err := errRouteRefused
 
 		a.logConnectFailure(err)
 		returned := classifier.EnrichForLog(err)
@@ -703,191 +777,172 @@ func testLog() *service.Logger {
 	return log
 }
 
-// messageKinds is the Kind that every MessageIs rule in classifier must give.
-// It is part of the contract with umh-core, so a rule that changes its Kind
-// fails a test.
-var messageKinds = map[string]*errclass.Kind{
-	"PLC dropped an established connection, transport down":                                                      kindConnectionDropped,
-	"PLC closed connection, transport down":                                                                      kindConnectionDropped,
-	"listen read error, transport down":                                                                          kindConnectionDropped,
-	"no frame has arrived on either socket; treating the transport as dead and reconnecting":                     kindConnectionDropped,
-	"listen body read error, transport down":                                                                     kindConnectionDropped,
-	"error setting the write deadline, transport down":                                                           kindConnectionDropped,
-	"error sending data on conn, transport down":                                                                 kindConnectionDropped,
-	"error flushing data on conn, transport down":                                                                kindConnectionDropped,
-	"error clearing the write deadline, transport down":                                                          kindConnectionDropped,
-	"session disconnected, reconnecting; no data is read until it succeeds":                                      kindSessionDisconnected,
-	"connection flapping, applying cross-cycle cooldown before reconnect":                                        kindSessionDisconnected,
-	"subscriptions are missing; recovering":                                                                      kindHeartbeatResubscribe,
-	"heartbeat silent; not re-subscribing (WithHeartbeatRecovery(Observe))":                                      kindHeartbeatObserveOnly,
-	"notification target symbol no longer in cache; skipping parse":                                              kindSymbolCacheMiss,
-	"batch read result for symbol no longer in cache; skipping":                                                  kindSymbolCacheMiss,
-	"no batch read result for symbol":                                                                            kindReadGap,
-	"error parsing symbol in batch read":                                                                         kindReadGap,
-	"symbol read error in batch":                                                                                 kindSymbolConfig,
-	"error adding notification in batch":                                                                         kindSymbolConfig,
-	"duplicate notification rejected (already subscribed)":                                                       kindSymbolConfig,
-	"duplicate notification rejected (within batch)":                                                             kindSymbolConfig,
-	"notification symbol gone after reconnect, dropping subscription":                                            kindSymbolConfig,
-	"cannot resolve the base type of a user-defined type; no datatype table is loaded":                           kindSymbolConfig,
-	"inferring base type from size (no datatype table loaded; LoadSymbols() recommended for user-defined types)": kindSymbolConfig,
-	"target NetID differs from the NetID this device reports for itself":                                         kindInvalidTargetAMS,
-	"resubscribe: dropping configs after max retries":                                                            kindResubscribeFailed,
-	"SumReadEx not supported, using individual reads":                                                            kindBatchReadFallback,
-	"sendRequest aborted due to timeout":                                                                         kindReadTimeout,
-	"max reconnect attempts exhausted, closing session":                                                          kindReconnectFailing,
-	"header too short":                                       kindProtocolDecode,
-	"Error parsing header":                                   kindProtocolDecode,
-	"Error parsing body":                                     kindProtocolDecode,
-	"device notification decode failed":                      kindProtocolDecode,
-	"failed to parse notification response":                  kindProtocolDecode,
-	"error during parse of notification":                     kindProtocolDecode,
-	"listen header decode error, transport down":             kindProtocolDecode,
-	"AMS packet length exceeds sanity limit, transport down": kindProtocolDecode,
-	"SumRead errored-item declared length exceeds remaining bytes — protocol drift":  kindProtocolDecode,
-	"SumRead per-item undersize — protocol drift":                                    kindProtocolDecode,
-	"SumRead per-item oversize — protocol drift or wire corruption":                  kindProtocolDecode,
-	"SumRead truncated — likely protocol corruption":                                 kindProtocolDecode,
-	"error during binary read":                                                       kindProtocolDecode,
-	"makeArrayChildren: array Elements exceeds sanity cap, refusing to allocate":     kindProtocolDecode,
-	"makeArrayChildren: LBound + Elements overflows uint32, refusing":                kindProtocolDecode,
-	"collectSubtree hit depth cap; possible Children cycle or malformed symbol tree": kindProtocolDecode,
-	"addOffset hit depth cap; possible datatype self-cycle in PLC response":          kindProtocolDecode,
-	"binary.Write failed": kindInternalBug,
-	"notification batch callback got an out-of-range index":                                                                 kindInternalBug,
-	"notification batch: success with a zero handle":                                                                        kindInternalBug,
-	"notification send panicked — caller closed the update channel?":                                                        kindInternalBug,
-	"orphan delete goroutine panic recovered":                                                                               kindInternalBug,
-	"Error during sendRequest encode":                                                                                       kindInternalBug,
-	"endHandshake without a matching beginHandshake; clamping":                                                              kindInternalBug,
-	"FSM invalid transition (ignoring)":                                                                                     kindInternalBug,
-	"WithBackoff: invalid config, keeping current value":                                                                    kindInternalBug,
-	"WithHeartbeatRecovery: unrecognised mode, keeping the default":                                                         kindInternalBug, //nolint:misspell // go-ads spelling
-	"parseTree: invalid BOOL value, defaulting to false":                                                                    kindInternalBug,
-	"parseTree: invalid signed integer value, defaulting to 0":                                                              kindInternalBug,
-	"parseTree: invalid unsigned integer value, defaulting to 0":                                                            kindInternalBug,
-	"parseTree: invalid float value, defaulting to 0":                                                                       kindInternalBug,
-	"parseTree: invalid numeric value, defaulting to 0":                                                                     kindInternalBug,
-	"no notification heartbeat within the allowed window; treating this session's subscriptions as dead and re-subscribing": kindHeartbeatResubscribe,
-	"connected, but the PLC runtime is not in RUN: symbol and subscription calls will refuse until it returns":              kindPLCNotRunning,
-	"route is active but the PLC runtime is not in RUN; connecting anyway and waiting for it":                               kindPLCNotRunning,
-	"re-subscribe after a heartbeat timeout failed; keeping the subscriptions on file and retrying in the next window":      kindResubscribeFailed,
-	"re-subscribe bound nothing (PLC not serving yet); keeping the subscriptions on file and retrying in the next window":   kindResubscribeFailed,
-	"reconnect dial/start failed, retrying":                                                                                 kindReconnectFailing,
-	"reconnect step failed, retrying":                                                                                       kindReconnectFailing,
-	"error getting symbol for batch notification":                                                                           kindSymbolConfig,
-	"error getting symbol for batch read":                                                                                   kindSymbolConfig,
-	"on-demand symbol unavailable after reconnect, skipping":                                                                kindSymbolConfig,
-	"could not dial the PLC":                                                                                                kindTargetUnreachable,
-	"send aborted due to timeout":                                                                                           kindReadTimeout,
-	"AddDeviceNotification fallback aborted: transport failed mid-batch":                                                    kindConnectionDropped,
+// codeKindContract is the Kind that a go-ads record with each code must get.
+// It is part of the contract with umh-core, so a row of codeKinds that
+// changes its Kind fails a test.
+var codeKindContract = map[string]*errclass.Kind{
+	"ams.router.unresponsive":                 kindTargetUnreachable,
+	"ams.route.not_served":                    kindRouteFault,
+	"ams.route.activation_failed":             kindRouteFault,
+	"ams.route.register_failed":               kindRouteFault,
+	"ams.route.silent":                        kindRouteFault,
+	"ams.route.peer_route":                    kindRouteFault,
+	"ads.session.local_handshake_failed":      kindRouteFault,
+	"ams.target.port_not_found":               kindTargetPortNotFound,
+	"ams.target.discovery_failed":             kindTargetPortNotFound,
+	"ams.target.netid_mismatch":               kindInvalidTargetAMS,
+	"ams.target.unreachable":                  kindInvalidTargetAMS,
+	"ams.tcp.dial_failed":                     kindTargetUnreachable,
+	"ads.runtime.not_running":                 kindPLCNotRunning,
+	"ads.notif.paused_not_running":            kindPLCNotRunning,
+	"ads.capability.no_online_change_counter": kindPLCCapabilityMissing,
+	"ams.router.memory_unreadable":            kindPLCCapabilityMissing,
+	"ams.router.mailbox_full":                 kindPLCOverloaded,
+	"ams.router.memory_falling":               kindPLCOverloaded,
+	"ams.router.memory_low":                   kindPLCOverloaded,
+	"ams.router.memory_nearly_full":           kindPLCOverloaded,
+	"ams.router.memory_quarter":               kindPLCOverloaded,
+	"ams.queue.notif_overflow":                kindPLCOverloaded,
+	"ams.queue.recv_overflow":                 kindPLCOverloaded,
+	"ads.notif.delivery_slow":                 kindPLCOverloaded,
+	"ads.notif.dropped_after_restore":         kindPLCOverloaded,
+	"ads.notif.recovery_flapping":             kindPLCOverloaded,
+	"ads.notif.cycle_below_first_task":        kindInvalidConfig,
+	"ads.notif.cycle_ignored_incontext":       kindInvalidConfig,
+	"ads.notif.cycle_oversampled":             kindInvalidConfig,
+	"ads.notif.incontext_by_cycle":            kindInvalidConfig,
+	"ads.notif.incontext_fallback":            kindInvalidConfig,
+	"ads.notif.risk_fast_first_task":          kindInvalidConfig,
+	"ads.notif.risk_onchange_load":            kindInvalidConfig,
+	"ads.notif.risk_router_fill":              kindInvalidConfig,
+	"ads.notif.risk_unbatched":                kindInvalidConfig,
+	"ads.config.option_clamped":               kindInvalidConfig,
+	"ads.symbol.not_found":                    kindSymbolConfig,
+	"ads.symbol.gone_after_reconnect":         kindSymbolConfig,
+	"ads.symbol.removed_by_online_change":     kindSymbolConfig,
+	"ads.symbol.base_type_inferred":           kindSymbolConfig,
+	"ads.symbol.base_type_unresolved":         kindSymbolConfig,
+	"ads.symbol.not_loaded":                   kindSymbolConfig,
+	"ads.notif.duplicate":                     kindSymbolConfig,
+	"ads.notif.subscription_dormant":          kindSymbolConfig,
+	"ads.notif.heartbeat_silent":              kindHeartbeatResubscribe,
+	"ads.notif.subscriptions_missing":         kindHeartbeatResubscribe,
+	"ads.notif.cyclic_stalled":                kindHeartbeatResubscribe,
+	"ads.notif.old_dropped":                   kindHeartbeatResubscribe,
+	"ads.notif.client_unknown":                kindHeartbeatResubscribe,
+	"ads.notif.heartbeat_observe_only":        kindHeartbeatObserveOnly,
+	"ads.notif.resubscribe_failed":            kindResubscribeFailed,
+	"ads.notif.resubscribe_empty":             kindResubscribeFailed,
+	"ads.notif.resubscribe_partial":           kindResubscribeFailed,
+	"ads.notif.resubscribe_dropped":           kindResubscribeFailed,
+	"ads.notif.add_unbound":                   kindResubscribeFailed,
+	"ads.read.no_result":                      kindReadGap,
+	"ads.value.unparsable":                    kindReadGap,
+	"ads.notif.consumer_slow":                 kindReadGap,
+	"ads.notif.early_buffer_full":             kindReadGap,
+	"ads.symbol.cache_stranded":               kindSymbolCacheMiss,
+	"ads.capability.sum_unsupported":          kindBatchReadFallback,
+	"ams.frame.malformed":                     kindProtocolDecode,
+	"ams.frame.stream_corrupt":                kindProtocolDecode,
+	"ads.notif.decode_failed":                 kindProtocolDecode,
+	"ads.notif.add_reply_malformed":           kindProtocolDecode,
+	"ads.read.sum_response_invalid":           kindProtocolDecode,
+	"ads.symbol.array_invalid":                kindProtocolDecode,
+	"ads.symbol.array_uneven":                 kindProtocolDecode,
+	"ads.symbol.datatype_decode_failed":       kindProtocolDecode,
+	"ads.symbol.type_cycle":                   kindProtocolDecode,
+	"ads.internal.invariant":                  kindInternalBug,
+	"ads.internal.panic_recovered":            kindInternalBug,
+	"ams.frame.encode_failed":                 kindInternalBug,
+	"ads.session.handshake_unbalanced":        kindInternalBug,
+	"ads.session.reconnect_takeover":          kindInternalBug,
+	"ads.config.invalid_argument":             kindInternalBug,
+	"ads.config.option_rejected":              kindInternalBug,
+	"ads.callback.slow":                       kindInternalBug,
+	"ads.notif.channel_mismatch":              kindInternalBug,
+	"ads.notif.channel_closed":                kindInternalBug,
+	"ads.notif.handle_ambiguous":              kindInternalBug,
+	"ads.notif.zero_handle":                   kindInternalBug,
+	"ads.value.invalid_text":                  kindInternalBug,
+	"ads.value.json_default":                  kindInternalBug,
+	"ads.value.marshal_failed":                kindInternalBug,
+	"ads.notif.symbol_vanished":               kindInternalBug,
+	"ads.session.close_failed":                kindCloseFailed,
+	"ads.session.close_release_cut":           kindCloseFailed,
+	"ads.session.close_timeout":               kindCloseFailed,
+	"ads.session.reconnect_failed":            kindReconnectFailing,
+	"ads.session.reconnect_exhausted":         kindReconnectFailing,
+	"ads.session.disconnected":                kindSessionDisconnected,
+	"ads.session.flapping":                    kindSessionDisconnected,
+	"ams.request.timeout":                     kindReadTimeout,
+	"ads.notif.add_transport_failed":          kindConnectionDropped,
+	"ams.tcp.dropped_established":             kindConnectionDropped,
+	"ams.tcp.link_silent":                     kindConnectionDropped,
+	"ams.tcp.read_failed":                     kindConnectionDropped,
+	"ams.tcp.write_failed":                    kindConnectionDropped,
+	"ams.tcp.closed":                          kindConnectionDropped,
+	"ads.session.closed":                      kindConnectionDropped,
+	"ads.session.not_connected":               kindConnectionDropped,
 }
 
-// fallbackMessages are the MessageIs rules that come after the error rules in
-// classifier, so they apply only if no error rule matches the record's error.
-var fallbackMessages = []string{
-	"reconnect dial/start failed, retrying",
-	"reconnect step failed, retrying",
-	"error getting symbol for batch notification",
-	"error getting symbol for batch read",
-	"on-demand symbol unavailable after reconnect, skipping",
-	"could not dial the PLC",
-	"send aborted due to timeout",
-	"AddDeviceNotification fallback aborted: transport failed mid-batch",
+// errorKindContract are the codes whose errors must get another Kind than
+// their records.
+var errorKindContract = map[string]*errclass.Kind{
+	"ads.session.disconnected": kindConnectionDropped,
 }
 
-// messageRules returns the messages of the MessageIs rules in classifier:
-// those that decide on their own, and fallbackMessages with their Kinds.
-func messageRules() ([]string, map[string]*errclass.Kind) {
-	fallbacks := make(map[string]*errclass.Kind, len(fallbackMessages))
-	for _, msg := range fallbackMessages {
-		fallbacks[msg] = messageKinds[msg]
-	}
-	decisive := slices.DeleteFunc(classifier.Messages(), func(msg string) bool {
-		_, ok := fallbacks[msg]
-		return ok
-	})
-	return decisive, fallbacks
-}
-
-// deliberatelyUnclassified are the warning and error messages of go-ads that
-// have no MessageIs rule, each with the reason. A record with one of them gets
+// deliberatelyUnclassified are the go-ads warning and error codes that have
+// no row in codeKinds, each with the reason. A record with one of them gets
 // the Kind of its error, if an error rule matches, and ads::unclassified
 // otherwise.
 var deliberatelyUnclassified = map[string]string{
+	// The PLC's return code decides the Kind (the category "by return code").
+	"ads.notif.add_refused":    "classified by the PLC's return code",
+	"ads.read.item_failed":     "classified by the PLC's return code",
+	"ads.symbol.lookup_failed": "classified by the PLC's return code",
+	"ams.request.refused":      "classified by the PLC's return code",
+
 	// The error decides the Kind.
-	"send request failed":                                                                          "classified by its error",
-	"error during read state":                                                                      "classified by its error",
-	"individual read failed in SumRead fallback":                                                   "classified by its error",
-	"individual AddDeviceNotification failed in fallback":                                          "classified by its error",
-	"route activation gave up: redial budget spent and the transport is gone":                      "classified by its error; the route fault that go-ads returns next is logged as route_fault",
-	"PLC accepted the connection but answered nothing; backing off completely before trying again": "classified by its error",
-	"could not establish the notification heartbeat; retrying, and until it succeeds a silent subscription death will go unnoticed": "classified by its error",
-	"auto-reload failed":                                         "classified by its error",
-	"Close error during stale-detection shutdown":                "classified by its error",
-	"failed to read symbol version, continuing with symbol load": "classified by its error; go-ads continues",
-	"failed to read symbol version during slow discovery":        "classified by its error; go-ads continues",
-	"failed to read symbol version during LoadSymbolList":        "classified by its error; go-ads continues",
-	"failed to add notification handler":                         "only an ADS code, which means a runtime in CONFIG as often as a bad symbol; setupNotifications logs the result with its Kind",
-	"sum command not supported by PLC, using fallback":           "covers sum reads, writes and notification commands alike; go-ads falls back and delivers",
-
-	// go-ads releases a PLC handle on a best-effort basis, after a cause
-	// that is logged with its own Kind. No Kind exists yet for a handle left
-	// on the PLC.
-	"error deleting handle":                                                           "best-effort handle release",
-	"orphan delete RPC failed":                                                        "best-effort handle release",
-	"bestEffortDelete: SumDeleteDeviceNotification failed":                            "best-effort handle release",
-	"bestEffortDelete: some handles not cleaned up":                                   "best-effort handle release",
-	"individual DeleteDeviceNotification: transport-level failure, aborting fallback": "best-effort handle release",
-	"individual DeleteDeviceNotification failed in fallback":                          "best-effort handle release",
-	"failed to release PLC handle after symbol vanished":                              "best-effort handle release",
-	"failed to release PLC handle after cache reload during subscribe":                "best-effort handle release",
-	"failed to release PLC handle after channel-mismatch reject":                      "best-effort handle release",
-	"failed to release PLC handle after duplicate-subscribe reject":                   "best-effort handle release",
-	"batch entry not committed; releasing the PLC handle":                             "best-effort handle release",
-	"released PLC notification handles the batch did not bind":                        "best-effort handle release",
-	"failed to release symbol handle":                                                 "best-effort handle release",
-	"failed to release orphan symbol handle after cache swap":                         "best-effort handle release",
-	"failed to release duplicate symbol handle":                                       "best-effort handle release",
-	"reconnect: giving up on releasing pre-reconnect notification handles":            "best-effort handle release",
-	"reconnect: keeping unreleased notification handles for the next attempt":         "best-effort handle release",
-	"resubscribe: released PLC handles for Skipped+Handle entries":                    "best-effort handle release",
-	"resubscribe rollback: deleted partial-success handles":                           "best-effort handle release",
-	"received notification for unknown handle":                                        "subscriptions of an earlier session, which go-ads deletes itself",
-
-	// Values dropped because this input reads them too slowly. No Kind
-	// exists yet for that.
-	"recvQueue full, dropping inbound packet (PLC overrun or slow handler)": "data dropped under load; no Kind yet",
-	"notification dropped (channel full, receiver too slow)":                "data dropped under load; no Kind yet",
-	"early notification sample dropped (buffer full)":                       "data dropped under load; no Kind yet",
-	"getJSON marshal error": "a struct value that JSON cannot encode, such as a NaN float; no Kind yet",
+	"ads.notif.heartbeat_unavailable": "classified by its error; go-ads retries",
+	"ads.symbol.load_failed":          "classified by its error",
+	"ads.symbol.reload_failed":        "classified by its error; the symbols stay as they were",
+	"ads.symbol.check_failed_reload":  "classified by its error; go-ads reloads all symbols",
+	"ads.symbol.version_read_failed":  "classified by its error; go-ads continues",
+	"ads.runtime.state_unavailable":   "classified by its error; go-ads continues without the state",
 
 	// go-ads works around the cause and goes on.
-	"send aborted due to shutdown": "logged only while this input closes",
-	"PLC returned a heartbeat handle that is already in use by a subscription; not using it":       "go-ads works around the PLC",
-	"InContext mode not available for symbol (ContextMask=0), falling back":                        "go-ads falls back to the plain transmission mode and delivers",
-	"notifications swept mid-batch; committed entries reported as stranded":                        "the stranded entries carry ErrNotificationStrandedByReload, which setupNotifications logs as internal_bug",
-	"TCP and UDP source IPs differ — possible NAT/Docker/VPN":                                      "a hint for hostIP; the connect may still succeed",
-	"could not bind the inbound AMS port for a device known to need it; requests may all time out": "a local port conflict; no Kind yet",
-	"route probe was silent, but the PLC answers on a connection it opens to us; continuing":       "go-ads recovered the connection",
-	"PLC answers on a connection it opens to us, not on ours; using that connection":               "go-ads recovered the connection",
-	"stale-cache detection":                                           "go-ads reloads the symbols itself; a failed reload is logged on its own",
-	"reload cap exhausted - degrading to Ignore":                      "go-ads reports ReasonReloadCapExhausted as a session event, which onSessionEvent logs",
-	"Close proceeded without waiting out the in-flight reconnect":     "go-ads lifecycle detail; the reconnect exits by itself",
-	"taking over a reconnect state left behind by an earlier attempt": "go-ads lifecycle detail",
+	"ams.request.cancelled":                "logged only while this input closes",
+	"ads.notif.add_single_retry":           "go-ads adds the refused items singly; a refusal that stands is logged per symbol",
+	"ads.notif.alias_collision":            "go-ads adds the subscription again",
+	"ads.notif.chunk_timeout":              "go-ads sends the chunk again at half size",
+	"ads.notif.heartbeat_handle_collision": "go-ads works around the PLC",
+	"ads.notif.orphan_handle":              "go-ads deletes the orphan handle",
+	"ads.notif.orphan_delete_failed":       "handle housekeeping; go-ads retries",
+	"ads.notif.handles_released":           "handle housekeeping",
+	"ads.notif.owed_given_up":              "handle housekeeping; the orphan path deletes them",
+	"ads.notif.owed_offline":               "handle housekeeping on Close",
+	"ads.notif.owed_released":              "handle housekeeping",
+	"ads.notif.release_aborted":            "handle housekeeping; the transport failure is logged on its own",
+	"ads.notif.release_failed":             "handle housekeeping",
+	"ads.notif.release_partial":            "handle housekeeping",
+	"ads.symbol.handle_release_failed":     "handle housekeeping",
+	"ads.read.changed_during_read":         "go-ads reads again",
+	"ads.runtime.restart_unseen":           "go-ads resolves every symbol handle again",
+	"ads.session.restore_slow":             "go-ads goes on restoring the subscriptions",
+	"ads.symbol.changed_unsignalled":       "go-ads subscribed the symbols again",
+	"ads.symbol.stale_detected":            "go-ads reloads the symbols itself; a failed reload is logged on its own",
+	"ads.symbol.reload_cap_exhausted":      "go-ads reports ReasonReloadCapExhausted as a session event, which onSessionEvent logs",
+	"ams.route.source_ip_mismatch":         "a hint for hostIP; the connect may still succeed",
+	"ams.route.peer_listen_failed":         "a local port conflict; no Kind yet",
 
 	// Code this input does not reach.
-	"error during send request for write":                                                           "this input never writes",
-	"SumWrite not supported by PLC, using individual writes":                                        "this input never writes",
-	"individual write failed in SumWrite fallback":                                                  "this input never writes",
-	"error getting symbol for batch write":                                                          "this input never writes",
-	"error serializing symbol for batch write":                                                      "this input never writes",
-	"no batch write result for symbol":                                                              "this input never writes",
-	"inferring base type from size for write (no datatype table loaded; LoadSymbols() recommended)": "this input never writes",
-	"GetJSON marshal error":                                                                         "this input does not call SymbolView.GetJSON",
-	"WithLocalBindIP: invalid IP, ignoring (using OS-default routing)":                              "this input does not set the option",
-	"invalid SymbolVersionStrategy, using AutoReload":                                               "this input does not set the option",
-	"WithMaxSymbolVersionReloadAttempts: n<1 rejected, keeping current value":                       "this input does not set the option",
-	"WithSymbolVersionReloadWindow: d<=0 rejected, keeping current value":                           "this input does not set the option",
-	"heartbeat interval exceeds what ADS can express; clamping":                                     "this input does not set WithNotificationHeartbeat",
+	"ads.capability.chunked_unsupported": "this input never downloads",
+	"ads.value.unserializable":           "this input never writes",
+	"ads.write.item_failed":              "this input never writes",
+	"ads.write.no_result":                "this input never writes",
+	"ads.runtime.cpu_near_limit":         "this input does not set WithTaskMonitor",
+	"ads.runtime.task_load_high":         "this input does not set WithTaskMonitor",
+	"ads.runtime.task_overrun":           "this input does not set WithTaskMonitor",
+	"ads.runtime.task_stats_failed":      "this input does not set WithTaskMonitor",
+	"ads.runtime.task_stats_unsupported": "this input does not set WithTaskMonitor",
 }

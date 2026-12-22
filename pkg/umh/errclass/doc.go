@@ -29,8 +29,8 @@
 //		kindConnectionDropped = ads.UserKind("connection_dropped")
 //
 //		classifier = ads.Classifier(
-//			errclass.MessageIs("PLC closed connection, transport down", kindConnectionDropped),
-//			errclass.ErrorIs(adsLib.ErrRouteNotServed, kindRouteFault),
+//			errclass.AttrIs("code", "ams.tcp.dropped_established", kindConnectionDropped),
+//			errclass.ErrorIs(adsLib.CodeRouteNotServed, kindRouteFault),
 //		)
 //	)
 //

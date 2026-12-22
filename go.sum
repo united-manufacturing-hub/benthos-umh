@@ -283,8 +283,8 @@ github.com/RuneRoven/benthosAlarm v1.0.0 h1:jI1RUjgta0FsNGtGPM7yIc1ox3zSbP/ZZVc5
 github.com/RuneRoven/benthosAlarm v1.0.0/go.mod h1:8081JBViQHAJAWDy+T/IYEB/UCICAJCb0M61EmI89DI=
 github.com/RuneRoven/benthosSMTP v0.0.1 h1:pgFBqcYvFXPT07YuoYPbpXhAD0CRD8dEC7SuC82VFAs=
 github.com/RuneRoven/benthosSMTP v0.0.1/go.mod h1:TXVZVWdtKUdHkPWJ/WWDWSEulsToHXNlOgx+zX5THH8=
-github.com/RuneRoven/go-ads/v2 v2.3.4 h1:mQBnnz1Hl8S6bv7cN/96ugiFAZHNnS78KyN4rA/ivdc=
-github.com/RuneRoven/go-ads/v2 v2.3.4/go.mod h1:Er2Jijkt7rqQn61po2IngZYIzYokLagzNmgRewsAcM8=
+github.com/RuneRoven/go-ads/v2 v2.4.0 h1:B+WQhuWyUUhA27nYiKjGYas5jYp7xdjvW3UQufLNikw=
+github.com/RuneRoven/go-ads/v2 v2.4.0/go.mod h1:Er2Jijkt7rqQn61po2IngZYIzYokLagzNmgRewsAcM8=
 github.com/SAP/go-hdb v1.16.8 h1:izRAvO1spNilhxSlYWTVrEkR6DCB8Jn7/8A0McN9Rhc=
 github.com/SAP/go-hdb v1.16.8/go.mod h1:5WEaZ//t+F8iogKaS49KiZLjDJeZLeaLWHsDaN64Htw=
 github.com/aerospike/aerospike-client-go/v8 v8.9.0 h1:SKcGzskEaq1ewOB8dX233hDVp/n7UXnfGG1353iez70=
