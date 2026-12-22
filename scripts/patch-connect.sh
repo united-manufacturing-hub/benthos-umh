@@ -56,7 +56,7 @@
 # sum file, commits the copy and only then moves it into place, so an
 # interrupted run never leaves a copy that a later run reuses. If a patch
 # does not apply, the partly patched copy is moved into place without a
-# commit, for fixing the patch (see CLAUDE.md), and the next run rebuilds
+# commit, for fixing the patch (see patches/README.md), and the next run rebuilds
 # it.
 #
 # CONNECT_SRC skips the module download and copies that directory instead (for
