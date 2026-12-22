@@ -21,7 +21,7 @@ name: Release
 # staging commit the release PR was generated from (see resolve-release.sh).
 # The tag is created only after the build: the Go module proxy caches a tag
 # once fetched, so a version is never reused. If a job fails, re-run the failed
-# jobs. CLAUDE.md "Releases" lists what to do when that does not help.
+# jobs. The comment on the release PR links what to do when that does not help.
 on:
   push:
     branches: [staging]
@@ -236,4 +236,4 @@ jobs:
           set -euo pipefail
           pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$MERGE/pulls" --jq '.[0].number')
           merged_by=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .merged_by.login)
-          gh pr comment "$pr" --body "@$merged_by The release failed: $RUN_URL. Re-run the failed jobs; see CLAUDE.md, \"When a release fails\"."
+          gh pr comment "$pr" --body "@$merged_by The release failed: $RUN_URL. Re-run the failed jobs. If that does not help, see https://engineering.umh.app/engineering/development-process/how-to-ship.md#when-a-release-fails"
