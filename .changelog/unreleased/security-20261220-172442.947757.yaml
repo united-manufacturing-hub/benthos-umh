@@ -1,3 +1,4 @@
 kind: security
-body: 'github.com/go-mysql-org/go-mysql, now v1.17.1 — not reachable through benthos-umh: the MySQL CDC input (`mysql_cdc`) is its only user and sends it only plain queries without parameters, so it never parses the prepared-statement result rows where a truncated row from the MySQL server could crash the bridge ([GHSA-ww2m-xhgx-rjmr](https://github.com/go-mysql-org/go-mysql/security/advisories/GHSA-ww2m-xhgx-rjmr)). (ENG-9619)'
+body: |-
+  github.com/go-mysql-org/go-mysql, now v1.17.1 — not reachable through benthos-umh: its only user, the MySQL CDC input (`mysql_cdc`), is an enterprise-licensed component that cannot start in the benthos-umh binary ([GHSA-ww2m-xhgx-rjmr](https://github.com/go-mysql-org/go-mysql/security/advisories/GHSA-ww2m-xhgx-rjmr)). (ENG-9619)
 time: 2026-12-20T17:24:42.947757109Z
