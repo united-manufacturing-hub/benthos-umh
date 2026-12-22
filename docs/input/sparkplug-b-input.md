@@ -67,7 +67,7 @@ pipeline:
           // AUTOMATIC CONVERSION (works for 95% of cases)
           // ============================================================
           // SparkplugB fields are auto-converted to UMH format:
-          // • Separators: colons/slashes → dots (priority: colon > slash > dot)
+          // • Separators: colons/slashes → dots; the tag name is the part after the last separator
           // • Device identifiers → location_path: "Plant:Area" → "Plant.Area"
           // • Metric name → tag_name: "sensors/temp/value" → "value"
           // • Metric path → virtual_path: "sensors/temp/value" → "sensors.temp"
@@ -89,7 +89,7 @@ output:
   uns: {}
 ```
 
-This configuration reads Sparkplug B messages from the configured group and converts them to UMH-Core format. The default `secondary_passive` role is read-only and won't interfere with existing Sparkplug infrastructure, making it safe to run multiple instances for load balancing and redundancy.
+This configuration reads Sparkplug B messages from the configured group and converts them to UMH-Core format. The default `secondary_passive` role sends no commands to edge nodes. It still registers a retained `OFFLINE` STATE Will, so give each instance its own `identity.edge_node_id` and `mqtt.client_id` (see [Sparkplug B compatibility](#sparkplug-b-compatibility)). Every instance receives every message of its groups.
 
 > `identity.group_id` is also the subscription filter. By default the plugin subscribes to `spBv1.0/<group_id>/#`, so the example above ingests only the `DeviceLevelTest` group. To listen to multiple groups, use `subscription.groups: ["GroupA", "GroupB"]`. To subscribe to every group on the broker, use the MQTT wildcard: `subscription.groups: ["+"]`. The subscribed topics are printed at startup (for example, `Operating as secondary_passive - subscribing to: [spBv1.0/DeviceLevelTest/#]`).
 
@@ -131,7 +131,7 @@ Here's how a Sparkplug B message maps to UMH-Core using the Modified Parris Meth
 
 **Key Transformations:**
 1. **Device ID to Location Path**: `enterprise:factory:line1:station1` → `location_path: "enterprise.factory.line1.station1"` (colons → dots)
-2. **Metric Name Parsing**: Splits on last separator (priority: colon > slash > dot)
+2. **Metric Name Parsing**: Converts colons and slashes to dots, then splits at the last separator. The tag name is the part after it
    - `sensors:ambient:temperature` → `virtual_path: "sensors.ambient"` + `tag_name: "temperature"`
    - `sensors/ambient/temperature` → `virtual_path: "sensors.ambient"` + `tag_name: "temperature"`
    - `sensors.ambient.temperature` → `virtual_path: "sensors.ambient"` + `tag_name: "temperature"`
@@ -146,7 +146,7 @@ Here's how a Sparkplug B message maps to UMH-Core using the Modified Parris Meth
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mqtt.urls` | `[]string` | **required** | List of MQTT broker URLs |
+| `mqtt.urls` | `[]string` | `["tcp://localhost:1883"]` | List of MQTT broker URLs |
 | `mqtt.client_id` | `string` | `"benthos-sparkplug-input"` | MQTT client identifier |
 | `mqtt.credentials.username` | `string` | `""` | MQTT username |
 | `mqtt.credentials.password` | `string` | `""` | MQTT password |
@@ -160,7 +160,7 @@ Here's how a Sparkplug B message maps to UMH-Core using the Modified Parris Meth
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `identity.group_id` | `string` | **required** | Sparkplug B Group ID. Also acts as the default subscription filter (`spBv1.0/<group_id>/#`). Override via `subscription.groups`. |
-| `identity.edge_node_id` | `string` | `""` | Required for the `primary` role, where it is used as the Sparkplug `host_id` in the STATE topic (`spBv1.0/STATE/<host_id>`). Optional for secondary roles. |
+| `identity.edge_node_id` | `string` | `""` | Required for the `primary` role, where it is used as the Sparkplug `host_id` in the STATE topic (`spBv1.0/STATE/<host_id>`). Optional for secondary roles, but every role registers a retained `OFFLINE` STATE Will on `spBv1.0/STATE/<edge_node_id>`. Give each input its own value, and never the `host_id` of another primary host |
 
 ### Role Section
 
@@ -169,15 +169,15 @@ Here's how a Sparkplug B message maps to UMH-Core using the Modified Parris Meth
 | `role` | `string` | `"secondary_passive"` | Operating role for the Sparkplug B input plugin |
 
 **Available Roles:**
-- `"secondary_passive"` (default): Read-only consumer, no rebirth commands sent
+- `"secondary_passive"` (default): Consumer that sends no rebirth commands
 - `"secondary_active"`: Consumer that can request rebirths when needed
-- `"primary"`: Full Primary Host with STATE publishing and session management
+- `"primary"`: Primary Host that publishes STATE messages and can request rebirths
 
 ### Rebirth Configuration
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `request_birth_on_connect` | `bool` | `true` | Send REBIRTH when DATA arrives from a node with no prior BIRTH on this bridge. Typical after a bridge restart. Ignored under `secondary_passive`. Controls only the discovery path; sequence-gap and unresolved-aliases recovery always run for `secondary_active` and `primary`. |
+| `request_birth_on_connect` | `bool` | `true` | Send REBIRTH when DATA arrives from a node this input has no record of. A death or command message of that node also creates the record, so DATA after it triggers no discovery REBIRTH although no BIRTH was seen. That record holds seq 0, so the next DATA with a seq other than 1 triggers a sequence-gap REBIRTH instead. Typical after a bridge restart. Ignored under `secondary_passive`. Controls only the discovery path; sequence-gap and unresolved-aliases recovery always run for `secondary_active` and `primary`. |
 | `birth_request_throttle` | `duration` | `"1s"` | Minimum time between REBIRTH commands to the same node, shared across every rebirth reason. Collapses simultaneous discovery, sequence-gap, and unresolved-aliases signals into one broker command per window. Set to `0` to disable throttling. |
 
 ### Hierarchy Section
@@ -275,22 +275,22 @@ The Sparkplug B input plugin offers three operating roles that automatically con
 
 | Role | Name | Description | Safe for Brownfield |
 |------|------|-------------|---------------------|
-| `secondary_passive` | Secondary Host (Muted) | Read-only consumer, no rebirth commands | ✅ Yes (Default) |
+| `secondary_passive` | Secondary Host (Muted) | Consumer that sends no rebirth commands | ✅ Yes (Default) |
 | `secondary_active` | Secondary Host (Unmuted) | Consumer that can request rebirths | ✅ Yes |
-| `primary` | Primary Host | Full host with STATE publishing | ⚠️ May conflict |
+| `primary` | Primary Host | Host that publishes STATE messages | ⚠️ May conflict |
 
 #### Role: `secondary_passive` (Default)
 
 **What it does:**
 - Operates as a read-only Secondary Host
 - **Does NOT send rebirth commands** (fully passive)
-- Does NOT publish STATE messages
-- Safe to run multiple instances for scalability
-- Consumes Sparkplug B messages from the configured group without interfering (set `subscription.groups: ["+"]` to consume every group)
+- Publishes no STATE birth, but registers a retained `OFFLINE` STATE Will (see `identity.edge_node_id`)
+- Can run as multiple instances when each has its own `mqtt.client_id` and `identity.edge_node_id`
+- Consumes Sparkplug B messages from the configured group (set `subscription.groups: ["+"]` to consume every group)
 
 **When to use:**
-- ✅ **Default choice** - Safest option for any deployment
-- ✅ **Brownfield deployments** - Existing infrastructure remains undisturbed
+- ✅ **Default choice** - Sends no commands to edge nodes
+- ✅ **Brownfield deployments** - Sends no commands to existing edge nodes
 - ✅ **Multi-consumer environments** - Prevents rebirth storms
 - ✅ **Uncertain scenarios** - When you're not sure about the infrastructure
 
@@ -312,7 +312,7 @@ input:
 **What it does:**
 - Operates as an active Secondary Host
 - **Can send rebirth commands** when needed
-- Does NOT publish STATE messages
+- Publishes no STATE birth, but registers a retained `OFFLINE` STATE Will (see `identity.edge_node_id`)
 - Can run multiple instances (though rebirth storms possible)
 - Actively manages alias resolution through rebirth requests
 
@@ -332,20 +332,19 @@ input:
     role: "secondary_active"
 ```
 
-**Technical behavior:** Secondary Host with NCMD/DCMD publishing for rebirth requests.
+**Technical behavior:** Secondary Host that publishes NCMD rebirth requests.
 
 #### Role: `primary`
 
 **What it does:**
-- Operates as the Primary Host per Sparkplug B specification
-- Publishes STATE messages for Edge Node coordination
+- Operates as the Primary Host
+- Publishes STATE messages for Edge Node coordination. Their format follows neither Sparkplug 2.2 nor 3.0, so edge nodes of either version may not read them (see [Sparkplug B compatibility](#sparkplug-b-compatibility)). Prefer the secondary roles
 - Monitors sequence numbers and manages sessions
 - Single instance only (multiple Primary Hosts conflict)
-- Full control over Edge Node behavior
 
 **When to use:**
 - ✅ **Greenfield deployments** - UMH is your only Sparkplug B application
-- ✅ **Full control needed** - You want Edge Nodes to buffer data when offline
+- ⚠️ Edge nodes that wait for a primary host may not read this host's STATE (see [Sparkplug B compatibility](#sparkplug-b-compatibility))
 
 **Configuration:**
 ```yaml
@@ -361,7 +360,7 @@ input:
 
 > For the `primary` role, `identity.edge_node_id` is the Sparkplug `host_id`. With the config above, the plugin publishes STATE messages on `spBv1.0/STATE/UMH_Primary`. The startup logs make this explicit: `Primary Host: using identity.edge_node_id='UMH_Primary' as Sparkplug host_id for STATE topic spBv1.0/STATE/UMH_Primary`. The field is named `edge_node_id` for consistency with the secondary roles, but in `primary` mode it identifies the host.
 
-**Technical behavior:** Full Primary Host with STATE publishing and session management.
+**Technical behavior:** Primary Host that publishes STATE messages and NCMD rebirth requests.
 
 #### Understanding Rebirth Storms
 
@@ -388,7 +387,7 @@ A cascading effect that occurs when multiple Secondary Hosts simultaneously requ
 - You have any existing Sparkplug B infrastructure
 - Multiple applications consume the same data
 - You're unsure about the deployment environment
-- You want the safest, most compatible option
+- You want an input that sends no commands to edge nodes
 
 **Consider `secondary_active` if:**
 - You're the only Sparkplug B consumer
@@ -399,7 +398,7 @@ A cascading effect that occurs when multiple Secondary Hosts simultaneously requ
 **Use `primary` only if:**
 - You're building a greenfield Sparkplug B system
 - No other Primary Hosts exist in your infrastructure
-- You need Edge Nodes to respect your online/offline state
+- Every edge node on the broker has been tested with this host's STATE messages
 
 
 ### Advanced Configuration Options
@@ -427,9 +426,9 @@ input:
 
 When `subscription.groups` is omitted or empty, the plugin filters to `identity.group_id` (`spBv1.0/<group_id>/#`). Set this field only when you need to listen to groups other than your identity, or to opt back into the all-groups behavior with `["+"]`.
 
-### STATE Topic Behavior (primary role only)
+### STATE Topic Behavior
 
-When using `primary` role, the plugin publishes STATE messages on this topic:
+When using `primary` role, the plugin publishes STATE messages on this topic. Every role registers its `OFFLINE` Will on the same topic:
 
 ```
 spBv1.0/STATE/<host_id>
@@ -437,20 +436,20 @@ spBv1.0/STATE/<host_id>
 
 - The `edge_node_id` is used as the `host_id`
 - STATE topics do NOT include `group_id` (per specification)
-- This allows Edge Nodes across all groups to detect the Primary Host
+- 2.2 edge nodes read `STATE/<host_id>` instead, and 3.0 edge nodes expect a JSON payload, so neither reads this host's state correctly (see [Sparkplug B compatibility](#sparkplug-b-compatibility))
 
 ### Deployment Considerations
 
 #### Multiple Instance Support
 
 **`secondary_passive` role (default)**:
-✅ **Safe for multiple instances** - No STATE conflicts, no rebirth storms, load balancing friendly
+✅ **Can run multiple instances** - No rebirth storms. Give each instance its own `mqtt.client_id` (the default is the same for every input, and the broker disconnects one when the other connects) and its own `identity.edge_node_id` (each instance registers a STATE Will on it)
 
 **`secondary_active` role**:
 ✅ **Can run multiple instances** - But be aware of potential rebirth storms
 
 **`primary` role**:
-⚠️ **Single instance only** - Publishes STATE messages for host arbitration
+⚠️ **Single instance only** - Publishes STATE messages for its `host_id`
 
 ### Metadata Enrichment
 
@@ -463,7 +462,7 @@ These are the main metadata fields that most users will need for processing Spar
 * `spb_message_type`: The Sparkplug message type (e.g., "NBIRTH", "NDATA", "NDEATH", "DBIRTH", "DDATA", "DDEATH")
 * `spb_group_id`: The Sparkplug Group ID of the source message
 * `spb_edge_node_id`: The Edge Node ID (equipment or gateway name)
-* `spb_device_id`: The Device ID (for metrics from devices under an edge node, empty for node-level messages)
+* `spb_device_id`: The Device ID. Node-level metrics with a supported value carry the Edge Node ID here. NDEATH events and node-level metrics without a supported value do not carry the field. With `include_edge_node_in_location: true`, a device metric whose UMH conversion fails carries `<edge_node>:<device>`
 * `spb_device_key`: Combined device identifier in format "group_id/edge_node_id" or "group_id/edge_node_id/device_id"
 * `spb_topic`: The original MQTT topic the message was received from
 * `spb_metric_name`: The Sparkplug metric name (either from name field or alias_X format)
@@ -472,21 +471,14 @@ These are the main metadata fields that most users will need for processing Spar
 
 These fields provide additional Sparkplug context and are primarily for debugging or advanced processing:
 
-* `spb_group`: Same as `spb_group_id` (alternative field name)
-* `spb_edge_node`: Same as `spb_edge_node_id` (alternative field name)
-* `spb_device`: Same as `spb_device_id` (alternative field name)
 * `spb_sequence`: The sequence number of the Sparkplug message
-* `spb_bdseq`: The birth-death sequence number of the session
+* `spb_bdseq`: The bdSeq the input stored for the node. When the NBIRTH is the first message the input sees from the node, the stored value is 0, whatever the NBIRTH carries. An NBIRTH with bdSeq 0 or without a timestamp does not change it
 * `spb_timestamp`: The timestamp (in epoch ms) of the metric. The per-metric timestamp is used when present, falling back to the payload-level timestamp otherwise. This preserves each sample's own capture time — important for buffered or historical metrics that share one payload but were sampled at different moments.
 * `spb_datatype`: The Sparkplug data type of the metric (e.g. "Int32", "Double", "Boolean")
 * `spb_alias`: The alias number of the metric (for debugging alias resolution)
-* `spb_is_historical`: Set to "true" if the metric was flagged as historical
+* `spb_is_historical`: "true" or "false", set when the metric carries the historical flag
 
 #### Special Message Types
-
-For STATE messages, the plugin sets:
-* `event_type`: "state_change"
-* `node_state`: The state value ("ONLINE" or "OFFLINE")
 
 For NDEATH/DDEATH messages, the plugin sets:
 * `event_type`: "device_offline"
@@ -498,7 +490,7 @@ When UMH conversion is successful, additional metadata is added:
 * `umh_conversion_status`: "success", "failed", "skipped_insufficient_data", "failed_no_value", or "failed_unsupported_type"
 * `umh_location_path`: Converted UMH location path (dots format, sanitized)
 * `umh_tag_name`: UMH tag name extracted from metric name (sanitized)
-* `umh_data_contract`: UMH data contract (e.g., "_raw", "_historian")
+* `umh_data_contract`: UMH data contract. It is `_raw`, unless a location level after the first starts with `_`; then it is that level, for example `_dev`
 * `umh_virtual_path`: UMH virtual path if present in metric name (sanitized)
 * `umh_conversion_error`: Error message if conversion failed
 
@@ -506,7 +498,7 @@ When UMH conversion is successful, additional metadata is added:
 
 1. **Input Processing**: Sparkplug messages are received with their original metric names intact (no preprocessing)
 2. **Format Conversion**: The format converter parses and sanitizes during the conversion to UMH format:
-   - Splits metric names to extract virtual paths (priority: colon > slash > dot)
+   - Splits metric names at the last separator to extract virtual paths; colons and slashes count as dots
    - Example: `vpath:segment:metric` → virtual_path=`vpath.segment`, tag_name=`metric`
    - Trims leading/trailing separators before parsing
 3. **Sanitization**: Applied only at the conversion boundary to preserve data integrity
@@ -526,10 +518,6 @@ Examples:
 - `/hello123/test/` → virtual_path=`hello123`, tag_name=`test` (slashes trimmed, then split)
 - `vpath:segment:metric` → virtual_path=`vpath.segment`, tag_name=`metric` (colons to dots)
 
-When sanitization occurs, the plugin preserves the original values in metadata:
-- `spb_original_metric_name`: The original metric name before sanitization (if different from spb_metric_name)
-- `spb_original_device_id`: The original device ID before sanitization (if different from spb_device_id)
-
 The sanitized values are available in the UMH metadata fields:
 - `umh_location_path`: The sanitized location path (from device ID)
 - `umh_virtual_path`: The sanitized virtual path (from metric name)
@@ -537,7 +525,7 @@ The sanitized values are available in the UMH metadata fields:
 
 This ensures that messages with non-compliant Sparkplug names are automatically converted to valid UMH topics while preserving the original values for reference.
 
-**Usage Recommendation**: Use the **primary metadata fields** for most processing logic. The alternative `spb_` prefixed fields are provided for consistency and advanced debugging scenarios.
+**Usage Recommendation**: Use the **primary metadata fields** for most processing logic. The secondary fields are for debugging and advanced processing.
 
 ### Message Processing
 
@@ -547,7 +535,7 @@ The Sparkplug B input plugin **always splits metrics** into individual messages 
 
 #### Value Types
 
-Numeric, Boolean, String, Text, UUID and DateTime values are written as they arrive. Bytes and File values are written as base64 strings. Array values (Int8Array to DateTimeArray) are written as base64 strings of their packed little-endian bytes, the encoding the Sparkplug 3.0 specification defines for arrays. DataSet, Template and extension values cannot be written to the UNS: the plugin drops them, sets `umh_conversion_status` to `failed_unsupported_type`, counts each drop in the `unsupported_value_drops` metric, and logs one warning per metric name.
+Numeric, Boolean, String, Text, UUID and DateTime values are written as they arrive. Bytes and File values are written as base64 strings. Array values (Int8Array to DateTimeArray) are written as base64 strings of their packed little-endian bytes, the encoding the Sparkplug 3.0 specification defines for arrays. DataSet, Template and extension values cannot be written to the UNS: the plugin emits the message with the value `null`, sets `umh_conversion_status` to `failed_unsupported_type`, counts each such metric in the `unsupported_value_drops` metric, and logs one warning per metric name.
 
 ## Stateless Architecture Considerations
 
@@ -571,5 +559,55 @@ The Sparkplug B input plugin processes **bdSeq** values from incoming Edge Node 
 - This is normal behavior for stateless architectures
 
 **Recommendation:**
-The input plugin handles both persistent and stateless Edge Node bdSeq patterns correctly. No special configuration is needed - the plugin automatically adapts to different Edge Node implementations and their bdSeq behaviors.
+The input emits a `device_offline` event for every NDEATH, also for a late NDEATH of an earlier session. A pipeline that tracks node state from these events can mark a running node offline (see [Sparkplug B compatibility](#sparkplug-b-compatibility)).
 
+
+## Sparkplug B compatibility
+
+The input follows parts of Sparkplug B 2.2 and parts of Sparkplug B 3.0. This section lists every behavior that differs from either version. The ID in each row appears in the name of the test that pins this behavior, in `sparkplug_plugin/specification_*_test.go` in the benthos-umh repository. "MUST", "MUST NOT", "SHOULD" and "SHOULD NOT" are the keywords of the Sparkplug text. "required" means text that requires something without a keyword, "definition" means a rule that follows from how Sparkplug defines a message, a field or a client, and "described" means a step of a 2.2 message flow.
+
+The `primary` role is the least compatible: its STATE topic follows 3.0 and its payload follows 2.2, so edge nodes of neither version read it correctly. Use one of the secondary roles unless every edge node on the broker has been tested with it.
+
+### Deliberate differences
+
+| ID | What the input does | What Sparkplug expects | Reason |
+|----|---------------------|------------------------|--------|
+| IN-CMD-04 | The role `secondary_active` sends rebirth requests | Only the primary host commands edge nodes (3.0 SHOULD; other 3.0 sections allow any host) | UMH can request rebirths next to another primary host such as Ignition |
+| IN-DEATH-04 | After an NDEATH or DDEATH, emits a `device_offline` event but marks no metric stale | The host marks the metrics stale (2.2 SHOULD, 3.0 MUST) | The UNS payload holds only `value` and `timestamp_ms`, so it has no field for a stale mark. The event carries the offline state |
+| IN-DATA-05 | Emits historical values like current values, with the metadata `spb_is_historical` | A historical value is not treated as current (2.2 and 3.0 SHOULD NOT) | The flag reaches the pipeline, which decides |
+
+### Known limitations
+
+| ID | What the input does | What Sparkplug expects | What you notice |
+|----|---------------------|------------------------|-----------------|
+| IN-SESS-06 | Uses the client ID `benthos-sparkplug-input` when `mqtt.client_id` is not set | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | Two inputs with the default on one broker disconnect each other again and again. Set `mqtt.client_id` |
+| IN-DEATH-03 | Emits a `device_offline` event also for a late NDEATH of an earlier session and for a duplicate NDEATH | The host matches an NDEATH to its NBIRTH by bdSeq and ignores the others (3.0 MUST) | A running node shows as offline. The log says "Ignoring stale NDEATH", but the event is emitted |
+| IN-STATE-04 | In every role, also the default `secondary_passive`, registers a retained `OFFLINE` Will on `spBv1.0/STATE/<identity.edge_node_id>` | 2.2: only the primary host publishes STATE (definition). 3.0: every host publishes its own STATE (MUST) | If a secondary input uses the ID of a primary host, its lost connection marks that primary host offline for every edge node |
+| IN-STATE-01 | In the role `primary`, publishes STATE on `spBv1.0/STATE/<host_id>` | 2.2: `STATE/<host_id>` (definition). 3.0: `spBv1.0/STATE/<host_id>` (MUST) | 2.2 edge nodes never see the host. 3.0 edge nodes see the topic but cannot read the payload |
+| IN-STATE-06 | In the role `primary`, publishes the text `ONLINE` | 2.2: the text `ONLINE`. 3.0: JSON with `online` and `timestamp` (MUST) | 3.0 edge nodes read the host as offline |
+| IN-STATE-02 | Registers the text `OFFLINE` as the STATE Will | 2.2: the text `OFFLINE`. 3.0: JSON with `online: false` (MUST) | 3.0 edge nodes cannot read it |
+| IN-STATE-07 | In the role `primary`, publishes `ONLINE` without the retain flag | `ONLINE` is retained (2.2 definition, 3.0 MUST) | An edge node that connects later finds no `ONLINE`. After an unclean stop it finds the retained `OFFLINE` and treats the running host as offline |
+| IN-STATE-09 | In the role `primary`, publishes `OFFLINE` as text and not retained on a clean shutdown | JSON, QoS 1, retained (3.0 MUST; 2.2 has no rule) | 3.0 edge nodes cannot read it |
+| IN-STATE-12 | In the role `primary`, publishes no `ONLINE` on a connection where a subscription reported an error | The primary host publishes `ONLINE` on every connect, as its first message (2.2 and 3.0 MUST) | Edge nodes that wait for the primary host see it offline while it runs |
+| IN-STATE-05 | In the role `primary`, can publish a rebirth request before `ONLINE` after a connect | `ONLINE` is the first message (2.2 and 3.0 MUST) | Edge nodes get a command from a host that still looks offline |
+| IN-STATE-03 | Registers the STATE Will with the QoS from `mqtt.qos` | The STATE Will uses QoS 1 (2.2 definition, 3.0 MUST) | Only with `mqtt.qos` 0 or 2 |
+| IN-STATE-11 | Checks `identity.edge_node_id` only for being non-empty, and only in the role `primary` | The host ID contains no MQTT special characters (2.2 definition) | With `+` or `#`, the broker rejects the connection in every role |
+| IN-SEQ-03 | Does not count a DDEATH in its seq tracking, so the next message after it looks like a gap | The host checks the seq order of birth and data messages (3.0 required), and a DDEATH carries the next seq (3.0 MUST) | The roles `secondary_active` and `primary` send a needless rebirth request after every DDEATH |
+| IN-SESS-03 | When one subscription fails, for example for the group `#`, leaves the groups listed after it unsubscribed until the next connect | The host subscribes to the namespace right after connecting (3.0 MUST) | The data of those groups is missing. Only after a failed subscription |
+| IN-SESS-01 | With several broker URLs, starts a second MQTT client with the same client ID after a connect timeout | Every MQTT client has a unique client ID (2.2 required, 3.0 MUST) | The two clients disconnect each other |
+| IN-DEATH-05 | Uses the time it processed a DDEATH as the event time | 2.2: the receive time (SHOULD). 3.0: the timestamp in the DDEATH payload (MUST) | Historians store the processing time instead of the device's offline time |
+| IN-DATA-02 | Never stores or resolves alias 0 | Any number is a valid alias (2.2 and 3.0 definition) | Metrics with alias 0 arrive as `alias_0` without their name. Only edge nodes that use alias 0 are affected |
+| IN-DATA-06 | Drops the `is_transient` flag of a metric | Transient metrics are not stored in a historian (2.2 and 3.0 SHOULD NOT) | Historians store values the edge node marked as transient |
+| IN-CMD-02 | Includes the datatype of the rebirth metric in the request | Commands leave the datatype out (3.0 SHOULD NOT) | Nothing in practice |
+
+### Sparkplug 3.0 rules not implemented
+
+| ID | What the input does | What Sparkplug 3.0 expects | What you notice |
+|----|---------------------|----------------------------|-----------------|
+| IN-SESS-04 | Emits nothing when it loses the connection to the broker | The host marks all metrics stale (MUST; 2.2 describes it) | Consumers keep treating the last values as current |
+| IN-DEATH-02 | Emits one event for an NDEATH, none for the node's devices | The host marks every device of the node offline (MUST) | Consumers that track devices keep them online |
+| IN-STATE-08 | Does not subscribe to its own STATE topic in any role | The host subscribes to its own STATE and publishes `ONLINE` again if another client overwrote it (MUST) | After such an overwrite, edge nodes see the host offline |
+| IN-SEQ-02 | In the active roles, sends a rebirth request at once on a seq gap | The host waits for a reorder timeout first (SHOULD) | With clustered brokers, which can deliver out of order, the input sends needless rebirth requests |
+| IN-SEQ-01 | Does not check the seq of NBIRTH and DBIRTH | The host checks the seq of births too (required) | A lost message right before a birth goes unnoticed |
+| IN-CMD-03 | Sends rebirth requests with the QoS from `mqtt.qos`, default 1 | Commands use QoS 0 (MUST) | Strict 3.0 edge nodes and the 3.0 test kit flag it |
+| IN-SESS-02 | Accepts `mqtt.clean_session: false` | Clean session is always true (MUST) | The broker keeps old subscriptions and queued messages across reconnects |
