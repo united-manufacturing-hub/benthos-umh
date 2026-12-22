@@ -236,4 +236,4 @@ jobs:
           set -euo pipefail
           pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$MERGE/pulls" --jq '.[0].number')
           merged_by=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .merged_by.login)
-          gh pr comment "$pr" --body "@$merged_by The release failed: $RUN_URL. Re-run the failed jobs. If that does not help, see https://engineering.umh.app/engineering/development-process/how-to-ship.md#when-a-release-fails"
+          gh pr comment "$pr" --body "@$merged_by The release failed: $RUN_URL. Re-run the failed jobs. If that does not help, see https://engineering.umh.app/engineering/development-process/how-to-ship#when-a-release-fails"

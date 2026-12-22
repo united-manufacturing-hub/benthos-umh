@@ -50,7 +50,7 @@ Read the upstream `CHANGELOG.md` of every version the update skips. It can be in
    The `enterprise` mark in upstream's `internal/plugins/info.csv` is not enough: in v4.123.0 `aws_dynamodb_cdc` has it, but it is in our binary and runs without a license. v4.124.0 adds the license check, so the input stops working for our users. Such a change needs an `action` entry.
 4. Check the libraries our own plugins use, which the same pull request often updates (e.g. franz-go, which the `uns` input and output use). Write an entry for a fix that a user of our plugin would notice, under our plugin's name. With `compatibility.reliable_delivery: true` the `uns` input runs on upstream's `redpanda` input, so check that one too.
 
-Start an entry with the component's public name and its config name, e.g. `Kafka output (kafka) with idempotent_write enabled now starts`, not with `Redpanda Connect:`. Read the upstream diff when the upstream entry does not say what the user saw go wrong. If the update also clears a security advisory, the handbook's [vulnerable dependencies](https://engineering.umh.app/engineering/development-process/how-to-build/tickets/security/vulnerable-dependencies.md) page decides that entry.
+Start an entry with the component's public name and its config name, e.g. `Kafka output (kafka) with idempotent_write enabled now starts`, not with `Redpanda Connect:`. Read the upstream diff when the upstream entry does not say what the user saw go wrong. If the update also clears a security advisory, the handbook's [changelog page](https://engineering.umh.app/engineering/development-process/how-to-ship/changelog.md#security-updates) decides that entry.
 
 ## Check the advisories
 
