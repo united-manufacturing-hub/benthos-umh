@@ -59,7 +59,7 @@ func historianConfig() *service.ConfigSpec {
 		Field(fieldrule.Duration("attribute_chunk_interval").Min(time.Second).WholeSeconds().Field().Description("How wide a chunk of the attribute hypertable is, like \"168h\". Attribute rows are written only when a tag's metadata changes, so this table is much sparser than the value table. Set when the table is created.").Default("168h").Advanced()).
 		Field(service.NewBatchPolicyField("batching").Advanced()).
 		Field(service.NewIntField("max_in_flight").Description("Max parallel batches in flight.").Default(8).Advanced()).
-		Field(fieldrule.Duration("write_timeout").AllowEmpty().Min(0).Field().Description("Per-batch write timeout as a Go duration (e.g. \"30s\"). Empty or \"0s\" = no timeout (a write that hangs on a lock or half-open connection blocks until the context is cancelled). When set, a timed-out batch is held for retry (NACK), never dropped. Set it above the largest expected batch commit time.").Default("").Advanced())
+		Field(fieldrule.Duration("write_timeout").AllowEmpty().Min(0).Field().Description("Per-batch write timeout as a Go duration (e.g. \"30s\"). Empty or \"0s\" = no timeout (a write that hangs on a lock or half-open connection blocks until the context is cancelled). When set, a timed-out batch is refused (NACK), and the uns input delivers it again only with compatibility.reliable_delivery: true. Set it above the largest expected batch commit time.").Default("").Advanced())
 }
 
 type historianOutput struct {
@@ -515,7 +515,7 @@ func (o *historianOutput) WriteBatch(ctx context.Context, batch service.MessageB
 
 	// Bound the write when configured, so a batch that hangs (lock wait, half-open connection)
 	// eventually frees its in-flight slot. A deadline surfaces as a no-SQLSTATE error ->
-	// dispRetryTransient -> NACK, so the batch is held for retry, never dropped.
+	// dispRetryTransient -> NACK. Whether the batch arrives again is up to the input.
 	if o.writeTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, o.writeTimeout)
@@ -597,11 +597,11 @@ func (o *historianOutput) WriteBatch(ctx context.Context, batch service.MessageB
 	case classify(err) == dispDropPoison:
 		o.logger.Warnf("TimescaleDB historian: poison row in batch, isolating good rows: %v", o.redact(err))
 	case classify(err) == dispRetryStanding:
-		// Config/resource/unknown: never drop good data. NACK for retry, but loudly -- this will
+		// Config/resource/unknown: NACK, but loudly -- this will
 		// not clear without an operator (e.g. missing table privilege, disk full).
-		o.logger.Errorf("TimescaleDB historian: write blocked by a standing fault; this requires operator intervention in the database and will NOT clear on its own. Holding the batch for retry (no data dropped); it resumes automatically once the cause is fixed in the database (e.g. grant the missing table privilege, free disk space): %v", o.redact(err))
+		o.logger.Errorf("TimescaleDB historian: write blocked by a standing fault; this requires operator intervention in the database and will NOT clear on its own. The batch was not written, and its readings can be lost unless the uns input sets compatibility.reliable_delivery: true. Writing resumes once the cause is fixed in the database (e.g. grant the missing table privilege, free disk space): %v", o.redact(err))
 		return err
-	default: // dispRetryTransient: connection blip etc. -- benthos retries; stay quiet to avoid log spam
+	default: // dispRetryTransient: connection blip etc. -- benthos logs the refused batch; stay quiet to avoid log spam
 		return err
 	}
 	return o.writeRowsIsolated(ctx, pool, rows, resolved)

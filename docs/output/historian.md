@@ -39,7 +39,7 @@ No JavaScript processor or hand-written `sql_raw` is needed.
 | `attribute_chunk_interval` | no | `168h` | Chunk width of `umh.attribute_<contract>` ([duration](#duration-values)). Attribute rows are written only when a tag's metadata changes, so this table is much sparser than the value table. Applied when the table is created. |
 | `batching` | no | — | benthos batch policy (`count` / `period` / `byte_size`). The whole batch is written in one transaction, so larger batches raise throughput; e.g. `count: 1000`, `period: 1s`. |
 | `max_in_flight` | no | `8` | Batches written to the database concurrently. Throughput scales with this and with batch size (see Throughput below). |
-| `write_timeout` | no | `""` | Per-batch write timeout as a Go duration (e.g. `30s`). Empty/`0s` means no timeout (a write hung on a lock or half-open connection blocks until the context is cancelled). When set, a timed-out batch is held for retry (NACK), never dropped; set it above the largest expected batch commit time. |
+| `write_timeout` | no | `""` | Per-batch write timeout as a Go duration (e.g. `30s`). Empty/`0s` means no timeout (a write hung on a lock or half-open connection blocks until the context is cancelled). When set, a timed-out batch is refused (see [Delivery guarantees](#delivery-guarantees)); set it above the largest expected batch commit time. |
 
 ### Duration values
 
@@ -197,8 +197,9 @@ ORDER  BY v.ts DESC;
   to narrow to, throttled to once every 2 minutes; the `uns` input logs its own error per refused
   batch, unthrottled.
 
-  A NACKed batch is not replayed: the `uns` input leaves its offsets uncommitted and the next ACKed
-  batch commits past them, so the refused messages are lost. Fix the subscription, then redeploy.
+  By default, the refused messages are lost once a later batch is written. With
+  `reliable_delivery: true` on the `uns` input, the refused batch is redelivered and blocks the flow
+  until you fix the subscription. See [Delivery guarantees](#delivery-guarantees).
 - **Subscribe only to this contract.** Anything wider makes the output refuse batches. Use
   `^umh\.v1(?:\.[^._][^.]*)+\._<contract>(_v\d+)?\..+$`: any location depth, both the bare and `_vN`
   forms, and no match on a virtual-path segment sharing the contract's name.
@@ -213,25 +214,53 @@ ORDER  BY v.ts DESC;
 A write failure is handled by *what caused it*, so a single bad tag never stalls the stream:
 
 - **Transient** (connection loss, serialization/deadlock, lock contention, operator
-  intervention, and any error without a SQLSTATE) — the batch is retried until it succeeds.
-  A DB restart mid-stream loses nothing: held messages replay and identical `(topic_id, ts)`
-  rows are absorbed.
-- **Standing fault** (missing table privilege, disk full, an unrecognized error) — retried
-  too (good data is never dropped over a fixable problem), but logged at error level. The
-  the output does not progress until an operator fixes the cause, then resumes losslessly.
+  intervention, and any error without a SQLSTATE) — the output refuses the batch.
+- **Standing fault** (missing table privilege, disk full, an unrecognized error) — the output
+  refuses the batch and logs an error. Every batch is refused until an operator fixes the cause
+  in the database.
 - **Poison** (a value that can never be written: an append-only conflict, a datatype flip, a
   constraint violation) — the offending row is dropped and counted on
   `historian_rows_poisoned` (labelled by `sqlstate` and `phase`), with an error log naming
   the tag. The rest of the batch is written. Retrying a poison row can never succeed, so
   dropping it is what keeps every other tag flowing.
 
-Only poison rows are ever dropped on a write error. Oversized text is a separate case: a
+The input decides whether a refused batch is delivered again, see
+[Delivery guarantees](#delivery-guarantees). Oversized text is a separate case: a
 `value_text` longer than the row limit is clipped and counted on `historian_values_truncated`
 (previously silent).
 
 `Connect` also verifies the login role can `INSERT` into the contract's tables (a
 `has_table_privilege` check). A role that reaches the database but cannot write to it fails the
 at startup with a named error, instead of connecting and then stalling on every write.
+
+## Delivery guarantees
+
+**Acknowledgement.** The output acknowledges a batch after its transaction commits. A batch that
+fails with a transient or a standing fault is refused as a whole. The output does not retry it.
+Whether it arrives again depends on the `uns` input:
+
+| `compatibility.reliable_delivery` on the `uns` input | What happens to a refused batch |
+| --- | --- |
+| Not set, or `false` (default) | It is not delivered again while the flow runs. Once a later batch is written, its readings are lost. For example, when the database is down for 8 seconds, the readings of about 8 seconds are missing afterwards. |
+| `true` | It is delivered again until the database accepts it. No later reading is written in the meantime. |
+
+[Delivery guarantees of the `uns` input](../input/uns-input.md#5-delivery-guarantees) describes both
+settings, including what a restart of the flow delivers again.
+
+**Duplicates.** A reading that arrives twice with the same topic, timestamp and value is stored once.
+A second value for the same topic and timestamp is a poison row: it is dropped, and the first value stays.
+
+**Order.** The output writes up to `max_in_flight` batches at the same time, so rows can be stored in
+a different order than they arrived. Sort queries by the timestamp.
+
+**State.** The output remembers only which metadata it has already written. A restart clears this, see
+**Metadata de-duplication** under [Behavior](#behavior).
+
+**Time.** The time of a row is the `timestamp_ms` of the message, not the time it was written.
+
+**Limits.** Poison rows and malformed messages are dropped with either setting, and
+`historian_rows_poisoned` and `messages_dropped` count them. No metric counts the readings of a refused
+batch that are lost. `output_error` counts the refused batches.
 
 ## Runbook: poisoned tags
 

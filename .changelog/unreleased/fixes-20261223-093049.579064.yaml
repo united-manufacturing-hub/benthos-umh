@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Historian output (historian): when the database refuses writes, for example because the disk is full or a privilege is missing, the log no longer says that no data is dropped. By default, readings that arrive during such a fault are lost. To keep them, set `compatibility.reliable_delivery: true` on the UNS input (uns). (ENG-6729)'
+time: 2026-12-23T09:30:49.579064+01:00
