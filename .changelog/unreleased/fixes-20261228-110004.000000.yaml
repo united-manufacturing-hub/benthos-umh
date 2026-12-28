@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Kafka input (kafka_franz) and Redpanda input (redpanda) with a per-partition `batching` policy (`unordered_processing.batching` with `unordered_processing.enabled: true` on the redpanda input) now register a batch with the checkpointer in the order the policy flushes it, so its offset is committed only after every earlier batch of the partition is acknowledged. Before, a batch flushed by the batching period and a batch flushed by the next record could be registered in the wrong order, so acknowledging the later batch committed past the earlier one and a restart skipped it'
+time: 2026-12-28T11:00:04.000000+01:00

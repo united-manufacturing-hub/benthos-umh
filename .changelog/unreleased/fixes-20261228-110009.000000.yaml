@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Kafka input (kafka) with `checkpoint_limit` above 1, and AWS Kinesis input (aws_kinesis), CockroachDB changefeed input (cockroachdb_changefeed) and Discord input (discord), now always finish stopping. Before, a stop while the checkpoint window was full could leave the input blocked forever, because the cancellation went unnoticed by the checkpoint that waited for room, so the process never exited'
+time: 2026-12-28T11:00:09.000000+01:00

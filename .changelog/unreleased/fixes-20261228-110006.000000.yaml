@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Beanstalkd input (beanstalkd) no longer takes the process down when the server answers with a negative or huge job body size: the input logs the reply, drops the connection and reconnects. Before, such a reply over-allocated memory or panicked the process. Each reply is now also paired with the command that asked for it, and an acknowledgement stays on the connection that reserved the job'
+time: 2026-12-28T11:00:06.000000+01:00
