@@ -1,5 +1,34 @@
 # Changelog
 
+## [v0.25.0]
+
+### Improvements
+
+- Updated the bundled Redpanda Connect components from v4.123.0 to v4.124.0. See the [Redpanda Connect v4.124.0 release notes](https://github.com/redpanda-data/connect/releases/tag/v4.124.0) for the full list
+
+### Fixes
+
+- AWS DynamoDB CDC input (aws_dynamodb_cdc) can no longer be used in benthos-umh: the update enforces the input's enterprise license, which the benthos-umh binary cannot be given. Before, the input started here by mistake, so a pipeline that uses it no longer starts
+- Kafka input (kafka_franz), Redpanda input (redpanda) and Redpanda Migrator input (redpanda_migrator) with a consumer group no longer deliver or commit records of a partition the group revoked or lost while the records were on their way from the poll, including a partition that was revoked and assigned back to the same member. Before, acknowledging such records moved the committed offset of a partition that another group member may already have owned, so that member skipped the records between the two offsets. The dropped records are never committed, so whichever member owns the partition reads them again
+- Kafka input (kafka_franz) and Redpanda input (redpanda) with a per-partition `batching` policy (`unordered_processing.batching` with `unordered_processing.enabled: true` on the redpanda input) now register a batch with the checkpointer in the order the policy flushes it, so its offset is committed only after every earlier batch of the partition is acknowledged. Before, a batch flushed by the batching period and a batch flushed by the next record could be registered in the wrong order, so acknowledging the later batch committed past the earlier one and a restart skipped it
+- JavaScript processor (javascript) no longer takes the process down when a null value reaches a function parameter that expects an object or an array, such as a message whose body is JSON null passed to the headers of `v0_fetch`: the processor now throws a script error. Before, the panic escaped the processor and stopped the process
+- Beanstalkd input (beanstalkd) no longer takes the process down when the server answers with a negative or huge job body size: the input logs the reply, drops the connection and reconnects. Before, such a reply over-allocated memory or panicked the process. Each reply is now also paired with the command that asked for it, and an acknowledgement stays on the connection that reserved the job
+- Prometheus metrics (prometheus) no longer take the process down when a metric label value is not valid UTF-8, as happens when labels come from message data, for example the labels of the `metric` processor. Before, such a label value took the process down. Each run of invalid bytes is replaced with the Unicode replacement character and the series is exported; distinct invalid values can end up as one series
+- Prometheus metrics (prometheus) no longer take the process down when a metric name is reused with a different type, as happens when names come from user config, for example a counter and a gauge of the `metric` processor sharing a name. Before, such a name reuse took the process down. The later metric is skipped with an error log and the first one keeps being exported
+- Kafka input (kafka) with `checkpoint_limit` above 1, and AWS Kinesis input (aws_kinesis), CockroachDB changefeed input (cockroachdb_changefeed) and Discord input (discord), now always finish stopping. Before, a stop while the checkpoint window was full could leave the input blocked forever, because the cancellation went unnoticed by the checkpoint that waited for room, so the process never exited
+
+### Security updates
+
+Update to reduce your attack surface.
+
+- github.com/go-mysql-org/go-mysql, now v1.17.1 — not reachable through benthos-umh: its only user, the MySQL CDC input (`mysql_cdc`), is an enterprise-licensed component that cannot start in the benthos-umh binary ([GHSA-ww2m-xhgx-rjmr](https://github.com/go-mysql-org/go-mysql/security/advisories/GHSA-ww2m-xhgx-rjmr), [CVE-2026-156308](https://www.cve.org/CVERecord?id=CVE-2026-156308)). (ENG-9619)
+
+### Early access
+
+Early access features are off by default, aren't available to everyone yet, and can still change or break.
+
+- UNS input (uns) with `compatibility.reliable_delivery: true` no longer skips records when the consumer group rebalances: records in flight when their partition is revoked or lost are dropped and read again by whichever member owns the partition, so after a rebalance a record can arrive twice, never zero times. Off unless you set it
+
 ## [v0.24.0]
 
 ### Fixes
