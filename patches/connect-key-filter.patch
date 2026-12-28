@@ -1,5 +1,5 @@
 diff --git a/internal/impl/kafka/franz_reader_ordered.go b/internal/impl/kafka/franz_reader_ordered.go
-index 3db16a9..01aaf10 100644
+index d233e41..41c4c3d 100644
 --- a/internal/impl/kafka/franz_reader_ordered.go
 +++ b/internal/impl/kafka/franz_reader_ordered.go
 @@ -11,12 +11,16 @@
@@ -272,7 +272,14 @@ index 3db16a9..01aaf10 100644
 -			})
 -		}))
 -	}
--
++		onAck := func() {
++			p.mut.Lock()
++			defer p.mut.Unlock()
++
++			delete(p.pendingDispatch, batchID)
++			p.releaseLocked(releaseFn, nextBatch.size)
++		}
+ 
 -	releaseFn := p.checkpointer.Track(nextBatch.b[len(nextBatch.b)-1].r, int64(len(nextBatch.b)))
 -	onAck := func() {
 -		p.mut.Lock()
@@ -292,14 +299,6 @@ index 3db16a9..01aaf10 100644
 -		// handler returns.
 -		if !p.revoked && releaseRecord != nil && *releaseRecord != nil {
 -			p.commitFn(*releaseRecord)
-+		onAck := func() {
-+			p.mut.Lock()
-+			defer p.mut.Unlock()
-+
-+			delete(p.pendingDispatch, batchID)
-+			p.releaseLocked(releaseFn, nextBatch.size)
-+		}
-+
 +		return &batchWithAckFn{
 +			onAck: onAck,
 +			batch: outBatch,
@@ -330,10 +329,10 @@ index 3db16a9..01aaf10 100644
  	}
  }
  
-@@ -640,7 +747,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
+@@ -588,7 +695,7 @@ func (f *FranzReaderOrdered) Connect(ctx context.Context) error {
+ 				if len(p.Records) == 0 {
+ 					return
  				}
- 				starts.note(startsGen, p.Topic, p.Partition, p.Records[0].Offset)
- 
 -				batch := recordsToBatch(p.Records, consumerLag)
 +				batch := recordsToBatch(p.Records, consumerLag, f.keyFilter, f.keyFiltered)
  				if len(batch.b) == 0 {
