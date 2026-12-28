@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Prometheus metrics (prometheus) no longer take the process down when a metric name is reused with a different type, as happens when names come from user config, for example a counter and a gauge of the `metric` processor sharing a name. Before, such a name reuse took the process down. The later metric is skipped with an error log and the first one keeps being exported'
+time: 2026-12-28T11:00:08.000000+01:00

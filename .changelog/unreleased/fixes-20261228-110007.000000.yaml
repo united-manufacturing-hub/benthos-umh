@@ -1,0 +1,3 @@
+kind: fixes
+body: 'Prometheus metrics (prometheus) no longer take the process down when a metric label value is not valid UTF-8, as happens when labels come from message data, for example the labels of the `metric` processor. Before, such a label value took the process down. Each run of invalid bytes is replaced with the Unicode replacement character and the series is exported; distinct invalid values can end up as one series'
+time: 2026-12-28T11:00:07.000000+01:00

@@ -1,0 +1,3 @@
+kind: earlyaccess
+body: 'UNS input (uns) with `compatibility.reliable_delivery: true` no longer skips records when the consumer group rebalances: records in flight when their partition is revoked or lost are dropped and read again by whichever member owns the partition, so after a rebalance a record can arrive twice, never zero times. Off unless you set it'
+time: 2026-12-28T11:00:10.000000+01:00
