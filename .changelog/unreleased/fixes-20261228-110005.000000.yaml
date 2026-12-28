@@ -1,3 +1,3 @@
 kind: fixes
-body: 'JavaScript processor (javascript) no longer takes the process down when a null value reaches a function parameter that expects an object or an array, such as a message whose body is JSON null passed to the headers of v0_fetch: the processor now throws a script error. Before, the panic escaped the processor and stopped the process'
+body: 'JavaScript processor (javascript) no longer takes the process down when a null value reaches a function parameter that expects an object or an array, such as a message whose body is JSON null passed to the headers of `v0_fetch`: the processor now throws a script error. Before, the panic escaped the processor and stopped the process'
 time: 2026-12-28T11:00:05.000000+01:00
