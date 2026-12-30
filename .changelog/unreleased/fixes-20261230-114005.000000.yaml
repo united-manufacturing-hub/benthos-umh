@@ -1,4 +1,4 @@
 kind: fixes
 body: |-
-  OPC UA input (opcua) in pull mode: for a value of a vendor-specific type, `opcua_attr_statuscode` always said that the data type is unknown. It now holds the status the server sent (ENG-9422)
+  OPC UA input (opcua) in pull mode: for a value of a vendor-specific type, `opcua_attr_statuscode` was always `StatusBadDataTypeIDUnknown`, whatever the server sent. If that node was the first one, the input delivered no data at all. The input now uses the status the server sent (ENG-9422)
 time: 2026-12-30T11:40:05.000000Z

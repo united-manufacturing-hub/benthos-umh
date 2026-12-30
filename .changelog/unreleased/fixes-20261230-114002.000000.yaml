@@ -1,4 +1,4 @@
 kind: fixes
 body: |-
-  OPC UA input (opcua) in subscribe mode: the first value after a quiet period could go missing (ENG-9422)
+  OPC UA input (opcua) in subscribe mode: the first value after several minutes without a change could go missing (ENG-9422)
 time: 2026-12-30T11:40:02.000000Z

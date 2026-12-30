@@ -1,4 +1,0 @@
-kind: fixes
-body: |-
-  OPC UA output (opcua): after a write timed out, later writes could fail too (ENG-9422)
-time: 2026-12-30T11:40:04.000000Z
