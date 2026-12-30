@@ -1,0 +1,4 @@
+kind: improvements
+body: |-
+  OPC UA input (opcua) uses less CPU when it reads or subscribes to many nodes: preparing or reading a message with 1,000 nodes takes 43 to 50% less time (ENG-9422)
+time: 2026-12-30T11:40:00.000000Z

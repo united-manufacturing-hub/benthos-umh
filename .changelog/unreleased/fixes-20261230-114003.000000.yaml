@@ -1,0 +1,4 @@
+kind: fixes
+body: |-
+  OPC UA input (opcua) and OPC UA output (opcua): when a server accepted the connection after an outage but refused the session, the bridge tried again about every millisecond. It now waits `reconnectIntervalInSeconds`, 5 seconds by default (ENG-9422)
+time: 2026-12-30T11:40:03.000000Z

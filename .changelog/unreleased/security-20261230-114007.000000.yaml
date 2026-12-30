@@ -1,0 +1,4 @@
+kind: security
+body: |-
+  github.com/gopcua/opcua, now v0.9.6 — reachable through the OPC UA input (opcua) and OPC UA output (opcua): anyone between the bridge and the server could read the configured `password` on an unencrypted connection. Also set `securityMode: SignAndEncrypt`, `securityPolicy: Basic256Sha256` and `serverCertificateFingerprint` ([GHSA-75p6-j3mx-j9jw](https://github.com/gopcua/opcua/security/advisories/GHSA-75p6-j3mx-j9jw)) (ENG-9422)
+time: 2026-12-30T11:40:07.000000Z

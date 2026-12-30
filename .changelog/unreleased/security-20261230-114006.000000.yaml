@@ -1,0 +1,4 @@
+kind: security
+body: |-
+  github.com/gopcua/opcua, now v0.9.6 — reachable through the OPC UA input (opcua) and OPC UA output (opcua): a malicious OPC UA server, or anyone who can answer in its place, could use up the memory of the bridge with very small messages ([GHSA-59wm-wx43-p44g](https://github.com/gopcua/opcua/security/advisories/GHSA-59wm-wx43-p44g)) (ENG-9422)
+time: 2026-12-30T11:40:06.000000Z
