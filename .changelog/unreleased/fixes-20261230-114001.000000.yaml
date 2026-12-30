@@ -1,0 +1,4 @@
+kind: fixes
+body: |-
+  OPC UA input (opcua) in subscribe mode: with KEPServerEX V6 and nodes that rarely change, the bridge could lose its connection and reconnect over and over (ENG-9422)
+time: 2026-12-30T11:40:01.000000Z
